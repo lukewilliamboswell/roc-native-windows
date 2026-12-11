@@ -1,7 +1,7 @@
-#!/usr/bin/env roc-stable
+#!/usr/bin/env roc
 app [main!] {
 	cli: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
-	roc: "nightly-2026-11-26-890d6c8",
+	roc: "0.1.0",
 }
 
 import cli.Cmd
@@ -19,10 +19,12 @@ zig_version = "0.17.1"
 
 zig_probe_cache = "build/link-inputs/zig-cache"
 
-# `bench` is the host benchmark app (scripts/bench.roc). It is checked and
-# built with the examples but not shipped or listed in the README. Its
-# scenarios run only through the local `bench` task, never in test-native.
-examples = ["starter", "counter", "todos", "workers", "files", "http", "appearance", "variants", "programs", "tcp", "graphics", "fluent", "bench"]
+examples = ["starter", "counter", "files", "http", "appearance", "tcp", "graphics", "fluent", "clipboard-history"]
+
+# The host benchmark app (scripts/bench.roc). It is checked and built for x64
+# alongside the examples, never shipped, and its scenarios run only through the
+# local `bench` task.
+bench_app = "bench/app"
 
 # Specs that need a build variant other than release: the app, the spec
 # folder and the variant. The TCP example's recorded specs talk to its dev
@@ -30,13 +32,25 @@ examples = ["starter", "counter", "todos", "workers", "files", "http", "appearan
 variant_specs = [("examples/tcp", "tests/dev", "dev")]
 
 # Apps that exist only for their specs: checked, built and run with the
-# examples, never shipped. `cmd-ungranted` uses `Win.Cmd` without the grant.
-test_apps = ["tests/native-input", "tests/cmd-ungranted"]
+# examples, never shipped. `cmd-ungranted` uses `Cmd` without the grant.
+test_apps = [
+	"tests/native-input",
+	"tests/cmd-ungranted",
+	"tests/desktop-features",
+	"tests/variants-fixture",
+	"tests/cmd-app",
+	"tests/workers-fixture",
+	"tests/todos-fixture",
+]
 
 windows_targets = [
 	{ roc: "x64mingw", rust: "x86_64-pc-windows-gnullvm", zig: "x86_64-windows-gnu" },
 	{ roc: "arm64mingw", rust: "aarch64-pc-windows-gnullvm", zig: "aarch64-windows-gnu" },
 ]
+
+target_inputs = ["crt2.obj", "libhost.a", "windows.res", "runtime.lib"]
+
+runtime_inputs = ["crt2.obj", "runtime.lib"]
 
 PeImportError : [
 	InvalidTable,
@@ -57,9 +71,32 @@ format_pe_import_error = |err| match err {
 	MissingTerminator => "missing PE import terminator"
 }
 
+## How `run` launches the selected example: build once and execute directly,
+## or run an interactive `windows.roc dev` session with Ctrl+R reload.
+RunMode : [Launch, DevWatch]
+
+## Whether `run` rebuilds the selected target's host library and manifest
+## (and stages missing runtime inputs) first.
+HostBuild : [RebuildHost, SkipHost]
+
+## Parsed options for `scripts/build.roc -- run`.
+RunOptions := {
+	name : Str,
+	mode : RunMode ?? Launch,
+	host_build : HostBuild ?? RebuildHost,
+	target : Str ?? "x64mingw",
+	config : Str ?? "",
+}.{
+	is_eq : _
+}
+
 BuildError : [
-	Usage([General, TestNative, TestNativeVerify]),
-	WindowsOnly([TestNative, TestAccessibility]),
+	Usage([General, TestNative, TestNativeVerify, TestAccessibility, RunExample]),
+	WindowsOnly([TestNative, TestAccessibility, RunExample]),
+	UnknownExample(Str),
+	UnknownTarget(Str),
+	MissingTargetInputs({ target : Str, missing : List(Str) }),
+	ExampleExited({ label : Str, code : I32 }),
 	CommandRunFailed({ label : Str, detail : Str }),
 	CommandExited({ label : Str, status : Str }),
 	FsFailed({ action : Str, detail : Str }),
@@ -67,6 +104,7 @@ BuildError : [
 	PureCrateViolations(List(Str)),
 	ListTrackedFilesFailed(Str),
 	RepoHygieneFailed(List(Str)),
+	DocsHygieneFailed(List(Str)),
 	ReadPeFailed({ path : Str, detail : Str }),
 	InvalidShippingPe(Str),
 	PeImportsFailed({ path : Str, error : PeImportError }),
@@ -74,6 +112,7 @@ BuildError : [
 	UnexpectedD3dImports(Str),
 	UnexpectedTcpImports({ dll : Str, path : Str }),
 	UnexpectedProcessImports({ name : Str, path : Str }),
+	UnexpectedDesktopImports({ name : Str, path : Str }),
 	ZigVersionReadFailed(Str),
 	WrongZigVersion,
 	ZigProbeRunFailed(Str),
@@ -91,11 +130,18 @@ BuildError : [
 
 format_build_error : BuildError -> Str
 format_build_error = |err| match err {
-	Usage(TestNative) => "Usage: scripts/build.roc -- test-native [--target TARGET] [--skip-expects]"
+	Usage(TestNative) => "Usage: scripts/build.roc -- test-native [--target TARGET] [--skip-expects]\n       scripts/build.roc -- test-native --target TARGET --stage DIR"
+	Usage(TestAccessibility) => "Usage: scripts/build.roc -- test-accessibility [run.ps1 options]\n       scripts/build.roc -- test-accessibility --target TARGET --stage DIR"
 	Usage(TestNativeVerify) => "Usage: scripts/build.roc -- test-native-verify [--target TARGET] [--skip-expects]"
-	Usage(General) => "Usage: scripts/build.roc -- check | build | bundle | test-native [--target TARGET] [--skip-expects] | test-native-verify [--target TARGET] [--skip-expects] | test-accessibility"
+	Usage(RunExample) => "Usage: scripts/build.roc -- run <name> [--dev] [--skip-host] [--target x64mingw|arm64mingw] [--config CONFIG]\nExamples: ${Str.join_with(examples, ", ")}"
+	Usage(General) => "Usage: scripts/build.roc -- check | build | bundle | run <name> [--dev] [--skip-host] [--target TARGET] [--config CONFIG] | test-native [--target TARGET] [--skip-expects] | test-native-verify [--target TARGET] [--skip-expects] | test-accessibility"
 	WindowsOnly(TestNative) => "Run the test-native task on Windows"
 	WindowsOnly(TestAccessibility) => "Run test-accessibility in an interactive Windows desktop session"
+	WindowsOnly(RunExample) => "Run an example on Windows"
+	UnknownExample(name) => "Unknown example \"${name}\". Valid examples: ${Str.join_with(examples, ", ")}"
+	UnknownTarget(target) => "Unknown target \"${target}\". Valid targets: ${Str.join_with(windows_targets.map(|entry| entry.roc), ", ")}"
+	MissingTargetInputs({ target, missing }) => "Missing staged target inputs for ${target}: ${Str.join_with(missing, ", ")}. Re-run without --skip-host to build and stage them."
+	ExampleExited({ label, code }) => "${label}: Exited(${code.to_str()})"
 	CommandRunFailed({ label, detail }) => "${label}: ${detail}"
 	CommandExited({ label, status }) => "${label}: ${status}"
 	FsFailed({ action, detail }) => "${action}: ${detail}"
@@ -103,6 +149,7 @@ format_build_error = |err| match err {
 	PureCrateViolations(bad) => "Pure workspace crates must not depend on Windows bindings: ${Str.join_with(bad, ", ")}"
 	ListTrackedFilesFailed(detail) => "Could not list tracked files: ${detail}"
 	RepoHygieneFailed(problems) => "Repository hygiene check failed:\n${Str.join_with(problems, "\n")}"
+	DocsHygieneFailed(problems) => "Platform docs hygiene check failed:\n${Str.join_with(problems, "\n")}"
 	ReadPeFailed({ path, detail }) => "Could not read ${path}: ${detail}"
 	InvalidShippingPe(path) => "Expected a shipping PE without a COFF symbol table: ${path}"
 	PeImportsFailed({ path, error }) => "${path}: ${format_pe_import_error(error)}"
@@ -110,6 +157,7 @@ format_build_error = |err| match err {
 	UnexpectedD3dImports(path) => "Unexpected Direct3D import configuration: ${path}"
 	UnexpectedTcpImports({ dll, path }) => "Unexpected TCP import configuration (${dll}): ${path}"
 	UnexpectedProcessImports({ name, path }) => "Unexpected process launcher configuration (${name}): ${path}"
+	UnexpectedDesktopImports({ name, path }) => "Unexpected desktop integration import configuration (${name}): ${path}"
 	ZigVersionReadFailed(detail) => "Could not determine the Zig version: ${detail}"
 	WrongZigVersion => "Use Zig ${zig_version} for the Windows runtime"
 	ZigProbeRunFailed(detail) => "Could not run the Zig link probe: ${detail}"
@@ -132,7 +180,10 @@ main! = |args| {
 		Ok({}) => Ok({})
 		Err(problem) => {
 			Stderr.line!(format_build_error(problem))?
-			Err(Exit(1))
+			match problem {
+				ExampleExited({ code, .. }) => Err(Exit(code))
+				_ => Err(Exit(1))
+			}
 		}
 	}
 }
@@ -141,13 +192,25 @@ dispatch! : List(Str), Str => Try({}, BuildError)
 dispatch! = |args, roc| match args {
 	["check"] => check!(roc)
 	["build"] => build!(roc)
+	["run", .. as options] => {
+		parsed = parse_run_options(options)?
+		run_example!(roc, parsed)
+	}
 	["test-native", .. as options] => match options.drop_if(|arg| arg == "--skip-expects") {
 		[] | ["--target", "x64mingw"] | ["--target", "arm64mingw"] => test_native!(roc, options, Bool.False)
+		["--target", target, "--stage", dir] => {
+			found = windows_targets.find_first(|t| t.roc == target) ? |_| Usage(TestNative)
+			stage_native!(roc, found, dir)
+		}
 		_ => Err(Usage(TestNative))
 	}
 	["test-native-verify", .. as options] => match options.drop_if(|arg| arg == "--skip-expects") {
 		[] | ["--target", "x64mingw"] | ["--target", "arm64mingw"] => test_native!(roc, options, Bool.True)
 		_ => Err(Usage(TestNativeVerify))
+	}
+	["test-accessibility", "--target", target, "--stage", dir] => {
+		found = windows_targets.find_first(|t| t.roc == target) ? |_| Usage(TestAccessibility)
+		stage_accessibility!(roc, found, dir)
 	}
 	["test-accessibility", .. as options] => test_accessibility!(roc, options)
 	["bundle"] => {
@@ -155,6 +218,162 @@ dispatch! = |args, roc| match args {
 		bundle!(roc)
 	}
 	_ => Err(Usage(General))
+}
+
+## Parse arguments for `scripts/build.roc -- run <name> [--dev] [--skip-host] [--target TARGET] [--config CONFIG]`.
+parse_run_options : List(Str) -> Try(RunOptions, BuildError)
+parse_run_options = |args| match args {
+	[] => Err(Usage(RunExample))
+	[name, .. as rest] => {
+		if name.is_empty() or name.starts_with("-") {
+			return Err(Usage(RunExample))
+		}
+		if !examples.contains(name) {
+			return Err(UnknownExample(name))
+		}
+		initial : RunOptions
+		initial = { name: name }
+		parse_run_flags(rest, initial)
+	}
+}
+
+parse_run_flags : List(Str), RunOptions -> Try(RunOptions, BuildError)
+parse_run_flags = |args, options| match args {
+	[] => Ok(options)
+	["--dev", .. as rest] => parse_run_flags(rest, { ..options, mode: DevWatch })
+	["--skip-host", .. as rest] => parse_run_flags(rest, { ..options, host_build: SkipHost })
+	["--target", target, .. as rest] => {
+		if windows_targets.any(|entry| entry.roc == target) {
+			parse_run_flags(rest, { ..options, target })
+		} else {
+			Err(UnknownTarget(target))
+		}
+	}
+	["--config", config, .. as rest] if !config.is_empty() and !config.starts_with("-") =>
+		parse_run_flags(rest, { ..options, config })
+	_ => Err(Usage(RunExample))
+}
+
+## Build the `cli/windows.roc` arguments for a parsed `run` command.
+run_cli_args : RunOptions -> List(Str)
+run_cli_args = |options| {
+	base = match options.mode {
+		DevWatch => ["dev", "--target", options.target]
+		Launch => ["build", "--target", options.target, "--profile", "dev"]
+	}
+	if (options.config.is_empty()) base else base.concat(["--config", options.config])
+}
+
+## Relative path of a staged link input under `platform/targets/<target>`.
+target_input_path : Str, Str -> Str
+target_input_path = |target_roc, name| "platform/targets/${target_roc}/${name}"
+
+## Fail with a structured error if any required target inputs are missing.
+require_target_inputs : Str, List(Str) -> Try({}, BuildError)
+require_target_inputs = |target_roc, missing|
+	if (missing.is_empty()) Ok({}) else Err(MissingTargetInputs({ target: target_roc, missing }))
+
+## Default `run fluent` selects x64mingw, rebuilds the host, and launches directly.
+expect parse_run_options(["fluent"]) == Ok({ name: "fluent", mode: Launch, host_build: RebuildHost, target: "x64mingw", config: "" })
+
+## `--dev` switches the run mode to interactive watch (`windows.roc dev`).
+expect parse_run_options(["fluent", "--dev"]) == Ok({ name: "fluent", mode: DevWatch, host_build: RebuildHost, target: "x64mingw", config: "" })
+
+## `--skip-host` reuses the already-built host library and manifest.
+expect parse_run_options(["fluent", "--skip-host"]) == Ok({ name: "fluent", mode: Launch, host_build: SkipHost, target: "x64mingw", config: "" })
+
+## `--config dev` passes the selected build variant through to `windows.roc`.
+expect parse_run_options(["tcp", "--config", "dev"]) == Ok({ name: "tcp", mode: Launch, host_build: RebuildHost, target: "x64mingw", config: "dev" })
+
+## `--target arm64mingw` selects the ARM64 Windows target.
+expect parse_run_options(["starter", "--target", "arm64mingw"]) == Ok({ name: "starter", mode: Launch, host_build: RebuildHost, target: "arm64mingw", config: "" })
+
+## Missing example name returns the `run` usage error.
+expect parse_run_options([]) == Err(Usage(RunExample))
+
+## `--help` returns the `run` usage error rather than an unknown example error.
+expect parse_run_options(["--help"]) == Err(Usage(RunExample))
+
+## An unknown example name returns `UnknownExample` whose message lists valid examples.
+expect {
+	result = parse_run_options(["missing"])
+	result == Err(UnknownExample("missing")) and format_build_error(UnknownExample("missing")).contains("fluent")
+}
+
+## Unknown flags return the `run` usage error.
+expect parse_run_options(["fluent", "--unknown"]) == Err(Usage(RunExample))
+
+## An unknown target returns `UnknownTarget`.
+expect parse_run_options(["fluent", "--target", "wasm32"]) == Err(UnknownTarget("wasm32"))
+
+## Launch mode builds with `--profile dev`, while DevWatch invokes `dev`.
+expect {
+	launch : RunOptions
+	launch = { name: "tcp", config: "dev" }
+	dev : RunOptions
+	dev = { name: "fluent", mode: DevWatch, target: "arm64mingw" }
+	run_cli_args(launch) == ["build", "--target", "x64mingw", "--profile", "dev", "--config", "dev"]
+		and run_cli_args(dev) == ["dev", "--target", "arm64mingw"]
+}
+
+## Target link input paths resolve under `platform/targets/<target>`.
+expect target_input_path("x64mingw", "crt2.obj") == "platform/targets/x64mingw/crt2.obj"
+
+## `require_target_inputs` succeeds when no required inputs are missing.
+expect require_target_inputs("x64mingw", []) == Ok({})
+
+## `require_target_inputs` reports missing files and instructs re-running without `--skip-host`.
+expect {
+	missing = ["crt2.obj", "runtime.lib"]
+	err = MissingTargetInputs({ target: "x64mingw", missing })
+	message = format_build_error(err)
+	require_target_inputs("x64mingw", missing) == Err(err)
+		and message.contains("x64mingw")
+		and message.contains("crt2.obj, runtime.lib")
+		and message.contains("--skip-host")
+}
+
+## Build and launch a single example on Windows, rebuilding the selected
+## target's host library and Windows manifest (and staging missing runtime
+## inputs) unless `--skip-host` is passed.
+run_example! : Str, RunOptions => Try({}, BuildError)
+run_example! = |roc, options| {
+	system = System.target!()
+	match system.os() {
+		Windows(_) => {}
+		_ => return Err(WindowsOnly(RunExample))
+	}
+	target = windows_targets.find_first(|entry| entry.roc == options.target) ? |_| UnknownTarget(options.target)
+	if bundle_url!().is_empty() {
+		match options.host_build {
+			RebuildHost => {
+				ensure_runtime_target!(target)?
+				build_host_target!(target)?
+			}
+			SkipHost => require_target_inputs(target.roc, missing_target_inputs!(target.roc, target_inputs))?
+		}
+	}
+	dir = "examples/${options.name}"
+	cli_args = run_cli_args(options)
+	match options.mode {
+		DevWatch => app_tool!(roc, dir, cli_args)
+		Launch => {
+			app_tool!(roc, dir, cli_args)?
+			out_dir = "${dir}/build/${options.target}"
+			exe_rel = "${out_dir}/${options.name}.exe"
+			exe = Path.absolute!(Path.utf8(exe_rel)) ? |error| FsFailed({ action: "Could not resolve ${exe_rel}", detail: Str.inspect(error) })
+			_ = Stdout.line!("+ ${exe_rel}")
+			result = Cmd.new(exe.to_os_str())
+				.cwd(Path.utf8(out_dir))
+				.inherit_stdio()
+				.run!() ? |error| CommandRunFailed({ label: exe_rel, detail: Str.inspect(error) })
+			match result.status {
+				Exited(0) => Ok({})
+				Exited(code) => Err(ExampleExited({ label: exe_rel, code }))
+				other => Err(CommandExited({ label: exe_rel, status: Str.inspect(other) }))
+			}
+		}
+	}
 }
 
 bundle! = |roc| {
@@ -167,11 +386,10 @@ bundle! = |roc| {
 	out = Path.absolute!(Path.utf8("dist/platform")) ? |error| FsFailed({ action: "Invalid platform output directory", detail: Str.inspect(error) })
 	entries = Path.list!(Path.utf8("platform")) ? |error| FsFailed({ action: "Could not list platform source", detail: Str.inspect(error) })
 	modules = entries.keep_oks(|path| Path.filename(path).map_ok(Path.display)).keep_if(|name| name.ends_with(".roc"))
-	inputs = ["crt2.obj", "libhost.a", "windows.res", "runtime.lib"]
 	for target in windows_targets {
 		mkdir!("${stage}/targets/${target.roc}")?
 	}
-	link_files = windows_targets.fold([], |files, target| files.concat(inputs.map(|name| "targets/${target.roc}/${name}")))
+	link_files = windows_targets.fold([], |files, target| files.concat(target_inputs.map(|name| "targets/${target.roc}/${name}")))
 	for file in modules.concat(link_files) {
 		copy!("platform/${file}", "${stage}/${file}")?
 	}
@@ -184,17 +402,33 @@ bundle! = |roc| {
 }
 
 check! = |roc| {
-	step!("roc-stable", ["fmt", "--check", "scripts"])?
-	step!(roc, ["fmt", "--check", "platform", "examples", "cli", "tests/forged-registration/allowed.roc"])?
+	step!("roc", ["fmt", "--check", "scripts"])?
+	# Pinned roc-nightly-2026-11-26-890d6c8 `roc fmt` sorts `requires` entries
+	# alphabetically, moving `grants` ahead of `[Store : st] for main` and
+	# producing syntax Roc's own parser rejects. Check every other platform module.
+	platform_entries = Path.list!(Path.utf8("platform")) ? |error| FsFailed({ action: "Could not list platform source", detail: Str.inspect(error) })
+	platform_fmt_files = platform_entries
+		.keep_oks(|path| Path.filename(path).map_ok(Path.display))
+		.keep_if(|name| name.ends_with(".roc") and name != "main.roc")
+		.map(|name| "platform/${name}")
+	step!(roc, ["fmt", "--check"].concat(platform_fmt_files).concat(["examples", "cli", "${bench_app}/src", "tests/forged-registration/allowed.roc"]))?
 	for test_app in test_apps {
 		step!(roc, ["fmt", "--check", "${test_app}/src"])?
 	}
-	for file in ["scripts/build.roc", "scripts/check_glue.roc", "scripts/models.roc", "scripts/release.roc", "scripts/serve.roc", "scripts/bench.roc"] {
-		step!("roc-stable", ["test", file])?
+	for file in ["scripts/build.roc", "scripts/check_glue.roc", "scripts/models.roc", "scripts/release.roc", "scripts/release_evidence.roc", "scripts/release_notes.roc", "scripts/serve.roc", "scripts/bench.roc"] {
+		step!("roc", ["test", file])?
 	}
+	# The newest reviewed notes in docs/releases, as the release workflow
+	# selects and checks them when no version is requested.
+	step!("roc", ["scripts/release_notes.roc"])?
+	# Every source component a release records: the Cargo graphs (vendored
+	# crates included), the Roc packages and their notices. This reads
+	# crates.io and GitHub, and fails where staging a release would.
+	step!("roc", ["scripts/release_evidence.roc", "--", "--sources-only"])?
 	check_glue!(roc)?
 	check_pure_crates!()?
 	check_repo_hygiene!()?
+	check_docs_hygiene!(roc)?
 	# The host is a workspace: the host crate and its pure cores in host/crates.
 	step!("cargo", ["fmt", "--manifest-path", "host/Cargo.toml", "--all", "--check"])?
 	step!("cargo", ["clippy", "--manifest-path", "host/Cargo.toml", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"])?
@@ -234,13 +468,18 @@ check! = |roc| {
 		(MacOS(_), Arm64) | (Linux(_), X64) => Bool.True
 		_ => Bool.False
 	}
-	cmd_tool!({})?
+	cmd_tool!("x86_64-windows-gnu")?
 	for example in examples {
 		app_tool!(roc, "examples/${example}", ["test", "--check"])?
-		if can_fuzz and ["starter", "files"].contains(example) {
+		if can_fuzz and example == "files" {
 			app_tool!(roc, "examples/${example}", ["fuzz", "--check"])?
 		}
 	}
+	for star_suite in ["examples/starter/tests/star/correctness.roc", "examples/starter/tests/star/perf.roc"] {
+		step!(roc, ["check", star_suite])?
+		step!(roc, ["test", star_suite])?
+	}
+	app_tool!(roc, bench_app, ["test", "--check"])?
 	for test_app in test_apps {
 		app_tool!(roc, test_app, ["test", "--check"])?
 	}
@@ -258,7 +497,10 @@ check! = |roc| {
 app_tool! = |roc, dir, args| run!(app_command!(roc, dir, args), "${dir}: ${Str.join_with(args, " ")}")
 
 app_command! = |roc, dir, args| {
-	cmd = command(roc, ["../../cli/windows.roc", "--"].concat(args))
+	# The launcher, relative to the app directory `dir` (which is relative
+	# to the repository root).
+	up = Str.repeat("../", dir.split_on("/").len())
+	cmd = command(roc, ["${up}cli/windows.roc", "--"].concat(args))
 		.cwd(Path.utf8(dir))
 		.env("ROC_WINDOWS_ROC", OsStr.from_str(roc))
 		.env("ROC_WINDOWS_STRICT", OsStr.from_str("1"))
@@ -280,9 +522,10 @@ test_native! = |roc, options, verify| {
 		Windows(_) => {}
 		_ => return Err(WindowsOnly(TestNative))
 	}
-	cmd_tool!({})?
+	native_target = if (options.contains("arm64mingw")) "aarch64-windows-gnu" else "x86_64-windows-gnu"
+	cmd_tool!(native_target)?
 	mode = if (verify) "fresh" else ""
-	for example in examples.drop_if(|name| name == "bench") {
+	for example in examples {
 		spec_tool!(roc, "examples/${example}", ["test"].concat(options), mode)?
 	}
 	for (dir, specs, variant) in variant_specs {
@@ -290,6 +533,85 @@ test_native! = |roc, options, verify| {
 	}
 	for test_app in test_apps {
 		spec_tool!(roc, test_app, ["test"].concat(options), mode)?
+	}
+	Ok({})
+}
+
+# Build every app's scenario executable and plans for `target` without
+# running them, into `out/scenarios/<app>`, for
+# tests/run-staged-scenarios.ps1 on a Windows machine of that architecture.
+# Works on any host OS. The apps are the ones test-native runs.
+stage_native! = |roc, target, out| {
+	cmd_tool!(target.zig)?
+	stage! = |dir, args, name| {
+		built = "${dir}/build/spec-executables/${target.roc}"
+		if Path.exists!(Path.utf8(built)) ?? Bool.False {
+			Path.delete_all!(Path.utf8(built)) ? |error| FsFailed({ action: "Could not clean ${built}", detail: Str.inspect(error) })
+		}
+		app_tool!(roc, dir, ["test"].concat(args).concat(["--stage-native", "--target", target.roc]))?
+		copy_tree!(built, "${out}/scenarios/${name}")
+	}
+	for example in examples.drop_if(|name| name == "bench") {
+		stage!("examples/${example}", [], "examples/${example}")?
+	}
+	for test_app in test_apps {
+		stage!(test_app, [], test_app)?
+	}
+	# A variant's specs get their own folder so they don't collide with the
+	# release variant's executable and plans; app-dir.txt names the app's
+	# working directory.
+	for (dir, specs, variant) in variant_specs {
+		name = "${dir}-${variant}"
+		stage!(dir, ["--config", variant, "--specs", specs], name)?
+		write_text!("${out}/scenarios/${name}/app-dir.txt", "${dir}\n")?
+	}
+	Ok({})
+}
+
+# The apps tests/accessibility/run.ps1 probes by default, in its order;
+# keep the two lists in step.
+accessibility_apps = [
+	("counter", "examples/counter"),
+	("starter", "examples/starter"),
+	("todos", "tests/todos-fixture"),
+	("files", "examples/files"),
+	("http", "examples/http"),
+	("workers", "tests/workers-fixture"),
+	("appearance", "examples/appearance"),
+	("progress", "tests/accessibility/progress"),
+	("fluent", "examples/fluent"),
+	("graphics", "examples/graphics"),
+	("virtual-grid", "tests/accessibility/virtual-grid"),
+]
+
+# Build the accessibility probe apps, and a freshly generated Reading List,
+# for `target` into `out/accessibility/<name>` for `run.ps1 -BuiltApps` on a
+# Windows machine of that architecture. Works on any host OS.
+stage_accessibility! = |roc, target, out| {
+	for (name, dir) in accessibility_apps {
+		app_tool!(roc, dir, ["build", "--target", target.roc, "--profile", "dev"])?
+		copy_tree!("${dir}/build/${target.roc}", "${out}/accessibility/${name}")?
+	}
+	generated = "build/accessibility-stage/reading-list"
+	if Path.exists!(Path.utf8(generated)) ?? Bool.False {
+		Path.delete_all!(Path.utf8(generated)) ? |error| FsFailed({ action: "Could not clean ${generated}", detail: Str.inspect(error) })
+	}
+	step!(roc, ["cli/windows.roc", "--", "init", "--platform", "platform/main.roc", generated])?
+	run!(command(roc, ["windows.roc", "--", "build", "--target", target.roc, "--profile", "dev"]).cwd(Path.utf8(generated)), "${generated}: build --target ${target.roc}")?
+	copy_tree!("${generated}/build/${target.roc}", "${out}/accessibility/fresh-starter")
+}
+
+# Copy the directory `source` into `destination`, recursively.
+copy_tree! = |source, destination| {
+	mkdir!(destination)?
+	entries = Path.list!(Path.utf8(source)) ? |error| FsFailed({ action: "Could not list ${source}", detail: Str.inspect(error) })
+	for entry in entries {
+		name = Path.filename(entry).map_ok(Path.display) ? |_| FsFailed({ action: "Could not name an entry of ${source}", detail: Path.display(entry) })
+		if Path.is_dir!(entry) ?? Bool.False {
+			copy_tree!("${source}/${name}", "${destination}/${name}")?
+		} else {
+			copy!("${source}/${name}", "${destination}/${name}")?
+		}
 	}
 	Ok({})
 }
@@ -309,10 +631,10 @@ test_accessibility! = |roc, options| {
 
 check_glue! = |roc| {
 	spec = Env.var_str!("ROC_WINDOWS_GLUE_SPEC") ?? "host/glue/RustGlue.roc"
-	step!("roc-stable", ["scripts/check_glue.roc", "--", "--roc", roc, "--spec", spec])
+	step!("roc", ["scripts/check_glue.roc", "--", "--roc", roc, "--spec", spec])
 }
 
-pure_crates = ["host-a11y", "host-cmd", "host-handles", "host-net", "host-policy", "host-reactor", "host-scene", "host-scheduler", "host-spec-io"]
+pure_crates = ["host-a11y", "host-cmd", "host-desktop", "host-handles", "host-net", "host-policy", "host-reactor", "host-scene", "host-scheduler", "host-spec-io"]
 
 # Pure workspace cores must never depend on `windows` or `windows-sys`
 # (directly or transitively) so they stay testable on every host OS.
@@ -339,6 +661,10 @@ hygiene_extensions = [".roc", ".rs", ".toml", ".adoc", ".md", ".yml", ".yaml", "
 
 internal_dir_prefix = Str.concat("docs/", "internal/")
 
+design_proposals_prefix = Str.concat("docs/design/", "proposals")
+
+design_fluent_prefix = Str.concat("docs/design/", "fluent")
+
 wip_dir_prefix = Str.concat("wip", "/")
 
 windows_users_bs = Str.concat("c:\\", "users\\")
@@ -347,10 +673,10 @@ windows_users_fs = Str.concat("c:/", "users/")
 
 synthetic_users = ["alice", "bob", "me", "user", "example", "yourname"]
 
-# Tracked source and doc files must not leak personal Windows user paths,
-# and once the internal scratch directory is removed, must not reference it
-# or the untracked scratch directory. (`platform/` and `cli/` are enforced
-# unconditionally.)
+# Tracked source and doc files must not leak personal Windows user paths or
+# reference removed design directories. Once the internal scratch directory is
+# removed, tracked files must not reference it or the untracked scratch
+# directory either (`platform/` and `cli/` are enforced unconditionally).
 check_repo_hygiene! = || {
 	_ = Stdout.line!("+ repo hygiene (no leaked personal paths or stale internal refs)")
 	listed = command("git", ["ls-files"]).capture!() ? |error| ListTrackedFilesFailed(Str.inspect(error))
@@ -373,6 +699,12 @@ hygiene_issues = |file, contents, check_internal| {
 	var $issues = []
 	if has_personal_user_path(contents) {
 		$issues = $issues.append("  ${file}: contains a personal Windows user path")
+	}
+	if contents.contains(design_proposals_prefix) {
+		$issues = $issues.append("  ${file}: references ${design_proposals_prefix}")
+	}
+	if contents.contains(design_fluent_prefix) {
+		$issues = $issues.append("  ${file}: references ${design_fluent_prefix}")
 	}
 	if check_internal and contents.contains(internal_dir_prefix) {
 		$issues = $issues.append("  ${file}: references ${internal_dir_prefix}")
@@ -434,6 +766,95 @@ expect has_wip_ref("${wip_dir_prefix}notes.md")
 expect !has_wip_ref("equip/tools")
 expect hygiene_issues("platform/Cmd.roc", "clean", Bool.True) == []
 expect hygiene_issues("docs/a.adoc", "See ${internal_dir_prefix}x.md", Bool.True).len() == 1
+expect hygiene_issues("docs/a.adoc", "See ${design_proposals_prefix}/x.md", Bool.False).len() == 1
+expect hygiene_issues("host/src/scene/mod.rs", "See ${design_fluent_prefix}/x.md", Bool.False).len() == 1
+
+ui_internal_leaks = ["encode_a11y_announce", "announce_attr", "with_raster_binding", "surface_input"]
+
+# Run `roc docs` with the curated search config and enforce docs UX invariants:
+# zero empty modules, zero dead exposed-module aliases, mandatory module headers,
+# and zero internal plumbing helpers leaked on `Ui`.
+check_docs_hygiene! = |roc| {
+	out_dir = "build/docs-hygiene"
+	out_path = Path.utf8(out_dir)
+	if Path.exists!(out_path) ?? Bool.False {
+		Path.delete_all!(out_path) ? |error| FsFailed({ action: "Could not refresh ${out_dir}", detail: Str.inspect(error) })
+	}
+	step!(roc, ["docs", "--output=${out_dir}", "--search-config=docs/search-config.tsv", "platform/main.roc"])?
+	entries = Path.list!(out_path) ? |error| FsFailed({ action: "Could not list ${out_dir}", detail: Str.inspect(error) })
+	var $modules = []
+	for entry in entries {
+		if Path.is_dir!(entry) ?? Bool.False {
+			match Path.filename(entry).map_ok(Path.display) {
+				Ok(name) if !name.is_empty() => {
+					$modules = $modules.append(name)
+				}
+				_ => {}
+			}
+		}
+	}
+	modules = $modules
+	var $problems = []
+	if modules.is_empty() {
+		$problems = $problems.append("  no exposed module documentation directories were generated")
+	}
+	for mod_name in modules {
+		page_path = "${out_dir}/${mod_name}/index.html"
+		html = Path.read_utf8!(Path.utf8(page_path)) ? |error| FsFailed({ action: "Could not read ${page_path}", detail: Str.inspect(error) })
+		$problems = $problems.concat(docs_module_issues(mod_name, html, modules))
+	}
+	Path.delete_all!(out_path) ? |error| FsFailed({ action: "Could not clean ${out_dir}", detail: Str.inspect(error) })
+	if ($problems.is_empty()) Ok({}) else Err(DocsHygieneFailed($problems))
+}
+
+docs_module_issues : Str, Str, List(Str) -> List(Str)
+docs_module_issues = |mod_name, html, all_modules| {
+	var $issues = []
+	has_sidebar_value = html.contains("class=\"sidebar-value\" href=\"../${mod_name}/#${mod_name}.")
+	has_sidebar_type = html.contains("class=\"sidebar-type-name\" href=\"../${mod_name}/#${mod_name}.")
+	if !has_sidebar_value and !has_sidebar_type {
+		$issues = $issues.append("  ${mod_name}: module has 0 sidebar entries in roc docs")
+	}
+	doc_section = match html.split_on("<div class=\"module-doc\">") {
+		[_, rest, ..] => rest.split_on("</div>").first() ?? ""
+		_ => ""
+	}
+	if !doc_section.contains("When to use:") or !doc_section.contains("Where to start:") {
+		$issues = $issues.append("  ${mod_name}: module doc header must include both 'When to use:' and 'Where to start:'")
+	}
+	for other in all_modules {
+		if other != mod_name {
+			dead_plain = "<strong>${other}</strong> : <span class=\"type\">${other}</span>"
+			dead_linked = "href=\"#${mod_name}.${other}\" class=\"entry-name-link\"><strong>${other}</strong></a> : <span class=\"type\">${other}</span>"
+			if html.contains(dead_plain) or html.contains(dead_linked) {
+				$issues = $issues.append("  ${mod_name}: contains unexpanded exposed-module alias '${other} : ${other}'")
+			}
+		}
+	}
+	if mod_name == "Ui" {
+		for leak in ui_internal_leaks {
+			if html.contains("id=\"Ui.${leak}\"") {
+				$issues = $issues.append("  Ui: exposes internal helper '${leak}'")
+			}
+		}
+	}
+	$issues
+}
+
+expect {
+	good = "<a class=\"sidebar-value\" href=\"../Ui/#Ui.window\">window</a><div class=\"module-doc\"><strong>When to use:</strong> x <strong>Where to start:</strong> y</div>"
+	nested_same_name = "<a class=\"sidebar-type-name\" href=\"../Advanced/#Advanced.Wire\">Wire</a><div class=\"module-doc\"><strong>When to use:</strong> x <strong>Where to start:</strong> y</div><a href=\"#Advanced.Wire.Format\" class=\"entry-name-link\"><strong>Format</strong></a> : <span class=\"type\">Format</span>"
+	empty = "<div class=\"module-doc\"><strong>When to use:</strong> x <strong>Where to start:</strong> y</div>"
+	dead = "<a class=\"sidebar-value\" href=\"../Win/#Win.asset\">asset</a><div class=\"module-doc\"><strong>When to use:</strong> x <strong>Where to start:</strong> y</div><strong>Ui</strong> : <span class=\"type\">Ui</span>"
+	dead_top_linked = "<a class=\"sidebar-value\" href=\"../Charts/#Charts.line_chart\">line_chart</a><div class=\"module-doc\"><strong>When to use:</strong> x <strong>Where to start:</strong> y</div><a href=\"#Charts.Format\" class=\"entry-name-link\"><strong>Format</strong></a> : <span class=\"type\">Format</span>"
+	leaked = "${good}<article id=\"Ui.surface_input\"></article>"
+	docs_module_issues("Ui", good, ["Ui", "Win"]) == []
+		and docs_module_issues("Advanced", nested_same_name, ["Advanced", "Format"]) == []
+		and docs_module_issues("Layout", empty, ["Layout"]).len() == 1
+		and docs_module_issues("Win", dead, ["Ui", "Win"]).len() == 1
+		and docs_module_issues("Charts", dead_top_linked, ["Charts", "Format"]).len() == 1
+		and docs_module_issues("Ui", leaked, ["Ui"]).len() == 1
+}
 
 # Cross-build every app with the Roc dev backend. With a bundle URL in
 # ROC_WINDOWS_PLATFORM_BUNDLE the apps use its hosts, so none are built here.
@@ -441,27 +862,53 @@ build! = |roc| {
 	if bundle_url!().is_empty() {
 		hosts!()?
 	}
-	cmd_tool!({})?
+	cmd_tool!("x86_64-windows-gnu")?
 	for target in windows_targets {
-		# The benchmark runs only locally on x64, so it is not built for ARM64.
-		for example in examples.drop_if(|name| name == "bench" and target.roc != "x64mingw") {
+		for example in examples {
 			app_tool!(roc, "examples/${example}", ["build", "--target", target.roc, "--profile", "dev"])?
+		}
+		# The benchmark runs only locally on x64, so it is not built for ARM64.
+		if target.roc == "x64mingw" {
+			app_tool!(roc, bench_app, ["build", "--target", target.roc, "--profile", "dev"])?
 		}
 		for test_app in test_apps {
 			app_tool!(roc, test_app, ["build", "--target", target.roc, "--profile", "dev"])?
 		}
 	}
 	# The dev backend links every host feature, so feature gating is checked
-	# on optimized builds: one app without optional features, one with
-	# WinHTTP, one with Direct3D and one with `Win.Cmd`, none of which may
-	# import TLS; and two that use `Win.Tcp`, which must.
-	for example in ["starter", "http", "files", "programs", "tcp"] {
+	# on optimized builds: one app without optional grants, one with
+	# WinHTTP (`Grants.http`), one with Direct3D (`Grants.direct3d`) and one
+	# with `Cmd` (`Grants.cmd`), none of which may import TLS; and two that
+	# use `Tcp` (`Grants.tcp`), which must.
+	for example in ["starter", "http", "files", "tcp"] {
 		app_tool!(roc, "examples/${example}", ["build", "--target", "x64mingw", "--profile", "size"])?
 		check_linked_features!("examples/${example}/build/x64mingw/${example}.exe", example)?
 	}
+	app_tool!(roc, "tests/cmd-app", ["build", "--target", "x64mingw", "--profile", "size"])?
+	check_linked_features!("tests/cmd-app/build/x64mingw/cmd-app.exe", "cmd-app")?
 	app_tool!(roc, "tests/native-input", ["build", "--target", "x64mingw", "--profile", "size"])?
 	check_linked_features!("tests/native-input/build/x64mingw/native-input.exe", "native-input")?
+	app_tool!(roc, "tests/desktop-features", ["build", "--target", "x64mingw", "--profile", "size"])?
+	check_linked_features!("tests/desktop-features/build/x64mingw/desktop-features.exe", "desktop-features")?
 	Ok({})
+}
+
+contains_utf16le : List(U8), Str -> Bool
+contains_utf16le = |haystack, ascii_needle| {
+	needle = ascii_needle.to_utf8().fold([], |acc, b| acc.append(b).append(0))
+	nlen = needle.len()
+	if nlen == 0 or nlen > haystack.len() {
+		return Bool.False
+	}
+	limit = haystack.len() - nlen + 1
+	var $i = 0.U64
+	while $i < limit {
+		if haystack.get($i) == needle.get(0) and haystack.sublist({ start: $i, len: nlen }) == needle {
+			return Bool.True
+		}
+		$i = $i + 1
+	}
+	Bool.False
 }
 
 check_linked_features! = |path, example| {
@@ -475,10 +922,10 @@ check_linked_features! = |path, example| {
 	if dlls.contains("winhttp.dll") != (example == "http") {
 		return Err(UnexpectedWinHttpImports(path))
 	}
-	if dlls.contains("d3d11.dll") != ["files", "workers", "bench"].contains(example) {
+	if dlls.contains("d3d11.dll") != ["files", "workers-fixture", "app"].contains(example) {
 		return Err(UnexpectedD3dImports(path))
 	}
-	# Sockets and TLS are reached only from `Win.Tcp` (D11): only the apps
+	# Sockets and TLS are reached only from `Tcp` / `Grants.tcp` (D11): only the apps
 	# that use it (the TCP example and `tests/native-input`) import Winsock,
 	# SChannel and CryptoAPI.
 	tcp = ["native-input", "tcp"].contains(example)
@@ -487,26 +934,58 @@ check_linked_features! = |path, example| {
 			return Err(UnexpectedTcpImports({ dll, path }))
 		}
 	}
-	# Starting a process is reached only from the Cmd registration and
-	# `Win.Cmd` (D11), which only the Programs example and `tests/native-input`
+	# Starting a process is reached only from `Grants.cmd` and
+	# `Cmd` (D11), which only `tests/cmd-app` and `tests/native-input`
 	# use: those two must contain them and no other app may. Its functions
 	# are in kernel32, which every app imports, so look for their names.
 	text = Str.from_utf8_lossy(bytes)
-	cmd = ["native-input", "programs"].contains(example)
+	cmd = ["native-input", "cmd-app"].contains(example)
 	for name in ["CreateProcessW", "CreateJobObjectW", "CreateNamedPipeW"] {
 		if text.contains(name) != cmd {
 			return Err(UnexpectedProcessImports({ name, path }))
 		}
 	}
+	# Windows desktop integration features (Tray, Notifications, Print,
+	# SingleInstance) are independently vtable-gated behind their respective
+	# `Grants.*` entries (D11): each binary may link only the desktop features
+	# it explicitly grants, while `starter`, `http`, `tcp`, and `native-input`
+	# must dead-strip all four.
+	has_tray = example == "desktop-features"
+	has_notifications = example == "desktop-features"
+	has_print = ["desktop-features", "files"].contains(example)
+	has_single_instance = ["desktop-features", "files", "cmd-app"].contains(example)
+	if dlls.contains("comdlg32.dll") != has_print {
+		return Err(UnexpectedDesktopImports({ name: "comdlg32.dll", path }))
+	}
+	if text.contains("Shell_NotifyIconW") != has_tray {
+		return Err(UnexpectedDesktopImports({ name: "Shell_NotifyIconW", path }))
+	}
+	if text.contains("SetCurrentProcessExplicitAppUserModelID") != has_notifications {
+		return Err(UnexpectedDesktopImports({ name: "SetCurrentProcessExplicitAppUserModelID", path }))
+	}
+	for name in ["PrintDlgExW", "StartDocW"] {
+		if text.contains(name) != has_print {
+			return Err(UnexpectedDesktopImports({ name, path }))
+		}
+	}
+	for name in ["CreateMutexExW", "AllowSetForegroundWindow"] {
+		if text.contains(name) != has_single_instance {
+			return Err(UnexpectedDesktopImports({ name, path }))
+		}
+	}
+	toast_present = text.contains("ToastNotificationManager") or contains_utf16le(bytes, "ToastNotificationManager")
+	if toast_present != has_notifications {
+		return Err(UnexpectedDesktopImports({ name: "ToastNotificationManager", path }))
+	}
 	Ok({})
 }
 
-# The Programs example runs a console tool built from examples/programs/tool with
-# the pinned Zig. It is built here, never checked in: the output path is
-# git-ignored, and every task that checks, builds or runs the examples
-# builds it first.
-cmd_tool! = |_| {
-	step!("zig", ["cc", "-target", "x86_64-windows-gnu", "-Os", "-s", "examples/programs/tool/progress.c", "-o", "examples/programs/assets/progress.exe"])
+# The Cmd fixture runs a console tool built from tests/cmd-app/tool with
+# the pinned Zig. It is built here for `zig_target`, never checked in: the
+# output path is git-ignored, and every task that checks, builds or runs the
+# apps builds it first.
+cmd_tool! = |zig_target| {
+	step!("zig", ["cc", "-target", zig_target, "-Os", "-s", "tests/cmd-app/tool/progress.c", "-o", "tests/cmd-app/assets/progress.exe"])
 }
 
 pe_imports : List(U8), U64, U64 -> Try(List(Str), PeImportError)
@@ -542,25 +1021,50 @@ pe_number : List(U8), U64, U64 -> U64
 pe_number = |bytes, at, width|
 	bytes.sublist({ start: at, len: width }).fold({ value: 0.U64, shift: 0.U8 }, |acc, byte| { value: acc.value + byte.to_u64().shl_wrap(acc.shift), shift: acc.shift + 8 }).value
 
-hosts! = || {
+check_zig_version! = || {
 	version = command("zig", ["version"]).capture!() ? |error| ZigVersionReadFailed(Str.inspect(error))
-	if (Str.trim(version) != zig_version) return Err(WrongZigVersion)
+	if (Str.trim(version) == zig_version) Ok({}) else Err(WrongZigVersion)
+}
+
+## Return the subset of `names` not yet staged under `platform/targets/<target_roc>`.
+missing_target_inputs! : Str, List(Str) => List(Str)
+missing_target_inputs! = |target_roc, names| {
+	var $missing = []
+	for name in names {
+		exists = Path.exists!(Path.utf8(target_input_path(target_roc, name))) ?? Bool.False
+		if !exists {
+			$missing = $missing.append(name)
+		}
+	}
+	$missing
+}
+
+hosts! = || {
+	check_zig_version!()?
 	for target in windows_targets {
 		stage!(target)?
 	}
 	Ok({})
 }
 
-stage! = |target| {
+## Build `libhost.a` and the compiled Windows manifest for one target.
+build_host_target! = |target| {
+	dir = "platform/targets/${target.roc}"
+	mkdir!(dir)?
+	step!("cargo", ["rustc", "--manifest-path", "host/Cargo.toml", "--lib", "--crate-type=staticlib", "--release", "--locked", "--target", target.rust, "--", "-D", "warnings"])?
+	copy!("host/target/${target.rust}/release/libroc_native_windows.a", target_input_path(target.roc, "libhost.a"))?
+	resource = command("zig", ["rc", "windows.rc", "../../${target_input_path(target.roc, "windows.res")}"]).cwd(Path.utf8("host/windows"))
+	# The resource compiler resolves the manifest relative to the source's directory.
+	run!(resource, "compile the Windows manifest for ${target.roc}")
+}
+
+## Stage `crt2.obj` and `runtime.lib` from Zig's bundled GNU runtime for one target.
+stage_runtime_target! = |target| {
 	dir = "platform/targets/${target.roc}"
 	scratch = "build/link-inputs/${target.roc}"
 	mkdir!(dir)?
 	mkdir!(scratch)?
-	step!("cargo", ["rustc", "--manifest-path", "host/Cargo.toml", "--lib", "--crate-type=staticlib", "--release", "--locked", "--target", target.rust])?
-	copy!("host/target/${target.rust}/release/libroc_native_windows.a", "${dir}/libhost.a")?
-	resource = command("zig", ["rc", "windows.rc", "../../${dir}/windows.res"]).cwd(Path.utf8("host/windows"))
-	# The resource compiler resolves the manifest relative to the source's directory.
-	run!(resource, "compile the Windows manifest for ${target.roc}")?
+	_ = Stdout.line!("+ stage Windows runtime inputs for ${target.roc}")
 	probe_args = ["cc", "-target", target.zig, "-O2", "-fno-sanitize=all", "-s", "-v", "-mwindows", "host/windows/link_probe.c", "-o", "${scratch}/probe.exe"]
 	libraries = ["unwind", "comctl32", "comdlg32", "ole32", "oleaut32", "shell32", "user32", "gdi32", "winhttp", "bcrypt", "windowscodecs", "d3d11", "uiautomationcore", "oleacc", "dwmapi", "usp10", "shlwapi", "ws2_32", "advapi32", "secur32", "crypt32", "ntdll", "userenv", "psapi", "api-ms-win-core-winrt-l1-1-0", "api-ms-win-core-winrt-string-l1-1-0"]
 	probe = command("zig", probe_args.concat(libraries.map(|name| "-l${name}")))
@@ -574,7 +1078,7 @@ stage! = |target| {
 	link = trace.split_on("\n").find_first(|line| line.starts_with("lld-link ")) ? |_| MissingLldLink
 	files = link_files(link)
 	crt = files.find_first(|file| file.name == "crt2.obj") ? |_| MissingStartupObject
-	copy!(crt.path, "${dir}/crt2.obj")?
+	copy!(crt.path, target_input_path(target.roc, "crt2.obj"))?
 	archives = files.keep_if(|file| file.name.ends_with(".lib"))
 	for required in ["libmingw32.lib", "unwind.lib"] {
 		if (!archives.any(|file| file.name == required)) return Err(MissingRequiredArchive(required))
@@ -588,7 +1092,22 @@ stage! = |target| {
 	archive = command("zig", ["ar", "-M"]).cwd(Path.utf8(scratch)).stdin(Bytes(Str.to_utf8(mri)))
 	outcome = archive.stdout(Inherit).stderr(Inherit).run!() ? |error| CreateRuntimeLibFailed(Str.inspect(error))
 	if (outcome.status != Exited(0)) return Err(RuntimeLibExited(Str.inspect(outcome.status)))
-	copy!("${scratch}/runtime.lib", "${dir}/runtime.lib")
+	copy!("${scratch}/runtime.lib", target_input_path(target.roc, "runtime.lib"))
+}
+
+## Stage `crt2.obj` and `runtime.lib` for one target if either is missing.
+ensure_runtime_target! = |target| {
+	if missing_target_inputs!(target.roc, runtime_inputs).is_empty() {
+		Ok({})
+	} else {
+		check_zig_version!()?
+		stage_runtime_target!(target)
+	}
+}
+
+stage! = |target| {
+	build_host_target!(target)?
+	stage_runtime_target!(target)
 }
 
 # Zig 0.17.1 prints unquoted arguments. Its MinGW linker inputs are generated
@@ -645,5 +1164,7 @@ run! = |cmd, label| {
 }
 
 mkdir! = |dir| Path.create_all!(Path.utf8(dir)).map_err(|error| FsFailed({ action: "Could not create ${dir}", detail: Str.inspect(error) }))
+
+write_text! = |path, text| Path.write_utf8!(Path.utf8(path), text).map_err(|error| FsFailed({ action: "Could not write ${path}", detail: Str.inspect(error) }))
 
 copy! = |source, destination| Path.copy!(Path.utf8(source), Path.utf8(destination)).map_ok(|_| {}).map_err(|error| FsFailed({ action: "Could not copy ${source} to ${destination}", detail: Str.inspect(error) }))

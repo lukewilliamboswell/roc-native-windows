@@ -1,4 +1,4 @@
-//! An app grants TCP endpoints in `Win.Features.tcp({ endpoints })`, in
+//! An app grants TCP endpoints in `Grants.tcp({ endpoints })`, in
 //! three forms, narrowest first: an exact host and port, any host on one
 //! port, and any endpoint (D10).
 //!
@@ -242,7 +242,7 @@ impl Policy {
         Ok(Policy(Arc::new(canonical)))
     }
 
-    /// Decode the grant `Win.Features.tcp` sends the host and validate it
+    /// Decode the grant `Grants.tcp` sends the host and validate it
     /// as [`Policy::from_entries`] does. The encoding: a 32-bit count, then
     /// per entry a tag byte, 1 `Exact` (the host as a 32-bit length and its
     /// UTF-8 bytes, then the port as 32 bits), 2 `AnyHostOn` (the port as 32
@@ -293,7 +293,7 @@ fn decode(bytes: &[u8]) -> Option<Vec<Written>> {
 /// Why a TCP grant was refused.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GrantError {
-    /// The grant's bytes are not the encoding `Win.Features.tcp` sends.
+    /// The grant's bytes are not the encoding `Grants.tcp` sends.
     Malformed,
     /// More entries than [`MAX_ENDPOINTS`].
     TooMany(usize),

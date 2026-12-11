@@ -37,8 +37,7 @@ impl Rgba {
     }
 }
 
-/// All 8 Win32 `GetSysColor` slots active under a High Contrast theme
-/// (matching `color.highContrast.$win32` in `docs/design/fluent/tokens.json`).
+/// All 8 Win32 `GetSysColor` slots active under a High Contrast theme.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ContrastPalette {
     pub(crate) window: Rgba,
@@ -98,12 +97,22 @@ impl ContrastPalette {
     }
 }
 
+/// App-supplied base colors for the active Light/Dark scheme
+/// (`Appearance::palette` / `Ui.CustomPalette`), ignored in High Contrast.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CustomPalette {
+    pub(crate) window: Rgba,
+    pub(crate) surface: Rgba,
+    pub(crate) text: Rgba,
+}
+
 /// Snapshot of live OS theme, accessibility, DPI, motion, and UI font facts.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SystemFacts {
     pub(crate) dark: bool,
     pub(crate) high_contrast: Option<ContrastPalette>,
     pub(crate) accent: Rgba,
+    pub(crate) custom_palette: Option<CustomPalette>,
     pub(crate) dpi_scale: f32,
     pub(crate) reduced_motion: bool,
     pub(crate) ui_font: String,
@@ -111,13 +120,23 @@ pub(crate) struct SystemFacts {
 
 impl SystemFacts {
     /// Sample effective `SystemFacts` for a mounted window surface, honoring
-    /// per-window `Ui.window({ appearance: ... })` scheme and custom-accent overrides.
+    /// per-window `Ui.window({ appearance: ... })` scheme, custom-accent, and
+    /// custom-palette overrides (while High Contrast always wins).
     pub(crate) fn from_surface(palette: &Palette, prefs: DisplayPreferences, dpi: u32) -> Self {
         let dark = palette.dark();
         let high_contrast = palette
             .high_contrast()
             .then(ContrastPalette::read_sys_colors);
         let accent = Rgba::from_colorref(palette.accent());
+        let custom_palette = if high_contrast.is_some() {
+            None
+        } else {
+            palette.custom_tokens().map(|tokens| CustomPalette {
+                window: Rgba::from_colorref(tokens.window),
+                surface: Rgba::from_colorref(tokens.surface),
+                text: Rgba::from_colorref(tokens.text),
+            })
+        };
         let dpi_scale = ((dpi.max(24) as f32) / 96.0).clamp(0.25, 16.0);
         let reduced_motion = !prefs.animations;
         let ui_font = fonts::preferred_ui_font_family().to_owned();
@@ -126,6 +145,7 @@ impl SystemFacts {
             dark,
             high_contrast,
             accent,
+            custom_palette,
             dpi_scale,
             reduced_motion,
             ui_font,
@@ -161,6 +181,7 @@ impl SystemFacts {
             dark,
             high_contrast,
             accent,
+            custom_palette: None,
             dpi_scale,
             reduced_motion,
             ui_font,

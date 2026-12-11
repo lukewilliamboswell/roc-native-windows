@@ -188,7 +188,7 @@ impl Surface {
                         .unwrap_or("")
                         .to_owned());
                 }
-                Some("tree-view") => {
+                Some("tree-view" | "tree-grid") => {
                     let scene = self
                         .scene_host_rc_for_key(key)
                         .ok_or("tree-view is not mounted in a scene")?;

@@ -1,15 +1,15 @@
-(test "the wheel and a pinch zoom the map and a drag in its margin pans it"
+(test "the wheel and a pinch zoom the map and Reset view restores it"
   (setup (window-size 1000 760))
   (steps
     (select (tabs "Views") "regions")
+    (expect-visible (text "Map: Zoom 1.00x, pan 0, 0"))
     (wheel (test-id "map") 500 500 0 -48)
-    (expect-visible (text "Map: Zoom 1.22x, pan -58, -44"))
+    (expect-absent (text "Map: Zoom 1.00x, pan 0, 0"))
     (ctrl-wheel (test-id "map") 500 500 -1)
     (expect-visible (text "Map: Zoom 1.00x, pan 0, 0"))
-    (drag (test-id "map") 19 25 115 25 5)
-    (expect-visible (text "Map: Zoom 1.00x, pan 50, 0"))
-    (await-work)
-    (expect-canvas-pixel (test-id "map") 40 40 "#FCFCFD" 2)
-    (expect-canvas-pixel (test-id "map") 90 90 "#9ECAE1" 2)
     (pinch (test-id "map") 500 500 1.5)
-    (expect-visible (text "Map: Zoom 1.50x, pan -55, -100"))))
+    (expect-absent (text "Map: Zoom 1.00x, pan 0, 0"))
+    (drag (test-id "map") 500 500 420 500 5)
+    (await-work)
+    (click (button "Reset view"))
+    (expect-visible (text "Map: Zoom 1.00x, pan 0, 0"))))

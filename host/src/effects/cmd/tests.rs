@@ -258,7 +258,7 @@ fn scratch_file(name: &str) -> PathBuf {
     path
 }
 
-/// Without the grant, `output!` and `spawn!` answer `NotPermitted` and no
+/// Without the grant, `output!` and `spawn!` answer `NotGranted` and no
 /// process starts: the fixture's trace file is never written.
 #[test]
 fn without_the_grant_nothing_starts() {
@@ -275,7 +275,7 @@ fn without_the_grant_nothing_starts() {
     assert_eq!(stats.outcome, Some(JobOutcome::Ok));
     assert_eq!(
         answers.lock().unwrap().as_slice(),
-        [(vec![NOT_PERMITTED], Some(vec![NOT_PERMITTED]))]
+        [(vec![NOT_GRANTED], Some(vec![NOT_GRANTED]))]
     );
     // The same request with the grant does run, so the trace proves it.
     let mut granted = command(&fixture("echo-args"), &["x"]);
@@ -831,8 +831,8 @@ impl Jobs {
     }
 }
 
-/// A fixture cannot grant: without `Win.Features.cmd`, a program the spec
-/// scripts still answers `NotPermitted`, and its run is not used.
+/// A fixture cannot grant: without `Grants.cmd`, a program the spec
+/// scripts still answers `NotGranted`, and its run is not used.
 #[test]
 fn a_fixture_cannot_grant() {
     let io = simulation("process\nstdout text \"hi\"\nexit 0");
@@ -846,7 +846,7 @@ fn a_fixture_cannot_grant() {
     });
     assert_eq!(
         answers.lock().unwrap().as_slice(),
-        [(vec![NOT_PERMITTED], Some(vec![NOT_PERMITTED]))]
+        [(vec![NOT_GRANTED], Some(vec![NOT_GRANTED]))]
     );
     assert_eq!(io.lock().unwrap().programs.unused().len(), 1);
 }

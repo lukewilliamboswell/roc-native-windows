@@ -351,7 +351,7 @@ fn visible_scroll_range_and_scroll_to_clamp() {
     scene.layout(200.0, 100.0, 1.0);
     assert_eq!(scene.visible_scroll_range(scroll), Some((250.0, 100.0)));
     assert_eq!(scene.node(tall).unwrap().abs_rect.y0, -250.0);
-    let scroll_ys = |events: Vec<SceneEvent>| -> Vec<f32> {
+    let scroll_ys = |events: Vec<SceneEvent>| -> Vec<f64> {
         events
             .into_iter()
             .filter_map(|e| match e {
@@ -379,7 +379,7 @@ fn visible_scroll_range_and_scroll_to_clamp() {
 
     // No change, non-finite, and non-scroll targets emit nothing.
     scene.scroll_to(scroll, 0.0, 400.0);
-    scene.scroll_to(scroll, 0.0, f32::NAN);
+    scene.scroll_to(scroll, 0.0, f64::NAN);
     scene.scroll_to(tall, 0.0, 10.0);
     assert!(scene.drain_events().is_empty());
     assert_eq!(scene.visible_scroll_range(tall), None);
@@ -1274,7 +1274,7 @@ fn layout_grid_fixed_columns_and_dual_axis_gaps() {
     let mut scene = Scene::new();
     // 3 columns with 10 DIP col-gap inside 320 DIP -> each column is (320 - 20) / 3 = 100 DIP.
     let grid = make_box(&mut scene, 1, "320", "auto");
-    scene.set_attr(grid, "layout-grid-columns", "fixed:3");
+    scene.set_attr(grid, "layout-grid-tracks", "repeat(3,minmax(0px,1fr))");
     scene.set_attr(grid, "layout-col-gap", "10");
     scene.set_attr(grid, "layout-row-gap", "20");
 
@@ -1315,14 +1315,18 @@ fn layout_grid_fixed_columns_and_dual_axis_gaps() {
     assert!((r3.width() - 100.0).abs() < 0.1 && (r4.width() - 100.0).abs() < 0.1);
     assert!((scene.node(grid).unwrap().abs_rect.height() - 110.0).abs() < 0.1);
 
-    // Invalid or empty grid-columns clears back to GridColumns::None.
-    for invalid in ["fixed:0", "auto-fill:0", "auto-fill:-10", "bogus", ""] {
-        scene.set_attr(grid, "layout-grid-columns", "fixed:3");
-        scene.set_attr(grid, "layout-grid-columns", invalid);
-        assert_eq!(
-            scene.node(grid).unwrap().layout_props.grid_columns,
-            host_scene::types::GridColumns::None,
-            "invalid value {invalid:?} should clear grid_columns"
+    // Invalid or empty grid-tracks clears back to empty.
+    for invalid in ["repeat(0,1fr)", "minmax(-5px,1fr)", "bogus", ""] {
+        scene.set_attr(grid, "layout-grid-tracks", "repeat(3,1fr)");
+        scene.set_attr(grid, "layout-grid-tracks", invalid);
+        assert!(
+            scene
+                .node(grid)
+                .unwrap()
+                .layout_props
+                .grid_tracks
+                .is_empty(),
+            "invalid value {invalid:?} should clear grid_tracks"
         );
     }
 }
@@ -1332,7 +1336,11 @@ fn layout_grid_auto_fill_reflows_with_available_width() {
     let mut scene = Scene::new();
     let root = make_box(&mut scene, 1, "100%", "100%");
     let grid = make_box(&mut scene, 2, "100%", "auto");
-    scene.set_attr(grid, "layout-grid-columns", "auto-fill:120");
+    scene.set_attr(
+        grid,
+        "layout-grid-tracks",
+        "repeat(auto-fill,minmax(120px,1fr))",
+    );
     scene.set_attr(grid, "layout-col-gap", "10");
     scene.set_attr(grid, "layout-row-gap", "12");
 
@@ -1637,4 +1645,513 @@ fn image_fit_modes_radius_opacity_and_clear_render_correctly() {
     let cleared = renderer.render_rgba(&mut scene, 60, 60);
     assert_eq!(px(&cleared.pixels, 60, 30, 30), [0, 0, 0, 0]);
     assert!(cleared.pixels.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn a11y_roles_props_spans_and_extended_actions_parse() {
+    use host_scene::A11yRole;
+
+    let mut scene = Scene::new();
+    let header = NodeId(10);
+    let tree_grid = NodeId(11);
+    let row_header = NodeId(12);
+    for id in [header, tree_grid, row_header] {
+        scene.create_node(id, NodeKind::Box);
+    }
+
+    scene.set_attr(header, "a11y-role", "header");
+    scene.set_attr(tree_grid, "a11y-role", "tree-grid");
+    scene.set_attr(tree_grid, "a11y-multiselectable", "true");
+    scene.set_attr(tree_grid, "a11y-stable-key", "grid:stock");
+    scene.set_attr(row_header, "a11y-role", "row-header");
+    scene.set_attr(row_header, "a11y-row-span", "2");
+    scene.set_attr(row_header, "a11y-col-span", "3");
+    scene.set_attr(
+        row_header,
+        "a11y-actions",
+        "expand,collapse,select,add-to-selection,remove-from-selection",
+    );
+
+    assert_eq!(
+        scene.node(header).unwrap().a11y.role,
+        Some(A11yRole::Header)
+    );
+    let tg = &scene.node(tree_grid).unwrap().a11y;
+    assert_eq!(tg.role, Some(A11yRole::TreeGrid));
+    assert!(tg.multiselectable);
+    assert_eq!(tg.stable_key.as_deref(), Some("grid:stock"));
+
+    let rh = &scene.node(row_header).unwrap().a11y;
+    assert_eq!(rh.role, Some(A11yRole::RowHeader));
+    assert_eq!(rh.row_span, Some(2));
+    assert_eq!(rh.col_span, Some(3));
+    assert!(!rh.actions.is_empty());
+    assert!(rh.actions.expand);
+    assert!(rh.actions.collapse);
+    assert!(rh.actions.select);
+    assert!(rh.actions.add_to_selection);
+    assert!(rh.actions.remove_from_selection);
+
+    // Zero spans are rejected.
+    scene.set_attr(row_header, "a11y-row-span", "0");
+    scene.set_attr(row_header, "a11y-col-span", "0");
+    let rh = &scene.node(row_header).unwrap().a11y;
+    assert_eq!(rh.row_span, None);
+    assert_eq!(rh.col_span, None);
+}
+
+#[test]
+fn a11y_announce_parsing_dedup_and_unmount_retention() {
+    use host_scene::{A11yAnnouncement, AnnouncementKind, AnnouncementPoliteness};
+
+    let mut scene = Scene::new();
+    let toast = NodeId(20);
+    let field = NodeId(21);
+    scene.create_node(toast, NodeKind::Box);
+    scene.create_node(field, NodeKind::Box);
+
+    // Malformed / empty announcements are ignored.
+    scene.set_attr(toast, "a11y-announce", "");
+    scene.set_attr(toast, "a11y-announce", "bad|polite|other|id|msg");
+    scene.set_attr(toast, "a11y-announce", "1|loud|other|id|msg");
+    scene.set_attr(toast, "a11y-announce", "1|polite|bogus|id|msg");
+    scene.set_attr(toast, "a11y-announce", "1|polite|other|id|");
+    assert!(scene.drain_announcements().is_empty());
+
+    // Valid announcement preserves embedded pipes in display text.
+    scene.set_attr(
+        toast,
+        "a11y-announce",
+        "1|polite|action-completed|roc.toast.save|Saved | 3 items",
+    );
+    // Duplicate (node, seq) is ignored.
+    scene.set_attr(
+        toast,
+        "a11y-announce",
+        "1|polite|action-completed|roc.toast.save|Saved | 3 items",
+    );
+    // Same seq on a DIFFERENT node is NOT deduplicated.
+    scene.set_attr(
+        field,
+        "a11y-announce",
+        "1|assertive|action-aborted|roc.validation.date|Enter a valid date.",
+    );
+    // Incremented seq with identical text re-announces cleanly.
+    scene.set_attr(
+        field,
+        "a11y-announce",
+        "2|assertive|action-aborted|roc.validation.date|Enter a valid date.",
+    );
+    // Remaining AnnouncementKind variants parse cleanly.
+    scene.set_attr(toast, "a11y-announce", "2|polite|item-added|roc.list|Added");
+    scene.set_attr(
+        toast,
+        "a11y-announce",
+        "3|polite|item-removed|roc.list|Removed",
+    );
+    scene.set_attr(toast, "a11y-announce", "4|polite|other|roc.misc|Done");
+
+    // Removing `toast` before draining preserves its already-queued announcements.
+    scene.remove_node(toast);
+
+    let drained = scene.drain_announcements();
+    assert_eq!(drained.len(), 6);
+    assert_eq!(
+        drained[0],
+        A11yAnnouncement {
+            node: toast,
+            seq: 1,
+            politeness: AnnouncementPoliteness::Polite,
+            kind: AnnouncementKind::ActionCompleted,
+            activity_id: "roc.toast.save".to_owned(),
+            text: "Saved | 3 items".to_owned(),
+        }
+    );
+    assert_eq!(drained[1].node, field);
+    assert_eq!(drained[1].seq, 1);
+    assert_eq!(drained[1].politeness, AnnouncementPoliteness::Assertive);
+    assert_eq!(drained[1].kind, AnnouncementKind::ActionAborted);
+    assert_eq!(drained[2].node, field);
+    assert_eq!(drained[2].seq, 2);
+    assert_eq!(drained[2].text, "Enter a valid date.");
+    assert_eq!(drained[3].kind, AnnouncementKind::ItemAdded);
+    assert_eq!(drained[4].kind, AnnouncementKind::ItemRemoved);
+    assert_eq!(drained[5].kind, AnnouncementKind::Other);
+    assert!(scene.drain_announcements().is_empty());
+
+    // Recreating `toast` with the same NodeId resets dedup state so seq 1 fires again.
+    scene.create_node(toast, NodeKind::Box);
+    scene.set_attr(
+        toast,
+        "a11y-announce",
+        "1|polite|action-completed|roc.toast.save|Saved again",
+    );
+    assert_eq!(scene.drain_announcements().len(), 1);
+}
+
+#[test]
+fn text_edit_selection_endpoints_handle_plain_and_password_modes() {
+    let mut scene = Scene::new();
+    let plain = NodeId(30);
+    let pwd = NodeId(31);
+    scene.create_node(plain, NodeKind::TextEdit);
+    scene.set_attr(plain, "value", "hello world");
+    scene.create_node(pwd, NodeKind::TextEdit);
+    scene.set_attr(pwd, "input-mode", "password");
+    scene.set_attr(pwd, "value", "abc");
+
+    let mut plain_edit = scene.node_mut(plain).unwrap().text_edit.take().unwrap();
+    {
+        let (font_cx, layout_cx) = scene.text_contexts_mut();
+        plain_edit.select_byte_range(6, 11, font_cx, layout_cx);
+    }
+    assert_eq!(plain_edit.selection_endpoints(), (6, 11));
+
+    let mut pwd_edit = scene.node_mut(pwd).unwrap().text_edit.take().unwrap();
+    let bullet_len = host_scene::DEFAULT_PASSWORD_MASK.len_utf8();
+    {
+        let (font_cx, layout_cx) = scene.text_contexts_mut();
+        pwd_edit.select_byte_range(bullet_len, 3 * bullet_len, font_cx, layout_cx);
+    }
+    assert_eq!(pwd_edit.selection_endpoints(), (bullet_len, 3 * bullet_len));
+}
+
+#[test]
+fn text_edit_max_length_enforces_unicode_scalars_paste_replace_and_ime_non_truncation() {
+    let mut scene = Scene::new();
+    let root = make_box(&mut scene, 1, "320", "160");
+    let edit = NodeId(2);
+    scene.create_node(edit, NodeKind::TextEdit);
+    scene.set_attr(edit, "layout-w", "300");
+    scene.set_attr(edit, "layout-h", "36");
+    scene.set_attr(edit, "max-length", "5");
+
+    let pwd = NodeId(3);
+    scene.create_node(pwd, NodeKind::TextEdit);
+    scene.set_attr(pwd, "layout-w", "300");
+    scene.set_attr(pwd, "layout-h", "36");
+    scene.set_attr(pwd, "input-mode", "password");
+    scene.set_attr(pwd, "max-length", "4");
+
+    scene.set_children(root, &[edit, pwd]);
+    scene.set_root(Some(root));
+    scene.layout(320.0, 160.0, 1.0);
+    assert!(scene.set_focus(Some(edit)));
+    let _ = scene.drain_events();
+
+    // Multi-byte Unicode paste (2-byte accented, 3-byte CJK, 4-byte emoji) truncates cleanly
+    // at 5 Unicode scalar values without splitting UTF-8 boundaries.
+    assert!(scene.paste_text("aé日😀🎉XYZ"));
+    assert_eq!(
+        scene
+            .node(edit)
+            .unwrap()
+            .text_edit
+            .as_ref()
+            .unwrap()
+            .committed_text(),
+        "aé日😀🎉"
+    );
+    assert_eq!(
+        scene
+            .node(edit)
+            .unwrap()
+            .text_edit
+            .as_ref()
+            .unwrap()
+            .committed_text()
+            .chars()
+            .count(),
+        5
+    );
+
+    // Further typing at cap is rejected cleanly without emitting TextInput.
+    let _ = scene.drain_events();
+    scene.text_input("Q");
+    assert!(
+        !scene
+            .drain_events()
+            .iter()
+            .any(|e| matches!(e, SceneEvent::TextInput { .. }))
+    );
+
+    // Selecting 2 scalars ("é日") and replacing with 4 scalars ("WXYZ") keeps total at 5 ("aWX😀🎉").
+    scene.set_attr(edit, "selection-range", "1,3");
+    assert!(scene.paste_text("WXYZ"));
+    assert_eq!(
+        scene
+            .node(edit)
+            .unwrap()
+            .text_edit
+            .as_ref()
+            .unwrap()
+            .committed_text(),
+        "aWX😀🎉"
+    );
+
+    // Accessibility replace_selected_text enforces max_length too.
+    scene.set_attr(edit, "selection-range", "0,5");
+    {
+        let mut st = scene.node_mut(edit).unwrap().text_edit.take().unwrap();
+        let (font_cx, layout_cx) = scene.text_contexts_mut();
+        assert!(st.replace_selected_text("123456789", font_cx, layout_cx));
+        assert_eq!(st.committed_text(), "12345");
+        scene.node_mut(edit).unwrap().text_edit = Some(st);
+    }
+
+    // Active IME preedit is NEVER truncated even when preedit exceeds max-length!
+    scene.set_attr(edit, "value", "ab");
+    scene.set_attr(edit, "selection-range", "2,2");
+    scene.ime_start_composition();
+    scene.ime_preedit("にほんごにゅうりょく", Some((30, 30)));
+    {
+        let st = scene.node(edit).unwrap().text_edit.as_ref().unwrap();
+        assert!(st.is_composing());
+        assert!(
+            st.displayed_text().contains("にほんごにゅうりょく"),
+            "IME preedit must not be truncated by max-length, got {:?}",
+            st.displayed_text()
+        );
+    }
+    // IME commit enforces max-length (2 existing + 5-scalar commit -> capped to 3 more = 5 total).
+    scene.ime_commit("日本語変換");
+    scene.ime_end_composition();
+    assert_eq!(
+        scene
+            .node(edit)
+            .unwrap()
+            .text_edit
+            .as_ref()
+            .unwrap()
+            .committed_text(),
+        "ab日本語"
+    );
+
+    // Password mode also enforces Unicode scalar max-length.
+    assert!(scene.set_focus(Some(pwd)));
+    assert!(scene.paste_text("p😀ssword"));
+    assert_eq!(
+        scene
+            .node(pwd)
+            .unwrap()
+            .text_edit
+            .as_ref()
+            .unwrap()
+            .committed_text(),
+        "p😀ss"
+    );
+}
+
+#[test]
+fn text_edit_selection_range_clamps_defers_during_ime_and_emits_selection_change() {
+    let mut scene = Scene::new();
+    let root = make_box(&mut scene, 1, "320", "120");
+    let edit = NodeId(2);
+    scene.create_node(edit, NodeKind::TextEdit);
+    scene.set_attr(edit, "layout-w", "300");
+    scene.set_attr(edit, "layout-h", "36");
+    // Simulate BTreeMap alphabetical attribute order: `selection-range` arrives BEFORE `value`.
+    scene.set_attr(edit, "selection-range", "1,4");
+    scene.set_attr(edit, "value", "aé日😀z");
+    scene.set_children(root, &[edit]);
+    scene.set_root(Some(root));
+    scene.layout(320.0, 120.0, 1.0);
+    let _ = scene.drain_events();
+
+    {
+        let st = scene.node(edit).unwrap().text_edit.as_ref().unwrap();
+        assert_eq!(st.selection_char_range(), (1, 4));
+        assert_eq!(st.selected_text(), "é日😀");
+    }
+
+    // Out-of-bounds and reversed controlled selection ranges clamp safely.
+    scene.set_attr(edit, "selection-range", "99,2");
+    assert_eq!(
+        scene
+            .node(edit)
+            .unwrap()
+            .text_edit
+            .as_ref()
+            .unwrap()
+            .selection_char_range(),
+        (5, 2)
+    );
+    assert_eq!(
+        scene
+            .node(edit)
+            .unwrap()
+            .text_edit
+            .as_ref()
+            .unwrap()
+            .selected_text(),
+        "日😀z"
+    );
+
+    // User select_all emits SceneEvent::SelectionChange.
+    assert!(scene.set_focus(Some(edit)));
+    let _ = scene.drain_events();
+    assert!(scene.select_all_text(edit));
+    let events = scene.drain_events();
+    assert!(
+        events.contains(&SceneEvent::SelectionChange {
+            node: edit,
+            anchor: 0,
+            focus: 5,
+        }),
+        "expected SelectionChange(0, 5), got {events:?}"
+    );
+
+    // Controlled selection-range pushed during active IME composition MUST defer
+    // without clobbering preedit, and SelectionChange MUST NOT emit while composing.
+    scene.ime_start_composition();
+    scene.ime_preedit("かな", Some((6, 6)));
+    let _ = scene.drain_events();
+    scene.set_attr(edit, "selection-range", "2,4");
+    {
+        let st = scene.node(edit).unwrap().text_edit.as_ref().unwrap();
+        assert!(st.is_composing());
+        assert!(st.has_pending_controlled_selection());
+        assert!(st.displayed_text().contains("かな"));
+    }
+    assert!(
+        !scene
+            .drain_events()
+            .iter()
+            .any(|e| matches!(e, SceneEvent::SelectionChange { .. })),
+        "SelectionChange must be deferred while IME composition is active"
+    );
+
+    // Ending IME composition settles deferred controlled selection cleanly.
+    scene.ime_end_composition();
+    {
+        let st = scene.node(edit).unwrap().text_edit.as_ref().unwrap();
+        assert!(!st.is_composing());
+        assert!(!st.has_pending_controlled_selection());
+        assert_eq!(st.selection_char_range(), (2, 4));
+    }
+
+    // User text_input after IME ends emits both TextInput and SelectionChange.
+    let _ = scene.drain_events();
+    scene.text_input("!");
+    let after_input = scene.drain_events();
+    assert!(
+        after_input
+            .iter()
+            .any(|e| matches!(e, SceneEvent::TextInput { node, .. } if *node == edit))
+    );
+    assert!(
+        after_input
+            .iter()
+            .any(|e| matches!(e, SceneEvent::SelectionChange { node, .. } if *node == edit)),
+        "expected SelectionChange after text_input, got {after_input:?}"
+    );
+}
+
+#[test]
+fn wheel_policy_capture_when_focused_gates_on_focus_and_pointer_subtree() {
+    let mut scene = Scene::new();
+    let scroll = NodeId(1);
+    let content = NodeId(2);
+    let number_box_wrap = NodeId(3);
+    let number_edit = NodeId(4);
+    let spin_btn = NodeId(5);
+    let other_row = NodeId(6);
+
+    scene.create_node(scroll, NodeKind::Scroll);
+    scene.set_attr(scroll, "scroll-axis", "y");
+    scene.set_attr(scroll, "layout-w", "300");
+    scene.set_attr(scroll, "layout-h", "120");
+
+    scene.create_node(content, NodeKind::Box);
+    scene.set_attr(content, "layout-dir", "column");
+    scene.set_attr(content, "layout-w", "300");
+    scene.set_attr(content, "layout-h", "400");
+
+    // Wrapper box carries `wheel-policy="capture-when-focused"` around the edit + spin button.
+    scene.create_node(number_box_wrap, NodeKind::Box);
+    scene.set_attr(number_box_wrap, "layout-dir", "row");
+    scene.set_attr(number_box_wrap, "layout-w", "200");
+    scene.set_attr(number_box_wrap, "layout-h", "36");
+    scene.set_attr(number_box_wrap, "wheel-policy", "capture-when-focused");
+
+    scene.create_node(number_edit, NodeKind::TextEdit);
+    scene.set_attr(number_edit, "layout-w", "160");
+    scene.set_attr(number_edit, "layout-h", "36");
+    scene.set_attr(number_edit, "value", "42");
+
+    scene.create_node(spin_btn, NodeKind::Box);
+    scene.set_attr(spin_btn, "layout-w", "40");
+    scene.set_attr(spin_btn, "layout-h", "36");
+
+    scene.create_node(other_row, NodeKind::Box);
+    scene.set_attr(other_row, "layout-w", "300");
+    scene.set_attr(other_row, "layout-h", "364");
+
+    scene.set_children(number_box_wrap, &[number_edit, spin_btn]);
+    scene.set_children(content, &[number_box_wrap, other_row]);
+    scene.set_children(scroll, &[content]);
+    scene.set_root(Some(scroll));
+    scene.layout(300.0, 120.0, 1.0);
+    let _ = scene.drain_events();
+
+    // 1. Unfocused NumberBox: wheel over it MUST scroll parent `prim-scroll` and NOT emit Wheel.
+    scene.wheel(50.0, 18.0, 0.0, 48.0, Modifiers::default());
+    let events = scene.drain_events();
+    assert!(
+        !events.iter().any(|e| matches!(e, SceneEvent::Wheel { .. })),
+        "unfocused wheel must not emit SceneEvent::Wheel"
+    );
+    assert!(
+        scene.node(scroll).unwrap().scroll_y > 0.0,
+        "unfocused wheel should scroll ancestor prim-scroll"
+    );
+    scene.set_scroll_offset(scroll, 0.0, 0.0);
+    let _ = scene.drain_events();
+
+    // 2. Focused NumberBox + pointer over edit (inside wrapper subtree): captures wheel,
+    // emits SceneEvent::Wheel on capture owner, and does NOT scroll parent `prim-scroll`.
+    assert!(scene.set_focus(Some(number_edit)));
+    let _ = scene.drain_events();
+    let mods = Modifiers {
+        shift: true,
+        ..Modifiers::default()
+    };
+    scene.wheel(50.0, 18.0, 0.0, -48.0, mods);
+    let events = scene.drain_events();
+    assert_eq!(
+        events,
+        vec![SceneEvent::Wheel {
+            node: number_box_wrap,
+            dx: 0.0,
+            dy: -48.0,
+            mods,
+        }]
+    );
+    assert_eq!(
+        scene.node(scroll).unwrap().scroll_y,
+        0.0,
+        "captured wheel must NOT scroll ancestor prim-scroll"
+    );
+
+    // 3. Focused NumberBox + pointer over sibling spin button (still inside wrapper subtree):
+    // also captures wheel without scrolling parent.
+    scene.wheel(180.0, 18.0, 0.0, 48.0, Modifiers::default());
+    let events = scene.drain_events();
+    assert!(events.contains(&SceneEvent::Wheel {
+        node: number_box_wrap,
+        dx: 0.0,
+        dy: 48.0,
+        mods: Modifiers::default(),
+    }));
+    assert_eq!(scene.node(scroll).unwrap().scroll_y, 0.0);
+
+    // 4. Focused NumberBox + pointer OUTSIDE its subtree (over `other_row`):
+    // falls through to scroll parent `prim-scroll` without emitting Wheel!
+    scene.wheel(50.0, 80.0, 0.0, 48.0, Modifiers::default());
+    let events = scene.drain_events();
+    assert!(
+        !events.iter().any(|e| matches!(e, SceneEvent::Wheel { .. })),
+        "wheel outside focused capture subtree must fall through to scroll"
+    );
+    assert!(scene.node(scroll).unwrap().scroll_y > 0.0);
 }

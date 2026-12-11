@@ -2,6 +2,6 @@
   (steps
     (fill (text-field "URL") "https://undeclared.example.test/guide")
     (click (button "Fetch"))
-    (expect-visible (text "Network error: HTTP origin is not granted in this app's Win.Features.http"))
+    (expect-visible (text "Network error: HTTP origin is not granted in this app's Grants.http"))
     (expect-pending-effects 0)
     (expect-progress (progress-bar "Request progress") idle)))

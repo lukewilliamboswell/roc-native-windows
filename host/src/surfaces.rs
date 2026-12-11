@@ -37,6 +37,185 @@ struct Startup {
 /// The largest startup client side in DIP.
 const MAX_STARTUP_SIDE: u32 = 16_384;
 
+/// One side (minimum or maximum) of a top-level window's client-area DIP bounds.
+/// `None` leaves an axis unconstrained; `Some(dip)` holds a validated DIP in `1..=MAX_STARTUP_SIDE`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WindowBounds {
+    pub(crate) width: Option<u32>,
+    pub(crate) height: Option<u32>,
+}
+
+impl WindowBounds {
+    fn read(raw: Option<&str>) -> Result<Self> {
+        match raw {
+            None | Some("unbounded") => Ok(Self::default()),
+            Some(value) => {
+                let invalid = || "invalid window size bounds".to_owned();
+                let (width, height) = value.split_once(',').ok_or_else(invalid)?;
+                let axis = |text: &str| match text {
+                    "unconstrained" => Ok(None),
+                    _ => text
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|side| (1..=MAX_STARTUP_SIDE).contains(side))
+                        .map(Some)
+                        .ok_or_else(invalid),
+                };
+                Ok(Self {
+                    width: axis(width)?,
+                    height: axis(height)?,
+                })
+            }
+        }
+    }
+}
+
+/// Reconciled client-area minimum and maximum DIP bounds for a top-level window.
+/// When `min` exceeds `max` on an axis, `max` is clamped up to `min`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WindowSizeBounds {
+    pub(crate) min: WindowBounds,
+    pub(crate) max: WindowBounds,
+}
+
+impl WindowSizeBounds {
+    pub(crate) fn reconcile(min: WindowBounds, mut max: WindowBounds) -> Self {
+        if let (Some(min_w), Some(max_w)) = (min.width, max.width)
+            && max_w < min_w
+        {
+            max.width = Some(min_w);
+        }
+        if let (Some(min_h), Some(max_h)) = (min.height, max.height)
+            && max_h < min_h
+        {
+            max.height = Some(min_h);
+        }
+        Self { min, max }
+    }
+
+    fn read(min: Option<&str>, max: Option<&str>) -> Result<Self> {
+        Ok(Self::reconcile(
+            WindowBounds::read(min)?,
+            WindowBounds::read(max)?,
+        ))
+    }
+
+    pub(crate) fn is_unbounded(self) -> bool {
+        self.min == WindowBounds::default() && self.max == WindowBounds::default()
+    }
+
+    pub(crate) fn clamp_dip(self, width: u32, height: u32) -> (u32, u32) {
+        let bounds = Self::reconcile(self.min, self.max);
+        let w = width
+            .max(bounds.min.width.unwrap_or(1))
+            .min(bounds.max.width.unwrap_or(MAX_STARTUP_SIDE));
+        let h = height
+            .max(bounds.min.height.unwrap_or(1))
+            .min(bounds.max.height.unwrap_or(MAX_STARTUP_SIDE));
+        (w, h)
+    }
+}
+
+/// Convert a client DIP extent into physical pixels using ceiling rounding
+/// (`ceil(dip * dpi / 96.0)`), clamped to `1..=i32::MAX`.
+pub(crate) fn dip_to_px_ceil(dip: u32, dpi: u32) -> i32 {
+    let dpi = u64::from(dpi.max(96));
+    let px = (u64::from(dip) * dpi).div_ceil(96);
+    px.clamp(1, i32::MAX as u64) as i32
+}
+
+/// Resolved outer-frame tracking sizes for `WM_GETMINMAXINFO`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedMinMaxTrack {
+    pub(crate) min_x: i32,
+    pub(crate) min_y: i32,
+    pub(crate) max_x: i32,
+    pub(crate) max_y: i32,
+}
+
+/// Compute outer-frame `ptMinTrackSize` and `ptMaxTrackSize` for `WM_GETMINMAXINFO`.
+///
+/// - `nc_w` / `nc_h` are the non-client frame overhead in physical pixels from
+///   `AdjustWindowRectExForDpi` for the window's current style, ex-style, and DPI.
+/// - `min` never shrinks below Windows' default `default_min_*`.
+/// - `max` is only enforced on constrained axes, never shrinks below the resolved
+///   `min`, and leaves unconstrained axes at Windows' default `default_max_*`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_min_max_track(
+    bounds: WindowSizeBounds,
+    dpi: u32,
+    nc_w: i32,
+    nc_h: i32,
+    default_min_x: i32,
+    default_min_y: i32,
+    default_max_x: i32,
+    default_max_y: i32,
+) -> ResolvedMinMaxTrack {
+    let bounds = WindowSizeBounds::reconcile(bounds.min, bounds.max);
+    let nc_w = nc_w.max(0);
+    let nc_h = nc_h.max(0);
+
+    let min_x = match bounds.min.width {
+        Some(dip) => dip_to_px_ceil(dip, dpi)
+            .saturating_add(nc_w)
+            .max(default_min_x),
+        None => default_min_x,
+    };
+    let min_y = match bounds.min.height {
+        Some(dip) => dip_to_px_ceil(dip, dpi)
+            .saturating_add(nc_h)
+            .max(default_min_y),
+        None => default_min_y,
+    };
+    let max_x = match bounds.max.width {
+        Some(dip) => dip_to_px_ceil(dip, dpi).saturating_add(nc_w).max(min_x),
+        None if default_max_x > 0 => default_max_x.max(min_x),
+        None => default_max_x,
+    };
+    let max_y = match bounds.max.height {
+        Some(dip) => dip_to_px_ceil(dip, dpi).saturating_add(nc_h).max(min_y),
+        None if default_max_y > 0 => default_max_y.max(min_y),
+        None => default_max_y,
+    };
+
+    ResolvedMinMaxTrack {
+        min_x,
+        min_y,
+        max_x,
+        max_y,
+    }
+}
+
+/// If a window's current physical client size `(cur_w, cur_h)` violates `bounds` at `dpi`,
+/// return `Some((target_w, target_h))` with the clamped physical client size.
+pub(crate) fn clamp_client_px(
+    cur_w: i32,
+    cur_h: i32,
+    bounds: WindowSizeBounds,
+    dpi: u32,
+) -> Option<(i32, i32)> {
+    let bounds = WindowSizeBounds::reconcile(bounds.min, bounds.max);
+    let mut target_w = cur_w.max(1);
+    if let Some(min_w) = bounds.min.width {
+        target_w = target_w.max(dip_to_px_ceil(min_w, dpi));
+    }
+    if let Some(max_w) = bounds.max.width {
+        target_w = target_w.min(dip_to_px_ceil(max_w, dpi));
+    }
+    let mut target_h = cur_h.max(1);
+    if let Some(min_h) = bounds.min.height {
+        target_h = target_h.max(dip_to_px_ceil(min_h, dpi));
+    }
+    if let Some(max_h) = bounds.max.height {
+        target_h = target_h.min(dip_to_px_ceil(max_h, dpi));
+    }
+    if (target_w, target_h) == (cur_w, cur_h) {
+        None
+    } else {
+        Some((target_w, target_h))
+    }
+}
+
 impl Startup {
     fn read(position: Option<&str>, state: Option<&str>, size: Option<&str>) -> Result<Self> {
         let size = match size {
@@ -80,15 +259,36 @@ impl Startup {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WindowVisibility {
+    #[default]
+    Visible,
+    Hidden,
+    Minimized,
+}
+
+impl WindowVisibility {
+    fn read(raw: Option<&str>) -> Result<Self> {
+        match raw {
+            None | Some("visible") => Ok(Self::Visible),
+            Some("hidden") => Ok(Self::Hidden),
+            Some("minimized") => Ok(Self::Minimized),
+            Some(_) => Err("invalid window visibility declaration".into()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Declaration {
     id: Key,
     wrapper: Option<Key>,
     content: Key,
-    owner: Option<Key>,
     title: Title,
     request: Option<Key>,
     startup: Startup,
+    bounds: WindowSizeBounds,
+    visibility: WindowVisibility,
+    tray: Option<Key>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -147,10 +347,7 @@ impl CachedPlan {
             .iter()
             .map(|old| {
                 crate::work::count(crate::work::Op::PlanVisit);
-                match old.owner {
-                    None => declare_window(tree, old.id, old.wrapper, self.plan.managed),
-                    Some(owner) => declare_dialog(tree, old.id, old.content, owner),
-                }
+                declare_window(tree, old.id, old.wrapper, self.plan.managed)
             })
             .collect::<Result<Vec<_>>>()
             .ok()?;
@@ -182,10 +379,9 @@ impl CachedPlan {
             .iter()
             .map(|declaration| (declaration.content, declaration.id))
             .collect();
-        let declarations = &self.plan.declarations;
-        let fits = roots.into_iter().all(|(content, owner)| {
-            rescope(tree, content, owner, since, declarations, &mut scopes)
-        });
+        let fits = roots
+            .into_iter()
+            .all(|(content, owner)| rescope(tree, content, owner, since, &mut scopes));
         self.plan.scopes = scopes;
         fits
     }
@@ -198,11 +394,7 @@ impl CachedPlan {
 fn is_data_collection(node: &crate::wire::Node) -> bool {
     match &node.kind {
         Kind::Element(tag) => {
-            matches!(
-                tag.as_str(),
-                "ui-list-view" | "ui-data-grid" | "ui-tree-view"
-            ) || (tag == "prim-box"
-                && matches!(node.attr("spec-kind"), Some("combo-box" | "list-box")))
+            tag == "prim-box" && matches!(node.attr("spec-kind"), Some("combo-box" | "list-box"))
         }
         _ => false,
     }
@@ -226,17 +418,8 @@ pub(crate) fn scope_of(tree: &Tree, scopes: &BTreeMap<Key, Key>, key: Key) -> Op
 }
 
 /// Give every node below `key` changed since `since` the scope `owner`,
-/// as `WindowPlan::visit` would. `false` on a window, on a dialog the plan
-/// does not know, and on a known dialog under another owner than its
-/// declaration's, which a fresh read must re-own or reject as nested.
-fn rescope(
-    tree: &Tree,
-    key: Key,
-    owner: Key,
-    since: u64,
-    declarations: &[Declaration],
-    scopes: &mut BTreeMap<Key, Key>,
-) -> bool {
+/// as `WindowPlan::visit` would. `false` on a nested window.
+fn rescope(tree: &Tree, key: Key, owner: Key, since: u64, scopes: &mut BTreeMap<Key, Key>) -> bool {
     let node = tree.node(key);
     if node.subtree_revision() <= since {
         return true;
@@ -245,12 +428,6 @@ fn rescope(
     if let Kind::Element(tag) = &node.kind {
         match tag.as_str() {
             "ui-window" | "ui-windows" => return false,
-            // A known dialog's body is its own declaration's content.
-            "ui-dialog" => {
-                return declarations
-                    .iter()
-                    .any(|declaration| declaration.id == key && declaration.owner == Some(owner));
-            }
             _ if is_data_collection(node) => {
                 scopes.insert(key, owner);
                 return true;
@@ -261,7 +438,7 @@ fn rescope(
     scopes.insert(key, owner);
     node.children
         .iter()
-        .all(|&child| rescope(tree, child, owner, since, declarations, scopes))
+        .all(|&child| rescope(tree, child, owner, since, scopes))
 }
 
 /// What a window plan reads from a declaration node: every attribute but
@@ -413,9 +590,8 @@ impl WindowPlan {
             plan.window(tree, ROOT, wrapper, false)?;
         }
 
-        let mut owners = BTreeSet::new();
         for window in plan.declarations.clone() {
-            plan.visit(tree, window.content, window.id, false, &mut owners)?;
+            plan.visit(tree, window.content, window.id)?;
             if let Some(wrapper) = window.wrapper {
                 plan.scopes.insert(wrapper, window.id);
             }
@@ -425,12 +601,12 @@ impl WindowPlan {
 
     fn window(&mut self, tree: &Tree, id: Key, wrapper: Option<Key>, managed: bool) -> Result<()> {
         if let Some(wrapper) = wrapper {
-            // The wrapper's own attributes and listeners, and its status bar
-            // and panes, which WindowDeclaration::read checks.
+            // The wrapper's own attributes and listeners, and its tray chrome,
+            // which WindowDeclaration::read checks.
             self.dependencies.push(wrapper);
             for (child, tag) in elements(tree, wrapper) {
                 self.dependencies.push(child);
-                if tag == "ui-status-bar" {
+                if tag == "ui-tray" {
                     self.dependencies
                         .extend(elements(tree, child).map(|(part, _)| part));
                 }
@@ -441,62 +617,35 @@ impl WindowPlan {
         Ok(())
     }
 
-    fn visit(
-        &mut self,
-        tree: &Tree,
-        key: Key,
-        owner: Key,
-        in_dialog: bool,
-        dialogs: &mut BTreeSet<Key>,
-    ) -> Result<()> {
+    fn visit(&mut self, tree: &Tree, key: Key, owner: Key) -> Result<()> {
         crate::work::count(crate::work::Op::PlanVisit);
         let node = tree.node(key);
-        match &node.kind {
-            Kind::Element(tag) if tag == "ui-window" || tag == "ui-windows" => {
-                return Err(format!("{tag} cannot be nested within window content"));
-            }
-            Kind::Element(tag) if tag == "ui-dialog" => {
-                if in_dialog || !dialogs.insert(owner) {
-                    return Err(
-                        "only one open dialog per window is supported, with no nested dialogs"
-                            .into(),
-                    );
-                }
-                let mut children = elements(tree, key);
-                let Some((body, "ui-dialog-content")) = children.next() else {
-                    return Err("Ui.dialog needs a content element".into());
-                };
-                if children.next().is_some() {
-                    return Err("Ui.dialog accepts one content element".into());
-                }
-                let declaration = declare_dialog(tree, key, body, owner)?;
-                self.dependencies.push(key);
-                self.declarations.push(declaration);
-                self.scopes.insert(key, key);
-                return self.visit(tree, body, key, true, dialogs);
-            }
-            _ => {}
+        if let Kind::Element(tag) = &node.kind
+            && (tag == "ui-window" || tag == "ui-windows")
+        {
+            return Err(format!("{tag} cannot be nested within window content"));
         }
         self.scopes.insert(key, owner);
         if is_data_collection(node) {
             return Ok(());
         }
         for &child in &node.children {
-            self.visit(tree, child, owner, in_dialog, dialogs)?;
+            self.visit(tree, child, owner)?;
         }
         Ok(())
     }
 }
 
-/// A window's declaration: what its wrapper's attributes and listeners
-/// declare, with the status bar and panes checked.
+/// A window's declaration: what its wrapper's attributes and listeners declare.
 fn declare_window(
     tree: &Tree,
     id: Key,
     wrapper: Option<Key>,
     managed: bool,
 ) -> Result<Declaration> {
-    let content = WindowDeclaration::read(tree, wrapper, ROOT)?.content;
+    let chrome = WindowDeclaration::read(tree, wrapper, ROOT)?;
+    let content = chrome.content;
+    let tray = chrome.tray;
     let title = match wrapper.and_then(|key| tree.node(key).attr("window-title")) {
         None | Some("app") => Title::App,
         Some(raw) if raw.starts_with("text:") => Title::Text(raw[5..].into()),
@@ -511,34 +660,22 @@ fn declare_window(
         wrapper.and_then(|key| tree.node(key).attr("startup-state")),
         wrapper.and_then(|key| tree.node(key).attr("startup-size")),
     )?;
+    let bounds = WindowSizeBounds::read(
+        wrapper.and_then(|key| tree.node(key).attr("min-size")),
+        wrapper.and_then(|key| tree.node(key).attr("max-size")),
+    )?;
+    let visibility =
+        WindowVisibility::read(wrapper.and_then(|key| tree.node(key).attr("window-visibility")))?;
     Ok(Declaration {
         id,
         wrapper,
         content,
-        owner: None,
         title,
         request,
         startup,
-    })
-}
-
-/// A dialog's declaration, given its checked content element `body`.
-fn declare_dialog(tree: &Tree, key: Key, body: Key, owner: Key) -> Result<Declaration> {
-    let title = Title::Text(
-        tree.node(key)
-            .attr("dialog-title")
-            .ok_or("Ui.dialog needs a title")?
-            .into(),
-    );
-    let request = close_request(tree, key, true)?;
-    Ok(Declaration {
-        id: key,
-        wrapper: None,
-        content: body,
-        owner: Some(owner),
-        title,
-        request,
-        startup: Startup::default(),
+        bounds,
+        visibility,
+        tray,
     })
 }
 
@@ -601,33 +738,320 @@ pub(crate) fn clamp_window_rect_to_work_area(
 mod native {
     use super::{
         Declaration, PlacementRect, PlanCache, Startup, StartupPosition, StartupState, Title,
-        clamp_window_rect_to_work_area,
+        WindowSizeBounds, WindowVisibility, clamp_client_px, clamp_window_rect_to_work_area,
     };
     use crate::Result;
     use crate::display_preferences::DisplayPreferences;
-    use crate::modal::{self, Modal};
     use crate::taskbar::native::Taskbar;
     use crate::typeface::FontRegistry;
     use crate::view::Surface;
-    use crate::window::{create_window, window_proc};
+    use crate::window::create_window;
     use crate::window_chrome::WindowDeclaration;
     use crate::window_icons::WindowIcons;
     use crate::wire::{Changes, Key, ROOT, Tree};
-    use std::collections::{BTreeMap, BTreeSet};
-    use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::{HWND, RECT};
-    #[cfg(test)]
-    use windows_sys::Win32::Graphics::Gdi::MonitorFromWindow;
-    use windows_sys::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
+    use host_desktop::placement::{
+        MonitorRect, PLACEMENT_DEBOUNCE_TIMER_ID, PlacementEvent, PlacementTracker, RectI32,
+        STANDARD_DPI, WindowMode, WindowPlacement, placement_from_workspace_rect,
+        px_to_dip_clamped,
     };
+    use std::cell::RefCell;
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    use std::ptr::null_mut;
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+        MonitorFromRect, MonitorFromWindow,
+    };
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DestroyWindow, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetWindowLongPtrW,
-        GetWindowRect, IsWindow, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNORMAL,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowLongPtrW, ShowWindow,
-        WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VSCROLL,
+        DestroyWindow, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClientRect,
+        GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
+        IsZoomed, KillTimer, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
+        SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow,
+        WINDOWPLACEMENT, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VSCROLL,
     };
+    use windows_sys::core::w;
+
+    thread_local! {
+        /// Active client-DIP bounds per top-level HWND, read synchronously from
+        /// `WM_GETMINMAXINFO` without borrowing `APP`.
+        static WINDOW_BOUNDS: RefCell<HashMap<usize, WindowSizeBounds>> = RefCell::new(HashMap::new());
+    }
+
+    pub(crate) fn set_window_bounds(hwnd: HWND, bounds: WindowSizeBounds) {
+        if hwnd.is_null() {
+            return;
+        }
+        WINDOW_BOUNDS.with(|map| {
+            let mut map = map.borrow_mut();
+            if bounds.is_unbounded() {
+                map.remove(&(hwnd as usize));
+            } else {
+                map.insert(hwnd as usize, bounds);
+            }
+        });
+    }
+
+    pub(crate) fn get_window_bounds(hwnd: HWND) -> Option<WindowSizeBounds> {
+        if hwnd.is_null() {
+            return None;
+        }
+        WINDOW_BOUNDS.with(|map| map.borrow().get(&(hwnd as usize)).copied())
+    }
+
+    pub(crate) fn clear_window_bounds(hwnd: HWND) {
+        if hwnd.is_null() {
+            return;
+        }
+        WINDOW_BOUNDS.with(|map| {
+            map.borrow_mut().remove(&(hwnd as usize));
+        });
+    }
+
+    /// Compute the non-client outer frame overhead `(nc_w, nc_h)` in physical pixels
+    /// for `style` / `extended` at `dpi`, excluding the standard vertical scrollbar.
+    pub(crate) fn window_frame_overhead(style: u32, extended: u32, dpi: u32) -> (i32, i32) {
+        let mut frame = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        // SAFETY: `frame` is a valid writable `RECT`.
+        if unsafe {
+            AdjustWindowRectExForDpi(
+                &mut frame,
+                style & !WS_VSCROLL,
+                0,
+                extended,
+                dpi.max(STANDARD_DPI),
+            )
+        } != 0
+        {
+            (
+                (frame.right - frame.left).max(0),
+                (frame.bottom - frame.top).max(0),
+            )
+        } else {
+            (0, 0)
+        }
+    }
+
+    /// Re-clamp a live, non-minimized, non-maximized, non-fullscreen window's client size
+    /// to `bounds` via a single `SetWindowPos` when its current client rect violates them.
+    pub(crate) fn reclamp_window_to_bounds(hwnd: HWND, bounds: WindowSizeBounds) -> Result<bool> {
+        if hwnd.is_null() || bounds.is_unbounded() {
+            return Ok(false);
+        }
+        // SAFETY: `hwnd` is a live top-level window on this UI thread.
+        unsafe {
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            if style & WS_POPUP != 0 || IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
+                return Ok(false);
+            }
+            let mut client = RECT::default();
+            if GetClientRect(hwnd, &mut client) == 0 {
+                return Ok(false);
+            }
+            let cur_w = (client.right - client.left).max(0);
+            let cur_h = (client.bottom - client.top).max(0);
+            let dpi = GetDpiForWindow(hwnd).max(STANDARD_DPI);
+            let Some((target_w, target_h)) = clamp_client_px(cur_w, cur_h, bounds, dpi) else {
+                return Ok(false);
+            };
+            let extended = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: target_w,
+                bottom: target_h,
+            };
+            if AdjustWindowRectExForDpi(&mut rect, style & !WS_VSCROLL, 0, extended, dpi) == 0 {
+                return Err("could not measure window frame for bounds re-clamp".into());
+            }
+            if !crate::native::set_window_pos(
+                hwnd,
+                null_mut(),
+                0,
+                0,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            ) {
+                return Err("could not re-clamp window to bounds".into());
+            }
+            Ok(true)
+        }
+    }
+
+    type GetDpiForMonitorFn = unsafe extern "system" fn(HMONITOR, u32, *mut u32, *mut u32) -> i32;
+
+    /// Query a monitor's effective DPI dynamically via `shcore.dll` (zero static
+    /// `shcore.dll` import on `starter.exe`), falling back to `fallback_dpi`.
+    fn monitor_effective_dpi(monitor: HMONITOR, fallback_dpi: u32) -> u32 {
+        static GET_DPI: OnceLock<Option<GetDpiForMonitorFn>> = OnceLock::new();
+        let func = *GET_DPI.get_or_init(|| {
+            // SAFETY: Loading system `shcore.dll` and resolving `GetDpiForMonitor`
+            // keeps it process-resident and avoids adding a static import.
+            unsafe {
+                let module = LoadLibraryW(w!("shcore.dll"));
+                if module.is_null() {
+                    return None;
+                }
+                let proc = GetProcAddress(module, c"GetDpiForMonitor".as_ptr().cast())?;
+                Some(std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    GetDpiForMonitorFn,
+                >(proc))
+            }
+        });
+        if let Some(get_dpi) = func
+            && !monitor.is_null()
+        {
+            let mut dpi_x = 0u32;
+            let mut dpi_y = 0u32;
+            // MDT_EFFECTIVE_DPI = 0
+            // SAFETY: Valid HMONITOR and writable u32 out-pointers.
+            if unsafe { get_dpi(monitor, 0, &mut dpi_x, &mut dpi_y) } == 0 && dpi_x >= 48 {
+                return dpi_x;
+            }
+        }
+        fallback_dpi.max(STANDARD_DPI)
+    }
+
+    /// Sample the current [`WindowPlacement`] of a live top-level window using
+    /// `GetWindowPlacement` + `MonitorFromWindow` + `AdjustWindowRectExForDpi`.
+    pub(crate) fn sample_window_placement(
+        hwnd: HWND,
+        cached_normal: Option<(i32, i32, u32, u32)>,
+        is_fullscreen: bool,
+    ) -> Option<WindowPlacement> {
+        if hwnd.is_null() {
+            return None;
+        }
+        // SAFETY: `hwnd` is a live top-level window owned by this UI thread.
+        unsafe {
+            let mut wp = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..WINDOWPLACEMENT::default()
+            };
+            if GetWindowPlacement(hwnd, &mut wp) == 0 {
+                return None;
+            }
+            let dpi = GetDpiForWindow(hwnd).max(STANDARD_DPI);
+            let mode = if is_fullscreen {
+                WindowMode::Fullscreen
+            } else if wp.showCmd == SW_SHOWMAXIMIZED as u32 {
+                WindowMode::Maximized
+            } else if wp.showCmd == SW_SHOWMINIMIZED as u32 || IsIconic(hwnd) != 0 {
+                WindowMode::Minimized
+            } else {
+                WindowMode::Normal
+            };
+
+            if mode == WindowMode::Normal {
+                let mut outer = RECT::default();
+                let mut client = RECT::default();
+                if GetWindowRect(hwnd, &mut outer) != 0 && GetClientRect(hwnd, &mut client) != 0 {
+                    let client_w = (client.right - client.left).max(1) as u32;
+                    let client_h = (client.bottom - client.top).max(1) as u32;
+                    return Some(WindowPlacement {
+                        x: outer.left,
+                        y: outer.top,
+                        width: px_to_dip_clamped(client_w, dpi),
+                        height: px_to_dip_clamped(client_h, dpi),
+                        mode,
+                        dpi,
+                    });
+                }
+            }
+
+            if let Some((x, y, width, height)) = cached_normal {
+                return Some(WindowPlacement {
+                    x,
+                    y,
+                    width,
+                    height,
+                    mode,
+                    dpi,
+                });
+            }
+
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..MONITORINFO::default()
+            };
+            let mon_rect = if GetMonitorInfoW(monitor, &mut info) != 0 {
+                MonitorRect {
+                    monitor: RectI32 {
+                        left: info.rcMonitor.left,
+                        top: info.rcMonitor.top,
+                        right: info.rcMonitor.right,
+                        bottom: info.rcMonitor.bottom,
+                    },
+                    work: RectI32 {
+                        left: info.rcWork.left,
+                        top: info.rcWork.top,
+                        right: info.rcWork.right,
+                        bottom: info.rcWork.bottom,
+                    },
+                    dpi: monitor_effective_dpi(monitor, dpi),
+                }
+            } else {
+                MonitorRect {
+                    monitor: RectI32 {
+                        left: 0,
+                        top: 0,
+                        right: 1920,
+                        bottom: 1080,
+                    },
+                    work: RectI32 {
+                        left: 0,
+                        top: 0,
+                        right: 1920,
+                        bottom: 1080,
+                    },
+                    dpi,
+                }
+            };
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            let extended = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let mut frame = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let (nc_w, nc_h) = if AdjustWindowRectExForDpi(
+                &mut frame,
+                style & !WS_VSCROLL,
+                0,
+                extended,
+                mon_rect.dpi,
+            ) != 0
+            {
+                (
+                    (frame.right - frame.left).max(0) as u32,
+                    (frame.bottom - frame.top).max(0) as u32,
+                )
+            } else {
+                (0, 0)
+            };
+            let ws = RectI32 {
+                left: wp.rcNormalPosition.left,
+                top: wp.rcNormalPosition.top,
+                right: wp.rcNormalPosition.right,
+                bottom: wp.rcNormalPosition.bottom,
+            };
+            Some(placement_from_workspace_rect(
+                ws, &mon_rect, nc_w, nc_h, mode,
+            ))
+        }
+    }
 
     impl From<RECT> for PlacementRect {
         fn from(rect: RECT) -> Self {
@@ -651,15 +1075,35 @@ mod native {
         }
     }
 
-    fn place_startup(hwnd: HWND, startup: Startup) -> Result<()> {
-        if let Some((width, height)) = startup.size
+    fn place_startup(hwnd: HWND, startup: Startup, bounds: WindowSizeBounds) -> Result<()> {
+        let clamped_size = startup.size.map(|(w, h)| bounds.clamp_dip(w, h));
+        if let Some((width, height)) = clamped_size
             && startup.state != StartupState::Fullscreen
         {
-            size_client(hwnd, width, height)?;
+            // When restoring to an explicit virtual-screen coordinate on a mixed-DPI
+            // multi-monitor setup, query the target monitor's DPI before computing the
+            // outer frame size so the first frame matches the saved DIPs.
+            let dpi = match startup.position {
+                StartupPosition::At(x, y) => {
+                    // SAFETY: `MonitorFromPoint` and `GetDpiForWindow` validate inputs.
+                    let target_mon =
+                        unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+                    let fallback = unsafe { GetDpiForWindow(hwnd) }.max(STANDARD_DPI);
+                    monitor_effective_dpi(target_mon, fallback)
+                }
+                StartupPosition::System | StartupPosition::Centered => {
+                    // SAFETY: `hwnd` is a live window on this UI thread.
+                    unsafe { GetDpiForWindow(hwnd) }.max(STANDARD_DPI)
+                }
+            };
+            size_client_for_dpi(hwnd, width, height, dpi)?;
+        } else if startup.state != StartupState::Fullscreen && !bounds.is_unbounded() {
+            let _ = reclamp_window_to_bounds(hwnd, bounds)?;
         }
         if startup.position == StartupPosition::System
             && startup.state != StartupState::Fullscreen
-            && startup.size.is_none()
+            && clamped_size.is_none()
+            && bounds.is_unbounded()
         {
             return Ok(());
         }
@@ -748,11 +1192,11 @@ mod native {
         Ok(())
     }
 
-    /// Give a window a client area of `width` by `height` DIP at its DPI.
-    fn size_client(hwnd: HWND, width: u32, height: u32) -> Result<()> {
+    /// Give a window a client area of `width` by `height` DIP at `dpi`.
+    fn size_client_for_dpi(hwnd: HWND, width: u32, height: u32, dpi: u32) -> Result<()> {
         // SAFETY: The validated HWND belongs to this thread and has yet to be shown.
         unsafe {
-            let dpi = GetDpiForWindow(hwnd).max(96);
+            let dpi = dpi.max(STANDARD_DPI);
             let scale = |value: u32| crate::scale(dpi, value as i32);
             let mut rect = RECT {
                 left: 0,
@@ -819,7 +1263,7 @@ mod native {
                 (bounds.left, bounds.top, bounds.right, bounds.bottom)
             };
             let initial = rect();
-            place_startup(hwnd, Startup::default()).unwrap();
+            place_startup(hwnd, Startup::default(), WindowSizeBounds::default()).unwrap();
             assert_eq!(rect(), initial);
 
             place_startup(
@@ -828,6 +1272,7 @@ mod native {
                     position: StartupPosition::Centered,
                     ..Startup::default()
                 },
+                WindowSizeBounds::default(),
             )
             .unwrap();
             let width = 360.min(work.right - work.left);
@@ -842,6 +1287,7 @@ mod native {
                     size: Some((300, 200)),
                     ..Startup::default()
                 },
+                WindowSizeBounds::default(),
             )
             .unwrap();
             let mut client = RECT::default();
@@ -854,6 +1300,7 @@ mod native {
                     size: None,
                     ..Startup::default()
                 },
+                WindowSizeBounds::default(),
             )
             .unwrap();
             crate::native::set_window_pos(
@@ -872,6 +1319,7 @@ mod native {
                     position: StartupPosition::At(work.right - 1, work.bottom - 1),
                     ..Startup::default()
                 },
+                WindowSizeBounds::default(),
             )
             .unwrap();
             assert_eq!(
@@ -905,6 +1353,7 @@ mod native {
                     position: StartupPosition::At(-100_000, -100_000),
                     ..Startup::default()
                 },
+                WindowSizeBounds::default(),
             )
             .unwrap();
             let neg_rect = rect();
@@ -923,6 +1372,7 @@ mod native {
                     position: StartupPosition::At(100_000, 100_000),
                     ..Startup::default()
                 },
+                WindowSizeBounds::default(),
             )
             .unwrap();
             let pos_rect = rect();
@@ -941,6 +1391,7 @@ mod native {
                     size: Some((16_000, 16_000)),
                     ..Startup::default()
                 },
+                WindowSizeBounds::default(),
             )
             .unwrap();
             let big_rect = rect();
@@ -953,12 +1404,64 @@ mod native {
                 "oversized startup rect {big_rect:?} must clamp inside work area {big_work:?}"
             );
 
+            // Startup size is clamped against active min/max bounds.
+            let startup_bounds = WindowSizeBounds::reconcile(
+                super::WindowBounds {
+                    width: Some(320),
+                    height: Some(240),
+                },
+                super::WindowBounds {
+                    width: Some(500),
+                    height: Some(400),
+                },
+            );
+            place_startup(
+                hwnd,
+                Startup {
+                    size: Some((200, 900)),
+                    ..Startup::default()
+                },
+                startup_bounds,
+            )
+            .unwrap();
+            let mut bounded_client = RECT::default();
+            GetClientRect(hwnd, &mut bounded_client);
+            let dpi_now = GetDpiForWindow(hwnd).max(96);
+            assert_eq!(
+                (bounded_client.right, bounded_client.bottom),
+                (crate::scale(dpi_now, 320), crate::scale(dpi_now, 400))
+            );
+
+            // Dynamic re-clamp brings an out-of-range normal window back inside bounds once.
+            let tightened = WindowSizeBounds::reconcile(
+                super::WindowBounds {
+                    width: Some(360),
+                    height: None,
+                },
+                super::WindowBounds {
+                    width: None,
+                    height: Some(300),
+                },
+            );
+            assert!(reclamp_window_to_bounds(hwnd, tightened).unwrap());
+            GetClientRect(hwnd, &mut bounded_client);
+            assert_eq!(
+                (bounded_client.right, bounded_client.bottom),
+                (
+                    super::dip_to_px_ceil(360, dpi_now),
+                    super::dip_to_px_ceil(300, dpi_now)
+                )
+            );
+            // Already inside bounds -> no-op.
+            assert!(!reclamp_window_to_bounds(hwnd, tightened).unwrap());
+
             place_startup(
                 hwnd,
                 Startup {
                     state: StartupState::Fullscreen,
                     ..Startup::default()
                 },
+                WindowSizeBounds::default(),
             )
             .unwrap();
             assert_eq!(rect(), (full.left, full.top, full.right, full.bottom));
@@ -974,6 +1477,7 @@ mod native {
         pub(crate) fn destroy(&mut self) {
             if !self.0.is_null() {
                 let hwnd = std::mem::replace(&mut self.0, null_mut());
+                clear_window_bounds(hwnd);
                 crate::native::shown_by_app(hwnd, false);
                 // SAFETY: This owner belongs to the UI thread.
                 unsafe { DestroyWindow(hwnd) };
@@ -1001,19 +1505,21 @@ mod native {
         surface: Surface,
         icons: Option<WindowIcons>,
         taskbar: Option<Taskbar>,
-        modal: Option<Modal>,
         title: String,
         window: OwnedWindow,
         /// The tree revision this window last synced at. While its
         /// declaration's subtree is no newer, nothing it shows changed.
         synced: u64,
+        /// Whether this top-level window is currently hidden to the system tray.
+        hidden_to_tray: bool,
+        /// Last visibility mode applied to the HWND.
+        applied_visibility: WindowVisibility,
+        /// Pure debouncing state machine for `"window-placement"` persistence.
+        placement: PlacementTracker,
     }
 
     impl Drop for Mounted {
         fn drop(&mut self) {
-            if let Some(modal) = &mut self.modal {
-                modal.release_owner();
-            }
             if let Some(taskbar) = &mut self.taskbar {
                 taskbar.clear();
             }
@@ -1123,53 +1629,28 @@ mod native {
                 self.pending_legacy.take();
             }
             let live: BTreeSet<_> = declarations.iter().map(|wanted| wanted.id).collect();
-            let modal_owners: BTreeSet<_> = declarations
-                .iter()
-                .filter_map(|wanted| wanted.owner)
-                .collect();
-            let previous_owner = self
-                .mounted
-                .get(&self.selected)
-                .and_then(|entry| entry.declaration.owner);
-            let mut removed = self
+            let removed = self
                 .order
                 .iter()
                 .rev()
                 .copied()
                 .filter(|id| !live.contains(id))
                 .collect::<Vec<_>>();
-            // Owned panels precede owners even when the engine moves a declaration.
-            removed.sort_by_key(|id| self.mounted[id].declaration.owner.is_none());
-            let mut restore = Vec::new();
             for id in removed {
-                let mut dead = self
+                let dead = self
                     .mounted
                     .remove(&id)
                     .expect("mounted window order is authoritative");
                 self.handles.remove(&(dead.window.0 as usize));
-                if let Some(mut modal) = dead.modal.take() {
-                    let owner = dead.declaration.owner.expect("owned dialog has a guard");
-                    let surviving = live.contains(&owner);
-                    let focus =
-                        surviving && !modal_owners.contains(&owner) && modal.can_restore_focus();
-                    modal.release_owner();
-                    restore.push((modal, focus));
-                }
                 drop(dead);
             }
             let mut opened = Vec::new();
             self.order.clear();
             for wanted in declarations {
                 let id = wanted.id;
-                let inherited_appearance = wanted
-                    .owner
-                    .map(|owner| self.mounted[&owner].surface.appearance().clone());
                 let title = self.title_for(&wanted).to_owned();
                 if !self.mounted.contains_key(&id) {
-                    let window = if let Some(owner) = wanted.owner {
-                        let parent = self.mounted[&owner].window.0;
-                        OwnedWindow(modal::create(parent, Some(window_proc), &title)?)
-                    } else if id == ROOT {
+                    let window = if id == ROOT {
                         match self.pending_legacy.take() {
                             Some(window) => window,
                             None => create_window(&title)?,
@@ -1178,12 +1659,13 @@ mod native {
                         create_window(&title)?
                     };
                     let hwnd = window.0;
-                    if wanted.owner.is_none() && !self.driven {
-                        place_startup(hwnd, wanted.startup)?;
+                    set_window_bounds(hwnd, wanted.bounds);
+                    if !self.driven {
+                        place_startup(hwnd, wanted.startup, wanted.bounds)?;
                     }
                     let surface = Surface::new(hwnd, self.preferences, self.font_registry.clone())?;
-                    let icons = wanted.owner.is_none().then(|| WindowIcons::new(hwnd));
-                    let taskbar = if !self.driven && wanted.owner.is_none() {
+                    let icons = Some(WindowIcons::new(hwnd));
+                    let taskbar = if !self.driven {
                         Taskbar::new(hwnd)
                     } else {
                         None
@@ -1196,10 +1678,12 @@ mod native {
                             surface,
                             icons,
                             taskbar,
-                            modal: None,
                             title: String::new(),
                             window,
                             synced: 0,
+                            hidden_to_tray: false,
+                            applied_visibility: wanted.visibility,
+                            placement: PlacementTracker::new(),
                         },
                     );
                     opened.push(id);
@@ -1210,7 +1694,58 @@ mod native {
                     window.title = title;
                 }
                 let redeclared = window.declaration != wanted;
+                let bounds_changed =
+                    !opened.contains(&id) && window.declaration.bounds != wanted.bounds;
+                let visibility_changed =
+                    !opened.contains(&id) && window.applied_visibility != wanted.visibility;
                 window.declaration = wanted;
+                let mut reclamped = false;
+                if bounds_changed {
+                    let hwnd = window.window.0;
+                    let bounds = window.declaration.bounds;
+                    set_window_bounds(hwnd, bounds);
+                    reclamped = reclamp_window_to_bounds(hwnd, bounds)?;
+                }
+                if visibility_changed {
+                    let hwnd = window.window.0;
+                    let target_vis = window.declaration.visibility;
+                    window.applied_visibility = target_vis;
+                    match target_vis {
+                        WindowVisibility::Hidden => {
+                            window.hidden_to_tray = true;
+                            if self.driven {
+                                crate::native::shown_by_app(hwnd, false);
+                            } else {
+                                // SAFETY: Live top-level HWND owned by this UI thread.
+                                unsafe { ShowWindow(hwnd, SW_HIDE) };
+                            }
+                        }
+                        WindowVisibility::Visible => {
+                            window.hidden_to_tray = false;
+                            if self.driven {
+                                crate::native::shown_by_app(hwnd, true);
+                            } else {
+                                // SAFETY: Live top-level HWND owned by this UI thread.
+                                unsafe {
+                                    ShowWindow(hwnd, SW_SHOW);
+                                    if IsIconic(hwnd) != 0 {
+                                        ShowWindow(hwnd, SW_RESTORE);
+                                    }
+                                    SetForegroundWindow(hwnd);
+                                }
+                            }
+                        }
+                        WindowVisibility::Minimized => {
+                            window.hidden_to_tray = false;
+                            if self.driven {
+                                crate::native::shown_by_app(hwnd, false);
+                            } else {
+                                // SAFETY: Live top-level HWND owned by this UI thread.
+                                unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+                            }
+                        }
+                    }
+                }
                 let scope = window
                     .declaration
                     .wrapper
@@ -1219,10 +1754,7 @@ mod native {
                     || redeclared
                     || opened.contains(&id)
                     || tree.node(id).subtree_revision() > window.synced
-                    || window.surface.rasters_pending()
-                    || inherited_appearance
-                        .as_ref()
-                        .is_some_and(|appearance| appearance != window.surface.appearance());
+                    || window.surface.rasters_pending();
                 if !stale {
                     self.order.push(id);
                     continue;
@@ -1232,7 +1764,7 @@ mod native {
                     window.declaration.wrapper,
                     window.declaration.content,
                 )?;
-                let appearance = inherited_appearance.unwrap_or_else(|| chrome.appearance.clone());
+                let appearance = chrome.appearance.clone();
                 let scopes = self.plans.scopes().unwrap();
                 let views_changed = match changes {
                     Some(changes) => window.surface.sync_changed_guarded(
@@ -1257,6 +1789,10 @@ mod native {
                     }
                 };
                 window.synced = tree.revision();
+                if reclamped {
+                    // The synchronous WM_SIZE during SetWindowPos is suppressed while APP is borrowed.
+                    window.surface.resize(tree)?;
+                }
                 if let Some(taskbar) = &mut window.taskbar {
                     taskbar.update(window.surface.taskbar_progress());
                 }
@@ -1270,58 +1806,57 @@ mod native {
             }
             if self.order.is_empty() {
                 self.exited = true;
-            } else if !self.mounted.contains_key(&self.selected) || self.blocked(self.selected) {
-                self.selected = self
-                    .mounted
-                    .iter()
-                    .find_map(|(&id, entry)| {
-                        (entry.declaration.owner == Some(self.selected)).then_some(id)
-                    })
-                    .or_else(|| {
-                        previous_owner.filter(|&owner| {
-                            self.mounted.contains_key(&owner) && !self.blocked(owner)
-                        })
-                    })
-                    .or_else(|| self.order.iter().copied().find(|&id| !self.blocked(id)))
-                    .unwrap_or(self.order[0]);
+            } else if !self.mounted.contains_key(&self.selected) {
+                self.selected = self.order[0];
             }
 
-            for (guard, focus) in restore {
-                guard.finish(focus && !self.driven);
-            }
             for id in opened {
                 let entry = &self.mounted[&id];
                 let hwnd = entry.window.0;
-                if let Some(owner) = entry.declaration.owner {
-                    let owner_hwnd = self.mounted[&owner].window.0;
-                    let measure = entry.surface.dialog_size(tree);
-                    modal::position(hwnd, owner_hwnd, measure)?;
-                    self.mounted.get_mut(&id).unwrap().surface.arrange(tree)?;
-                    let guard = Modal::begin(owner_hwnd, hwnd);
-                    if self.driven {
-                        // The driver keeps it hidden; the app shows it.
-                        crate::native::shown_by_app(hwnd, true);
-                    } else {
-                        guard.show();
+                if self.driven {
+                    let hidden = entry.declaration.visibility == WindowVisibility::Hidden;
+                    let minimized = entry.declaration.visibility == WindowVisibility::Minimized
+                        || entry.declaration.startup.state == StartupState::Minimized;
+                    if let Some(m) = self.mounted.get_mut(&id) {
+                        m.hidden_to_tray = hidden;
                     }
-                    self.mounted.get_mut(&id).unwrap().modal = Some(guard);
-                } else if self.driven {
                     // The driver keeps it hidden; the app shows it.
-                    crate::native::shown_by_app(
-                        hwnd,
-                        entry.declaration.startup.state != StartupState::Minimized,
-                    );
+                    crate::native::shown_by_app(hwnd, !hidden && !minimized);
+                    if let Some(initial) =
+                        sample_window_placement(hwnd, None, self.is_fullscreen(id))
+                        && let Some(m) = self.mounted.get_mut(&id)
+                    {
+                        m.placement.mark_settled(initial);
+                    }
                 } else {
-                    // SAFETY: The validated surface already owns all its native children.
-                    let show = match entry.declaration.startup.state {
-                        StartupState::Minimized => SW_SHOWMINNOACTIVE,
-                        StartupState::Maximized => SW_SHOWMAXIMIZED,
-                        StartupState::Normal | StartupState::Fullscreen => SW_SHOWNORMAL,
-                    };
-                    unsafe { ShowWindow(hwnd, show) };
-                    if show == SW_SHOWMAXIMIZED {
-                        // The synchronous WM_SIZE is suppressed while the registry is borrowed.
-                        self.mounted.get_mut(&id).unwrap().surface.arrange(tree)?;
+                    if entry.declaration.visibility == WindowVisibility::Hidden {
+                        if let Some(m) = self.mounted.get_mut(&id) {
+                            m.hidden_to_tray = true;
+                        }
+                        // SAFETY: Live top-level HWND owned by this UI thread.
+                        unsafe { ShowWindow(hwnd, SW_HIDE) };
+                    } else {
+                        // SAFETY: The validated surface already owns all its native children.
+                        let show = if entry.declaration.visibility == WindowVisibility::Minimized {
+                            SW_SHOWMINNOACTIVE
+                        } else {
+                            match entry.declaration.startup.state {
+                                StartupState::Minimized => SW_SHOWMINNOACTIVE,
+                                StartupState::Maximized => SW_SHOWMAXIMIZED,
+                                StartupState::Normal | StartupState::Fullscreen => SW_SHOWNORMAL,
+                            }
+                        };
+                        unsafe { ShowWindow(hwnd, show) };
+                        if show == SW_SHOWMAXIMIZED {
+                            // The synchronous WM_SIZE is suppressed while the registry is borrowed.
+                            self.mounted.get_mut(&id).unwrap().surface.arrange(tree)?;
+                        }
+                    }
+                    if let Some(initial) =
+                        sample_window_placement(hwnd, None, self.is_fullscreen(id))
+                        && let Some(m) = self.mounted.get_mut(&id)
+                    {
+                        m.placement.mark_settled(initial);
                     }
                 }
             }
@@ -1360,9 +1895,9 @@ mod native {
                         handle: entry.window.0,
                         root: entry.declaration.content,
                         title: entry.title.clone(),
-                        is_dialog: entry.declaration.owner.is_some(),
-                        blocked: self.blocked(id),
-                        owner: entry.declaration.owner,
+                        is_dialog: false,
+                        blocked: false,
+                        owner: None,
                     }
                 })
                 .collect()
@@ -1381,10 +1916,8 @@ mod native {
             }
         }
 
-        pub(crate) fn blocked(&self, id: Key) -> bool {
-            self.mounted
-                .values()
-                .any(|entry| entry.declaration.owner == Some(id))
+        pub(crate) fn blocked(&self, _id: Key) -> bool {
+            false
         }
 
         pub(crate) fn target(&self, id: Key) -> Option<Option<Key>> {
@@ -1431,19 +1964,244 @@ mod native {
             self.mounted.values_mut().map(|entry| &mut entry.surface)
         }
 
-        pub(crate) fn is_dialog(&self, id: Key) -> bool {
+        pub(crate) fn is_dialog(&self, _id: Key) -> bool {
+            false
+        }
+
+        pub(crate) fn bounds(&self, id: Key) -> WindowSizeBounds {
             self.mounted
                 .get(&id)
-                .is_some_and(|entry| entry.declaration.owner.is_some())
+                .map_or(WindowSizeBounds::default(), |entry| {
+                    entry.declaration.bounds
+                })
         }
 
         pub(crate) fn is_fullscreen(&self, id: Key) -> bool {
             self.mounted.get(&id).is_some_and(|entry| {
                 // SAFETY: The registry owns this live HWND on the UI thread.
-                entry.declaration.owner.is_none()
-                    && unsafe { GetWindowLongPtrW(entry.window.0, GWL_STYLE) } as u32 & WS_POPUP
-                        != 0
+                (unsafe { GetWindowLongPtrW(entry.window.0, GWL_STYLE) }) as u32 & WS_POPUP != 0
             })
+        }
+
+        /// Whether the window is currently hidden to the system tray.
+        #[cfg(test)]
+        pub(crate) fn is_hidden_to_tray(&self, id: Key) -> bool {
+            self.mounted
+                .get(&id)
+                .is_some_and(|entry| entry.hidden_to_tray)
+        }
+
+        /// The primary non-dialog window ID, if mounted.
+        pub(crate) fn primary_window_id(&self) -> Option<Key> {
+            self.order.iter().copied().find(|&id| !self.is_dialog(id))
+        }
+
+        /// The `<ui-tray>` node declared on any mounted top-level window (first wins),
+        /// paired with its owning window ID.
+        pub(crate) fn tray_declaration(&self) -> Option<(Key, Key)> {
+            self.order.iter().copied().find_map(|id| {
+                let entry = self.mounted.get(&id)?;
+                entry.declaration.tray.map(|tray_key| (id, tray_key))
+            })
+        }
+
+        /// Wrapper node that listens for `"minimize-request"`, if any.
+        pub(crate) fn minimize_target(&self, tree: &Tree, id: Key) -> Option<Key> {
+            let wrapper = self.mounted.get(&id)?.declaration.wrapper?;
+            tree.mounted_event(wrapper, "minimize-request")
+                .map(|_| wrapper)
+        }
+
+        /// Wrapper node that listens for `"window-placement"`, if any.
+        pub(crate) fn placement_target(&self, tree: &Tree, id: Key) -> Option<Key> {
+            let wrapper = self.mounted.get(&id)?.declaration.wrapper?;
+            tree.mounted_event(wrapper, "window-placement")
+                .map(|_| wrapper)
+        }
+
+        /// Whether the primary window is currently hidden to the system tray.
+        pub(crate) fn is_primary_hidden_to_tray(&self) -> bool {
+            self.primary_window_id()
+                .and_then(|id| self.mounted.get(&id))
+                .is_some_and(|e| e.hidden_to_tray)
+        }
+
+        /// Restore and focus the primary window (e.g. when `Tray.quit` triggers
+        /// `close-request` under `leave_guarded`, or when `SingleInstance` forwards
+        /// an activation).
+        pub(crate) fn restore_primary_window(&mut self, include_hidden: bool) {
+            let Some(id) = self.primary_window_id() else {
+                return;
+            };
+            let Some(entry) = self.mounted.get_mut(&id) else {
+                return;
+            };
+            if entry.hidden_to_tray && !include_hidden {
+                return;
+            }
+            let hwnd = entry.window.0;
+            if entry.hidden_to_tray {
+                entry.hidden_to_tray = false;
+                entry.applied_visibility = WindowVisibility::Visible;
+                if self.driven {
+                    crate::native::shown_by_app(hwnd, true);
+                    return;
+                }
+                // SAFETY: Live top-level HWND owned by this UI thread.
+                unsafe {
+                    ShowWindow(hwnd, SW_SHOW);
+                    if IsIconic(hwnd) != 0 {
+                        ShowWindow(hwnd, SW_RESTORE);
+                    }
+                    SetForegroundWindow(hwnd);
+                }
+                return;
+            }
+            if !self.driven {
+                // SAFETY: Live top-level HWND owned by this UI thread.
+                unsafe {
+                    if IsWindowVisible(hwnd) == 0 {
+                        return;
+                    }
+                    if IsIconic(hwnd) != 0 {
+                        ShowWindow(hwnd, SW_RESTORE);
+                    }
+                    SetForegroundWindow(hwnd);
+                }
+            }
+        }
+
+        fn apply_placement_events(
+            hwnd: HWND,
+            driven: bool,
+            events: Vec<PlacementEvent>,
+        ) -> Option<WindowPlacement> {
+            let mut emitted = None;
+            for ev in events {
+                match ev {
+                    PlacementEvent::ScheduleTimer { delay_ms } if !driven => {
+                        let ms = u32::try_from(delay_ms).unwrap_or(u32::MAX).max(1);
+                        // SAFETY: Live top-level HWND owned by this UI thread.
+                        unsafe { SetTimer(hwnd, PLACEMENT_DEBOUNCE_TIMER_ID, ms, None) };
+                    }
+                    PlacementEvent::CancelTimer if !driven => {
+                        // SAFETY: Live top-level HWND owned by this UI thread.
+                        unsafe { KillTimer(hwnd, PLACEMENT_DEBOUNCE_TIMER_ID) };
+                    }
+                    PlacementEvent::Emit(placement) => emitted = Some(placement),
+                    PlacementEvent::ScheduleTimer { .. } | PlacementEvent::CancelTimer => {}
+                }
+            }
+            emitted
+        }
+
+        pub(crate) fn on_enter_size_move(&mut self, id: Key) {
+            let driven = self.driven;
+            if let Some(entry) = self.mounted.get_mut(&id) {
+                let events = entry.placement.on_enter_size_move();
+                let _ = Self::apply_placement_events(entry.window.0, driven, events);
+            }
+        }
+
+        pub(crate) fn on_placement_changed(
+            &mut self,
+            id: Key,
+            now_ms: u64,
+        ) -> Option<WindowPlacement> {
+            let driven = self.driven;
+            let fullscreen = self.is_fullscreen(id);
+            let entry = self.mounted.get_mut(&id)?;
+            let sampled = sample_window_placement(
+                entry.window.0,
+                entry.placement.cached_normal(),
+                fullscreen,
+            )?;
+            let events = entry.placement.on_update(sampled, now_ms);
+            Self::apply_placement_events(entry.window.0, driven, events)
+        }
+
+        pub(crate) fn on_exit_size_move(
+            &mut self,
+            id: Key,
+            now_ms: u64,
+        ) -> Option<WindowPlacement> {
+            let driven = self.driven;
+            let fullscreen = self.is_fullscreen(id);
+            let entry = self.mounted.get_mut(&id)?;
+            let sampled = sample_window_placement(
+                entry.window.0,
+                entry.placement.cached_normal(),
+                fullscreen,
+            )?;
+            let events = entry.placement.on_exit_size_move(sampled, now_ms);
+            Self::apply_placement_events(entry.window.0, driven, events)
+        }
+
+        pub(crate) fn on_placement_timer(
+            &mut self,
+            id: Key,
+            now_ms: u64,
+        ) -> Option<WindowPlacement> {
+            let driven = self.driven;
+            let entry = self.mounted.get_mut(&id)?;
+            if !driven {
+                // One-shot timer: stop it so it does not keep firing every 250 ms.
+                // SAFETY: Live top-level HWND owned by this UI thread.
+                unsafe { KillTimer(entry.window.0, PLACEMENT_DEBOUNCE_TIMER_ID) };
+            }
+            let events = entry.placement.on_timer(now_ms);
+            Self::apply_placement_events(entry.window.0, driven, events)
+        }
+
+        pub(crate) fn on_window_close_flush(&mut self, id: Key) -> Option<WindowPlacement> {
+            let driven = self.driven;
+            let entry = self.mounted.get_mut(&id)?;
+            let events = entry.placement.on_close();
+            Self::apply_placement_events(entry.window.0, driven, events)
+        }
+
+        /// Update a window's placement tracker deterministically from spec steps
+        /// (`move-window`, `resize-window`, `set-window-mode`).
+        pub(crate) fn spec_update_placement(
+            &mut self,
+            id: Key,
+            mutate: impl FnOnce(WindowPlacement) -> WindowPlacement,
+            now_ms: u64,
+        ) -> Option<WindowPlacement> {
+            let fullscreen = self.is_fullscreen(id);
+            let entry = self.mounted.get_mut(&id)?;
+            let current = entry.placement.latest().or_else(|| {
+                sample_window_placement(entry.window.0, entry.placement.cached_normal(), fullscreen)
+            })?;
+            let next = mutate(current);
+            let events = entry.placement.on_update(next, now_ms);
+            Self::apply_placement_events(entry.window.0, true, events)
+        }
+
+        /// Fire any spec-clock placement debounce timers whose deadline `<= now_ms`.
+        pub(crate) fn spec_advance_placement_timers(
+            &mut self,
+            now_ms: u64,
+        ) -> Vec<(Key, WindowPlacement)> {
+            let mut out = Vec::new();
+            let ids = self.order.clone();
+            for id in ids {
+                if let Some(entry) = self.mounted.get_mut(&id)
+                    && entry.placement.is_timer_armed()
+                    && entry
+                        .placement
+                        .deadline_ms()
+                        .is_some_and(|deadline| now_ms >= deadline)
+                {
+                    let events = entry.placement.on_timer(now_ms);
+                    if let Some(placement) =
+                        Self::apply_placement_events(entry.window.0, true, events)
+                    {
+                        out.push((id, placement));
+                    }
+                }
+            }
+            out
         }
 
         pub(crate) fn poll(&mut self) {
@@ -1466,19 +2224,11 @@ mod native {
         }
 
         pub(crate) fn shutdown(&mut self) {
-            let mut ids = self.mounted.keys().copied().collect::<Vec<_>>();
-            ids.sort_by_key(|id| self.mounted[id].declaration.owner.is_none());
+            let ids = self.mounted.keys().copied().collect::<Vec<_>>();
             for id in ids {
-                if let Some(mut entry) = self.mounted.remove(&id) {
+                if let Some(entry) = self.mounted.remove(&id) {
                     self.handles.remove(&(entry.window.0 as usize));
-                    let mut guard = entry.modal.take();
-                    if let Some(guard) = &mut guard {
-                        guard.release_owner();
-                    }
                     drop(entry);
-                    if let Some(guard) = guard {
-                        guard.finish(false);
-                    }
                 }
             }
             self.order.clear();
@@ -1514,8 +2264,13 @@ mod native {
     }
 }
 
+#[cfg(all(windows, test))]
+pub(crate) use native::set_window_bounds;
 #[cfg(windows)]
-pub(crate) use native::{OwnedWindow, SpecSurface, SurfaceRegistry};
+pub(crate) use native::{
+    OwnedWindow, SpecSurface, SurfaceRegistry, clear_window_bounds, get_window_bounds,
+    window_frame_overhead,
+};
 
 #[cfg(test)]
 mod tests {
@@ -1696,31 +2451,22 @@ mod tests {
         });
     }
 
-    // reconcile-9 (fixed): a status text, status pane or taskbar progress
-    // change failed the cached plan's dependency check and read the whole
-    // window again. Now a change that keeps the plan's shape re-reads only
-    // the declarations.
+    // reconcile-9 (fixed): a taskbar progress or window chrome change
+    // failed the cached plan's dependency check and read the whole window
+    // again. Now a change that keeps the plan's shape re-reads only the
+    // declarations.
     #[test]
     fn chrome_attribute_change_reads_the_window_plan_in_constant_work() {
         use crate::oracle::scale::{CONSTANT, assert_scales};
         use crate::work::{Op, measure};
         let points = assert_scales("plan visits per chrome batch", 200, CONSTANT, |n| {
             let mut tree = window_of_texts(n);
-            Commands::new()
-                .element(4, 1, 0, "ui-status-bar")
-                .attr(4, "text", Some("Ready"))
-                .element(5, 4, 0, "ui-status-part")
-                .attr(5, "text", Some("Ln 1"))
-                .apply(&mut tree)
-                .unwrap();
             let mut plans = PlanCache::default();
             plans.refresh(&tree, None).unwrap();
             let mut total = 0;
             for round in 0..4u32 {
                 let mut batch = Commands::new();
                 batch
-                    .attr(4, "text", Some(&format!("Saved {round}")))
-                    .attr(5, "text", Some(&format!("Ln {round}")))
                     .attr(1, "taskbar-progress", Some(&format!("{round}/4")))
                     .attr(10, "text", Some(&round.to_string()))
                     .element(5000 + round, 3, 0, "ui-text");
@@ -1736,58 +2482,8 @@ mod tests {
         }
     }
 
-    // A rescoped plan keeps a known dialog's owner, so it must never meet
-    // that dialog under another window. The wire moves a node only within
-    // its parent, so a dialog cannot change windows while keeping its key;
-    // rescope still checks the owner and reads afresh if it differs.
-    #[test]
-    fn a_known_dialog_keeps_its_owner_through_moves() {
-        let mut tree = Tree::new();
-        Commands::new()
-            .element(1, 0, 0, "ui-windows")
-            .element(2, 1, 0, "ui-window")
-            .element(3, 2, 0, "ui-window-content")
-            .element(7, 3, 0, "ui-text")
-            .element(10, 3, 0, "ui-dialog")
-            .element(11, 10, 0, "ui-dialog-content")
-            .attr(10, "dialog-title", Some("Notes"))
-            .listen(10, 10, "close-request")
-            .element(4, 1, 0, "ui-window")
-            .element(5, 4, 0, "ui-window-content")
-            .element(6, 5, 0, "ui-text")
-            .listen(2, 2, "close-request")
-            .listen(4, 4, "close-request")
-            .apply(&mut tree)
-            .unwrap();
-        let mut plans = PlanCache::default();
-        plans.refresh(&tree, None).unwrap();
-        let dialog = tree.key(10).unwrap();
-        let first = tree.key(2).unwrap();
-        let owner = |plans: &PlanCache| {
-            plans
-                .plan()
-                .unwrap()
-                .declarations
-                .iter()
-                .find(|declaration| declaration.id == dialog)
-                .and_then(|declaration| declaration.owner)
-        };
-        assert_eq!(owner(&plans), Some(first));
-
-        // Into the other window's content: the wire refuses it.
-        assert!(Commands::new().move_before(10, 6).apply(&mut tree).is_err());
-        plans.refresh(&tree, Some(true)).unwrap();
-        assert_eq!(plans.plan(), Some(&WindowPlan::read(&tree, None).unwrap()));
-
-        // Within its window: rescoped, with the same owner.
-        Commands::new().move_before(10, 7).apply(&mut tree).unwrap();
-        plans.refresh(&tree, Some(true)).unwrap();
-        assert_eq!(plans.plan(), Some(&WindowPlan::read(&tree, None).unwrap()));
-        assert_eq!(owner(&plans), Some(first));
-    }
-
     // reconcile-9: the cached plan always equals a fresh read, through
-    // random declaration, dialog, status bar and content edits.
+    // random declaration, tray, and content edits.
     #[test]
     fn cached_plan_matches_a_fresh_read() {
         use crate::oracle::rng::{self, Rng};
@@ -1798,39 +2494,10 @@ mod tests {
             let mut plans = PlanCache::default();
             let mut mode = None;
             let mut next = 100;
-            let mut parts = Vec::new();
             for step in 0..40 {
                 let mut batch = Commands::new();
                 let pick = |rng: &mut Rng, items: &[&'static str]| *rng.pick(items);
-                match rng.index(17) {
-                    // Content structure: a nested subtree, a dialog inside
-                    // one, an edit inside the dialog, and a removal.
-                    9 => {
-                        next += 2;
-                        batch.element(next - 1, 3, 0, "ui-hstack").element(
-                            next,
-                            next - 1,
-                            0,
-                            "ui-text",
-                        );
-                        if tree.key(50).is_none() && rng.chance(30) {
-                            batch
-                                .element(50, next - 1, 0, "ui-dialog")
-                                .element(51, 50, 0, "ui-dialog-content")
-                                .attr(50, "dialog-title", Some("Inner"))
-                                .listen(50, 9, "close-request");
-                        }
-                    }
-                    10 if tree.key(51).is_some() => {
-                        next += 1;
-                        batch.element(next, 51, 0, "ui-button");
-                    }
-                    11 if next > 100 => {
-                        let victim = 101 + rng.index((next - 100) as usize) as u32;
-                        if tree.key(victim).is_some() {
-                            batch.remove(victim);
-                        }
-                    }
+                match rng.index(11) {
                     0 => {
                         let title = pick(&mut rng, &["app", "text:One", "text:Two", "bad"]);
                         batch.attr(1, "window-title", Some(title));
@@ -1843,84 +2510,40 @@ mod tests {
                         let leaf = 10 + rng.index(4) as u32;
                         batch.attr(leaf, "text", Some(pick(&mut rng, &["a", "b"])));
                     }
-                    3 if tree.key(50).is_none() => {
+                    3 if tree.key(4).is_none() => {
                         batch
-                            .element(50, 3, 0, "ui-dialog")
-                            .element(51, 50, 0, "ui-dialog-content")
-                            .element(52, 51, 0, "ui-button")
-                            .attr(50, "dialog-title", Some("Notes"));
-                        if rng.chance(80) {
-                            batch.listen(50, 9, "close-request");
-                        }
+                            .element(4, 1, 0, "ui-tray")
+                            .attr(4, "tray-key", Some("main"));
                     }
-                    4 if tree.key(50).is_some() => {
-                        if rng.chance(50) {
-                            batch.remove(50);
-                        } else {
-                            let title = pick(&mut rng, &["Notes", "Other"]);
-                            batch.attr(50, "dialog-title", Some(title));
-                        }
-                    }
-                    5 if tree.key(4).is_none() => {
-                        batch.element(4, 1, 0, "ui-status-bar");
+                    4 if tree.key(4).is_some() => {
+                        batch.remove(4);
                     }
                     5 => {
                         next += 1;
-                        parts.push(next);
-                        batch.element(next, 4, 0, "ui-status-part").attr(
-                            next,
-                            "width",
-                            Some(pick(&mut rng, &["64", "x"])),
-                        );
-                    }
-                    6 if tree.key(4).is_some() => {
-                        batch.remove(4);
-                    }
-                    7 => {
-                        next += 1;
                         batch.element(next, 3, 0, "ui-text");
                     }
-                    // Chrome attributes and listeners on existing nodes,
-                    // which keep the plan's shape.
-                    12 if tree.key(4).is_some() => {
-                        batch.attr(4, "text", Some(pick(&mut rng, &["Ready", "Saved"])));
+                    6 => {
+                        next += 2;
+                        batch.element(next - 1, 3, 0, "prim-box").element(
+                            next,
+                            next - 1,
+                            0,
+                            "prim-text",
+                        );
                     }
-                    13 => {
-                        parts.retain(|&part| tree.key(part).is_some());
-                        if !parts.is_empty() {
-                            let part = parts[rng.index(parts.len())];
-                            if rng.chance(50) {
-                                let width = pick(&mut rng, &["64", "96", "x"]);
-                                batch.attr(part, "width", Some(width));
-                            } else {
-                                batch.attr(part, "text", Some(pick(&mut rng, &["Ln 1", "Ln 2"])));
-                            }
+                    7 if next > 100 => {
+                        let victim = 101 + rng.index((next - 100) as usize) as u32;
+                        if tree.key(victim).is_some() {
+                            batch.remove(victim);
                         }
                     }
-                    14 => {
+                    8 => {
                         let progress = pick(&mut rng, &["idle", "2/5", "bad"]);
                         batch.attr(1, "taskbar-progress", Some(progress));
                     }
-                    // Move the dialog within its parent, or try to move it
-                    // under another parent, which the wire refuses.
-                    16 if tree.key(50).is_some() => {
-                        let anchor = *rng.pick(&[0u32, 10, 11]);
-                        let parent = tree.parent(tree.key(50).unwrap());
-                        let within = anchor == 0
-                            || tree
-                                .key(anchor)
-                                .is_some_and(|key| tree.parent(key) == parent);
-                        let moved = Commands::new().move_before(50, anchor).apply(&mut tree);
-                        assert_eq!(moved.is_ok(), within);
-                    }
-                    15 => {
+                    9 => {
                         let handler = 9 + rng.index(3) as u32;
-                        let target = if tree.key(50).is_some() && rng.chance(50) {
-                            50
-                        } else {
-                            1
-                        };
-                        batch.listen(target, handler, "close-request");
+                        batch.listen(1, handler, "close-request");
                     }
                     _ => {
                         let leaf = 10 + rng.index(4) as u32;
@@ -1942,26 +2565,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn dialog_controls_have_their_own_scope_and_owner() {
-        let mut tree = Tree::new();
-        let _stack = element(&mut tree, 1, 0, "ui-vstack");
-        let owner_control = element(&mut tree, 2, 1, "ui-button");
-        let dialog = element(&mut tree, 3, 1, "ui-dialog");
-        let content = element(&mut tree, 4, 3, "ui-dialog-content");
-        let dialog_control = element(&mut tree, 5, 4, "ui-button");
-        listen(&mut tree, 3);
-        attr(&mut tree, 3, "dialog-title", "Notes");
-        let plan = WindowPlan::read(&tree, None).unwrap();
-        assert_eq!(plan.scopes[&owner_control], ROOT);
-        assert_eq!(plan.scopes[&dialog_control], dialog);
-        assert_eq!(plan.declarations[1].owner, Some(ROOT));
-        assert_eq!(plan.declarations[1].content, content);
-
-        element(&mut tree, 6, 4, "ui-dialog");
-        assert!(WindowPlan::read(&tree, Some(false)).is_err());
     }
 
     #[test]
@@ -2156,5 +2759,171 @@ mod tests {
                 bottom: 1040,
             }
         );
+    }
+
+    #[test]
+    fn window_bounds_attributes_validate_and_reconcile_inverted_axes() {
+        let mut tree = Tree::new();
+        element(&mut tree, 1, 0, "ui-window");
+        element(&mut tree, 2, 1, "ui-window-content");
+        let read = |tree: &Tree| WindowPlan::read(tree, None).unwrap().declarations[0].bounds;
+
+        assert_eq!(read(&tree), WindowSizeBounds::default());
+        assert!(read(&tree).is_unbounded());
+
+        attr(&mut tree, 1, "min-size", "640,unconstrained");
+        attr(&mut tree, 1, "max-size", "unconstrained,900");
+        assert_eq!(
+            read(&tree),
+            WindowSizeBounds {
+                min: WindowBounds {
+                    width: Some(640),
+                    height: None,
+                },
+                max: WindowBounds {
+                    width: None,
+                    height: Some(900),
+                },
+            }
+        );
+        assert_eq!(read(&tree).clamp_dip(400, 1200), (640, 900));
+        assert_eq!(read(&tree).clamp_dip(800, 500), (800, 500));
+
+        // When min_size > max_size on an axis, max is clamped up to min.
+        attr(&mut tree, 1, "min-size", "800,600");
+        attr(&mut tree, 1, "max-size", "500,700");
+        assert_eq!(
+            read(&tree),
+            WindowSizeBounds {
+                min: WindowBounds {
+                    width: Some(800),
+                    height: Some(600),
+                },
+                max: WindowBounds {
+                    width: Some(800),
+                    height: Some(700),
+                },
+            }
+        );
+        assert_eq!(read(&tree).clamp_dip(400, 500), (800, 600));
+        assert_eq!(read(&tree).clamp_dip(1200, 900), (800, 700));
+
+        // Reset to unbounded.
+        attr(&mut tree, 1, "min-size", "unbounded");
+        attr(&mut tree, 1, "max-size", "unbounded");
+        assert!(read(&tree).is_unbounded());
+
+        for invalid in [
+            "0,480",
+            "640,0",
+            "16385,480",
+            "640",
+            "-1,480",
+            "a,b",
+            "640,480,100",
+        ] {
+            attr(&mut tree, 1, "min-size", invalid);
+            assert!(WindowPlan::read(&tree, None).is_err(), "min-size={invalid}");
+            attr(&mut tree, 1, "min-size", "unbounded");
+
+            attr(&mut tree, 1, "max-size", invalid);
+            assert!(WindowPlan::read(&tree, None).is_err(), "max-size={invalid}");
+            attr(&mut tree, 1, "max-size", "unbounded");
+        }
+    }
+
+    #[test]
+    fn dip_to_px_ceil_scales_across_dpis_and_rounds_up() {
+        // 100% (96 DPI) and sub-96 fallback.
+        assert_eq!(dip_to_px_ceil(640, 96), 640);
+        assert_eq!(dip_to_px_ceil(640, 0), 640);
+        // 125% (120 DPI): 101 * 120 / 96 = 126.25 -> 127.
+        assert_eq!(dip_to_px_ceil(640, 120), 800);
+        assert_eq!(dip_to_px_ceil(101, 120), 127);
+        // 150% (144 DPI): 101 * 144 / 96 = 151.5 -> 152.
+        assert_eq!(dip_to_px_ceil(640, 144), 960);
+        assert_eq!(dip_to_px_ceil(101, 144), 152);
+        // 200% (192 DPI).
+        assert_eq!(dip_to_px_ceil(480, 192), 960);
+    }
+
+    #[test]
+    fn resolve_min_max_track_respects_defaults_single_axis_and_inversion() {
+        // Single-axis bounds at 150% DPI (144) with 16x39 non-client frame overhead.
+        let single_axis = WindowSizeBounds {
+            min: WindowBounds {
+                width: Some(640),
+                height: None,
+            },
+            max: WindowBounds {
+                width: None,
+                height: Some(500),
+            },
+        };
+        let resolved = resolve_min_max_track(single_axis, 144, 16, 39, 136, 39, 3840, 2160);
+        assert_eq!(
+            resolved,
+            ResolvedMinMaxTrack {
+                min_x: 960 + 16,
+                min_y: 39,   // unconstrained min height keeps Windows default
+                max_x: 3840, // unconstrained max width keeps Windows default
+                max_y: 750 + 39,
+            }
+        );
+
+        // Tiny min never shrinks below Windows default minimum track size.
+        let tiny_min = WindowSizeBounds {
+            min: WindowBounds {
+                width: Some(40),
+                height: Some(10),
+            },
+            max: WindowBounds {
+                width: Some(80),
+                height: Some(20),
+            },
+        };
+        let tiny = resolve_min_max_track(tiny_min, 96, 16, 39, 136, 60, 1920, 1080);
+        assert_eq!(tiny.min_x, 136);
+        assert_eq!(tiny.min_y, 60);
+        assert_eq!(tiny.max_x, 136); // max >= resolved min
+        assert_eq!(tiny.max_y, 60);
+
+        // Inverted min > max reconciles max up to min.
+        let inverted = WindowSizeBounds {
+            min: WindowBounds {
+                width: Some(800),
+                height: Some(600),
+            },
+            max: WindowBounds {
+                width: Some(500),
+                height: Some(400),
+            },
+        };
+        let reconciled = resolve_min_max_track(inverted, 120, 20, 48, 136, 39, 1920, 1080);
+        assert_eq!(reconciled.min_x, 1000 + 20);
+        assert_eq!(reconciled.min_y, 750 + 48);
+        assert_eq!(reconciled.max_x, 1000 + 20);
+        assert_eq!(reconciled.max_y, 750 + 48);
+    }
+
+    #[test]
+    fn clamp_client_px_only_reports_when_bounds_are_violated() {
+        let bounds = WindowSizeBounds::reconcile(
+            WindowBounds {
+                width: Some(480),
+                height: Some(360),
+            },
+            WindowBounds {
+                width: Some(800),
+                height: Some(600),
+            },
+        );
+        // Inside range at 100% DPI -> None.
+        assert_eq!(clamp_client_px(640, 480, bounds, 96), None);
+        // Too wide and too short -> clamped.
+        assert_eq!(clamp_client_px(1040, 200, bounds, 96), Some((800, 360)));
+        // At 150% DPI (144), 480..800 DIP => 720..1200 px, 360..600 DIP => 540..900 px.
+        assert_eq!(clamp_client_px(600, 1000, bounds, 144), Some((720, 900)));
+        assert_eq!(clamp_client_px(900, 700, bounds, 144), None);
     }
 }

@@ -40,19 +40,9 @@ impl DisplaySettings {
             .and_then(|sub| sub.settings.TextScaleFactor().ok())
             .filter(|&scale| scale.is_finite() && scale > 0.0)
             .unwrap_or(1.0);
-        let mut animations = 1i32;
-        // SAFETY: SPI_GETCLIENTAREAANIMATION writes one Win32 BOOL.
-        unsafe {
-            SystemParametersInfoW(
-                SPI_GETCLIENTAREAANIMATION,
-                0,
-                (&mut animations as *mut i32).cast(),
-                0,
-            )
-        };
         DisplayPreferences {
             text_scale,
-            animations: animations != 0,
+            animations: client_area_animation(),
         }
     }
 
@@ -66,6 +56,60 @@ impl DisplaySettings {
     #[cfg(test)]
     pub(crate) fn encode_system_facts(&self, dpi: u32) -> String {
         self.system_facts(dpi).encode()
+    }
+}
+
+/// Environment variable that overrides the OS client-area animation setting
+/// for this process: `0` behaves as reduced motion, `1` as full motion.
+/// Accessibility probes set it so a run doesn't depend on the machine's
+/// setting.
+pub(crate) const ANIMATIONS_ENV: &str = "ROC_HOST_ANIMATIONS";
+
+/// Parse an `ROC_HOST_ANIMATIONS` value; anything else leaves the OS setting.
+fn parse_animations_override(value: &str) -> Option<bool> {
+    match value.trim() {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
+}
+
+/// Whether UI animation is allowed: `ROC_HOST_ANIMATIONS` when it is set to
+/// `0` or `1`, otherwise `SPI_GETCLIENTAREAANIMATION`.
+pub(crate) fn client_area_animation() -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let forced = *OVERRIDE.get_or_init(|| {
+        std::env::var(ANIMATIONS_ENV)
+            .ok()
+            .and_then(|value| parse_animations_override(&value))
+    });
+    if let Some(animations) = forced {
+        return animations;
+    }
+    let mut animations = 1i32;
+    // SAFETY: SPI_GETCLIENTAREAANIMATION writes one Win32 BOOL.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut animations as *mut i32).cast(),
+            0,
+        )
+    };
+    animations != 0
+}
+
+#[cfg(test)]
+mod animation_override_tests {
+    use super::parse_animations_override;
+
+    #[test]
+    fn only_zero_and_one_override_the_os_setting() {
+        assert_eq!(parse_animations_override("0"), Some(false));
+        assert_eq!(parse_animations_override(" 1\n"), Some(true));
+        for ignored in ["", "true", "off", "2"] {
+            assert_eq!(parse_animations_override(ignored), None, "{ignored:?}");
+        }
     }
 }
 

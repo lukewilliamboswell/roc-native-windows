@@ -23,8 +23,11 @@ enum ModelAction {
     FocusNext,
     ToggleLive(u64),
     ToggleEnabled(u64),
+    SetMaxLength(Option<u32>),
+    UserInsertText(u8),
     ImeStartOrPreedit(bool),
     SyncControlledValue(u8),
+    SyncControlledSelection(usize, usize),
     ImeCommit(u8),
     ImeEndComposition,
     StartTransition { node: u64, color_idx: u8 },
@@ -43,8 +46,15 @@ fn action_strategy() -> impl Strategy<Value = ModelAction> {
         Just(ModelAction::FocusNext),
         (1u64..=3).prop_map(ModelAction::ToggleLive),
         (1u64..=3).prop_map(ModelAction::ToggleEnabled),
+        prop_oneof![Just(None), Just(Some(2)), Just(Some(4))].prop_map(ModelAction::SetMaxLength),
+        (0u8..3).prop_map(ModelAction::UserInsertText),
         any::<bool>().prop_map(ModelAction::ImeStartOrPreedit),
         (0u8..3).prop_map(ModelAction::SyncControlledValue),
+        (
+            prop_oneof![Just(0), Just(2), Just(5)],
+            prop_oneof![Just(0), Just(2), Just(5)]
+        )
+            .prop_map(|(a, f)| ModelAction::SyncControlledSelection(a, f)),
         (0u8..3).prop_map(ModelAction::ImeCommit),
         Just(ModelAction::ImeEndComposition),
         (1u64..=2, 0u8..3)
@@ -127,14 +137,26 @@ fn assert_invariants(scene: &Scene, live_flags: &[bool; 4], enabled_flags: &[boo
         );
     }
 
-    // invImeCompositionSafe: when not composing, no deferred sync remains.
+    // invImeCompositionSafe & invTextEditBoundsSafe: when not composing, no deferred
+    // value or selection sync remains, and selection endpoints always stay clamped.
     if live_flags[3]
         && let Some(edit) = scene.node(EDIT3).and_then(|n| n.text_edit.as_ref())
-        && !edit.is_composing()
     {
+        if !edit.is_composing() {
+            assert!(
+                !edit.has_pending_controlled_sync(),
+                "stale pending sync after composition ended"
+            );
+            assert!(
+                !edit.has_pending_controlled_selection(),
+                "stale pending selection after composition ended"
+            );
+        }
+        let max_chars = edit.displayed_text().chars().count();
+        let (a, f) = edit.selection_char_range();
         assert!(
-            !edit.has_pending_controlled_sync(),
-            "stale pending sync after composition ended"
+            a <= max_chars && f <= max_chars,
+            "selection ({a}, {f}) out of bounds for displayed char len {max_chars}"
         );
     }
 
@@ -172,6 +194,14 @@ proptest! {
                 .node(EDIT3)
                 .and_then(|n| n.text_edit.as_ref())
                 .map(|e| e.committed_text());
+            let prev_selection = scene
+                .node(EDIT3)
+                .and_then(|n| n.text_edit.as_ref())
+                .map(|e| e.selection_char_range());
+            let prev_max_len = scene
+                .node(EDIT3)
+                .and_then(|n| n.text_edit.as_ref())
+                .and_then(|e| e.max_length());
 
             match action {
                 ModelAction::PointerDown(id) => {
@@ -237,11 +267,52 @@ proptest! {
                         );
                     }
                 }
+                ModelAction::SetMaxLength(cap) => {
+                    if live[3] {
+                        let val = cap.map_or_else(String::new, |n| n.to_string());
+                        scene.set_attr(EDIT3, "max-length", &val);
+                    }
+                }
+                ModelAction::UserInsertText(idx) => {
+                    if !was_composing && live[3] && enabled[3] {
+                        let snippet = match idx {
+                            0 => "a",
+                            1 => "é日",
+                            _ => "😀bc",
+                        };
+                        let prev_chars = prev_committed
+                            .as_deref()
+                            .map_or(0, |s| s.chars().count());
+                        scene.text_input(snippet);
+                        if let Some(cap) = prev_max_len
+                            && prev_chars <= cap as usize
+                            && let Some(edit) = scene.node(EDIT3).and_then(|n| n.text_edit.as_ref())
+                        {
+                            prop_assert!(
+                                edit.committed_text().chars().count() <= cap as usize,
+                                "user text_input exceeded max_length {cap}: {:?}",
+                                edit.committed_text()
+                            );
+                        }
+                    }
+                }
                 ModelAction::ImeStartOrPreedit(non_empty) => {
                     if scene.focused() == Some(EDIT3) {
                         scene.ime_start_composition();
                         if non_empty {
-                            scene.ime_preedit("かな", Some((6, 6)));
+                            scene.ime_preedit("かなにほんご", Some((15, 15)));
+                            // invTextEditBoundsSafe: active IME preedit is NEVER truncated by max-length.
+                            if live[3]
+                                && enabled[3]
+                                && let Some(edit) =
+                                    scene.node(EDIT3).and_then(|n| n.text_edit.as_ref())
+                            {
+                                prop_assert!(
+                                    edit.displayed_text().contains("かなにほんご"),
+                                    "active IME preedit was truncated: {:?}",
+                                    edit.displayed_text()
+                                );
+                            }
                         } else {
                             scene.ime_preedit("", None);
                         }
@@ -258,9 +329,35 @@ proptest! {
                         prop_assert!(edit.is_composing());
                     }
                 }
+                ModelAction::SyncControlledSelection(a, f) => {
+                    if live[3] {
+                        scene.set_attr(EDIT3, "selection-range", &format!("{a},{f}"));
+                        // invImeCompositionSafe: controlled selection MUST NOT clobber active IME.
+                        if was_composing
+                            && let Some(edit) = scene.node(EDIT3).and_then(|n| n.text_edit.as_ref())
+                        {
+                            prop_assert!(edit.is_composing());
+                            prop_assert!(edit.has_pending_controlled_selection());
+                            prop_assert_eq!(Some(edit.selection_char_range()), prev_selection);
+                        }
+                    }
+                }
                 ModelAction::ImeCommit(v) => {
                     if was_composing && live[3] && enabled[3] {
+                        let prev_chars = prev_committed
+                            .as_deref()
+                            .map_or(0, |s| s.chars().count());
                         scene.ime_commit(text_val(v));
+                        if let Some(cap) = prev_max_len
+                            && prev_chars <= cap as usize
+                            && let Some(edit) = scene.node(EDIT3).and_then(|n| n.text_edit.as_ref())
+                        {
+                            prop_assert!(
+                                edit.committed_text().chars().count() <= cap as usize,
+                                "ime_commit exceeded max_length {cap}: {:?}",
+                                edit.committed_text()
+                            );
+                        }
                     }
                 }
                 ModelAction::ImeEndComposition => {
@@ -286,10 +383,22 @@ proptest! {
                 }
             }
 
-            // invCaptureTerminalProtocol: track per-press terminal Up / Cancel count.
+            // invCaptureTerminalProtocol & invImeCompositionSafe: track per-press
+            // terminal Up / Cancel count and ensure SelectionChange is never emitted while composing.
+            let is_composing_now = live[3]
+                && scene
+                    .node(EDIT3)
+                    .and_then(|n| n.text_edit.as_ref())
+                    .is_some_and(|e| e.is_composing());
             let events = scene.drain_events();
             for ev in &events {
                 match ev {
+                    SceneEvent::SelectionChange { node, .. } if *node == EDIT3 => {
+                        prop_assert!(
+                            !is_composing_now,
+                            "SelectionChange emitted while IME composition is active"
+                        );
+                    }
                     SceneEvent::PointerDown { node, .. }
                         if matches!(*node, BTN1 | BTN2) =>
                     {

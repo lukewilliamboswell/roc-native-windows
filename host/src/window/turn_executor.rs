@@ -103,6 +103,9 @@ pub(super) struct QueuedEvent {
     pub(super) event: Event,
     /// Native-dirty mark `(key, seq)` that this event reports to Roc.
     pub(super) dirty_clear: Option<(Key, u64)>,
+    /// Whether this event originated from a direct user gesture (click, key,
+    /// pointer-up, a11y action), granting gesture authority while applying its turn.
+    pub(super) user_gesture: bool,
 }
 
 impl QueuedEvent {
@@ -110,6 +113,15 @@ impl QueuedEvent {
         Self {
             event,
             dirty_clear: None,
+            user_gesture: false,
+        }
+    }
+
+    pub(super) fn gesture(event: Event) -> Self {
+        Self {
+            event,
+            dirty_clear: None,
+            user_gesture: true,
         }
     }
 }
@@ -267,6 +279,7 @@ pub(super) struct InFlightMeta {
     pub(super) dirty_clear: Option<(Key, u64)>,
     pub(super) turn_start_focus: u64,
     pub(super) is_remote: bool,
+    pub(super) user_gesture: bool,
 }
 
 /// Exclusive ownership wrapper transferring a mounted `Engine` to the single
@@ -419,9 +432,9 @@ impl TurnExecutor {
     }
 
     /// Mount Roc on the window thread before any engine thread starts.
-    pub(super) fn mount(&mut self, boot: &[u8]) -> Result<Vec<u8>> {
+    pub(super) fn mount(&mut self, boot: &[u8], launch_handles: &[u64]) -> Result<Vec<u8>> {
         match self {
-            Self::Inline(engine) => Ok(engine.mount(boot)),
+            Self::Inline(engine) => Ok(engine.mount(boot, launch_handles)),
             Self::EngineThread(_) => {
                 Err("Roc mount must run before engine thread promotion".into())
             }

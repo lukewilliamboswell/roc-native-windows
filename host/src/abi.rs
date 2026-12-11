@@ -320,11 +320,16 @@ impl Engine {
         }
     }
 
-    pub(crate) fn mount(&mut self, boot: &[u8]) -> Vec<u8> {
+    pub(crate) fn mount(&mut self, boot: &[u8], launch_handles: &[u64]) -> Vec<u8> {
         assert!(self.0.is_none());
-        // SAFETY: The boot payload is an owned Roc allocation, transferred
-        // to Roc. The UI thread calls the engine once per turn.
-        let step = unsafe { roc_engine_init(RocList::owned_bytes(boot)) };
+        // SAFETY: The boot payload and staged launch handle list are owned Roc
+        // allocations transferred to Roc. The UI thread calls the engine once per turn.
+        let step = unsafe {
+            roc_engine_init(
+                RocList::owned_bytes(boot),
+                handles(RocList::owned_handles(launch_handles)),
+            )
+        };
         self.store(step)
     }
 

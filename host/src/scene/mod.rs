@@ -15,10 +15,7 @@ pub(crate) mod split_pane;
 pub(crate) mod surface_bridge;
 pub(crate) mod system_facts;
 pub(crate) mod tokens;
-
-pub(crate) mod collections;
-#[cfg(test)]
-mod collections_tests;
+pub(crate) mod uia_ext;
 
 pub(crate) mod overlay;
 #[cfg(test)]
@@ -36,10 +33,13 @@ use std::rc::{Rc, Weak};
 use std::time::Instant;
 
 use accesskit_windows::QueuedEvents;
+use host_a11y::VirtualRowEntry;
 use host_scene::{
-    A11yRole, CursorKind, GestureSource, Key as SceneKey, Modifiers, NodeId, NodeKind,
-    PointerButton, PointerKind, Scene, SceneEvent, ViewportGesture, ViewportPhase,
+    A11yAnnouncement, A11yRole, CursorKind, DropAxis, DropPlacement, GestureSource,
+    Key as SceneKey, LayoutDir, Modifiers, NodeId, NodeKind, PointerButton, PointerKind, Scene,
+    SceneChromeColors, SceneEvent, ScrollAlign, ScrollBehavior, ViewportGesture, ViewportPhase,
 };
+use windows::Win32::UI::Accessibility::IRawElementProviderSimple;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, EndPaint, HDC, PAINTSTRUCT, ScreenToClient,
@@ -58,14 +58,14 @@ use windows_sys::Win32::UI::Input::Pointer::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DM_POINTERHITTEST, GetClientRect, GetMessageExtraInfo, GetParent, IDC_ARROW, IDC_HAND,
     IDC_IBEAM, IDC_SIZENS, IDC_SIZEWE, KillTimer, LoadCursorW, PT_TOUCH, PT_TOUCHPAD, PostMessageW,
-    SPI_GETCLIENTAREAANIMATION, SetCursor, SetTimer, SystemParametersInfoW, WA_INACTIVE,
-    WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CONTEXTMENU, WM_DPICHANGED,
-    WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_EXITMENULOOP, WM_EXITSIZEMOVE, WM_IME_COMPOSITION,
-    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN,
-    WM_POINTERUP, WM_POINTERUPDATE, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    SetCursor, SetTimer, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
+    WM_CHAR, WM_CONTEXTMENU, WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_EXITMENULOOP,
+    WM_EXITSIZEMOVE, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
+    WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE, WM_RBUTTONDBLCLK,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_TIMER,
 };
 
 use crate::Result;
@@ -76,16 +76,12 @@ use self::a11y::{A11yShell, DeferredGetObject};
 use self::choice::{
     ChoiceKind, ChoicePalette, ChoiceTarget, ChoiceWidget, OpenComboPopup, is_synth_choice_node,
 };
-use self::collections::{
-    CollectionKind, CollectionTarget, DataGridPalette, DataGridWidget, GridEditorState, ListItem,
-    ListViewPalette, ListViewWidget, TreeViewPalette, TreeViewWidget, is_synth_collection_node,
-};
 use self::compositor::Compositor;
 use self::icu::IcuWordBreaker;
 use self::split_pane::{
     SplitOrientation, SplitPanePalette, SplitPaneWidget, SplitTarget, is_synth_split_node,
 };
-use self::tokens::SceneTokens;
+use self::tokens::{Density, SceneTokens};
 
 /// Maximum packaged `.ttf`/`.otf` font file size loaded into `Scene` (16 MiB,
 /// matching `host/src/typeface.rs`).
@@ -187,27 +183,38 @@ pub(crate) fn enqueue_external_wire_event(owner_hwnd: HWND, event: SceneWireEven
 /// Called by a `ScenePopup` dismiss callback to clear the owning `combo-box`'s
 /// open popup state and update `a11y-expanded="false"`.
 pub(crate) fn on_combo_popup_dismissed(owner_hwnd: HWND, owner_node: NodeId) {
-    let a11y_events = lookup_host(owner_hwnd).and_then(|host| {
-        let Ok(mut h) = host.try_borrow_mut() else {
-            return None;
-        };
-        if h.open_combo_popup
-            .as_ref()
-            .is_some_and(|p| p.owner_node == owner_node)
-        {
-            h.open_combo_popup = None;
-        }
-        let SceneHost { choices, scene, .. } = &mut *h;
-        if let Some(widget) = choices.get_mut(&owner_node) {
-            widget.popup_open = false;
-            widget.refresh_combo_header_visual(scene);
-        }
-        let _ = h.present_if_dirty();
-        h.sync_a11y()
-    });
+    let (a11y_events, announcements) = lookup_host(owner_hwnd)
+        .and_then(|host| {
+            let Ok(mut h) = host.try_borrow_mut() else {
+                return None;
+            };
+            if h.open_combo_popup
+                .as_ref()
+                .is_some_and(|p| p.owner_node == owner_node)
+            {
+                h.open_combo_popup = None;
+            }
+            let header_id = {
+                let SceneHost { choices, scene, .. } = &mut *h;
+                choices.get_mut(&owner_node).map(|widget| {
+                    widget.popup_open = false;
+                    widget.refresh_combo_header_visual(scene);
+                    widget.control_node_id()
+                })
+            };
+            if let Some(header_id) = header_id {
+                h.a11y.set_controller_for(header_id, Vec::new());
+            }
+            let _ = h.present_if_dirty();
+            let a11y = h.sync_a11y();
+            let anns = h.take_pending_announcements();
+            Some((a11y, anns))
+        })
+        .unwrap_or((None, Vec::new()));
     if let Some(events) = a11y_events {
         events.raise();
     }
+    A11yShell::raise_pending_announcements(announcements);
 }
 
 /// Look up a live `SceneHost` registered for `hwnd` on the current UI thread.
@@ -254,172 +261,59 @@ pub(crate) fn handle_wm_getobject(
     host.handle_wm_getobject(wparam, lparam)
 }
 
-/// Projected collection widget stored per owning wire node inside `SceneHost`.
-enum CollectionWidget {
-    ListView(ListViewWidget),
-    TreeView(TreeViewWidget),
-    DataGrid(DataGridWidget),
+/// Decoded `ServiceCommand` kind `122` (`scene_scroll`) payload queued on
+/// `Window` and executed post-layout in `flush_with_focus`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SceneScrollCommand {
+    ToIndex {
+        target: String,
+        index: u64,
+        align: ScrollAlign,
+        behavior: ScrollBehavior,
+    },
+    ToOffset {
+        target: String,
+        x: Option<f64>,
+        y: Option<f64>,
+        behavior: ScrollBehavior,
+    },
+    ByDelta {
+        target: String,
+        dx: f64,
+        dy: f64,
+        behavior: ScrollBehavior,
+    },
 }
 
-impl CollectionWidget {
-    fn new(
-        owner_wire_key: WireKey,
-        kind: CollectionKind,
-        owner_node: &crate::wire::Node,
-        tokens: &SceneTokens,
-    ) -> Self {
-        match kind {
-            CollectionKind::ListView => Self::ListView(ListViewWidget::new(
-                owner_wire_key,
-                ListViewPalette::from_wire_with_tokens(owner_node, None, tokens).0,
-            )),
-            CollectionKind::TreeView => Self::TreeView(TreeViewWidget::new(
-                owner_wire_key,
-                TreeViewPalette::from_wire_with_tokens(owner_node, None, tokens).0,
-            )),
-            CollectionKind::DataGrid => Self::DataGrid(DataGridWidget::new(
-                owner_wire_key,
-                DataGridPalette::from_wire_with_tokens(owner_node, None, tokens).0,
-            )),
+impl SceneScrollCommand {
+    pub(crate) fn target(&self) -> &str {
+        match self {
+            Self::ToIndex { target, .. }
+            | Self::ToOffset { target, .. }
+            | Self::ByDelta { target, .. } => target,
         }
     }
+}
 
-    const fn kind(&self) -> CollectionKind {
-        match self {
-            Self::ListView(_) => CollectionKind::ListView,
-            Self::TreeView(_) => CollectionKind::TreeView,
-            Self::DataGrid(_) => CollectionKind::DataGrid,
-        }
-    }
-
-    fn set_owner_wire_key(&mut self, key: WireKey) {
-        match self {
-            Self::ListView(w) => w.owner_wire_key = key,
-            Self::TreeView(w) => w.owner_wire_key = key,
-            Self::DataGrid(w) => w.owner_wire_key = key,
-        }
-    }
-
-    const fn focus_node_id(&self) -> NodeId {
-        match self {
-            Self::ListView(w) => w.scroll_node_id(),
-            Self::TreeView(w) => w.scroll_node_id(),
-            Self::DataGrid(w) => w.focus_node_id(),
-        }
-    }
-
-    fn sync_from_wire(
-        &mut self,
-        tree: &WireTree,
-        scene: &mut Scene,
-        targets: &mut HashMap<NodeId, CollectionTarget>,
-        tokens: &SceneTokens,
-    ) -> Result<()> {
-        match self {
-            Self::ListView(w) => w.sync_from_wire_with_tokens(tree, scene, targets, tokens),
-            Self::TreeView(w) => w.sync_from_wire_with_tokens(tree, scene, targets, tokens),
-            Self::DataGrid(w) => w.sync_from_wire_with_tokens(tree, scene, targets, tokens),
-        }
-    }
-
-    fn apply_host_tokens(
-        &mut self,
-        tokens: &SceneTokens,
-        scene: &mut Scene,
-        targets: &mut HashMap<NodeId, CollectionTarget>,
-    ) -> bool {
-        match self {
-            Self::ListView(w) => w.apply_host_tokens(tokens, scene, targets),
-            Self::TreeView(w) => w.apply_host_tokens(tokens, scene, targets),
-            Self::DataGrid(w) => w.apply_host_tokens(tokens, scene, targets),
-        }
-    }
-
-    fn remove_from_scene(
-        &mut self,
-        scene: &mut Scene,
-        targets: &mut HashMap<NodeId, CollectionTarget>,
-    ) {
-        match self {
-            Self::ListView(w) => w.remove_from_scene(scene, targets),
-            Self::TreeView(w) => w.remove_from_scene(scene, targets),
-            Self::DataGrid(w) => w.remove_from_scene(scene, targets),
-        }
-    }
-
-    fn sync_laid_out_viewport(
-        &mut self,
-        scene: &mut Scene,
-        targets: &mut HashMap<NodeId, CollectionTarget>,
-    ) -> bool {
-        match self {
-            Self::ListView(w) => w.sync_laid_out_viewport(scene, targets),
-            Self::TreeView(w) => w.sync_laid_out_viewport(scene, targets),
-            Self::DataGrid(w) => w.sync_laid_out_viewport(scene, targets),
-        }
-    }
-
-    fn needs_extended_fonts(&self) -> bool {
-        match self {
-            Self::ListView(lv) => {
-                if fonts::needs_extended_fonts(&lv.a11y_name)
-                    || lv
-                        .columns
-                        .iter()
-                        .any(|c| fonts::needs_extended_fonts(&c.heading))
-                {
-                    return true;
-                }
-                for item in &lv.items[lv.viewport_window().visible_range()] {
-                    match item {
-                        ListItem::Group { label, .. } => {
-                            if fonts::needs_extended_fonts(label) {
-                                return true;
-                            }
-                        }
-                        ListItem::Row(row) => {
-                            if row
-                                .cells
-                                .iter()
-                                .any(|c| fonts::needs_extended_fonts(&c.text))
-                            {
-                                return true;
-                            }
-                        }
-                    }
-                }
-                false
-            }
-            Self::TreeView(tv) => {
-                fonts::needs_extended_fonts(&tv.a11y_name)
-                    || tv.visible_rows[tv.viewport_window().visible_range()]
-                        .iter()
-                        .any(|r| fonts::needs_extended_fonts(&r.label))
-            }
-            Self::DataGrid(dg) => {
-                if fonts::needs_extended_fonts(&dg.a11y_name)
-                    || dg
-                        .columns
-                        .iter()
-                        .any(|c| fonts::needs_extended_fonts(&c.heading))
-                {
-                    return true;
-                }
-                if let GridEditorState::Open { draft, .. } = &dg.editor
-                    && fonts::needs_extended_fonts(draft)
-                {
-                    return true;
-                }
-                dg.rows[dg.viewport_window().visible_range()]
-                    .iter()
-                    .any(|row| {
-                        row.cells.iter().any(|c| {
-                            fonts::needs_extended_fonts(&c.value)
-                                || fonts::needs_extended_fonts(&c.feedback)
-                        })
-                    })
-            }
-        }
+fn chrome_colors_from_tokens(tokens: &SceneTokens) -> SceneChromeColors {
+    let pick = |name: &str, fallback| {
+        tokens
+            .resolve_rgba(name)
+            .map_or(fallback, |c| SceneChromeColors::rgba8(c.r, c.g, c.b, c.a))
+    };
+    let d = SceneChromeColors::default();
+    SceneChromeColors {
+        scroll_thumb: pick("scroll.thumb", d.scroll_thumb),
+        scroll_thumb_hover: pick("scroll.thumb.hover", d.scroll_thumb_hover),
+        scroll_thumb_pressed: pick("scroll.thumb.pressed", d.scroll_thumb_pressed),
+        scroll_track: pick("scroll.track", d.scroll_track),
+        sticky_shadow: pick("grid.sticky.shadow", d.sticky_shadow),
+        sticky_hairline: tokens.contrast_palette.is_some(),
+        dnd_indicator: pick("dnd.indicator", d.dnd_indicator),
+        dnd_target_fill: pick("dnd.target.fill", d.dnd_target_fill),
+        dnd_ghost_border: pick("dnd.ghost.border", d.dnd_ghost_border),
+        dnd_ghost_bg: pick("card.elevated", d.dnd_ghost_bg),
+        dnd_ghost_text: pick("text.primary", d.dnd_ghost_text),
     }
 }
 
@@ -452,22 +346,28 @@ pub(crate) struct SceneHost {
     synced_attrs: HashMap<NodeId, BTreeMap<String, String>>,
     /// Compact host-owned Fluent 2 semantic token table derived once per appearance change.
     tokens: SceneTokens,
-    /// Nodes currently carrying `@token`, `text-style`, or `text-tone` attributes
-    /// for O(tokenized-nodes) live appearance re-resolution with zero Roc turns.
+    /// Nodes currently carrying `@token`, `text-style`, `text-tone`, or `density`
+    /// attributes for O(tokenized-nodes) live appearance/density re-resolution
+    /// with zero Roc turns.
     tokenized_nodes: HashSet<NodeId>,
+    /// Effective resolved `Density` per synced scene node (inherited down the
+    /// scene tree from window `tokens.density` and subtree `density="..."` overrides).
+    node_density: HashMap<NodeId, Density>,
     choices: HashMap<NodeId, ChoiceWidget>,
     choice_targets: HashMap<NodeId, ChoiceTarget>,
-    collections: HashMap<NodeId, CollectionWidget>,
-    collection_targets: HashMap<NodeId, CollectionTarget>,
+    /// `(container_node, row_index)` realizations waiting to signal
+    /// `A11yShell::notify_realize_complete` once Roc mounts the row and `a11y.sync` completes.
+    pending_realize_completions: Vec<(NodeId, usize)>,
     split_panes: HashMap<NodeId, SplitPaneWidget>,
     split_targets: HashMap<NodeId, SplitTarget>,
     /// Maps synced scene nodes inside a `spec-kind="context-menu"` subtree to
     /// their enclosing cursor-placed menu overlay `WireKey`.
     context_menu_targets: HashMap<NodeId, WireKey>,
-    /// Tracks a `DataGridWidget` whose inline editor was just opened by a
-    /// printable `WM_KEYDOWN` so the paired `WM_CHAR` updates the single-char
-    /// draft (capturing Shift/layout casing) instead of duplicating it.
-    grid_opened_by_keydown_char: Option<NodeId>,
+    /// Synced wire nodes that registered their own `"key-down"` listener.
+    key_down_listeners: HashSet<NodeId>,
+    /// Maps `scroll-target="<name>"` strings on live `prim-scroll` nodes to
+    /// their `NodeId` for O(1) `ServiceCommand(122)` dispatch.
+    scroll_targets: HashMap<String, NodeId>,
     open_combo_popup: Option<OpenComboPopup>,
     pending_wire_events: Vec<SceneWireEvent>,
     pending_hwnd_focus: bool,
@@ -490,6 +390,9 @@ impl SceneHost {
         } else {
             unsafe { GetDpiForWindow(hwnd) }.max(96)
         };
+
+        let tokens = SceneTokens::default_light();
+        scene.set_chrome_colors(chrome_colors_from_tokens(&tokens));
 
         Self {
             hwnd,
@@ -515,16 +418,17 @@ impl SceneHost {
             loaded_font_assets: HashSet::new(),
             synced_nodes: HashMap::new(),
             synced_attrs: HashMap::new(),
-            tokens: SceneTokens::default_light(),
+            tokens,
             tokenized_nodes: HashSet::new(),
+            node_density: HashMap::new(),
             choices: HashMap::new(),
             choice_targets: HashMap::new(),
-            collections: HashMap::new(),
-            collection_targets: HashMap::new(),
+            pending_realize_completions: Vec::new(),
             split_panes: HashMap::new(),
             split_targets: HashMap::new(),
             context_menu_targets: HashMap::new(),
-            grid_opened_by_keydown_char: None,
+            key_down_listeners: HashSet::new(),
+            scroll_targets: HashMap::new(),
             open_combo_popup: None,
             pending_wire_events: Vec::new(),
             pending_hwnd_focus: false,
@@ -534,13 +438,11 @@ impl SceneHost {
     }
 
     /// Borrow the underlying `host_scene::Scene`.
-    #[cfg(test)]
     pub(crate) fn scene(&self) -> &Scene {
         &self.scene
     }
 
     /// Mutably borrow the underlying `host_scene::Scene`.
-    #[cfg(test)]
     pub(crate) fn scene_mut(&mut self) -> &mut Scene {
         &mut self.scene
     }
@@ -581,30 +483,42 @@ impl SceneHost {
     }
 
     /// Replace the active `SceneTokens` table and re-resolve every tracked
-    /// `@token`, `text-style`, `text-tone`, and host-themed projected widget
-    /// in place without touching Roc.
+    /// `@token` (color & density metric), `text-style`, `text-tone`, and
+    /// host-themed projected widget in place without touching Roc.
     pub(crate) fn set_tokens(&mut self, tokens: SceneTokens) {
         if self.tokens == tokens {
             return;
         }
+        let density_changed = self.tokens.density != tokens.density;
         self.tokens = tokens;
         self.measure_cache = None;
         self.scene.set_reduced_motion(self.tokens.reduced_motion);
         self.scene
             .set_forced_colors(self.tokens.contrast_palette.map(|p| p.forced_colors()));
+        self.scene
+            .set_chrome_colors(chrome_colors_from_tokens(&self.tokens));
+
+        if density_changed && let Some(root) = self.scene.root() {
+            self.recompute_subtree_density(root, self.tokens.density, false);
+        }
 
         let tokenized: Vec<NodeId> = self.tokenized_nodes.iter().copied().collect();
         for id in tokenized {
             let Some(attrs) = self.synced_attrs.get(&id) else {
                 continue;
             };
+            let eff_density = self
+                .node_density
+                .get(&id)
+                .copied()
+                .unwrap_or(self.tokens.density);
             for (k, v) in attrs {
-                if is_token_color_attr(k, v) {
-                    let resolved = resolve_attr_value(&self.tokens, k, v);
+                if is_token_color_attr(k, v) || is_token_metric_attr(k, v) {
+                    let resolved = resolve_attr_value(&self.tokens, eff_density, k, v);
                     self.scene.set_attr(id, k, &resolved);
                 }
             }
-            apply_text_shortcuts(&mut self.scene, &self.tokens, id, attrs);
+            apply_text_shortcuts(&mut self.scene, &self.tokens, eff_density, id, attrs);
         }
 
         let open_popup_owner = self.open_combo_popup.as_ref().map(|p| p.owner_node);
@@ -613,8 +527,6 @@ impl SceneHost {
             let SceneHost {
                 choices,
                 choice_targets,
-                collections,
-                collection_targets,
                 split_panes,
                 scene,
                 tokens,
@@ -626,9 +538,6 @@ impl SceneHost {
                 {
                     refresh_popup_owner = Some(owner);
                 }
-            }
-            for widget in collections.values_mut() {
-                let _ = widget.apply_host_tokens(tokens, scene, collection_targets);
             }
             for widget in split_panes.values_mut() {
                 let _ = widget.apply_host_tokens(tokens, scene);
@@ -651,10 +560,13 @@ impl SceneHost {
     }
 
     /// Update the opaque BGR fallback backdrop color used when compositing
-    /// deterministic PNG/GIF captures over transparent Mica/Acrylic backgrounds.
+    /// solid-backdrop windows/modal dialogs and deterministic PNG/GIF captures
+    /// over transparent Mica/Acrylic backgrounds.
     pub(crate) fn set_backdrop_colorref(&mut self, colorref: u32) {
         let [r, g, b, _] = colorref.to_le_bytes();
-        self.opaque_backdrop = Some([b, g, r]);
+        let bgr = Some([b, g, r]);
+        self.opaque_backdrop = bgr;
+        self.compositor.set_opaque_backdrop(bgr);
     }
 
     /// Update DPI (e.g. on `WM_DPICHANGED`).
@@ -774,6 +686,64 @@ impl SceneHost {
         self.scene.image_natural_size(id)
     }
 
+    /// Attach a premultiplied RGBA8 bitmap to a `LayerKind::Images` layer by `image_id`.
+    #[allow(dead_code)]
+    pub(crate) fn set_layer_image_premul_rgba(
+        &mut self,
+        layer: NodeId,
+        image_id: u32,
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+    ) -> bool {
+        let ok = self
+            .scene
+            .set_layer_image_premul_rgba(layer, image_id, width, height, pixels);
+        if ok {
+            let _ = self.present_if_dirty();
+        }
+        ok
+    }
+
+    /// Render a single retained canvas (or other node) into an isolated
+    /// off-screen premultiplied RGBA8 buffer at `scale`× without mutating the
+    /// live retained frame or `LayerCaches`.
+    pub(crate) fn render_node_rgba(
+        &mut self,
+        key: WireKey,
+        scale: f32,
+        bg_rgba: u32,
+        include_screen_layers: bool,
+    ) -> std::result::Result<host_scene::RenderedFrame, host_scene::ExportError> {
+        let id = NodeId(key as u64);
+        let bg = (bg_rgba != 0).then(|| host_scene::canvas::unpack_color(bg_rgba));
+        self.scene
+            .render_node_rgba(id, scale, bg, include_screen_layers)
+    }
+
+    /// Visible mark count on layer `layer_key` inside canvas `key` (for
+    /// `(expect-mark-count ...)`).
+    pub(crate) fn canvas_layer_visible_mark_count(
+        &mut self,
+        key: WireKey,
+        layer_key: &str,
+    ) -> Option<usize> {
+        self.scene
+            .canvas_layer_visible_mark_count(NodeId(key as u64), layer_key)
+    }
+
+    /// Accessible label of mark `mark_id` on layer `layer_key` inside canvas
+    /// `key` (for `(expect-a11y-label ...)`).
+    pub(crate) fn canvas_mark_a11y_label(
+        &mut self,
+        key: WireKey,
+        layer_key: &str,
+        mark_id: u32,
+    ) -> Option<String> {
+        self.scene
+            .canvas_mark_a11y_label(NodeId(key as u64), layer_key, mark_id)
+    }
+
     /// Return the current primary pane size in DIPs for an uncontrolled `split-pane`.
     #[allow(dead_code)]
     pub(crate) fn split_pane_primary_size(&self, owner: NodeId) -> Option<f32> {
@@ -808,8 +778,9 @@ impl SceneHost {
         let now_ms = self.now_ms();
         self.scene.set_now_ms(now_ms);
         // Canvas inertia and animated viewport jumps follow the OS setting.
-        self.scene
-            .set_reduced_motion(self.tokens.reduced_motion || !client_area_animation());
+        self.scene.set_reduced_motion(
+            self.tokens.reduced_motion || !crate::display_preferences::client_area_animation(),
+        );
         // Canvas layers take the system colours under High Contrast.
         self.scene.set_forced_colors(
             self.tokens
@@ -818,11 +789,24 @@ impl SceneHost {
                 .map(|p| p.forced_colors()),
         );
 
+        let prev_focused = self.scene.focused();
+        let prev_editor_cell = prev_focused
+            .filter(|&id| self.node_attr(id, "spec-kind") == Some("grid-editor"))
+            .and_then(|id| self.enclosing_spec_kind(id, &["grid-cell"]));
+
         let mut live_ids = HashSet::new();
         self.context_menu_targets.clear();
         let inherited_ctx_menu =
             overlay::bridge::context_menu_open_event(tree, root_key).map(|ev| ev.node);
-        self.sync_wire_node(tree, root_key, root_key, inherited_ctx_menu, &mut live_ids)?;
+        let root_density = self.tokens.density;
+        self.sync_wire_node(
+            tree,
+            root_key,
+            root_key,
+            inherited_ctx_menu,
+            root_density,
+            &mut live_ids,
+        )?;
 
         // Remove stale nodes that disappeared from the wire subtree.
         let stale: Vec<NodeId> = self
@@ -830,10 +814,7 @@ impl SceneHost {
             .keys()
             .copied()
             .filter(|id| {
-                !live_ids.contains(id)
-                    && !is_synth_choice_node(*id)
-                    && !is_synth_collection_node(*id)
-                    && !is_synth_split_node(*id)
+                !live_ids.contains(id) && !is_synth_choice_node(*id) && !is_synth_split_node(*id)
             })
             .collect();
         for id in stale {
@@ -847,9 +828,6 @@ impl SceneHost {
                 }
                 widget.remove_from_scene(&mut self.scene, &mut self.choice_targets);
             }
-            if let Some(mut widget) = self.collections.remove(&id) {
-                widget.remove_from_scene(&mut self.scene, &mut self.collection_targets);
-            }
             if let Some(mut widget) = self.split_panes.remove(&id) {
                 widget.remove_from_scene(&mut self.scene, &mut self.split_targets);
             }
@@ -857,6 +835,9 @@ impl SceneHost {
             self.synced_nodes.remove(&id);
             self.synced_attrs.remove(&id);
             self.tokenized_nodes.remove(&id);
+            self.node_density.remove(&id);
+            self.key_down_listeners.remove(&id);
+            self.scroll_targets.retain(|_, v| *v != id);
         }
 
         let root_id = NodeId(root_key as u64);
@@ -864,6 +845,22 @@ impl SceneHost {
             self.scene.set_root(Some(root_id));
         } else {
             self.scene.set_root(None);
+        }
+
+        // Editable DataGrid inline editor focus lifecycle:
+        // - Restore focus to the parent `grid-cell` when a focused `grid-editor` unmounts.
+        // - Auto-focus a newly mounted `grid-editor` inside the currently focused `grid-cell`.
+        if let (Some(prev_id), Some(cell_id)) = (prev_focused, prev_editor_cell) {
+            if !live_ids.contains(&prev_id) && live_ids.contains(&cell_id) {
+                let _ = self.scene.set_focus(Some(cell_id));
+            }
+        } else if let Some(focused_cell) = self
+            .scene
+            .focused()
+            .filter(|&id| self.node_attr(id, "spec-kind") == Some("grid-cell"))
+            && let Some(editor_id) = self.find_focusable_grid_editor(focused_cell)
+        {
+            let _ = self.scene.set_focus(Some(editor_id));
         }
         // Canvases waiting for Roc to commit a gesture count this sync.
         self.scene.sync_completed();
@@ -882,7 +879,86 @@ impl SceneHost {
         self.collect_scene_events();
         self.sync_animation_timer();
         self.layout_to_client();
-        Ok(self.a11y.sync(&mut self.scene, &self.title))
+        let a11y = self.a11y.sync(&mut self.scene, &self.title);
+        self.flush_realize_completions();
+        Ok(a11y)
+    }
+
+    /// Recompute `node_density` across the subtree rooted at `node_id` given
+    /// `inherited_density`. When `re_resolve` is `true`, any node whose effective
+    /// density changed has its density metric attributes and `text-style`
+    /// presets re-resolved immediately.
+    pub(super) fn recompute_subtree_density(
+        &mut self,
+        node_id: NodeId,
+        inherited_density: Density,
+        re_resolve: bool,
+    ) {
+        let own_override = self
+            .synced_attrs
+            .get(&node_id)
+            .and_then(|a| a.get("density"))
+            .and_then(|v| parse_density_attr(Some(v.as_str())));
+        let own_density = own_override.unwrap_or(inherited_density);
+        let prev = self.node_density.insert(node_id, own_density);
+        if re_resolve
+            && prev != Some(own_density)
+            && let Some(attrs) = self.synced_attrs.get(&node_id)
+        {
+            for (k, v) in attrs {
+                if is_token_metric_attr(k, v) {
+                    let resolved = resolve_attr_value(&self.tokens, own_density, k, v);
+                    self.scene.set_attr(node_id, k, &resolved);
+                }
+            }
+            apply_text_shortcuts(&mut self.scene, &self.tokens, own_density, node_id, attrs);
+        }
+        let children: Vec<NodeId> = self
+            .scene
+            .node(node_id)
+            .map(|n| n.children.clone())
+            .unwrap_or_default();
+        for child in children {
+            self.recompute_subtree_density(child, own_density, re_resolve);
+        }
+    }
+
+    /// Move keyboard focus to the first focusable descendant of the next (or
+    /// previous when `reverse` is true) mounted `a11y-landmark="true"` region,
+    /// wrapping around. Returns `false` if no focusable landmark exists.
+    pub(crate) fn cycle_landmark(&mut self, reverse: bool) -> bool {
+        let Some(root) = self.scene.root() else {
+            return false;
+        };
+        let mut landmarks: Vec<(NodeId, NodeId)> = Vec::new();
+        collect_focusable_landmarks(&self.scene, root, &mut landmarks);
+        if landmarks.is_empty() {
+            return false;
+        }
+        let current_idx = self.scene.focused().and_then(|focused| {
+            let mut cur = Some(focused);
+            let mut depth = 0usize;
+            while let Some(id) = cur {
+                if let Some(idx) = landmarks.iter().position(|(lm, _)| *lm == id) {
+                    return Some(idx);
+                }
+                depth += 1;
+                if depth > self.scene.node_count() {
+                    break;
+                }
+                cur = self.scene.node(id).and_then(|n| n.parent);
+            }
+            None
+        });
+        let len = landmarks.len();
+        let next_idx = match current_idx {
+            Some(idx) if reverse => (idx + len - 1) % len,
+            Some(idx) => (idx + 1) % len,
+            None if reverse => len - 1,
+            None => 0,
+        };
+        let (_, target) = landmarks[next_idx];
+        self.scene.set_focus(Some(target))
     }
 
     fn sync_wire_node(
@@ -891,6 +967,7 @@ impl SceneHost {
         key: WireKey,
         root_key: WireKey,
         inherited_ctx_menu: Option<WireKey>,
+        inherited_density: Density,
         live_ids: &mut HashSet<NodeId>,
     ) -> Result<Option<NodeId>> {
         if !tree.contains(key) {
@@ -918,8 +995,16 @@ impl SceneHost {
         };
         let id = NodeId(key as u64);
         live_ids.insert(id);
+        let own_density = parse_density_attr(node.attr("density")).unwrap_or(inherited_density);
+        let prev_density = self.node_density.insert(id, own_density);
+        let density_changed = prev_density.is_some() && prev_density != Some(own_density);
         if let Some(menu_key) = active_ctx_menu {
             self.context_menu_targets.insert(id, menu_key);
+        }
+        if node.listens("key-down") {
+            self.key_down_listeners.insert(id);
+        } else {
+            self.key_down_listeners.remove(&id);
         }
 
         let needs_create = self.synced_nodes.get(&id) != Some(&kind);
@@ -934,9 +1019,6 @@ impl SceneHost {
                 }
                 prev_choice.remove_from_scene(&mut self.scene, &mut self.choice_targets);
             }
-            if let Some(mut prev_coll) = self.collections.remove(&id) {
-                prev_coll.remove_from_scene(&mut self.scene, &mut self.collection_targets);
-            }
             if let Some(mut prev_split) = self.split_panes.remove(&id) {
                 prev_split.remove_from_scene(&mut self.scene, &mut self.split_targets);
             }
@@ -949,9 +1031,6 @@ impl SceneHost {
         if kind == NodeKind::Box
             && let Some(choice_kind) = ChoiceKind::from_spec_kind(node.attr("spec-kind"))
         {
-            if let Some(mut old_coll) = self.collections.remove(&id) {
-                old_coll.remove_from_scene(&mut self.scene, &mut self.collection_targets);
-            }
             if let Some(mut old_split) = self.split_panes.remove(&id) {
                 old_split.remove_from_scene(&mut self.scene, &mut self.split_targets);
             }
@@ -1020,50 +1099,6 @@ impl SceneHost {
             return Ok(Some(id));
         }
 
-        // Scene-backed `list-view`, `tree-view`, and `data-grid` project their
-        // virtualized viewport directly into `self.scene`.
-        if kind == NodeKind::Box
-            && let Some(coll_kind) = CollectionKind::from_spec_kind(node.attr("spec-kind"))
-        {
-            if let Some(mut old_choice) = self.choices.remove(&id) {
-                if self
-                    .open_combo_popup
-                    .as_ref()
-                    .is_some_and(|p| p.owner_node == id)
-                {
-                    self.close_combo_popup(false);
-                }
-                old_choice.remove_from_scene(&mut self.scene, &mut self.choice_targets);
-            }
-            if let Some(mut old_split) = self.split_panes.remove(&id) {
-                old_split.remove_from_scene(&mut self.scene, &mut self.split_targets);
-            }
-            let mut widget = match self.collections.remove(&id) {
-                Some(mut existing) if existing.kind() == coll_kind => {
-                    existing.set_owner_wire_key(key);
-                    existing
-                }
-                Some(mut mismatched) => {
-                    mismatched.remove_from_scene(&mut self.scene, &mut self.collection_targets);
-                    CollectionWidget::new(key, coll_kind, node, &self.tokens)
-                }
-                None => CollectionWidget::new(key, coll_kind, node, &self.tokens),
-            };
-
-            let sync_res = widget.sync_from_wire(
-                tree,
-                &mut self.scene,
-                &mut self.collection_targets,
-                &self.tokens,
-            );
-            if sync_res.is_ok() {
-                self.ensure_fonts_for_collection(&widget);
-            }
-            self.collections.insert(id, widget);
-            sync_res?;
-            return Ok(Some(id));
-        }
-
         // Scene-backed uncontrolled `split-pane` (`FluentLayout.hosted_uncontrolled_split_pane`
         // / `Ui.split_pane`): sync the two real wire child panes recursively first, then
         // project the synthetic splitter bar and grip pill between them.
@@ -1081,9 +1116,6 @@ impl SceneHost {
                     self.close_combo_popup(false);
                 }
                 old_choice.remove_from_scene(&mut self.scene, &mut self.choice_targets);
-            }
-            if let Some(mut old_coll) = self.collections.remove(&id) {
-                old_coll.remove_from_scene(&mut self.scene, &mut self.collection_targets);
             }
 
             // Preserve explicit outer container sizing/positioning attrs if specified on wire.
@@ -1104,12 +1136,26 @@ impl SceneHost {
             }
 
             let primary = if let Some(&p_key) = pane_keys.first() {
-                self.sync_wire_node(tree, p_key, root_key, active_ctx_menu, live_ids)?
+                self.sync_wire_node(
+                    tree,
+                    p_key,
+                    root_key,
+                    active_ctx_menu,
+                    own_density,
+                    live_ids,
+                )?
             } else {
                 None
             };
             let secondary = if let Some(&s_key) = pane_keys.get(1) {
-                self.sync_wire_node(tree, s_key, root_key, active_ctx_menu, live_ids)?
+                self.sync_wire_node(
+                    tree,
+                    s_key,
+                    root_key,
+                    active_ctx_menu,
+                    own_density,
+                    live_ids,
+                )?
             } else {
                 None
             };
@@ -1137,7 +1183,7 @@ impl SceneHost {
             return Ok(Some(id));
         }
 
-        // If this node used to be a projected choice, collection, or split-pane widget and
+        // If this node used to be a projected choice or split-pane widget and
         // changed spec-kind, clean up its synthetic nodes.
         if let Some(mut old_widget) = self.choices.remove(&id) {
             if self
@@ -1148,9 +1194,6 @@ impl SceneHost {
                 self.close_combo_popup(false);
             }
             old_widget.remove_from_scene(&mut self.scene, &mut self.choice_targets);
-        }
-        if let Some(mut old_coll) = self.collections.remove(&id) {
-            old_coll.remove_from_scene(&mut self.scene, &mut self.collection_targets);
         }
         if let Some(mut old_split) = self.split_panes.remove(&id) {
             old_split.remove_from_scene(&mut self.scene, &mut self.split_targets);
@@ -1182,12 +1225,25 @@ impl SceneHost {
                     effective_attrs.insert(k.clone(), v.clone());
                 }
             }
-        } else if kind == NodeKind::Canvas && !has_non_empty(&effective_attrs, "canvas-focus-ring")
-        {
-            effective_attrs.insert(
-                "canvas-focus-ring".to_owned(),
-                "@stroke.focus.outer;@stroke.focus.inner".to_owned(),
-            );
+        } else if kind == NodeKind::Canvas {
+            if !has_non_empty(&effective_attrs, "canvas-focus-ring") {
+                effective_attrs.insert(
+                    "canvas-focus-ring".to_owned(),
+                    "@stroke.focus.outer;@stroke.focus.inner".to_owned(),
+                );
+            }
+            if !has_non_empty(&effective_attrs, "canvas-brush-style") {
+                effective_attrs.insert(
+                    "canvas-brush-style".to_owned(),
+                    "@viz.brush.fill;@viz.brush.stroke".to_owned(),
+                );
+            }
+            if !has_non_empty(&effective_attrs, "canvas-scale-bar-style") {
+                effective_attrs.insert(
+                    "canvas-scale-bar-style".to_owned(),
+                    "@map.scalebar.bg;@map.scalebar.ink;@stroke.card.default".to_owned(),
+                );
+            }
         }
 
         let mut next_attrs = BTreeMap::new();
@@ -1212,7 +1268,7 @@ impl SceneHost {
                 self.ensure_fonts_for_text(v);
             }
             if k == "text-style" || k == "text-tone" {
-                if prev_attrs.get(k) != Some(v) {
+                if prev_attrs.get(k) != Some(v) || (k == "text-style" && density_changed) {
                     shortcuts_dirty = true;
                 }
                 next_attrs.insert(k.clone(), v.clone());
@@ -1229,8 +1285,9 @@ impl SceneHost {
                     .node(id)
                     .and_then(|n| n.text_edit.as_ref())
                     .is_some_and(|e| e.committed_text() != *v);
-            if prev_attrs.get(k) != Some(v) || controlled_drift {
-                let resolved = resolve_attr_value(&self.tokens, k, v);
+            let metric_re_resolve = density_changed && is_token_metric_attr(k, v);
+            if prev_attrs.get(k) != Some(v) || controlled_drift || metric_re_resolve {
+                let resolved = resolve_attr_value(&self.tokens, own_density, k, v);
                 self.scene.set_attr(id, k, &resolved);
                 if matches!(
                     k.as_str(),
@@ -1274,7 +1331,7 @@ impl SceneHost {
             }
         }
         if shortcuts_dirty {
-            apply_text_shortcuts(&mut self.scene, &self.tokens, id, &next_attrs);
+            apply_text_shortcuts(&mut self.scene, &self.tokens, own_density, id, &next_attrs);
         }
         if has_semantic {
             self.tokenized_nodes.insert(id);
@@ -1282,6 +1339,8 @@ impl SceneHost {
             self.tokenized_nodes.remove(&id);
         }
         self.synced_attrs.insert(id, next_attrs);
+        self.update_scroll_target_index(id);
+        self.check_a11y_find_result(id);
 
         if kind == NodeKind::Text {
             let text = tree.caption(key);
@@ -1298,9 +1357,14 @@ impl SceneHost {
                 {
                     continue;
                 }
-                if let Some(child_id) =
-                    self.sync_wire_node(tree, child_key, root_key, active_ctx_menu, live_ids)?
-                {
+                if let Some(child_id) = self.sync_wire_node(
+                    tree,
+                    child_key,
+                    root_key,
+                    active_ctx_menu,
+                    own_density,
+                    live_ids,
+                )? {
                     child_ids.push(child_id);
                 }
             }
@@ -1308,6 +1372,12 @@ impl SceneHost {
         }
 
         Ok(Some(id))
+    }
+
+    /// Return a scene node's laid-out bounds `(x0, y0, x1, y1)` in DIPs, if mounted.
+    pub(crate) fn node_abs_rect_dip(&self, node: NodeId) -> Option<(f64, f64, f64, f64)> {
+        let rect = self.scene.node(node)?.abs_rect;
+        Some((rect.x0, rect.y0, rect.x1, rect.y1))
     }
 
     /// Resolve a scene node's screen-space `RECT` from its current layout bounds.
@@ -1341,9 +1411,9 @@ impl SceneHost {
         })
     }
 
-    /// Populate this `SceneHost` with a Fluent 2 styled tooltip surface
-    /// (`docs/design/fluent/tooltip.md`) for controls carrying a plain `tooltip`
-    /// attribute, returning its preferred `(width, height)` in DIPs.
+    /// Populate this `SceneHost` with a Fluent 2 styled tooltip surface for
+    /// controls carrying a plain `tooltip` attribute, returning its preferred
+    /// `(width, height)` in DIPs.
     pub(crate) fn sync_plain_tooltip(
         &mut self,
         text: &str,
@@ -1412,19 +1482,6 @@ impl SceneHost {
                 | ChoiceTarget::ListScroll { owner }
                 | ChoiceTarget::ListRow { owner, .. } => owner,
             }
-        } else if let Some(target) = self.resolve_collection_target(node) {
-            match target {
-                CollectionTarget::ListScroll { owner }
-                | CollectionTarget::ListHeader { owner, .. }
-                | CollectionTarget::ListRow { owner, .. }
-                | CollectionTarget::TreeScroll { owner }
-                | CollectionTarget::TreeRow { owner, .. }
-                | CollectionTarget::TreeChevron { owner, .. }
-                | CollectionTarget::GridScroll { owner }
-                | CollectionTarget::GridHeader { owner, .. }
-                | CollectionTarget::GridCell { owner, .. }
-                | CollectionTarget::GridEditor { owner } => owner,
-            }
         } else if let Some(target) = self.resolve_split_target(node) {
             match target {
                 SplitTarget::Bar { owner } => owner,
@@ -1446,10 +1503,51 @@ impl SceneHost {
     pub(crate) fn close_combo_popup(&mut self, restore_owner_focus: bool) {
         if let Some(mut popup) = self.open_combo_popup.take() {
             let owner_node = popup.owner_node;
+            let header_id = self
+                .choices
+                .get(&owner_node)
+                .map(ChoiceWidget::control_node_id);
+            if let Some(header_id) = header_id {
+                self.a11y.set_controller_for(header_id, Vec::new());
+            }
             popup.close(restore_owner_focus);
             if let Some(widget) = self.choices.get_mut(&owner_node) {
                 widget.popup_open = false;
                 widget.refresh_combo_header_visual(&mut self.scene);
+            }
+            if restore_owner_focus && let Some(header_id) = header_id {
+                let _ = self.scene.set_focus(Some(header_id));
+            }
+        }
+    }
+
+    fn open_combo_popup(&mut self, owner: NodeId) {
+        if self
+            .open_combo_popup
+            .as_ref()
+            .is_some_and(|p| p.owner_node == owner)
+        {
+            return;
+        }
+        self.close_combo_popup(false);
+        let scale = self.scale();
+        let allow_dcomp = self.allow_dcomp;
+        let Some(widget) = self.choices.get(&owner) else {
+            return;
+        };
+        if widget.kind != ChoiceKind::ComboBox || widget.disabled || widget.options.is_empty() {
+            return;
+        }
+        let header_id = widget.control_node_id();
+        if let Ok(popup) = OpenComboPopup::open(self.hwnd, &self.scene, scale, widget, allow_dcomp)
+        {
+            self.open_combo_popup = Some(popup);
+            if let Some(widget) = self.choices.get_mut(&owner) {
+                widget.popup_open = true;
+                widget.refresh_combo_header_visual(&mut self.scene);
+            }
+            if let Some(popup_hwnd) = overlay::active_popup_hwnd_for_owner(self.hwnd) {
+                self.a11y.set_controller_for(header_id, vec![popup_hwnd]);
             }
         }
     }
@@ -1463,23 +1561,226 @@ impl SceneHost {
             self.close_combo_popup(true);
             return;
         }
-        self.close_combo_popup(false);
-        let scale = self.scale();
-        let allow_dcomp = self.allow_dcomp;
-        let Some(widget) = self.choices.get(&owner) else {
+        self.open_combo_popup(owner);
+    }
+
+    fn node_attr(&self, id: NodeId, key: &str) -> Option<&str> {
+        self.synced_attrs
+            .get(&id)
+            .and_then(|attrs| attrs.get(key))
+            .map(String::as_str)
+    }
+
+    /// Inspect `a11y-find-result` written by a pure-Roc virtualized collection
+    /// in response to an `"a11y-find"` wire event, and unblock any waiting
+    /// UIA `IItemContainerProvider::FindItemByProperty` call.
+    pub(super) fn check_a11y_find_result(&mut self, id: NodeId) {
+        let Some(raw) = self.node_attr(id, "a11y-find-result").map(str::to_owned) else {
             return;
         };
-        if widget.kind != ChoiceKind::ComboBox || widget.disabled || widget.options.is_empty() {
+        if raw.is_empty() {
             return;
         }
-        if let Ok(popup) = OpenComboPopup::open(self.hwnd, &self.scene, scale, widget, allow_dcomp)
-        {
-            self.open_combo_popup = Some(popup);
-            if let Some(widget) = self.choices.get_mut(&owner) {
-                widget.popup_open = true;
-                widget.refresh_combo_header_visual(&mut self.scene);
+        let mut parts = raw.splitn(4, '\0');
+        let Some(seq) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+            return;
+        };
+        let Some(second) = parts.next() else {
+            return;
+        };
+        if second == "none" {
+            self.a11y.notify_find_complete(seq, None);
+            return;
+        }
+        let Ok(row_index) = second.parse::<usize>() else {
+            return;
+        };
+        let stable_key = parts.next().unwrap_or("");
+        let name = parts.next().unwrap_or("");
+        let entry = VirtualRowEntry {
+            row_index,
+            stable_slot: row_index as u32,
+            stable_key: (!stable_key.is_empty()).then(|| stable_key.to_owned()),
+            key: stable_key.to_owned(),
+            name: name.to_owned(),
+            cell_values: Vec::new(),
+            selected: false,
+        };
+        self.a11y.notify_find_complete(seq, Some(entry));
+    }
+
+    fn grid_row_logical_index(&self, owner: NodeId, row_id: NodeId, ordinal: usize) -> usize {
+        if let Some(idx) = self.scene.node(row_id).and_then(|n| n.a11y.row_index) {
+            return idx;
+        }
+        let window_start = self
+            .find_virtual_scroll_node(owner)
+            .and_then(|s| self.scene.node(s))
+            .map_or(0, |n| n.scroll_props.virtual_window_start as usize);
+        window_start + ordinal
+    }
+
+    fn is_row_materialized(&self, container_node: NodeId, row_index: usize) -> bool {
+        let window_start = self
+            .find_virtual_scroll_node(container_node)
+            .and_then(|s| self.scene.node(s))
+            .map(|n| n.scroll_props.virtual_window_start as usize);
+        let mut stack = vec![container_node];
+        let mut visited = 0usize;
+        let mut body_ordinal = 0usize;
+        let limit = self.scene.node_count().max(1);
+        while let Some(id) = stack.pop() {
+            visited += 1;
+            if visited > limit {
+                break;
+            }
+            let Some(node) = self.scene.node(id) else {
+                continue;
+            };
+            if id != container_node
+                && matches!(
+                    node.a11y.role,
+                    Some(A11yRole::Row | A11yRole::ListItem | A11yRole::TreeItem)
+                )
+            {
+                let logical = node
+                    .a11y
+                    .row_index
+                    .unwrap_or_else(|| window_start.unwrap_or(0) + body_ordinal);
+                body_ordinal += 1;
+                if logical == row_index {
+                    return true;
+                }
+            }
+            for &cid in node.children.iter().rev() {
+                stack.push(cid);
             }
         }
+        false
+    }
+
+    /// Complete any pending `IVirtualizedItemProvider::Realize` requests whose
+    /// target row is now mounted in the scene and synced into the UIA tree.
+    pub(super) fn flush_realize_completions(&mut self) {
+        if self.pending_realize_completions.is_empty() {
+            return;
+        }
+        let mut remaining = Vec::new();
+        let pending = std::mem::take(&mut self.pending_realize_completions);
+        for (container_node, row_index) in pending {
+            if self.is_row_materialized(container_node, row_index)
+                || self.scene.node(container_node).is_none()
+            {
+                self.a11y.notify_realize_complete(container_node, row_index);
+            } else {
+                remaining.push((container_node, row_index));
+            }
+        }
+        self.pending_realize_completions = remaining;
+    }
+
+    fn collect_descendants_with_kind(&self, root: NodeId, spec_kind: &str) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut stack = Vec::new();
+        if let Some(node) = self.scene.node(root) {
+            for &cid in node.children.iter().rev() {
+                stack.push(cid);
+            }
+        }
+        let mut visited = 0usize;
+        let limit = self.scene.node_count().max(1);
+        while let Some(id) = stack.pop() {
+            visited += 1;
+            if visited > limit {
+                break;
+            }
+            if self.node_attr(id, "spec-kind") == Some(spec_kind) {
+                out.push(id);
+            }
+            if let Some(node) = self.scene.node(id) {
+                for &cid in node.children.iter().rev() {
+                    stack.push(cid);
+                }
+            }
+        }
+        out
+    }
+
+    fn find_descendant_with_kind(&self, root: NodeId, spec_kind: &str) -> Option<NodeId> {
+        let mut stack = Vec::new();
+        if let Some(node) = self.scene.node(root) {
+            for &cid in node.children.iter().rev() {
+                stack.push(cid);
+            }
+        }
+        let mut visited = 0usize;
+        let limit = self.scene.node_count().max(1);
+        while let Some(id) = stack.pop() {
+            visited += 1;
+            if visited > limit {
+                break;
+            }
+            if self.node_attr(id, "spec-kind") == Some(spec_kind) {
+                return Some(id);
+            }
+            if let Some(node) = self.scene.node(id) {
+                for &cid in node.children.iter().rev() {
+                    stack.push(cid);
+                }
+            }
+        }
+        None
+    }
+
+    fn collection_scroll_node(&self, owner: NodeId) -> Option<NodeId> {
+        if let Some(vs) = self.find_virtual_scroll_node(owner) {
+            return Some(vs);
+        }
+        let mut stack = vec![owner];
+        let mut visited = 0usize;
+        let limit = self.scene.node_count().max(1);
+        while let Some(id) = stack.pop() {
+            visited += 1;
+            if visited > limit {
+                break;
+            }
+            let Some(node) = self.scene.node(id) else {
+                continue;
+            };
+            if node.kind == NodeKind::Scroll {
+                return Some(id);
+            }
+            for &cid in node.children.iter().rev() {
+                stack.push(cid);
+            }
+        }
+        None
+    }
+
+    fn enclosing_spec_kind(&self, mut id: NodeId, kinds: &[&str]) -> Option<NodeId> {
+        let mut depth = 0usize;
+        let limit = self.scene.node_count().max(1);
+        while depth <= limit {
+            depth += 1;
+            if let Some(kind) = self.node_attr(id, "spec-kind")
+                && kinds.contains(&kind)
+            {
+                return Some(id);
+            }
+            id = self.scene.node(id)?.parent?;
+        }
+        None
+    }
+
+    fn enclosing_data_grid(&self, start: NodeId) -> Option<NodeId> {
+        self.enclosing_spec_kind(start, &["data-grid"])
+    }
+
+    fn double_click_target(&self, start: NodeId) -> Option<NodeId> {
+        self.enclosing_spec_kind(
+            start,
+            &["list-row", "grid-cell", "grid-resize-handle", "tree-item"],
+        )
     }
 
     fn resolve_choice_target(&self, mut id: NodeId) -> Option<ChoiceTarget> {
@@ -1493,25 +1794,6 @@ impl SceneHost {
             }
             let parent = self.scene.node(id)?.parent?;
             if !is_synth_choice_node(parent) {
-                return None;
-            }
-            id = parent;
-            depth += 1;
-        }
-        None
-    }
-
-    fn resolve_collection_target(&self, mut id: NodeId) -> Option<CollectionTarget> {
-        if !is_synth_collection_node(id) {
-            return None;
-        }
-        let mut depth = 0usize;
-        while depth < 16 {
-            if let Some(&target) = self.collection_targets.get(&id) {
-                return Some(target);
-            }
-            let parent = self.scene.node(id)?.parent?;
-            if !is_synth_collection_node(parent) {
                 return None;
             }
             id = parent;
@@ -1539,113 +1821,85 @@ impl SceneHost {
         None
     }
 
-    fn ensure_fonts_for_collection(&mut self, widget: &CollectionWidget) {
-        if !self.extended_fonts_loaded && widget.needs_extended_fonts() {
-            fonts::register_extended_fallback_fonts(&mut self.scene);
-            self.extended_fonts_loaded = true;
-        }
-    }
-
-    fn ensure_fonts_for_collection_owner(&mut self, owner: NodeId) {
-        if self.extended_fonts_loaded {
-            return;
-        }
-        if self
-            .collections
-            .get(&owner)
-            .is_some_and(CollectionWidget::needs_extended_fonts)
-        {
-            fonts::register_extended_fallback_fonts(&mut self.scene);
-            self.extended_fonts_loaded = true;
-        }
-    }
-
-    /// Return the owning `NodeId` if keyboard focus sits on a `DataGridWidget`
-    /// whose inline editor is currently closed.
-    fn focused_closed_data_grid_owner(&self) -> Option<NodeId> {
-        let focused = self.scene.focused()?;
-        let owner = match self.resolve_collection_target(focused)? {
-            CollectionTarget::GridScroll { owner }
-            | CollectionTarget::GridCell { owner, .. }
-            | CollectionTarget::GridHeader { owner, .. } => owner,
-            _ => return None,
-        };
-        match self.collections.get(&owner) {
-            Some(CollectionWidget::DataGrid(dg)) if !dg.disabled && !dg.is_editing() => Some(owner),
-            _ => None,
-        }
-    }
-
-    /// Handle `Tab` / `Shift+Tab` inside a focused `DataGridWidget` before
-    /// `Scene::key_down` moves window focus away. Returns `true` if consumed.
-    fn try_handle_grid_tab(&mut self, mods: Modifiers) -> bool {
-        if mods.ctrl || mods.alt || mods.meta {
-            return false;
-        }
-        let Some(focused) = self.scene.focused() else {
-            return false;
-        };
-        let Some(owner) = (match self.resolve_collection_target(focused) {
-            Some(
-                CollectionTarget::GridEditor { owner }
-                | CollectionTarget::GridScroll { owner }
-                | CollectionTarget::GridCell { owner, .. }
-                | CollectionTarget::GridHeader { owner, .. },
-            ) => Some(owner),
-            _ => None,
-        }) else {
-            return false;
-        };
-        let SceneHost {
-            collections,
-            scene,
-            collection_targets,
-            pending_wire_events,
-            ..
-        } = self;
-        let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) else {
-            return false;
-        };
-        if !dg.can_handle_tab(mods.shift) {
-            return false;
-        }
-        let events = dg.handle_key_down(&SceneKey::Tab, mods, scene, collection_targets);
-        pending_wire_events.extend(events);
-        true
-    }
-
     /// Run `self.scene.layout(...)` and propagate measured container extents to
-    /// all active `SplitPaneWidget`s and `CollectionWidget`s, re-running layout
-    /// cleanly when clamping or scrollbar track reservation changes geometry.
+    /// all active `SplitPaneWidget`s, re-running layout cleanly when clamping
+    /// changes geometry.
     pub(crate) fn layout_scene_with_splits(&mut self, logical_w: f32, logical_h: f32, scale: f32) {
         self.scene.layout(logical_w, logical_h, scale);
         for _ in 0..3 {
-            let splits_changed = self.sync_split_pane_extents();
-            let collections_changed = self.sync_collection_viewports();
-            if !splits_changed && !collections_changed {
+            if !self.sync_split_pane_extents() {
                 break;
             }
             self.scene.layout(logical_w, logical_h, scale);
         }
+        self.drain_scene_work_counters();
     }
 
-    fn sync_collection_viewports(&mut self) -> bool {
-        if self.collections.is_empty() {
+    fn drain_scene_work_counters(&mut self) {
+        let shifts = self.scene.take_virtual_window_shifts();
+        if shifts > 0 {
+            crate::work::add(crate::work::Op::VirtualWindowShift, shifts);
+        }
+        let sticky = self.scene.take_sticky_resolves();
+        if sticky > 0 {
+            crate::work::add(crate::work::Op::StickyResolve, sticky);
+        }
+        let dnd = self.scene.take_dnd_hit_tests();
+        if dnd > 0 {
+            crate::work::add(crate::work::Op::DndHitTest, dnd);
+        }
+    }
+
+    pub(super) fn update_scroll_target_index(&mut self, id: NodeId) {
+        self.scroll_targets.retain(|_, v| *v != id);
+        if let Some(node) = self.scene.node(id)
+            && node.kind == NodeKind::Scroll
+            && let Some(target) = node.scroll_props.scroll_target.as_ref()
+        {
+            self.scroll_targets.insert(target.clone(), id);
+        }
+    }
+
+    pub(crate) fn has_scroll_target(&self, target: &str) -> bool {
+        self.scroll_targets.contains_key(target)
+    }
+
+    pub(crate) fn execute_scroll_command(&mut self, cmd: &SceneScrollCommand) -> bool {
+        let Some(&node_id) = self.scroll_targets.get(cmd.target()) else {
+            return false;
+        };
+        if !self.scene.is_live_in_tree(node_id) {
             return false;
         }
-        let mut needs_relayout = false;
-        let SceneHost {
-            collections,
-            collection_targets,
-            scene,
-            ..
-        } = self;
-        for widget in collections.values_mut() {
-            if widget.sync_laid_out_viewport(scene, collection_targets) {
-                needs_relayout = true;
+        self.scene
+            .set_now_ms(self.start_instant.elapsed().as_millis() as u64);
+        match cmd {
+            SceneScrollCommand::ToIndex {
+                index,
+                align,
+                behavior,
+                ..
+            } => {
+                self.scene
+                    .scroll_to_index(node_id, *index, *align, *behavior);
+            }
+            SceneScrollCommand::ToOffset { x, y, behavior, .. } => {
+                self.scene.scroll_to_offset(node_id, *x, *y, *behavior);
+            }
+            SceneScrollCommand::ByDelta {
+                dx, dy, behavior, ..
+            } => {
+                self.scene.scroll_by_delta(node_id, *dx, *dy, *behavior);
             }
         }
-        needs_relayout
+        self.drain_scene_work_counters();
+        self.collect_scene_events();
+        self.sync_animation_timer();
+        let _ = self.present_with_inset_if_dirty();
+        if !self.pending_wire_events.is_empty() {
+            notify_root(self.hwnd);
+        }
+        true
     }
 
     fn sync_split_pane_extents(&mut self) -> bool {
@@ -1825,6 +2079,43 @@ impl SceneHost {
         self.a11y.sync(&mut self.scene, &self.title)
     }
 
+    /// Return the live AccessKit root provider, eagerly activating the adapter
+    /// if UIA clients are listening (used when raising overlay lifecycle events
+    /// such as `UIA_Window_WindowOpenedEventId` on newly opened dialogs).
+    pub(crate) fn ensure_a11y_root_provider(
+        &mut self,
+    ) -> Option<windows::Win32::UI::Accessibility::IRawElementProviderSimple> {
+        self.a11y
+            .ensure_active_root_provider(&mut self.scene, &self.title)
+    }
+
+    /// Sync `self.scene` and force a UIA `AutomationFocusChanged` event on the
+    /// currently focused node even if focus did not change (used when restoring
+    /// owner focus after dismissing an overlay HWND).
+    pub(crate) fn force_reannounce_focus(&mut self) -> Option<QueuedEvents> {
+        self.a11y
+            .force_reannounce_focus(&mut self.scene, &self.title)
+    }
+
+    /// Drain queued imperative UIA announcements (`a11y-announce`) ready to be
+    /// raised via `A11yShell::raise_pending_announcements` outside all borrows.
+    pub(crate) fn take_pending_announcements(
+        &mut self,
+    ) -> Vec<(Option<IRawElementProviderSimple>, A11yAnnouncement)> {
+        self.a11y.take_pending_announcements()
+    }
+
+    /// Associate `anchor_node` with live overlay HWNDs for `UIA_ControllerForPropertyId`.
+    pub(crate) fn set_controller_for(&mut self, anchor_node: NodeId, overlay_hwnds: Vec<HWND>) {
+        self.a11y.set_controller_for(anchor_node, overlay_hwnds);
+    }
+
+    /// Focus the first focus-eligible node in `self.scene`, returning it if found.
+    pub(crate) fn focus_first_eligible(&mut self) -> Option<NodeId> {
+        let first = self.scene.focusable_order().first().copied()?;
+        self.scene.set_focus(Some(first)).then_some(first)
+    }
+
     /// Drain all accumulated wire events ready for `App::deliver_control_event`.
     pub(crate) fn drain_wire_events(&mut self) -> Vec<SceneWireEvent> {
         self.collect_scene_events();
@@ -1844,11 +2135,6 @@ impl SceneHost {
             .choices
             .get(&target)
             .map(ChoiceWidget::control_node_id)
-            .or_else(|| {
-                self.collections
-                    .get(&target)
-                    .map(CollectionWidget::focus_node_id)
-            })
             .or_else(|| {
                 self.split_panes
                     .get(&target)
@@ -1900,7 +2186,13 @@ impl SceneHost {
         let Some(focused) = self.scene.focused() else {
             return false;
         };
-        if self.resolve_collection_target(focused).is_some() {
+        if self
+            .enclosing_spec_kind(
+                focused,
+                &["list-view", "tree-view", "tree-grid", "data-grid"],
+            )
+            .is_some()
+        {
             return true;
         }
         let Some(node) = self.scene.node(focused) else {
@@ -1918,6 +2210,14 @@ impl SceneHost {
                     | A11yRole::ComboBox
                     | A11yRole::Tab
                     | A11yRole::MenuItem
+                    | A11yRole::Grid
+                    | A11yRole::TreeGrid
+                    | A11yRole::List
+                    | A11yRole::Tree
+                    | A11yRole::Row
+                    | A11yRole::Cell
+                    | A11yRole::ListItem
+                    | A11yRole::TreeItem
             )
         ) {
             return true;
@@ -1980,11 +2280,6 @@ impl SceneHost {
             .get(&node)
             .map(ChoiceWidget::control_node_id)
             .or_else(|| {
-                self.collections
-                    .get(&node)
-                    .map(CollectionWidget::focus_node_id)
-            })
-            .or_else(|| {
                 self.split_panes
                     .get(&node)
                     .map(SplitPaneWidget::bar_node_id)
@@ -2011,7 +2306,12 @@ impl SceneHost {
             return Err("the located primitive cannot take keyboard focus".into());
         }
         self.scene.set_input_modifiers(mods);
-        if key == SceneKey::Tab && self.try_handle_grid_tab(mods) {
+        if matches!(key, SceneKey::Named(ref s) if s == "F6")
+            && !mods.ctrl
+            && !mods.alt
+            && !mods.meta
+            && self.cycle_landmark(mods.shift)
+        {
             self.scene.set_input_modifiers(Modifiers::default());
             self.spec_finish();
             return Ok(());
@@ -2074,6 +2374,207 @@ impl SceneHost {
         }
         self.scene
             .pointer_up(b.0 as f32, b.1 as f32, PointerButton::Primary);
+        self.spec_finish();
+        Ok(())
+    }
+
+    /// Spec `scroll-to-index`: scroll a virtual `prim-scroll` (or nearest
+    /// scrollable descendant) to logical row `index` immediately.
+    pub(crate) fn spec_scroll_to_index(&mut self, node: NodeId, index: u64) -> Result<()> {
+        self.spec_begin();
+        let scroll_id = self
+            .find_virtual_scroll_node(node)
+            .ok_or("locator does not name a virtual scroll viewport")?;
+        self.scene.scroll_to_index(
+            scroll_id,
+            index,
+            ScrollAlign::Start,
+            ScrollBehavior::Instant,
+        );
+        self.spec_finish();
+        Ok(())
+    }
+
+    /// Spec `expect-window`: read the current `(start, count, total)` virtual
+    /// window of a virtual `prim-scroll` (or nearest scrollable descendant).
+    pub(crate) fn spec_virtual_window(&mut self, node: NodeId) -> Result<(u64, u64, u64)> {
+        self.spec_begin();
+        let scroll_id = self
+            .find_virtual_scroll_node(node)
+            .ok_or("locator does not name a virtual scroll viewport")?;
+        self.scene
+            .virtual_window(scroll_id)
+            .ok_or_else(|| "scroll viewport is not in virtual mode".into())
+    }
+
+    fn find_virtual_scroll_node(&self, start: NodeId) -> Option<NodeId> {
+        let mut stack = vec![start];
+        let mut visited = 0usize;
+        let limit = self.scene.node_count().max(1);
+        while let Some(id) = stack.pop() {
+            visited += 1;
+            if visited > limit {
+                break;
+            }
+            let Some(n) = self.scene.node(id) else {
+                continue;
+            };
+            if n.kind == NodeKind::Scroll && n.scroll_props.is_virtual() {
+                return Some(id);
+            }
+            for &cid in n.children.iter().rev() {
+                stack.push(cid);
+            }
+        }
+        None
+    }
+
+    /// Spec `drag-drop`: deterministically press on `src`, cross drag-threshold,
+    /// hover over `dst` at the requested `DropPlacement` (`before | after | inside`),
+    /// and release primary button to emit `drag-start`, `drag-over`, `drop`, `drag-end`.
+    pub(crate) fn spec_drag_drop(
+        &mut self,
+        src: NodeId,
+        dst: NodeId,
+        placement: DropPlacement,
+    ) -> Result<()> {
+        self.spec_begin();
+        let a = self.spec_point(src, (0.5, 0.5))?;
+        let dst_node = self
+            .scene
+            .node(dst)
+            .ok_or("drop destination node is not in the scene")?;
+        let horizontal = match dst_node.drop_props.axis {
+            DropAxis::Horizontal => true,
+            DropAxis::Vertical => false,
+            DropAxis::Auto => dst_node
+                .parent
+                .and_then(|pid| self.scene.node(pid))
+                .is_some_and(|p| {
+                    p.layout_props.dir == LayoutDir::Row
+                        || (p.layout_props.is_grid()
+                            && !p.layout_props.grid_tracks.is_empty()
+                            && p.layout_props.grid_row_tracks.len() <= 1)
+                }),
+        };
+        let frac = match placement {
+            DropPlacement::Before => 0.1,
+            DropPlacement::Inside => 0.5,
+            DropPlacement::After => 0.9,
+        };
+        let target_frac = if horizontal { (frac, 0.5) } else { (0.5, frac) };
+        let b = self.spec_point(dst, target_frac)?;
+
+        self.scene
+            .pointer_down(a.0 as f32, a.1 as f32, PointerButton::Primary);
+        let threshold_pt = (a.0 + 10.0, a.1 + 10.0);
+        self.scene.pointer_move(
+            threshold_pt.0 as f32,
+            threshold_pt.1 as f32,
+            PointerButton::Primary,
+        );
+        self.scene.pointer_move(
+            ((a.0 + b.0) * 0.5) as f32,
+            ((a.1 + b.1) * 0.5) as f32,
+            PointerButton::Primary,
+        );
+        self.scene
+            .pointer_move(b.0 as f32, b.1 as f32, PointerButton::Primary);
+        self.scene
+            .pointer_up(b.0 as f32, b.1 as f32, PointerButton::Primary);
+        self.spec_finish();
+        Ok(())
+    }
+
+    /// Spec `shift-drag`: a `Shift`-modified primary-button drag from `from`
+    /// to `to` (permille fractions) exercising host rectangle brushing.
+    pub(crate) fn spec_shift_drag(
+        &mut self,
+        node: NodeId,
+        from: (f64, f64),
+        to: (f64, f64),
+        steps: u32,
+    ) -> Result<()> {
+        self.spec_begin();
+        let a = self.spec_point(node, from)?;
+        let b = self.spec_point(node, to)?;
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        self.scene.set_input_modifiers(shift);
+        self.scene
+            .pointer_down(a.0 as f32, a.1 as f32, PointerButton::Primary);
+        let total = steps.max(1);
+        for step in 1..=total {
+            let t = f64::from(step) / f64::from(total);
+            self.scene.pointer_move(
+                (a.0 + (b.0 - a.0) * t) as f32,
+                (a.1 + (b.1 - a.1) * t) as f32,
+                PointerButton::Primary,
+            );
+            if total > 1 {
+                let _ = self.present_if_dirty();
+            }
+        }
+        self.scene
+            .pointer_up(b.0 as f32, b.1 as f32, PointerButton::Primary);
+        self.scene.set_input_modifiers(Modifiers::default());
+        self.spec_finish();
+        Ok(())
+    }
+
+    /// Spec `alt-lasso`: an `Alt`-modified primary-button freehand polygon
+    /// lasso across permille vertex fractions `points` (`len >= 3`).
+    pub(crate) fn spec_alt_lasso(&mut self, node: NodeId, points: &[(f64, f64)]) -> Result<()> {
+        if points.len() < 3 {
+            return Err("alt-lasso requires at least 3 vertices".into());
+        }
+        self.spec_begin();
+        let mut dip_pts = Vec::with_capacity(points.len());
+        for &pt in points {
+            dip_pts.push(self.spec_point(node, pt)?);
+        }
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        };
+        self.scene.set_input_modifiers(alt);
+        let first = dip_pts[0];
+        self.scene
+            .pointer_down(first.0 as f32, first.1 as f32, PointerButton::Primary);
+        for &(x, y) in &dip_pts[1..] {
+            self.scene
+                .pointer_move(x as f32, y as f32, PointerButton::Primary);
+            let _ = self.present_if_dirty();
+        }
+        let last = *dip_pts.last().unwrap();
+        self.scene
+            .pointer_up(last.0 as f32, last.1 as f32, PointerButton::Primary);
+        self.scene.set_input_modifiers(Modifiers::default());
+        self.spec_finish();
+        Ok(())
+    }
+
+    /// Spec `click-mark`: resolve mark `mark_id` on `layer_key` via
+    /// `CanvasTransform` and dispatch a real primary click at its projected
+    /// DIP centre.
+    pub(crate) fn spec_click_mark(
+        &mut self,
+        node: NodeId,
+        layer_key: &str,
+        mark_id: u32,
+    ) -> Result<()> {
+        self.spec_begin();
+        let pt = self
+            .scene
+            .canvas_mark_center_dip(node, layer_key, mark_id)
+            .ok_or_else(|| format!("mark {mark_id} on layer {layer_key:?} not found"))?;
+        let (x, y) = (pt.x as f32, pt.y as f32);
+        self.scene.set_input_modifiers(Modifiers::default());
+        self.scene.pointer_move(x, y, PointerButton::None);
+        self.scene.pointer_down(x, y, PointerButton::Primary);
+        self.scene.pointer_up(x, y, PointerButton::Primary);
         self.spec_finish();
         Ok(())
     }
@@ -2160,211 +2661,333 @@ impl SceneHost {
     }
 
     // -------------------------------------------------------------------------
-    // Collection Spec Runner Helpers (ListView, TreeView, DataGrid)
+    // Collection Spec Runner Helpers (Pure-Roc ListView, TreeView, TreeGrid, DataGrid)
     // -------------------------------------------------------------------------
 
-    /// Return the currently selected row key of a `list-view`, or `""`.
+    fn find_collection_row(&self, owner: NodeId, row_key: &str) -> Option<NodeId> {
+        let mut stack = Vec::new();
+        if let Some(node) = self.scene.node(owner) {
+            for &cid in node.children.iter().rev() {
+                stack.push(cid);
+            }
+        }
+        let mut visited = 0usize;
+        let limit = self.scene.node_count().max(1);
+        while let Some(id) = stack.pop() {
+            visited += 1;
+            if visited > limit {
+                break;
+            }
+            if matches!(
+                self.node_attr(id, "spec-kind"),
+                Some("list-row" | "tree-item")
+            ) && self.node_attr(id, "spec-row-key") == Some(row_key)
+            {
+                return Some(id);
+            }
+            if let Some(node) = self.scene.node(id) {
+                for &cid in node.children.iter().rev() {
+                    stack.push(cid);
+                }
+            }
+        }
+        None
+    }
+
+    fn collect_text_leaves(&self, root: NodeId) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut stack = vec![root];
+        let mut visited = 0usize;
+        let limit = self.scene.node_count().max(1);
+        while let Some(id) = stack.pop() {
+            visited += 1;
+            if visited > limit {
+                break;
+            }
+            let Some(node) = self.scene.node(id) else {
+                continue;
+            };
+            if node.kind == NodeKind::Text {
+                out.push(node.text_content.clone());
+                continue;
+            }
+            for &cid in node.children.iter().rev() {
+                stack.push(cid);
+            }
+        }
+        out
+    }
+
+    fn find_grid_cell(&self, owner: NodeId, row_index: usize, col_key: &str) -> Result<NodeId> {
+        if self.node_attr(owner, "spec-kind") != Some("data-grid") {
+            return Err("node is not a data-grid".into());
+        }
+        let headers = self.collect_descendants_with_kind(owner, "collection-column-header");
+        if !headers.is_empty()
+            && !headers
+                .iter()
+                .any(|&h| self.node_attr(h, "spec-col-key") == Some(col_key))
+        {
+            return Err(format!("grid column {col_key:?} not found"));
+        }
+        let rows = self.collect_descendants_with_kind(owner, "grid-row");
+        let row_id = rows
+            .iter()
+            .enumerate()
+            .find_map(|(ordinal, &r)| {
+                (self.grid_row_logical_index(owner, r, ordinal) == row_index).then_some(r)
+            })
+            .ok_or_else(|| format!("grid row {row_index} out of bounds"))?;
+        let cells = self.collect_descendants_with_kind(row_id, "grid-cell");
+        cells
+            .into_iter()
+            .find(|&c| self.node_attr(c, "spec-col-key") == Some(col_key))
+            .ok_or_else(|| format!("grid column {col_key:?} not found"))
+    }
+
+    /// Return the currently selected row key of a `list-view` (or `tree-grid`), or `""`.
     pub(crate) fn collection_list_selected(&self, owner: NodeId) -> Result<&str> {
-        let Some(CollectionWidget::ListView(lv)) = self.collections.get(&owner) else {
+        if !matches!(
+            self.node_attr(owner, "spec-kind"),
+            Some("list-view" | "tree-grid")
+        ) {
             return Err("node is not a list-view".into());
-        };
-        Ok(lv.selected_key.as_str())
+        }
+        Ok(self.node_attr(owner, "spec-selected").unwrap_or(""))
     }
 
     /// Select a `list-view` row by key (or clear selection when `row_key` is
-    /// empty) and return the resulting `"select"` wire event.
+    /// empty) and return the resulting wire event.
     pub(crate) fn collection_list_select(
         &mut self,
         owner: NodeId,
         row_key: &str,
     ) -> Result<Option<SceneWireEvent>> {
-        let (ev, focus_id) = {
-            let SceneHost {
-                collections,
-                scene,
-                collection_targets,
-                ..
-            } = self;
-            let Some(CollectionWidget::ListView(lv)) = collections.get_mut(&owner) else {
-                return Err("node is not a list-view".into());
-            };
-            let ev = if row_key.is_empty() {
-                lv.clear_selection(scene, collection_targets)
-            } else {
-                let item_index = lv
-                    .item_index_of_key(row_key)
-                    .ok_or_else(|| format!("list row {row_key:?} not found"))?;
-                lv.handle_row_click(item_index, scene, collection_targets)
-            };
-            let focus = (!lv.disabled).then(|| lv.scroll_node_id());
-            (ev, focus)
-        };
-        if let Some(focus) = focus_id {
-            let _ = self.scene.set_focus(Some(focus));
+        if !matches!(
+            self.node_attr(owner, "spec-kind"),
+            Some("list-view" | "tree-grid")
+        ) {
+            return Err("node is not a list-view".into());
         }
-        let _ = self.present_if_dirty();
-        Ok(ev)
+        if is_effectively_disabled(&self.scene, owner) {
+            return Ok(None);
+        }
+        if let Some(scroll) = self.collection_scroll_node(owner) {
+            let _ = self.scene.set_focus(Some(scroll));
+        }
+        if row_key.is_empty() {
+            return Ok(Some(SceneWireEvent {
+                node: owner.0 as WireKey,
+                event: "spec-select-clear",
+                payload: String::new(),
+            }));
+        }
+        let row_id = self
+            .find_collection_row(owner, row_key)
+            .ok_or_else(|| format!("list row {row_key:?} not found"))?;
+        Ok(Some(SceneWireEvent {
+            node: row_id.0 as WireKey,
+            event: "click",
+            payload: String::new(),
+        }))
     }
 
-    /// Activate (double-click / Enter) a `list-view` row by key and return `"activate"`.
+    /// Activate (double-click / Enter) a `list-view` row by key.
     pub(crate) fn collection_list_activate(
         &mut self,
         owner: NodeId,
         row_key: &str,
     ) -> Result<Option<SceneWireEvent>> {
-        let (ev, focus_id) = {
-            let Some(CollectionWidget::ListView(lv)) = self.collections.get(&owner) else {
-                return Err("node is not a list-view".into());
-            };
-            let item_index = lv
-                .item_index_of_key(row_key)
-                .ok_or_else(|| format!("list row {row_key:?} not found"))?;
-            let ev = lv.handle_row_double_click(item_index);
-            let focus = (!lv.disabled).then(|| lv.scroll_node_id());
-            (ev, focus)
-        };
-        if let Some(focus) = focus_id {
-            let _ = self.scene.set_focus(Some(focus));
+        if !matches!(
+            self.node_attr(owner, "spec-kind"),
+            Some("list-view" | "tree-grid")
+        ) {
+            return Err("node is not a list-view".into());
         }
-        Ok(ev)
+        if is_effectively_disabled(&self.scene, owner) {
+            return Ok(None);
+        }
+        let row_id = self
+            .find_collection_row(owner, row_key)
+            .ok_or_else(|| format!("list row {row_key:?} not found"))?;
+        if let Some(scroll) = self.collection_scroll_node(owner) {
+            let _ = self.scene.set_focus(Some(scroll));
+        }
+        Ok(Some(SceneWireEvent {
+            node: row_id.0 as WireKey,
+            event: "double-click",
+            payload: String::new(),
+        }))
     }
 
-    /// Press a column header on a `list-view` (or `data-grid`) and return `"sort"`.
+    /// Press a column header on a `list-view`, `tree-grid`, or `data-grid`.
     pub(crate) fn collection_list_column_press(
         &mut self,
         owner: NodeId,
         col_key: &str,
     ) -> Result<Option<SceneWireEvent>> {
-        match self.collections.get(&owner) {
-            Some(CollectionWidget::ListView(lv)) => {
-                let col_idx = lv
-                    .columns
-                    .iter()
-                    .position(|c| c.key == col_key)
-                    .ok_or_else(|| format!("list column {col_key:?} not found"))?;
-                Ok(lv.handle_header_click(col_idx))
-            }
-            Some(CollectionWidget::DataGrid(dg)) => {
-                let col_idx = dg
-                    .columns
-                    .iter()
-                    .position(|c| c.key == col_key)
-                    .ok_or_else(|| format!("grid column {col_key:?} not found"))?;
-                Ok(dg.handle_header_click(col_idx))
-            }
-            _ => Err("node is not a list-view or data-grid".into()),
+        if !matches!(
+            self.node_attr(owner, "spec-kind"),
+            Some("list-view" | "data-grid" | "tree-grid")
+        ) {
+            return Err("node is not a list-view or data-grid".into());
         }
+        if is_effectively_disabled(&self.scene, owner) {
+            return Ok(None);
+        }
+        let header_id = self
+            .collect_descendants_with_kind(owner, "collection-column-header")
+            .into_iter()
+            .find(|&h| self.node_attr(h, "spec-col-key") == Some(col_key))
+            .ok_or_else(|| format!("column {col_key:?} not found"))?;
+        Ok(Some(SceneWireEvent {
+            node: header_id.0 as WireKey,
+            event: "click",
+            payload: String::new(),
+        }))
     }
 
     /// Return the current sort indicator (`""`, `"+col"`, or `"-col"`) for a
-    /// `list-view` or `data-grid`.
+    /// `list-view`, `tree-grid`, or `data-grid`.
     pub(crate) fn collection_sort(&self, owner: NodeId) -> Result<String> {
-        match self.collections.get(&owner) {
-            Some(CollectionWidget::ListView(lv)) => Ok(lv.sort.to_wire_string()),
-            Some(CollectionWidget::DataGrid(dg)) => Ok(dg.sort.to_wire_string()),
-            _ => Err("expect-sort requires a list view or data grid".into()),
+        if !matches!(
+            self.node_attr(owner, "spec-kind"),
+            Some("list-view" | "data-grid" | "tree-grid")
+        ) {
+            return Err("expect-sort requires a list view or data grid".into());
         }
+        Ok(self.node_attr(owner, "spec-sort").unwrap_or("").to_owned())
     }
 
-    /// Return `(row_key, cell_texts)` in displayed order for a `list-view` (or `data-grid`).
+    /// Return `(row_key, cell_texts)` in displayed order for a `list-view`, `tree-grid`, or `data-grid`.
     pub(crate) fn collection_list_rows(&self, owner: NodeId) -> Option<Vec<(String, Vec<String>)>> {
-        match self.collections.get(&owner)? {
-            CollectionWidget::ListView(lv) => Some(
-                lv.items
-                    .iter()
-                    .filter_map(|item| match item {
-                        ListItem::Row(row) => Some((
-                            row.key.clone(),
-                            row.cells.iter().map(|c| c.text.clone()).collect(),
-                        )),
-                        ListItem::Group { .. } => None,
-                    })
-                    .collect(),
-            ),
-            CollectionWidget::DataGrid(dg) => Some(
-                dg.rows
-                    .iter()
-                    .map(|row| {
-                        (
-                            row.key.clone(),
-                            row.cells.iter().map(|c| c.value.clone()).collect(),
-                        )
-                    })
-                    .collect(),
-            ),
-            CollectionWidget::TreeView(_) => None,
+        match self.node_attr(owner, "spec-kind")? {
+            "list-view" => {
+                let rows = self.collect_descendants_with_kind(owner, "list-row");
+                Some(
+                    rows.into_iter()
+                        .map(|r| {
+                            let key = self.node_attr(r, "spec-row-key").unwrap_or("").to_owned();
+                            let cells = self.collect_text_leaves(r);
+                            (key, cells)
+                        })
+                        .collect(),
+                )
+            }
+            "tree-grid" => {
+                let rows = self.collect_descendants_with_kind(owner, "tree-item");
+                Some(
+                    rows.into_iter()
+                        .map(|r| {
+                            let key = self.node_attr(r, "spec-row-key").unwrap_or("").to_owned();
+                            let cells = self.collect_text_leaves(r);
+                            (key, cells)
+                        })
+                        .collect(),
+                )
+            }
+            "data-grid" => {
+                let rows = self.collect_descendants_with_kind(owner, "grid-row");
+                Some(
+                    rows.into_iter()
+                        .map(|r| {
+                            let key = self.node_attr(r, "spec-row-key").unwrap_or("").to_owned();
+                            let cells = self
+                                .collect_descendants_with_kind(r, "grid-cell")
+                                .into_iter()
+                                .map(|c| {
+                                    self.node_attr(c, "spec-cell-text").unwrap_or("").to_owned()
+                                })
+                                .collect();
+                            (key, cells)
+                        })
+                        .collect(),
+                )
+            }
+            _ => None,
         }
     }
 
-    /// Return the currently visible selected key of a `tree-view`, or `""`.
+    /// Return the currently visible selected key of a `tree-view` or `tree-grid`, or `""`.
     pub(crate) fn collection_tree_selected(&self, owner: NodeId) -> Result<&str> {
-        let Some(CollectionWidget::TreeView(tv)) = self.collections.get(&owner) else {
+        if !matches!(
+            self.node_attr(owner, "spec-kind"),
+            Some("tree-view" | "tree-grid")
+        ) {
             return Err("node is not a tree-view".into());
-        };
-        Ok(tv.selected_key.as_str())
+        }
+        Ok(self.node_attr(owner, "spec-selected").unwrap_or(""))
     }
 
     /// Select a visible `tree-view` item by key (or clear selection when
-    /// `item_key` is empty) and return `"select"`.
+    /// `item_key` is empty).
     pub(crate) fn collection_tree_select(
         &mut self,
         owner: NodeId,
         item_key: &str,
     ) -> Result<Option<SceneWireEvent>> {
-        let (ev, focus_id) = {
-            let SceneHost {
-                collections,
-                scene,
-                collection_targets,
-                ..
-            } = self;
-            let Some(CollectionWidget::TreeView(tv)) = collections.get_mut(&owner) else {
-                return Err("node is not a tree-view".into());
-            };
-            let ev = if item_key.is_empty() {
-                tv.clear_selection(scene, collection_targets)
-            } else {
-                let vis_idx = tv
-                    .visible_index_of(item_key)
-                    .ok_or_else(|| format!("tree item {item_key:?} is not visible"))?;
-                tv.handle_row_click(vis_idx, scene, collection_targets)
-            };
-            let focus = (!tv.disabled).then(|| tv.scroll_node_id());
-            (ev, focus)
-        };
-        if let Some(focus) = focus_id {
-            let _ = self.scene.set_focus(Some(focus));
+        if !matches!(
+            self.node_attr(owner, "spec-kind"),
+            Some("tree-view" | "tree-grid")
+        ) {
+            return Err("node is not a tree-view".into());
         }
-        let _ = self.present_if_dirty();
-        Ok(ev)
+        if is_effectively_disabled(&self.scene, owner) {
+            return Ok(None);
+        }
+        if let Some(scroll) = self.collection_scroll_node(owner) {
+            let _ = self.scene.set_focus(Some(scroll));
+        }
+        if item_key.is_empty() {
+            return Ok(Some(SceneWireEvent {
+                node: owner.0 as WireKey,
+                event: "spec-select-clear",
+                payload: String::new(),
+            }));
+        }
+        let row_id = self
+            .find_collection_row(owner, item_key)
+            .ok_or_else(|| format!("tree item {item_key:?} is not visible"))?;
+        Ok(Some(SceneWireEvent {
+            node: row_id.0 as WireKey,
+            event: "click",
+            payload: String::new(),
+        }))
     }
 
-    /// Expand or collapse a visible `tree-view` branch and return ONLY the
-    /// `"toggle"` event (preserving the app's controlled selection).
+    /// Expand or collapse a visible `tree-view` branch.
     pub(crate) fn collection_tree_expand(
         &mut self,
         owner: NodeId,
         item_key: &str,
         expand: bool,
     ) -> Result<Option<SceneWireEvent>> {
-        let ev = {
-            let SceneHost {
-                collections,
-                scene,
-                collection_targets,
-                ..
-            } = self;
-            let Some(CollectionWidget::TreeView(tv)) = collections.get_mut(&owner) else {
-                return Err("node is not a tree-view".into());
-            };
-            let vis_idx = tv
-                .visible_index_of(item_key)
-                .ok_or_else(|| format!("tree item {item_key:?} is not visible"))?;
-            tv.handle_spec_expand(vis_idx, expand, scene, collection_targets)?
-        };
-        self.ensure_fonts_for_collection_owner(owner);
-        let _ = self.present_if_dirty();
-        Ok(ev)
+        if !matches!(
+            self.node_attr(owner, "spec-kind"),
+            Some("tree-view" | "tree-grid")
+        ) {
+            return Err("node is not a tree-view".into());
+        }
+        if is_effectively_disabled(&self.scene, owner) {
+            return Ok(None);
+        }
+        let row_id = self
+            .find_collection_row(owner, item_key)
+            .ok_or_else(|| format!("tree item {item_key:?} is not visible"))?;
+        match self.node_attr(row_id, "spec-expanded") {
+            Some("leaf") | None => Err(format!("tree item {item_key:?} has no children")),
+            Some("true") if expand => Ok(None),
+            Some("false") if !expand => Ok(None),
+            _ => Ok(Some(SceneWireEvent {
+                node: row_id.0 as WireKey,
+                event: if expand {
+                    "a11y-expand"
+                } else {
+                    "a11y-collapse"
+                },
+                payload: String::new(),
+            })),
+        }
     }
 
     /// Return whether a `tree-view` item is currently expanded.
@@ -2373,19 +2996,26 @@ impl SceneHost {
         owner: NodeId,
         item_key: &str,
     ) -> Result<bool> {
-        let Some(CollectionWidget::TreeView(tv)) = self.collections.get(&owner) else {
+        if !matches!(
+            self.node_attr(owner, "spec-kind"),
+            Some("tree-view" | "tree-grid")
+        ) {
             return Err("node is not a tree-view".into());
-        };
-        let entry = tv
-            .entries
-            .iter()
-            .find(|e| e.key == item_key)
-            .ok_or_else(|| format!("tree item {item_key:?} not found"))?;
-        let has_children = tv
-            .entries
-            .iter()
-            .any(|c| c.parent.as_deref() == Some(item_key));
-        Ok(has_children && entry.expanded)
+        }
+        if let Some(row_id) = self.find_collection_row(owner, item_key) {
+            return Ok(self.node_attr(row_id, "spec-expanded") == Some("true"));
+        }
+        if let Some(expanded_keys) = self.node_attr(owner, "spec-expanded-keys")
+            && expanded_keys.split('\u{001F}').any(|k| k == item_key)
+        {
+            return Ok(true);
+        }
+        if let Some(all_keys) = self.node_attr(owner, "spec-all-keys")
+            && all_keys.split('\u{001F}').any(|k| k == item_key)
+        {
+            return Ok(false);
+        }
+        Err(format!("tree item {item_key:?} not found"))
     }
 
     /// Return whether `(row_index, col_key)` is the active cell in a `data-grid`.
@@ -2395,54 +3025,31 @@ impl SceneHost {
         row_index: usize,
         col_key: &str,
     ) -> Result<bool> {
-        let Some(CollectionWidget::DataGrid(dg)) = self.collections.get(&owner) else {
-            return Err("node is not a data-grid".into());
-        };
-        let col_idx = dg
-            .columns
-            .iter()
-            .position(|c| c.key == col_key)
-            .ok_or_else(|| format!("grid column {col_key:?} not found"))?;
-        if row_index >= dg.rows.len() {
-            return Err(format!("grid row {row_index} out of bounds"));
-        }
-        Ok(dg.is_active_cell(row_index, col_idx))
+        let cell = self.find_grid_cell(owner, row_index, col_key)?;
+        Ok(self.node_attr(cell, "spec-cell-active") == Some("true"))
     }
 
-    /// Select cell `(row_index, col_key)` in a `data-grid` and return resulting wire events.
+    /// Select cell `(row_index, col_key)` in a `data-grid`.
     pub(crate) fn collection_grid_select_cell(
         &mut self,
         owner: NodeId,
         row_index: usize,
         col_key: &str,
     ) -> Result<Vec<SceneWireEvent>> {
-        let (ev, focus_id) = {
-            let SceneHost {
-                collections,
-                scene,
-                collection_targets,
-                ..
-            } = self;
-            let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) else {
-                return Err("node is not a data-grid".into());
-            };
-            let col_idx = dg
-                .columns
-                .iter()
-                .position(|c| c.key == col_key)
-                .ok_or_else(|| format!("grid column {col_key:?} not found"))?;
-            if row_index >= dg.rows.len() {
-                return Err(format!("grid row {row_index} out of bounds"));
-            }
-            let ev = dg.handle_cell_click(row_index, col_idx, scene, collection_targets);
-            let focus = (!dg.disabled).then(|| dg.scroll_node_id());
-            (ev, focus)
-        };
-        if let Some(focus) = focus_id {
-            let _ = self.scene.set_focus(Some(focus));
+        let cell = self.find_grid_cell(owner, row_index, col_key)?;
+        if is_effectively_disabled(&self.scene, owner) {
+            return Ok(Vec::new());
         }
-        let _ = self.present_if_dirty();
-        Ok(ev.into_iter().collect())
+        if !self.scene.set_focus(Some(cell))
+            && let Some(scroll) = self.collection_scroll_node(owner)
+        {
+            let _ = self.scene.set_focus(Some(scroll));
+        }
+        Ok(vec![SceneWireEvent {
+            node: cell.0 as WireKey,
+            event: "click",
+            payload: String::new(),
+        }])
     }
 
     /// Select a rectangular range from `(first_row, first_col)` to `(last_row, last_col)` in a `data-grid`.
@@ -2454,35 +3061,19 @@ impl SceneHost {
         last_row: usize,
         last_col: &str,
     ) -> Result<Vec<SceneWireEvent>> {
-        let (ev, focus_id) = {
-            let SceneHost {
-                collections,
-                scene,
-                collection_targets,
-                ..
-            } = self;
-            let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) else {
-                return Err("node is not a data-grid".into());
-            };
-            let c0 = dg
-                .columns
-                .iter()
-                .position(|c| c.key == first_col)
-                .ok_or_else(|| format!("grid column {first_col:?} not found"))?;
-            let c1 = dg
-                .columns
-                .iter()
-                .position(|c| c.key == last_col)
-                .ok_or_else(|| format!("grid column {last_col:?} not found"))?;
-            let ev = dg.select_range(first_row, c0, last_row, c1, scene, collection_targets)?;
-            let focus = (!dg.disabled).then(|| dg.scroll_node_id());
-            (ev, focus)
-        };
-        if let Some(focus) = focus_id {
-            let _ = self.scene.set_focus(Some(focus));
+        let _ = self.find_grid_cell(owner, first_row, first_col)?;
+        let _ = self.find_grid_cell(owner, last_row, last_col)?;
+        if is_effectively_disabled(&self.scene, owner) {
+            return Ok(Vec::new());
         }
-        let _ = self.present_if_dirty();
-        Ok(ev.into_iter().collect())
+        if let Some(scroll) = self.collection_scroll_node(owner) {
+            let _ = self.scene.set_focus(Some(scroll));
+        }
+        Ok(vec![SceneWireEvent {
+            node: owner.0 as WireKey,
+            event: "spec-select-range",
+            payload: format!("{first_row}\0{first_col}\0{last_row}\0{last_col}"),
+        }])
     }
 
     /// Select cell `(row_index, col_key)` and open its inline editor in a `data-grid`.
@@ -2492,189 +3083,119 @@ impl SceneHost {
         row_index: usize,
         col_key: &str,
     ) -> Result<Vec<SceneWireEvent>> {
-        let events = {
-            let SceneHost {
-                collections,
-                scene,
-                collection_targets,
-                ..
-            } = self;
-            let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) else {
-                return Err("node is not a data-grid".into());
-            };
-            let col_idx = dg
-                .columns
-                .iter()
-                .position(|c| c.key == col_key)
-                .ok_or_else(|| format!("grid column {col_key:?} not found"))?;
-            if row_index >= dg.rows.len() {
-                return Err(format!("grid row {row_index} out of bounds"));
-            }
-            if dg.disabled {
-                return Err("grid is disabled".into());
-            }
-            if !dg.rows[row_index]
-                .cells
-                .get(col_idx)
-                .is_some_and(|c| c.editable)
-            {
-                return Err(format!(
-                    "cannot edit read-only grid cell ({row_index}, {col_key:?})"
-                ));
-            }
-            let sel_ev = dg.handle_cell_click(row_index, col_idx, scene, collection_targets);
-            dg.begin_edit(None, scene, collection_targets)
-                .map_err(|e| format!("cannot edit grid cell ({row_index}, {col_key:?}): {e:?}"))?;
-            sel_ev.into_iter().collect()
-        };
-        let _ = self.present_if_dirty();
-        Ok(events)
+        let cell = self.find_grid_cell(owner, row_index, col_key)?;
+        if is_effectively_disabled(&self.scene, owner) {
+            return Err("grid is disabled".into());
+        }
+        if self.node_attr(cell, "spec-cell-editable") != Some("true") {
+            return Err(format!(
+                "cannot edit read-only grid cell ({row_index}, {col_key:?})"
+            ));
+        }
+        let _ = self.scene.set_focus(Some(cell));
+        Ok(vec![SceneWireEvent {
+            node: cell.0 as WireKey,
+            event: "double-click",
+            payload: String::new(),
+        }])
     }
 
     /// Replace the draft text of an open inline editor in a `data-grid`.
-    pub(crate) fn collection_grid_fill_cell(&mut self, owner: NodeId, draft: &str) -> Result<()> {
-        self.ensure_fonts_for_text(draft);
-        {
-            let SceneHost {
-                collections, scene, ..
-            } = self;
-            let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) else {
-                return Err("node is not a data-grid".into());
-            };
-            if !dg.update_editor_draft(draft, scene) {
-                return Err("no grid editor is open".into());
-            }
+    pub(crate) fn collection_grid_fill_cell(
+        &mut self,
+        owner: NodeId,
+        draft: &str,
+    ) -> Result<Vec<SceneWireEvent>> {
+        if self.node_attr(owner, "spec-kind") != Some("data-grid") {
+            return Err("node is not a data-grid".into());
         }
+        let editor = self
+            .find_descendant_with_kind(owner, "grid-editor")
+            .ok_or("no grid editor is open")?;
+        self.ensure_fonts_for_text(draft);
+        self.scene.set_text(editor, draft);
         let _ = self.present_if_dirty();
-        Ok(())
+        Ok(vec![SceneWireEvent {
+            node: editor.0 as WireKey,
+            event: "input",
+            payload: draft.to_owned(),
+        }])
     }
 
     /// Commit the open inline editor in a `data-grid`, or return `Ok(None)` when
-    /// no editor is currently open (for example after the edited row was filtered out).
+    /// no editor is currently open.
     pub(crate) fn collection_grid_commit_cell(
         &mut self,
         owner: NodeId,
     ) -> Result<Option<SceneWireEvent>> {
-        let ev = {
-            let SceneHost {
-                collections,
-                scene,
-                collection_targets,
-                ..
-            } = self;
-            let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) else {
-                return Err("node is not a data-grid".into());
-            };
-            if !dg.is_editing() {
-                return Ok(None);
-            }
-            let ev = dg
-                .commit_edit(scene, collection_targets)
-                .map_err(|e| format!("cannot commit grid cell: {e:?}"))?;
-            Some(ev)
+        if self.node_attr(owner, "spec-kind") != Some("data-grid") {
+            return Err("node is not a data-grid".into());
+        }
+        let Some(editor) = self.find_descendant_with_kind(owner, "grid-editor") else {
+            return Ok(None);
         };
-        let _ = self.present_if_dirty();
-        Ok(ev)
+        Ok(Some(SceneWireEvent {
+            node: editor.0 as WireKey,
+            event: "grid-commit",
+            payload: String::new(),
+        }))
     }
 
     /// Cancel the open inline editor in a `data-grid`.
-    pub(crate) fn collection_grid_cancel_cell(&mut self, owner: NodeId) -> Result<()> {
-        {
-            let SceneHost {
-                collections,
-                scene,
-                collection_targets,
-                ..
-            } = self;
-            let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) else {
-                return Err("node is not a data-grid".into());
-            };
-            let _ = dg.cancel_edit(scene, collection_targets);
-        }
-        let _ = self.present_if_dirty();
-        Ok(())
-    }
-
-    /// Select, edit, and commit cell `(row_index, col_key)` with `draft` in a `data-grid`.
-    #[cfg(test)]
-    pub(crate) fn collection_grid_edit_cell(
+    pub(crate) fn collection_grid_cancel_cell(
         &mut self,
         owner: NodeId,
-        row_index: usize,
-        col_key: &str,
-        draft: &str,
     ) -> Result<Vec<SceneWireEvent>> {
-        self.ensure_fonts_for_text(draft);
-        let events = {
-            let SceneHost {
-                collections,
-                scene,
-                collection_targets,
-                ..
-            } = self;
-            let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) else {
-                return Err("node is not a data-grid".into());
-            };
-            let col_idx = dg
-                .columns
-                .iter()
-                .position(|c| c.key == col_key)
-                .ok_or_else(|| format!("grid column {col_key:?} not found"))?;
-            if row_index >= dg.rows.len() {
-                return Err(format!("grid row {row_index} out of bounds"));
-            }
-            if dg.disabled {
-                return Err("grid is disabled".into());
-            }
-            if !dg.rows[row_index]
-                .cells
-                .get(col_idx)
-                .is_some_and(|c| c.editable)
-            {
-                return Err(format!(
-                    "cannot edit read-only grid cell ({row_index}, {col_key:?})"
-                ));
-            }
-            let sel_ev = dg.handle_cell_click(row_index, col_idx, scene, collection_targets);
-            dg.begin_edit(Some(draft), scene, collection_targets)
-                .map_err(|e| format!("cannot edit grid cell ({row_index}, {col_key:?}): {e:?}"))?;
-            let edit_ev = dg.commit_edit(scene, collection_targets).map_err(|e| {
-                format!("cannot commit grid cell ({row_index}, {col_key:?}): {e:?}")
-            })?;
-            let mut out = Vec::with_capacity(2);
-            if let Some(ev) = sel_ev {
-                out.push(ev);
-            }
-            out.push(edit_ev);
-            out
+        if self.node_attr(owner, "spec-kind") != Some("data-grid") {
+            return Err("node is not a data-grid".into());
+        }
+        let Some(editor) = self.find_descendant_with_kind(owner, "grid-editor") else {
+            return Ok(Vec::new());
         };
-        let _ = self.present_if_dirty();
-        Ok(events)
+        Ok(vec![SceneWireEvent {
+            node: editor.0 as WireKey,
+            event: "grid-cancel",
+            payload: String::new(),
+        }])
     }
 
-    /// Validate and emit a rectangular TSV paste on a `data-grid`.
-    /// When the grid listens to `"grid-paste"` (`Ui.data_grid`), encodes the
-    /// `Ui.grid_paste_from_payload` wire payload so Roc validates and delivers
-    /// structured `GridPasteError`s to the app.
+    fn grid_paste_context(&self, owner: NodeId) -> (usize, Option<usize>) {
+        let rows = self.collect_descendants_with_kind(owner, "grid-row");
+        let total = self
+            .find_virtual_scroll_node(owner)
+            .and_then(|s| self.scene.node(s))
+            .and_then(|n| n.scroll_props.virtual_count.map(|c| c as usize))
+            .unwrap_or(rows.len());
+        let mut active_row = None;
+        for (ordinal, &r) in rows.iter().enumerate() {
+            let cells = self.collect_descendants_with_kind(r, "grid-cell");
+            if cells
+                .iter()
+                .any(|&c| self.node_attr(c, "spec-cell-active") == Some("true"))
+            {
+                active_row = Some(self.grid_row_logical_index(owner, r, ordinal));
+                break;
+            }
+        }
+        (total, active_row)
+    }
+
+    /// Deliver a rectangular TSV paste on a pure-Roc `data-grid`.
     pub(crate) fn collection_grid_paste(
         &mut self,
         owner: NodeId,
         tsv: &str,
     ) -> Result<Vec<SceneWireEvent>> {
-        let Some(CollectionWidget::DataGrid(dg)) = self.collections.get(&owner) else {
+        if self.node_attr(owner, "spec-kind") != Some("data-grid") {
             return Err("node is not a data-grid".into());
-        };
-        if dg.listens_grid_paste {
-            let clip = crate::clipboard::read::ClipboardText::from_text(tsv);
-            let ev = dg
-                .handle_grid_paste(clip)
-                .ok_or("the grid does not accept paste")?;
-            return Ok(vec![ev]);
         }
-        let (_plan, ev) = dg
-            .handle_paste(tsv)
-            .map_err(|e| format!("grid paste rejected: {e:?}"))?;
-        Ok(vec![ev])
+        let clip = crate::clipboard::read::ClipboardText::from_text(tsv);
+        let (total, active_row) = self.grid_paste_context(owner);
+        Ok(vec![SceneWireEvent {
+            node: owner.0 as WireKey,
+            event: "grid-paste",
+            payload: encode_clipboard_paste_payload(clip, total, active_row),
+        }])
     }
 
     /// Return the committed text value of cell `(row_index, col_key)` in a `data-grid`.
@@ -2684,12 +3205,12 @@ impl SceneHost {
         row_index: usize,
         col_key: &str,
     ) -> Option<String> {
-        let CollectionWidget::DataGrid(dg) = self.collections.get(&owner)? else {
-            return None;
-        };
-        let col_idx = dg.columns.iter().position(|c| c.key == col_key)?;
-        let cell = dg.rows.get(row_index)?.cells.get(col_idx)?;
-        Some(cell.value.clone())
+        let cell = self.find_grid_cell(owner, row_index, col_key).ok()?;
+        Some(
+            self.node_attr(cell, "spec-cell-text")
+                .unwrap_or("")
+                .to_owned(),
+        )
     }
 
     /// Return the validation feedback message of cell `(row_index, col_key)` in a `data-grid`.
@@ -2699,12 +3220,12 @@ impl SceneHost {
         row_index: usize,
         col_key: &str,
     ) -> Option<String> {
-        let CollectionWidget::DataGrid(dg) = self.collections.get(&owner)? else {
-            return None;
-        };
-        let col_idx = dg.columns.iter().position(|c| c.key == col_key)?;
-        let cell = dg.rows.get(row_index)?.cells.get(col_idx)?;
-        Some(cell.feedback.clone())
+        let cell = self.find_grid_cell(owner, row_index, col_key).ok()?;
+        Some(
+            self.node_attr(cell, "spec-cell-feedback")
+                .unwrap_or("")
+                .to_owned(),
+        )
     }
 
     /// Advance active transitions on `WM_TIMER(SCENE_ANIM_TIMER)`.
@@ -2768,11 +3289,11 @@ impl SceneHost {
         match message {
             // The scene window class has `CS_DBLCLKS`, so the second click
             // of a pair arrives as `*BUTTONDBLCLK`: treat it as a press,
-            // except primary double-clicks on projected collection rows/cells
-            // which activate a `ListView` row or open a `DataGrid` cell editor.
+            // and for primary double-clicks on pure-Roc interactive collection
+            // targets (`list-row`, `grid-cell`, `grid-resize-handle`, `tree-item`),
+            // emit a `"double-click"` wire event directly.
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONDBLCLK
             | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK => {
-                self.grid_opened_by_keydown_char = None;
                 // SAFETY: Claim keyboard focus on click so key/IME routing activates
                 // unless this host serves a non-activating overlay (e.g. Tooltip).
                 if !self.non_activating && !self.hwnd.is_null() {
@@ -2781,67 +3302,32 @@ impl SceneHost {
                     }
                 }
                 let (x_dip, y_dip) = self.lparam_to_dip(lparam);
+                if let Some(open_owner) = self.open_combo_popup.as_ref().map(|p| p.owner_node) {
+                    let hit_open_header = self
+                        .scene
+                        .hit_test(x_dip, y_dip)
+                        .and_then(|hit| self.resolve_choice_target(hit))
+                        .is_some_and(|t| matches!(t, ChoiceTarget::ComboHeader { owner } if owner == open_owner));
+                    if !hit_open_header {
+                        self.close_combo_popup(false);
+                    }
+                }
                 if message == WM_LBUTTONDBLCLK
                     && let Some(hit) = self.scene.hit_test(x_dip, y_dip)
-                    && let Some(target) = self.resolve_collection_target(hit)
+                    && let Some(target) = self.double_click_target(hit)
+                    && !is_effectively_disabled(&self.scene, target)
                 {
-                    let mut consumed_dblclk = false;
-                    match target {
-                        CollectionTarget::ListRow { owner, item_index } => {
-                            let focus_id = if let Some(CollectionWidget::ListView(lv)) =
-                                self.collections.get(&owner)
-                            {
-                                if let Some(ev) = lv.handle_row_double_click(item_index) {
-                                    self.pending_wire_events.push(ev);
-                                }
-                                (!lv.disabled).then(|| lv.scroll_node_id())
-                            } else {
-                                None
-                            };
-                            if let Some(focus) = focus_id {
-                                let _ = self.scene.set_focus(Some(focus));
-                            }
-                            consumed_dblclk = true;
-                        }
-                        CollectionTarget::GridCell {
-                            owner,
-                            row_index,
-                            col_index,
-                        } => {
-                            let SceneHost {
-                                collections,
-                                scene,
-                                collection_targets,
-                                pending_wire_events,
-                                ..
-                            } = self;
-                            if let Some(CollectionWidget::DataGrid(dg)) =
-                                collections.get_mut(&owner)
-                            {
-                                match dg.handle_cell_double_click(
-                                    row_index,
-                                    col_index,
-                                    scene,
-                                    collection_targets,
-                                ) {
-                                    Ok(ev) => pending_wire_events.push(ev),
-                                    Err(_) if !dg.disabled => {
-                                        let _ = scene.set_focus(Some(dg.scroll_node_id()));
-                                    }
-                                    Err(_) => {}
-                                }
-                            }
-                            consumed_dblclk = true;
-                        }
-                        _ => {}
-                    }
-                    if consumed_dblclk {
-                        ime::update_ime_window_position(self.hwnd, &mut self.scene);
-                        self.collect_scene_events();
-                        let _ = self.present_if_dirty();
-                        let a11y = self.a11y.sync(&mut self.scene, &self.title);
-                        return (true, a11y);
-                    }
+                    let _ = self.scene.set_focus(Some(target));
+                    self.pending_wire_events.push(SceneWireEvent {
+                        node: target.0 as WireKey,
+                        event: "double-click",
+                        payload: String::new(),
+                    });
+                    ime::update_ime_window_position(self.hwnd, &mut self.scene);
+                    self.collect_scene_events();
+                    let _ = self.present_if_dirty();
+                    let a11y = self.a11y.sync(&mut self.scene, &self.title);
+                    return (true, a11y);
                 }
                 let button = match message {
                     WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => PointerButton::Primary,
@@ -2899,6 +3385,20 @@ impl SceneHost {
                             event: "overlay-open-request",
                             payload: String::new(),
                         });
+                    }
+                } else if message == WM_MBUTTONUP
+                    && let Some(mut cur) = self.scene.hit_test(x_dip, y_dip)
+                {
+                    loop {
+                        self.pending_wire_events.push(SceneWireEvent {
+                            node: cur.0 as crate::wire::Key,
+                            event: "middle-click",
+                            payload: String::new(),
+                        });
+                        let Some(parent) = self.scene.node(cur).and_then(|n| n.parent) else {
+                            break;
+                        };
+                        cur = parent;
                     }
                 }
                 let _ = self.present_if_dirty();
@@ -2998,7 +3498,6 @@ impl SceneHost {
                 (false, None)
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
-                self.grid_opened_by_keydown_char = None;
                 let mods = current_modifiers();
                 if let Some(key) = vk_to_key(wparam as u16) {
                     if mods.ctrl
@@ -3009,11 +3508,14 @@ impl SceneHost {
                         if ch.eq_ignore_ascii_case("c") {
                             if let Some(selected) = self.scene.copy_selected_text() {
                                 let _ = crate::clipboard::write(self.hwnd, &selected);
-                            } else if let Some(owner) = self.focused_closed_data_grid_owner()
-                                && let Some(CollectionWidget::DataGrid(dg)) =
-                                    self.collections.get(&owner)
-                                && let Some(tsv) = dg.copy_selection_tsv()
+                            } else if let Some(owner) = self
+                                .scene
+                                .focused()
+                                .and_then(|f| self.enclosing_data_grid(f))
+                                && let Some(tsv) = self.node_attr(owner, "spec-copy-tsv")
+                                && !tsv.is_empty()
                             {
+                                let tsv = tsv.to_owned();
                                 let _ = crate::clipboard::write(self.hwnd, &tsv);
                             }
                             return (true, None);
@@ -3041,45 +3543,54 @@ impl SceneHost {
                                     return (true, a11y);
                                 }
                             }
-                            if let Some(owner) = self.focused_closed_data_grid_owner()
-                                && let Some(CollectionWidget::DataGrid(dg)) =
-                                    self.collections.get(&owner)
+                            if let Some(owner) = self
+                                .scene
+                                .focused()
+                                .and_then(|f| self.enclosing_data_grid(f))
+                                && !is_effectively_disabled(&self.scene, owner)
                             {
-                                let wire_ev = if dg.listens_grid_paste {
-                                    dg.handle_grid_paste(clip)
-                                } else if let crate::clipboard::read::ClipboardText::Text(text) =
-                                    clip
-                                {
-                                    dg.handle_paste(&text).ok().map(|(_plan, ev)| ev)
-                                } else {
-                                    None
-                                };
-                                if let Some(ev) = wire_ev {
-                                    self.pending_wire_events.push(ev);
-                                    let _ = self.present_if_dirty();
-                                    let a11y = self.a11y.sync(&mut self.scene, &self.title);
-                                    return (true, a11y);
-                                }
+                                let (total, active_row) = self.grid_paste_context(owner);
+                                self.pending_wire_events.push(SceneWireEvent {
+                                    node: owner.0 as WireKey,
+                                    event: "grid-paste",
+                                    payload: encode_clipboard_paste_payload(
+                                        clip, total, active_row,
+                                    ),
+                                });
+                                let _ = self.present_if_dirty();
+                                let a11y = self.a11y.sync(&mut self.scene, &self.title);
+                                return (true, a11y);
                             }
                             return (true, None);
                         }
                     }
-                    if key == SceneKey::Tab && self.try_handle_grid_tab(mods) {
+                    if matches!(key, SceneKey::Named(ref s) if s == "F6")
+                        && !mods.ctrl
+                        && !mods.alt
+                        && !mods.meta
+                        && self.cycle_landmark(mods.shift)
+                    {
                         ime::update_ime_window_position(self.hwnd, &mut self.scene);
                         self.collect_scene_events();
                         let _ = self.present_if_dirty();
                         let a11y = self.a11y.sync(&mut self.scene, &self.title);
                         return (true, a11y);
                     }
-                    let closed_grid_before = if matches!(key, SceneKey::Character(_))
+                    if key == SceneKey::Tab
                         && !mods.ctrl
                         && !mods.alt
                         && !mods.meta
+                        && let Some(menu_root) = self.is_non_modal_menu_overlay()
                     {
-                        self.focused_closed_data_grid_owner()
-                    } else {
-                        None
-                    };
+                        self.pending_wire_events.push(SceneWireEvent {
+                            node: menu_root.0 as WireKey,
+                            event: "overlay-dismiss",
+                            payload: "escape".to_owned(),
+                        });
+                        let _ = self.present_if_dirty();
+                        let a11y = self.a11y.sync(&mut self.scene, &self.title);
+                        return (true, a11y);
+                    }
                     self.scene.key_down(key, mods);
                     ime::update_ime_window_position(self.hwnd, &mut self.scene);
                     self.collect_scene_events();
@@ -3095,12 +3606,6 @@ impl SceneHost {
                                 payload: String::new(),
                             });
                         }
-                    }
-                    if let Some(owner) = closed_grid_before
-                        && let Some(CollectionWidget::DataGrid(dg)) = self.collections.get(&owner)
-                        && dg.is_editing()
-                    {
-                        self.grid_opened_by_keydown_char = Some(owner);
                     }
                     let _ = self.present_if_dirty();
                     let a11y = self.a11y.sync(&mut self.scene, &self.title);
@@ -3128,46 +3633,6 @@ impl SceneHost {
                     let mut buf = [0u8; 4];
                     let s = ch.encode_utf8(&mut buf);
                     self.ensure_fonts_for_text(s);
-                    if let Some(owner) = self.grid_opened_by_keydown_char.take() {
-                        let SceneHost {
-                            collections, scene, ..
-                        } = self;
-                        if let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner)
-                            && dg.is_editing()
-                        {
-                            dg.update_editor_draft(s, scene);
-                            scene.key_down(SceneKey::End, Modifiers::default());
-                            ime::update_ime_window_position(self.hwnd, &mut self.scene);
-                            self.collect_scene_events();
-                            let _ = self.present_if_dirty();
-                            let a11y = self.a11y.sync(&mut self.scene, &self.title);
-                            return (true, a11y);
-                        }
-                    }
-                    if let Some(owner) = self.focused_closed_data_grid_owner() {
-                        let opened = {
-                            let SceneHost {
-                                collections,
-                                scene,
-                                collection_targets,
-                                ..
-                            } = self;
-                            if let Some(CollectionWidget::DataGrid(dg)) =
-                                collections.get_mut(&owner)
-                            {
-                                dg.begin_edit(Some(s), scene, collection_targets).is_ok()
-                            } else {
-                                false
-                            }
-                        };
-                        if opened {
-                            ime::update_ime_window_position(self.hwnd, &mut self.scene);
-                            self.collect_scene_events();
-                            let _ = self.present_if_dirty();
-                            let a11y = self.a11y.sync(&mut self.scene, &self.title);
-                            return (true, a11y);
-                        }
-                    }
                     self.scene.text_input(s);
                     ime::update_ime_window_position(self.hwnd, &mut self.scene);
                     self.collect_scene_events();
@@ -3201,17 +3666,29 @@ impl SceneHost {
                 (handled, a11y)
             }
             WM_SETFOCUS => {
+                self.scene.set_window_focused(true);
                 if self.scene.focused().is_none() {
-                    let _ = self.scene.focus_next();
+                    if let Some(menu_root) = self.is_non_modal_menu_overlay()
+                        && let Some(first_item) =
+                            self.collect_menu_items(menu_root).into_iter().next()
+                    {
+                        let _ = self.scene.set_focus(Some(first_item));
+                    } else {
+                        let _ = self.scene.focus_next();
+                    }
                     self.collect_scene_events();
                     let _ = self.present_if_dirty();
                     let _ = self.a11y.sync(&mut self.scene, &self.title);
+                } else {
+                    let _ = self.present_if_dirty();
                 }
                 let a11y = self.a11y.set_focus(true);
                 ime::update_ime_window_position(self.hwnd, &mut self.scene);
                 (false, a11y)
             }
             WM_KILLFOCUS => {
+                self.scene.set_window_focused(false);
+                let _ = self.present_if_dirty();
                 let a11y = self.a11y.set_focus(false);
                 (false, a11y)
             }
@@ -3223,6 +3700,7 @@ impl SceneHost {
                 (false, None)
             }
             WM_ENTERMENULOOP => {
+                self.close_combo_popup(false);
                 self.scene.cancel_capture();
                 self.collect_scene_events();
                 let a11y = self.a11y.set_menu_loop(true);
@@ -3233,6 +3711,7 @@ impl SceneHost {
                 (false, a11y)
             }
             WM_ENTERSIZEMOVE => {
+                self.close_combo_popup(false);
                 self.scene.cancel_capture();
                 self.collect_scene_events();
                 let a11y = self.a11y.set_size_move(true);
@@ -3249,8 +3728,13 @@ impl SceneHost {
                 }
                 if applied {
                     self.collect_scene_events();
+                    if !self.pending_realize_completions.is_empty() {
+                        self.layout_to_client();
+                        self.collect_scene_events();
+                    }
                     let _ = self.present_if_dirty();
                     let a11y = self.a11y.sync(&mut self.scene, &self.title);
+                    self.flush_realize_completions();
                     return (true, a11y);
                 }
                 (true, None)
@@ -3515,190 +3999,415 @@ impl SceneHost {
         if picks > 0 {
             crate::work::add(crate::work::Op::Pick, picks);
         }
-        let raw_events = self.scene.drain_events();
-        let mut clicked_collection_nodes: HashSet<NodeId> = HashSet::new();
-        for ev in raw_events {
-            if self.handle_choice_scene_event(&ev) {
-                continue;
+        self.drain_scene_work_counters();
+        let mut clicked_choice_nodes: HashSet<NodeId> = HashSet::new();
+        for _pass in 0..4 {
+            let raw_events = self.scene.drain_events();
+            if raw_events.is_empty() {
+                break;
             }
-            if self.handle_collection_scene_event(&ev, &mut clicked_collection_nodes) {
-                continue;
-            }
-            if self.handle_split_scene_event(&ev) {
-                continue;
-            }
-            match ev {
-                SceneEvent::Click { node } => {
-                    if !is_effectively_disabled(&self.scene, node) {
+            for ev in raw_events {
+                if self.handle_choice_scene_event(&ev, &mut clicked_choice_nodes) {
+                    continue;
+                }
+                if self.handle_split_scene_event(&ev) {
+                    continue;
+                }
+                match ev {
+                    SceneEvent::Click { node } => {
+                        if !is_effectively_disabled(&self.scene, node) {
+                            self.pending_wire_events.push(SceneWireEvent {
+                                node: node.0 as WireKey,
+                                event: "click",
+                                payload: String::new(),
+                            });
+                        }
+                    }
+                    SceneEvent::PointerDown {
+                        node,
+                        x_frac,
+                        y_frac,
+                        x_dip,
+                        y_dip,
+                        button,
+                    } => {
+                        if !is_effectively_disabled(&self.scene, node) {
+                            self.pending_wire_events.push(SceneWireEvent {
+                                node: node.0 as WireKey,
+                                event: "pointer-down",
+                                payload: format_pointer_payload(
+                                    x_frac, y_frac, x_dip, y_dip, button,
+                                ),
+                            });
+                        }
+                    }
+                    SceneEvent::PointerMove {
+                        node,
+                        x_frac,
+                        y_frac,
+                        x_dip,
+                        y_dip,
+                        button,
+                    } => {
+                        if !is_effectively_disabled(&self.scene, node) {
+                            self.pending_wire_events.push(SceneWireEvent {
+                                node: node.0 as WireKey,
+                                event: "pointer-move",
+                                payload: format_pointer_payload(
+                                    x_frac, y_frac, x_dip, y_dip, button,
+                                ),
+                            });
+                        }
+                    }
+                    SceneEvent::PointerUp {
+                        node,
+                        x_frac,
+                        y_frac,
+                        x_dip,
+                        y_dip,
+                        button,
+                    } => {
+                        if !is_effectively_disabled(&self.scene, node) {
+                            self.pending_wire_events.push(SceneWireEvent {
+                                node: node.0 as WireKey,
+                                event: "pointer-up",
+                                payload: format_pointer_payload(
+                                    x_frac, y_frac, x_dip, y_dip, button,
+                                ),
+                            });
+                        }
+                    }
+                    SceneEvent::PointerCancel { .. } => {}
+                    SceneEvent::HoverChange { node, hovered } => {
                         self.pending_wire_events.push(SceneWireEvent {
                             node: node.0 as WireKey,
-                            event: "click",
+                            event: "hover-change",
+                            payload: if hovered { "true" } else { "false" }.to_owned(),
+                        });
+                    }
+                    SceneEvent::FocusChange { node, focused } => {
+                        self.pending_wire_events.push(SceneWireEvent {
+                            node: node.0 as WireKey,
+                            event: "focus-change",
+                            payload: if focused { "true" } else { "false" }.to_owned(),
+                        });
+                        self.pending_wire_events.push(SceneWireEvent {
+                            node: node.0 as WireKey,
+                            event: if focused { "focus" } else { "blur" },
                             payload: String::new(),
                         });
                     }
-                }
-                SceneEvent::PointerDown {
-                    node,
-                    x_frac,
-                    y_frac,
-                    x_dip,
-                    y_dip,
-                    button,
-                } => {
-                    if !is_effectively_disabled(&self.scene, node) {
+                    SceneEvent::KeyUp { node, key, mods } => {
                         self.pending_wire_events.push(SceneWireEvent {
                             node: node.0 as WireKey,
-                            event: "pointer-down",
-                            payload: format_pointer_payload(x_frac, y_frac, x_dip, y_dip, button),
+                            event: "key-up",
+                            payload: format_key_payload(&key, mods),
                         });
                     }
-                }
-                SceneEvent::PointerMove {
-                    node,
-                    x_frac,
-                    y_frac,
-                    x_dip,
-                    y_dip,
-                    button,
-                } => {
-                    if !is_effectively_disabled(&self.scene, node) {
+                    SceneEvent::KeyDown { node, key, mods } => {
+                        let unmodified = !mods.ctrl && !mods.alt && !mods.meta && !mods.shift;
+
+                        // RadioGroup arrow-key focus sync: move focus to the next/prev
+                        // enabled radio (wrapping), synthesize `click` on it, and skip
+                        // emitting raw arrow `key-down` so Roc's `step_radio_selection`
+                        // does not double-step.
+                        if unmodified
+                            && matches!(
+                                key,
+                                SceneKey::ArrowUp
+                                    | SceneKey::ArrowDown
+                                    | SceneKey::ArrowLeft
+                                    | SceneKey::ArrowRight
+                            )
+                            && !is_effectively_disabled(&self.scene, node)
+                            && self
+                                .scene
+                                .node(node)
+                                .is_some_and(|n| n.a11y.role == Some(A11yRole::Radio))
+                            && let Some(next_radio) = self.next_radio_in_group(node, &key)
+                        {
+                            let _ = self.scene.set_focus(Some(next_radio));
+                            self.pending_wire_events.push(SceneWireEvent {
+                                node: next_radio.0 as WireKey,
+                                event: "click",
+                                payload: String::new(),
+                            });
+                            continue;
+                        }
+
+                        // Platform Primitive contract:
+                        // - Enter or Space (unmodified) on an enabled `button`, `link`, `tab`,
+                        //   `disclosure`, or `menu-item` synthesizes `click`.
+                        // - Space (unmodified) on an enabled `checkbox`, `switch`, or `radio`
+                        //   synthesizes `click` (required by Windows UIA / ToggleSwitch Space
+                        //   interaction).
+                        let synth_click = !mods.ctrl
+                            && !mods.alt
+                            && !mods.meta
+                            && !is_effectively_disabled(&self.scene, node)
+                            && self.scene.node(node).is_some_and(|n| match key {
+                                SceneKey::Enter => matches!(
+                                    n.a11y.role,
+                                    Some(
+                                        A11yRole::Button
+                                            | A11yRole::Link
+                                            | A11yRole::Disclosure
+                                            | A11yRole::Tab
+                                            | A11yRole::MenuItem
+                                    )
+                                ),
+                                SceneKey::Space => matches!(
+                                    n.a11y.role,
+                                    Some(
+                                        A11yRole::Button
+                                            | A11yRole::Link
+                                            | A11yRole::Disclosure
+                                            | A11yRole::Tab
+                                            | A11yRole::MenuItem
+                                            | A11yRole::CheckBox
+                                            | A11yRole::Switch
+                                            | A11yRole::Radio
+                                    )
+                                ),
+                                _ => false,
+                            });
+                        // Prevent Enter/Space on a nested Role::Button (e.g. `tab-close`
+                        // inside `Role::Tab`) without its own `key-down` handler from
+                        // bubbling `key-down` into its interactive ancestor.
+                        let suppress_key_down_bubble = synth_click
+                            && self
+                                .scene
+                                .node(node)
+                                .is_some_and(|n| n.a11y.role == Some(A11yRole::Button))
+                            && !self.key_down_listeners.contains(&node)
+                            && (self.node_attr(node, "spec-kind") == Some("tab-close")
+                                || self.has_interactive_key_ancestor(node));
+                        if !suppress_key_down_bubble {
+                            self.pending_wire_events.push(SceneWireEvent {
+                                node: node.0 as WireKey,
+                                event: "key-down",
+                                payload: format_key_payload(&key, mods),
+                            });
+                        }
+
+                        // Native Menu arrow-key / Home / End focus navigation across enabled MenuItems.
+                        if unmodified
+                            && matches!(
+                                key,
+                                SceneKey::ArrowUp
+                                    | SceneKey::ArrowDown
+                                    | SceneKey::Home
+                                    | SceneKey::End
+                            )
+                            && self
+                                .scene
+                                .node(node)
+                                .is_some_and(|n| n.kind != NodeKind::TextEdit)
+                            && let Some(next_item) = self.next_menu_item_for_key(node, &key)
+                        {
+                            let _ = self.scene.set_focus(Some(next_item));
+                        }
+
+                        // DataGrid cell arrow-key focus sync: keep `Scene::focused` aligned
+                        // with `active_cell` across cells in the same row or adjacent rows.
+                        if !mods.ctrl
+                            && !mods.alt
+                            && !mods.meta
+                            && matches!(
+                                key,
+                                SceneKey::ArrowLeft
+                                    | SceneKey::ArrowRight
+                                    | SceneKey::ArrowUp
+                                    | SceneKey::ArrowDown
+                            )
+                            && self.node_attr(node, "spec-kind") == Some("grid-cell")
+                            && self
+                                .scene
+                                .node(node)
+                                .is_some_and(|n| n.kind != NodeKind::TextEdit)
+                            && let Some(target_cell) = self.adjacent_grid_cell(node, &key)
+                        {
+                            let _ = self.scene.set_focus(Some(target_cell));
+                        }
+
+                        if self.node_attr(node, "spec-kind") == Some("grid-editor")
+                            && !mods.ctrl
+                            && !mods.alt
+                            && !mods.meta
+                        {
+                            if key == SceneKey::Enter && !mods.shift {
+                                self.pending_wire_events.push(SceneWireEvent {
+                                    node: node.0 as WireKey,
+                                    event: "grid-commit",
+                                    payload: String::new(),
+                                });
+                            } else if key == SceneKey::Escape {
+                                self.pending_wire_events.push(SceneWireEvent {
+                                    node: node.0 as WireKey,
+                                    event: "grid-cancel",
+                                    payload: String::new(),
+                                });
+                            }
+                        } else if self.node_attr(node, "spec-kind") == Some("collection-viewport")
+                            && unmodified
+                        {
+                            if key == SceneKey::Enter {
+                                self.pending_wire_events.push(SceneWireEvent {
+                                    node: node.0 as WireKey,
+                                    event: "collection-activate",
+                                    payload: String::new(),
+                                });
+                            } else if key == SceneKey::ArrowRight {
+                                self.pending_wire_events.push(SceneWireEvent {
+                                    node: node.0 as WireKey,
+                                    event: "collection-expand",
+                                    payload: String::new(),
+                                });
+                            } else if key == SceneKey::ArrowLeft {
+                                self.pending_wire_events.push(SceneWireEvent {
+                                    node: node.0 as WireKey,
+                                    event: "collection-collapse",
+                                    payload: String::new(),
+                                });
+                            }
+                        }
+                        if synth_click {
+                            self.pending_wire_events.push(SceneWireEvent {
+                                node: node.0 as WireKey,
+                                event: "click",
+                                payload: String::new(),
+                            });
+                        }
+                    }
+                    SceneEvent::TextInput { node, text } => {
                         self.pending_wire_events.push(SceneWireEvent {
                             node: node.0 as WireKey,
-                            event: "pointer-move",
-                            payload: format_pointer_payload(x_frac, y_frac, x_dip, y_dip, button),
+                            event: "input",
+                            payload: text,
                         });
                     }
-                }
-                SceneEvent::PointerUp {
-                    node,
-                    x_frac,
-                    y_frac,
-                    x_dip,
-                    y_dip,
-                    button,
-                } => {
-                    if !is_effectively_disabled(&self.scene, node) {
+                    SceneEvent::SelectionChange {
+                        node,
+                        anchor,
+                        focus,
+                    } => {
                         self.pending_wire_events.push(SceneWireEvent {
                             node: node.0 as WireKey,
-                            event: "pointer-up",
-                            payload: format_pointer_payload(x_frac, y_frac, x_dip, y_dip, button),
+                            event: "selection-change",
+                            payload: format!("{anchor},{focus}"),
                         });
                     }
-                }
-                SceneEvent::PointerCancel { .. } => {}
-                SceneEvent::HoverChange { node, hovered } => {
-                    self.pending_wire_events.push(SceneWireEvent {
-                        node: node.0 as WireKey,
-                        event: "hover-change",
-                        payload: if hovered { "true" } else { "false" }.to_owned(),
-                    });
-                }
-                SceneEvent::FocusChange { node, focused } => {
-                    self.pending_wire_events.push(SceneWireEvent {
-                        node: node.0 as WireKey,
-                        event: "focus-change",
-                        payload: if focused { "true" } else { "false" }.to_owned(),
-                    });
-                    self.pending_wire_events.push(SceneWireEvent {
-                        node: node.0 as WireKey,
-                        event: if focused { "focus" } else { "blur" },
-                        payload: String::new(),
-                    });
-                }
-                SceneEvent::KeyUp { node, key, mods } => {
-                    self.pending_wire_events.push(SceneWireEvent {
-                        node: node.0 as WireKey,
-                        event: "key-up",
-                        payload: format_key_payload(&key, mods),
-                    });
-                }
-                SceneEvent::KeyDown { node, key, mods } => {
-                    self.pending_wire_events.push(SceneWireEvent {
-                        node: node.0 as WireKey,
-                        event: "key-down",
-                        payload: format_key_payload(&key, mods),
-                    });
-                    // Platform Primitive contract:
-                    // - Enter or Space (unmodified) on an enabled `button`, `link`, `tab`,
-                    //   `disclosure`, or `menu-item` synthesizes `click`.
-                    // - Space (unmodified) on an enabled `checkbox`, `switch`, or `radio`
-                    //   synthesizes `click` (required by Windows UIA / ToggleSwitch Space
-                    //   interaction).
-                    let synth_click = !mods.ctrl
-                        && !mods.alt
-                        && !mods.meta
-                        && !is_effectively_disabled(&self.scene, node)
-                        && self.scene.node(node).is_some_and(|n| match key {
-                            SceneKey::Enter => matches!(
-                                n.a11y.role,
-                                Some(
-                                    A11yRole::Button
-                                        | A11yRole::Link
-                                        | A11yRole::Disclosure
-                                        | A11yRole::Tab
-                                        | A11yRole::MenuItem
-                                )
+                    SceneEvent::Wheel { node, dx, dy, mods } => {
+                        if !is_effectively_disabled(&self.scene, node) {
+                            self.pending_wire_events.push(SceneWireEvent {
+                                node: node.0 as WireKey,
+                                event: "wheel",
+                                payload: format!("{dx},{dy},{}", format_mods_plus(mods)),
+                            });
+                        }
+                    }
+                    SceneEvent::Scroll {
+                        node,
+                        x,
+                        y,
+                        view_w,
+                        view_h,
+                        content_w,
+                        content_h,
+                    } => {
+                        self.pending_wire_events.push(SceneWireEvent {
+                            node: node.0 as WireKey,
+                            event: "scroll",
+                            payload: format!("{x},{y},{view_w},{view_h},{content_w},{content_h}"),
+                        });
+                    }
+                    SceneEvent::ViewportWindow {
+                        node,
+                        start,
+                        count,
+                        total,
+                        scroll_y,
+                        view_height,
+                    } => {
+                        self.pending_wire_events.push(SceneWireEvent {
+                            node: node.0 as WireKey,
+                            event: "viewport-window",
+                            payload: format!("{start},{count},{total},{scroll_y},{view_height}"),
+                        });
+                    }
+                    SceneEvent::DragStart {
+                        node,
+                        source_key,
+                        channel,
+                    } => {
+                        self.pending_wire_events.push(SceneWireEvent {
+                            node: node.0 as WireKey,
+                            event: "drag-start",
+                            payload: format!("{source_key}\0{channel}"),
+                        });
+                    }
+                    SceneEvent::DragOver {
+                        node,
+                        source_key,
+                        target_key,
+                        channel,
+                        placement,
+                    } => {
+                        self.pending_wire_events.push(SceneWireEvent {
+                            node: node.0 as WireKey,
+                            event: "drag-over",
+                            payload: format!(
+                                "{source_key}\0{target_key}\0{channel}\0{}",
+                                placement.as_str()
                             ),
-                            SceneKey::Space => matches!(
-                                n.a11y.role,
-                                Some(
-                                    A11yRole::Button
-                                        | A11yRole::Link
-                                        | A11yRole::Disclosure
-                                        | A11yRole::Tab
-                                        | A11yRole::MenuItem
-                                        | A11yRole::CheckBox
-                                        | A11yRole::Switch
-                                        | A11yRole::Radio
-                                )
-                            ),
-                            _ => false,
-                        });
-                    if synth_click {
-                        self.pending_wire_events.push(SceneWireEvent {
-                            node: node.0 as WireKey,
-                            event: "click",
-                            payload: String::new(),
                         });
                     }
-                }
-                SceneEvent::TextInput { node, text } => {
-                    self.pending_wire_events.push(SceneWireEvent {
-                        node: node.0 as WireKey,
-                        event: "input",
-                        payload: text,
-                    });
-                }
-                SceneEvent::Scroll {
-                    node,
-                    x,
-                    y,
-                    view_w,
-                    view_h,
-                    content_w,
-                    content_h,
-                } => {
-                    self.pending_wire_events.push(SceneWireEvent {
-                        node: node.0 as WireKey,
-                        event: "scroll",
-                        payload: format!("{x},{y},{view_w},{view_h},{content_w},{content_h}"),
-                    });
-                }
-                SceneEvent::Mark {
-                    node,
-                    kind,
-                    layer_key,
-                    mark_id,
-                    world_x,
-                    world_y,
-                    x_dip,
-                    y_dip,
-                    button,
-                    mods,
-                    pointer,
-                } => {
-                    if !is_effectively_disabled(&self.scene, node) {
+                    SceneEvent::Drop {
+                        node,
+                        source_key,
+                        target_key,
+                        channel,
+                        placement,
+                    } => {
                         self.pending_wire_events.push(SceneWireEvent {
+                            node: node.0 as WireKey,
+                            event: "drop",
+                            payload: format!(
+                                "{source_key}\0{target_key}\0{channel}\0{}",
+                                placement.as_str()
+                            ),
+                        });
+                    }
+                    SceneEvent::DragEnd {
+                        node,
+                        source_key,
+                        channel,
+                        accepted,
+                    } => {
+                        self.pending_wire_events.push(SceneWireEvent {
+                            node: node.0 as WireKey,
+                            event: "drag-end",
+                            payload: format!(
+                                "{source_key}\0{channel}\0{}",
+                                if accepted { "accepted" } else { "cancelled" }
+                            ),
+                        });
+                    }
+                    SceneEvent::Mark {
+                        node,
+                        kind,
+                        layer_key,
+                        mark_id,
+                        world_x,
+                        world_y,
+                        x_dip,
+                        y_dip,
+                        button,
+                        mods,
+                        pointer,
+                    } => {
+                        if !is_effectively_disabled(&self.scene, node) {
+                            self.pending_wire_events.push(SceneWireEvent {
                             node: node.0 as WireKey,
                             event: kind.event_name(),
                             payload: format!(
@@ -3708,69 +4417,492 @@ impl SceneHost {
                                 pointer.word(),
                             ),
                         });
+                        }
                     }
-                }
-                SceneEvent::BufferError { node, slot, code } => {
-                    self.pending_wire_events.push(SceneWireEvent {
-                        node: node.0 as WireKey,
-                        event: "buffer-error",
-                        payload: format!("{slot}:{}", code.word()),
-                    });
-                }
-                SceneEvent::ViewportChange { node, change } => {
-                    let v = change.viewport;
-                    self.pending_wire_events.push(SceneWireEvent {
-                        node: node.0 as WireKey,
-                        event: "viewport-change",
-                        payload: format!(
-                            "{},{},{},{},{},{}",
-                            change.phase.word(),
-                            v.tx,
-                            v.ty,
-                            v.scale,
-                            change.source.word(),
-                            change.momentum
-                        ),
-                    });
-                }
-                SceneEvent::Size {
-                    node,
-                    width,
-                    height,
-                } => {
-                    self.pending_wire_events.push(SceneWireEvent {
-                        node: node.0 as WireKey,
-                        event: "size",
-                        payload: format!("{width},{height}"),
-                    });
-                }
-                SceneEvent::A11yAction { node, payload } => {
-                    // `platform/Primitive.roc::decode_a11y_action` accepts
-                    // `click`, `increment`, `decrement`, `expand`, `collapse`,
-                    // and `set-value:<f64>`; canvases take
-                    // `mark:<layer_key>:<mark_id>:<click|focus>`.
-                    let valid_wire_action = payload == "click"
-                        || payload == "increment"
-                        || payload == "decrement"
-                        || payload == "expand"
-                        || payload == "collapse"
-                        || payload.starts_with("set-value:")
-                        || payload.starts_with("mark:");
-                    if valid_wire_action && !is_effectively_disabled(&self.scene, node) {
+                    SceneEvent::BufferError { node, slot, code } => {
                         self.pending_wire_events.push(SceneWireEvent {
                             node: node.0 as WireKey,
-                            event: "a11y-action",
-                            payload,
+                            event: "buffer-error",
+                            payload: format!("{slot}:{}", code.word()),
                         });
+                    }
+                    SceneEvent::ViewportChange { node, change } => {
+                        let v = change.viewport;
+                        self.pending_wire_events.push(SceneWireEvent {
+                            node: node.0 as WireKey,
+                            event: "viewport-change",
+                            payload: format!(
+                                "{},{},{},{},{},{},{}",
+                                change.phase.word(),
+                                v.tx,
+                                v.ty,
+                                v.scale_x,
+                                v.scale_y,
+                                change.source.word(),
+                                change.momentum
+                            ),
+                        });
+                    }
+                    SceneEvent::BrushChange {
+                        node,
+                        phase,
+                        rect,
+                        mods,
+                    } => {
+                        if !is_effectively_disabled(&self.scene, node) {
+                            let axis = rect.axis.map_or("xy", host_scene::BrushAxis::word);
+                            let w = rect.world;
+                            let d = rect.dip;
+                            self.pending_wire_events.push(SceneWireEvent {
+                                node: node.0 as WireKey,
+                                event: "brush-change",
+                                payload: format!(
+                                    "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                                    phase.word(),
+                                    axis,
+                                    w.x0,
+                                    w.y0,
+                                    w.x1,
+                                    w.y1,
+                                    d.x0,
+                                    d.y0,
+                                    d.x1,
+                                    d.y1,
+                                    format_mods(mods),
+                                ),
+                            });
+                        }
+                    }
+                    SceneEvent::LassoChange {
+                        node,
+                        phase,
+                        world_points,
+                        dip_points,
+                        mods,
+                    } => {
+                        if !is_effectively_disabled(&self.scene, node) {
+                            let mut world_str = String::new();
+                            for (idx, p) in world_points.iter().enumerate() {
+                                if idx > 0 {
+                                    world_str.push(';');
+                                }
+                                use std::fmt::Write;
+                                let _ = write!(world_str, "{},{}", p.x, p.y);
+                            }
+                            let mut dip_str = String::new();
+                            for (idx, p) in dip_points.iter().enumerate() {
+                                if idx > 0 {
+                                    dip_str.push(';');
+                                }
+                                use std::fmt::Write;
+                                let _ = write!(dip_str, "{},{}", p.x, p.y);
+                            }
+                            self.pending_wire_events.push(SceneWireEvent {
+                                node: node.0 as WireKey,
+                                event: "lasso-change",
+                                payload: format!(
+                                    "{}|{}|{}|{}",
+                                    phase.word(),
+                                    world_str,
+                                    dip_str,
+                                    format_mods(mods),
+                                ),
+                            });
+                        }
+                    }
+                    SceneEvent::Size {
+                        node,
+                        width,
+                        height,
+                    } => {
+                        self.pending_wire_events.push(SceneWireEvent {
+                            node: node.0 as WireKey,
+                            event: "size",
+                            payload: format!("{width},{height}"),
+                        });
+                    }
+                    SceneEvent::A11yAction { node, payload } => {
+                        if let Some(idx_str) = payload.strip_prefix("realize-row:") {
+                            if let Ok(row_index) = idx_str.parse::<usize>() {
+                                if let Some(scroll_id) = self.collection_scroll_node(node) {
+                                    self.scene.scroll_to_index(
+                                        scroll_id,
+                                        row_index as u64,
+                                        ScrollAlign::Center,
+                                        ScrollBehavior::Instant,
+                                    );
+                                }
+                                self.pending_realize_completions.push((node, row_index));
+                            }
+                            continue;
+                        }
+                        if let Some(rest) = payload.strip_prefix("find-item:") {
+                            self.pending_wire_events.push(SceneWireEvent {
+                                node: node.0 as WireKey,
+                                event: "a11y-find",
+                                payload: rest.to_owned(),
+                            });
+                            continue;
+                        }
+                        // `platform/Primitive.roc::decode_a11y_action` accepts
+                        // `click`, `increment`, `decrement`, `expand`, `collapse`,
+                        // `select`, `add-to-selection`, `remove-from-selection`,
+                        // and `set-value:<value>`; canvases take
+                        // `mark:<layer_key>:<mark_id>:<click|focus>`.
+                        let valid_wire_action = payload == "click"
+                            || payload == "increment"
+                            || payload == "decrement"
+                            || payload == "expand"
+                            || payload == "collapse"
+                            || payload == "select"
+                            || payload == "add-to-selection"
+                            || payload == "remove-from-selection"
+                            || payload.starts_with("set-value:")
+                            || payload.starts_with("mark:");
+                        if valid_wire_action && !is_effectively_disabled(&self.scene, node) {
+                            let is_collection_node =
+                                self.synced_attrs.get(&node).is_some_and(|m| {
+                                    m.contains_key("spec-row-key")
+                                        || m.contains_key("spec-cell-col")
+                                        || m.contains_key("spec-col-key")
+                                });
+                            if is_collection_node {
+                                if let Some(val) = payload.strip_prefix("set-value:") {
+                                    self.pending_wire_events.push(SceneWireEvent {
+                                        node: node.0 as WireKey,
+                                        event: "a11y-set-value",
+                                        payload: val.to_owned(),
+                                    });
+                                } else if payload == "expand" {
+                                    self.pending_wire_events.push(SceneWireEvent {
+                                        node: node.0 as WireKey,
+                                        event: "a11y-expand",
+                                        payload: String::new(),
+                                    });
+                                } else if payload == "collapse" {
+                                    self.pending_wire_events.push(SceneWireEvent {
+                                        node: node.0 as WireKey,
+                                        event: "a11y-collapse",
+                                        payload: String::new(),
+                                    });
+                                } else if payload == "select" {
+                                    self.pending_wire_events.push(SceneWireEvent {
+                                        node: node.0 as WireKey,
+                                        event: "a11y-select",
+                                        payload: String::new(),
+                                    });
+                                }
+                            }
+                            self.pending_wire_events.push(SceneWireEvent {
+                                node: node.0 as WireKey,
+                                event: "a11y-action",
+                                payload,
+                            });
+                        }
                     }
                 }
             }
         }
     }
 
+    /// Find a focus-eligible `spec-kind="grid-editor"` descendant inside `cell`,
+    /// preferring a `NodeKind::TextEdit` editor when present.
+    fn find_focusable_grid_editor(&self, cell: NodeId) -> Option<NodeId> {
+        let mut fallback = None;
+        let mut stack = Vec::new();
+        if let Some(node) = self.scene.node(cell) {
+            for &cid in node.children.iter().rev() {
+                stack.push(cid);
+            }
+        }
+        let mut visited = 0usize;
+        let limit = self.scene.node_count().max(1);
+        while let Some(id) = stack.pop() {
+            visited += 1;
+            if visited > limit {
+                break;
+            }
+            let Some(node) = self.scene.node(id) else {
+                continue;
+            };
+            if self.node_attr(id, "spec-kind") == Some("grid-editor")
+                && !is_effectively_disabled(&self.scene, id)
+                && node.is_focus_eligible()
+            {
+                if node.kind == NodeKind::TextEdit {
+                    return Some(id);
+                }
+                if fallback.is_none() {
+                    fallback = Some(id);
+                }
+            }
+            for &cid in node.children.iter().rev() {
+                stack.push(cid);
+            }
+        }
+        fallback
+    }
+
+    /// Find the next or previous enabled `A11yRole::Radio` sibling (wrapping)
+    /// inside `radio`'s enclosing `spec-kind="radio-group"` / `A11yRole::RadioGroup`.
+    fn next_radio_in_group(&self, radio: NodeId, key: &SceneKey) -> Option<NodeId> {
+        let mut cursor = self.scene.node(radio).and_then(|n| n.parent);
+        let mut group = None;
+        let mut depth = 0usize;
+        while let Some(id) = cursor {
+            depth += 1;
+            if depth > 64 {
+                break;
+            }
+            if self.node_attr(id, "spec-kind") == Some("radio-group")
+                || self
+                    .scene
+                    .node(id)
+                    .is_some_and(|n| n.a11y.role == Some(A11yRole::RadioGroup))
+            {
+                group = Some(id);
+                break;
+            }
+            cursor = self.scene.node(id).and_then(|n| n.parent);
+        }
+        let group = group?;
+        if is_effectively_disabled(&self.scene, group) {
+            return None;
+        }
+        let mut radios = Vec::new();
+        let mut stack = vec![group];
+        let mut visited = 0usize;
+        let limit = self.scene.node_count().max(1);
+        while let Some(id) = stack.pop() {
+            visited += 1;
+            if visited > limit {
+                break;
+            }
+            let Some(node) = self.scene.node(id) else {
+                continue;
+            };
+            if node.a11y.role == Some(A11yRole::Radio) {
+                if !is_effectively_disabled(&self.scene, id) && node.is_focus_eligible() {
+                    radios.push(id);
+                }
+                continue;
+            }
+            for &cid in node.children.iter().rev() {
+                stack.push(cid);
+            }
+        }
+        if radios.is_empty() {
+            return None;
+        }
+        let pos = radios.iter().position(|&id| id == radio)?;
+        let next_idx = match key {
+            SceneKey::ArrowDown | SceneKey::ArrowRight => (pos + 1) % radios.len(),
+            SceneKey::ArrowUp | SceneKey::ArrowLeft => (pos + radios.len() - 1) % radios.len(),
+            _ => return None,
+        };
+        radios.get(next_idx).copied()
+    }
+
+    /// Return the root `NodeId` if this `SceneHost` represents a non-modal menu overlay.
+    fn is_non_modal_menu_overlay(&self) -> Option<NodeId> {
+        let root = self.scene.root()?;
+        let is_menu = self.node_attr(root, "overlay-kind") == Some("menu")
+            || self.node_attr(root, "spec-kind") == Some("menu")
+            || self
+                .scene
+                .node(root)
+                .is_some_and(|n| n.a11y.role == Some(A11yRole::Menu));
+        let is_modal = self.node_attr(root, "a11y-modal") == Some("true")
+            || self.node_attr(root, "overlay-modal") == Some("true")
+            || self.scene.node(root).is_some_and(|n| n.a11y.modal);
+        (is_menu && !is_modal).then_some(root)
+    }
+
+    /// Collect enabled, focus-eligible `A11yRole::MenuItem` descendants of `menu_root`
+    /// in DFS pre-order, stopping descent at nested submenu containers.
+    fn collect_menu_items(&self, menu_root: NodeId) -> Vec<NodeId> {
+        let mut items = Vec::new();
+        let mut stack = Vec::new();
+        if let Some(node) = self.scene.node(menu_root) {
+            for &cid in node.children.iter().rev() {
+                stack.push(cid);
+            }
+        }
+        let mut visited = 0usize;
+        let limit = self.scene.node_count().max(1);
+        while let Some(id) = stack.pop() {
+            visited += 1;
+            if visited > limit {
+                break;
+            }
+            let Some(node) = self.scene.node(id) else {
+                continue;
+            };
+            if node.a11y.role == Some(A11yRole::Menu)
+                || self.node_attr(id, "overlay-kind") == Some("menu")
+            {
+                continue;
+            }
+            if node.a11y.role == Some(A11yRole::MenuItem) {
+                if !is_effectively_disabled(&self.scene, id) && node.is_focus_eligible() {
+                    items.push(id);
+                }
+                continue;
+            }
+            for &cid in node.children.iter().rev() {
+                stack.push(cid);
+            }
+        }
+        items
+    }
+
+    /// Resolve native `ArrowDown`/`ArrowUp`/`Home`/`End` focus movement inside a menu.
+    fn next_menu_item_for_key(&self, current: NodeId, key: &SceneKey) -> Option<NodeId> {
+        let mut cursor = Some(current);
+        let mut menu_root = None;
+        let mut depth = 0usize;
+        while let Some(id) = cursor {
+            depth += 1;
+            if depth > 64 {
+                break;
+            }
+            if self
+                .scene
+                .node(id)
+                .is_some_and(|n| n.a11y.role == Some(A11yRole::Menu))
+                || self.node_attr(id, "overlay-kind") == Some("menu")
+                || self.node_attr(id, "spec-kind") == Some("menu")
+            {
+                menu_root = Some(id);
+                break;
+            }
+            cursor = self.scene.node(id).and_then(|n| n.parent);
+        }
+        let menu_root = menu_root?;
+        let items = self.collect_menu_items(menu_root);
+        if items.is_empty() {
+            return None;
+        }
+        let cur_idx = items.iter().position(|&id| id == current);
+        match key {
+            SceneKey::Home => items.first().copied(),
+            SceneKey::End => items.last().copied(),
+            SceneKey::ArrowDown => Some(match cur_idx {
+                Some(i) => items[(i + 1) % items.len()],
+                None => items[0],
+            }),
+            SceneKey::ArrowUp => Some(match cur_idx {
+                Some(i) => items[(i + items.len() - 1) % items.len()],
+                None => *items.last()?,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Resolve the adjacent focus-eligible `spec-kind="grid-cell"` for arrow-key
+    /// navigation inside a `DataGrid`.
+    fn adjacent_grid_cell(&self, cell: NodeId, key: &SceneKey) -> Option<NodeId> {
+        let row = self.enclosing_spec_kind(cell, &["grid-row"])?;
+        let row_cells = self.collect_descendants_with_kind(row, "grid-cell");
+        let col_idx = row_cells.iter().position(|&c| c == cell)?;
+        let candidate = match key {
+            SceneKey::ArrowLeft => col_idx
+                .checked_sub(1)
+                .and_then(|i| row_cells.get(i).copied()),
+            SceneKey::ArrowRight => row_cells.get(col_idx + 1).copied(),
+            SceneKey::ArrowUp | SceneKey::ArrowDown => {
+                let owner = self.enclosing_data_grid(row)?;
+                let rows = self.collect_descendants_with_kind(owner, "grid-row");
+                let row_idx = rows.iter().position(|&r| r == row)?;
+                let next_row = match key {
+                    SceneKey::ArrowUp => row_idx.checked_sub(1).and_then(|i| rows.get(i).copied()),
+                    SceneKey::ArrowDown => rows.get(row_idx + 1).copied(),
+                    _ => None,
+                }?;
+                let next_cells = self.collect_descendants_with_kind(next_row, "grid-cell");
+                if let Some(col_key) = self.node_attr(cell, "spec-col-key") {
+                    next_cells
+                        .iter()
+                        .copied()
+                        .find(|&c| self.node_attr(c, "spec-col-key") == Some(col_key))
+                        .or_else(|| next_cells.get(col_idx).copied())
+                } else {
+                    next_cells.get(col_idx).copied()
+                }
+            }
+            _ => None,
+        }?;
+        (!is_effectively_disabled(&self.scene, candidate)
+            && self
+                .scene
+                .node(candidate)
+                .is_some_and(|n| n.is_focus_eligible()))
+        .then_some(candidate)
+    }
+
+    /// True if any strict ancestor of `node` listens to `"key-down"` or holds an
+    /// interactive composite role (`Tab`, `Row`, `Cell`, `ListItem`, `TreeItem`, `Disclosure`).
+    fn has_interactive_key_ancestor(&self, node: NodeId) -> bool {
+        let mut cursor = self.scene.node(node).and_then(|n| n.parent);
+        let mut depth = 0usize;
+        while let Some(id) = cursor {
+            depth += 1;
+            if depth > 64 {
+                break;
+            }
+            if self.key_down_listeners.contains(&id) {
+                return true;
+            }
+            if self.scene.node(id).is_some_and(|n| {
+                matches!(
+                    n.a11y.role,
+                    Some(
+                        A11yRole::Tab
+                            | A11yRole::Row
+                            | A11yRole::Cell
+                            | A11yRole::ListItem
+                            | A11yRole::TreeItem
+                            | A11yRole::Disclosure
+                    )
+                )
+            }) {
+                return true;
+            }
+            cursor = self.scene.node(id).and_then(|n| n.parent);
+        }
+        false
+    }
+
+    fn select_choice_list_row(&mut self, owner: NodeId, index: usize) {
+        let action = self.choices.get(&owner).and_then(|widget| {
+            if widget.disabled {
+                return None;
+            }
+            let ctrl = widget.control_node_id();
+            let opt = widget.options.get(index)?;
+            let emit =
+                (opt.key != widget.selected_key).then(|| (widget.owner_wire_key, opt.key.clone()));
+            Some((ctrl, emit))
+        });
+        if let Some((ctrl, emit)) = action {
+            let _ = self.scene.set_focus(Some(ctrl));
+            if let Some((wire_key, chosen)) = emit {
+                self.pending_wire_events.push(SceneWireEvent {
+                    node: wire_key,
+                    event: "select",
+                    payload: chosen,
+                });
+            }
+        }
+    }
+
     /// Intercept events originating from synthetic projected `combo-box` /
     /// `list-box` nodes so synthetic `NodeId`s never leak onto the wire.
-    fn handle_choice_scene_event(&mut self, ev: &SceneEvent) -> bool {
+    fn handle_choice_scene_event(
+        &mut self,
+        ev: &SceneEvent,
+        clicked_choice_nodes: &mut HashSet<NodeId>,
+    ) -> bool {
         let node = match ev {
             SceneEvent::Click { node }
             | SceneEvent::PointerDown { node, .. }
@@ -3782,11 +4914,20 @@ impl SceneHost {
             | SceneEvent::KeyDown { node, .. }
             | SceneEvent::KeyUp { node, .. }
             | SceneEvent::TextInput { node, .. }
+            | SceneEvent::SelectionChange { node, .. }
+            | SceneEvent::Wheel { node, .. }
             | SceneEvent::Scroll { node, .. }
+            | SceneEvent::ViewportWindow { node, .. }
+            | SceneEvent::DragStart { node, .. }
+            | SceneEvent::DragOver { node, .. }
+            | SceneEvent::Drop { node, .. }
+            | SceneEvent::DragEnd { node, .. }
             | SceneEvent::A11yAction { node, .. }
             | SceneEvent::Mark { node, .. }
             | SceneEvent::BufferError { node, .. }
             | SceneEvent::ViewportChange { node, .. }
+            | SceneEvent::BrushChange { node, .. }
+            | SceneEvent::LassoChange { node, .. }
             | SceneEvent::Size { node, .. } => *node,
         };
         if !is_synth_choice_node(node) {
@@ -3797,36 +4938,63 @@ impl SceneHost {
         };
 
         match ev {
-            SceneEvent::Click { .. } => match target {
-                ChoiceTarget::ComboHeader { owner } => {
-                    if let Some(widget) = self.choices.get(&owner)
-                        && !widget.disabled
-                    {
-                        let ctrl = widget.control_node_id();
-                        let _ = self.scene.set_focus(Some(ctrl));
-                        self.toggle_combo_popup(owner);
+            SceneEvent::Click { .. } => {
+                clicked_choice_nodes.insert(node);
+                match target {
+                    ChoiceTarget::ComboHeader { owner } => {
+                        if let Some(widget) = self.choices.get(&owner)
+                            && !widget.disabled
+                        {
+                            let ctrl = widget.control_node_id();
+                            let _ = self.scene.set_focus(Some(ctrl));
+                            self.toggle_combo_popup(owner);
+                        }
                     }
+                    ChoiceTarget::ListRow { owner, index } => {
+                        self.select_choice_list_row(owner, index);
+                    }
+                    ChoiceTarget::ListScroll { .. } => {}
                 }
+            }
+            SceneEvent::A11yAction { payload, .. } => match target {
+                ChoiceTarget::ComboHeader { owner } => match payload.as_str() {
+                    "expand" => {
+                        let ctrl = self
+                            .choices
+                            .get(&owner)
+                            .filter(|w| !w.disabled && !w.popup_open)
+                            .map(ChoiceWidget::control_node_id);
+                        if let Some(ctrl) = ctrl {
+                            let _ = self.scene.set_focus(Some(ctrl));
+                            self.open_combo_popup(owner);
+                        }
+                    }
+                    "collapse" => {
+                        let is_open = self.choices.get(&owner).is_some_and(|w| w.popup_open)
+                            || self
+                                .open_combo_popup
+                                .as_ref()
+                                .is_some_and(|p| p.owner_node == owner);
+                        if is_open {
+                            self.close_combo_popup(true);
+                        }
+                    }
+                    "click" if !clicked_choice_nodes.contains(&node) => {
+                        if let Some(widget) = self.choices.get(&owner)
+                            && !widget.disabled
+                        {
+                            let ctrl = widget.control_node_id();
+                            let _ = self.scene.set_focus(Some(ctrl));
+                            self.toggle_combo_popup(owner);
+                        }
+                    }
+                    _ => {}
+                },
                 ChoiceTarget::ListRow { owner, index } => {
-                    let action = self.choices.get(&owner).and_then(|widget| {
-                        if widget.disabled {
-                            return None;
-                        }
-                        let ctrl = widget.control_node_id();
-                        let opt = widget.options.get(index)?;
-                        let emit = (opt.key != widget.selected_key)
-                            .then(|| (widget.owner_wire_key, opt.key.clone()));
-                        Some((ctrl, emit))
-                    });
-                    if let Some((ctrl, emit)) = action {
-                        let _ = self.scene.set_focus(Some(ctrl));
-                        if let Some((wire_key, chosen)) = emit {
-                            self.pending_wire_events.push(SceneWireEvent {
-                                node: wire_key,
-                                event: "select",
-                                payload: chosen,
-                            });
-                        }
+                    if payload == "select"
+                        || (payload == "click" && !clicked_choice_nodes.contains(&node))
+                    {
+                        self.select_choice_list_row(owner, index);
                     }
                 }
                 ChoiceTarget::ListScroll { .. } => {}
@@ -3920,494 +5088,6 @@ impl SceneHost {
         true
     }
 
-    /// Intercept events originating from synthetic projected `list-view`,
-    /// `tree-view`, and `data-grid` nodes so synthetic `NodeId`s never leak
-    /// onto the wire.
-    fn handle_collection_scene_event(
-        &mut self,
-        ev: &SceneEvent,
-        clicked_collection_nodes: &mut HashSet<NodeId>,
-    ) -> bool {
-        let node = match ev {
-            SceneEvent::Click { node }
-            | SceneEvent::PointerDown { node, .. }
-            | SceneEvent::PointerMove { node, .. }
-            | SceneEvent::PointerUp { node, .. }
-            | SceneEvent::PointerCancel { node }
-            | SceneEvent::HoverChange { node, .. }
-            | SceneEvent::FocusChange { node, .. }
-            | SceneEvent::KeyDown { node, .. }
-            | SceneEvent::KeyUp { node, .. }
-            | SceneEvent::TextInput { node, .. }
-            | SceneEvent::Scroll { node, .. }
-            | SceneEvent::A11yAction { node, .. }
-            | SceneEvent::Mark { node, .. }
-            | SceneEvent::BufferError { node, .. }
-            | SceneEvent::ViewportChange { node, .. }
-            | SceneEvent::Size { node, .. } => *node,
-        };
-        if !is_synth_collection_node(node) {
-            return false;
-        }
-        let Some(target) = self.resolve_collection_target(node) else {
-            return true;
-        };
-
-        match ev {
-            SceneEvent::Click { .. } => {
-                clicked_collection_nodes.insert(node);
-                self.dispatch_collection_click(target);
-            }
-            SceneEvent::Scroll { y, view_h, .. } => {
-                let owner = match target {
-                    CollectionTarget::ListScroll { owner } => {
-                        let SceneHost {
-                            collections,
-                            scene,
-                            collection_targets,
-                            ..
-                        } = self;
-                        if let Some(CollectionWidget::ListView(lv)) = collections.get_mut(&owner) {
-                            lv.set_viewport(*y, *view_h, scene, collection_targets);
-                        }
-                        Some(owner)
-                    }
-                    CollectionTarget::TreeScroll { owner } => {
-                        let SceneHost {
-                            collections,
-                            scene,
-                            collection_targets,
-                            ..
-                        } = self;
-                        if let Some(CollectionWidget::TreeView(tv)) = collections.get_mut(&owner) {
-                            tv.set_viewport(*y, *view_h, scene, collection_targets);
-                        }
-                        Some(owner)
-                    }
-                    CollectionTarget::GridScroll { owner } => {
-                        let SceneHost {
-                            collections,
-                            scene,
-                            collection_targets,
-                            ..
-                        } = self;
-                        if let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) {
-                            dg.set_viewport(*y, *view_h, scene, collection_targets);
-                        }
-                        Some(owner)
-                    }
-                    _ => None,
-                };
-                if let Some(owner) = owner {
-                    self.ensure_fonts_for_collection_owner(owner);
-                }
-            }
-            SceneEvent::KeyDown { key, mods, .. } => match target {
-                CollectionTarget::ListScroll { owner }
-                | CollectionTarget::ListRow { owner, .. }
-                | CollectionTarget::ListHeader { owner, .. } => {
-                    let SceneHost {
-                        collections,
-                        scene,
-                        collection_targets,
-                        pending_wire_events,
-                        ..
-                    } = self;
-                    if let Some(CollectionWidget::ListView(lv)) = collections.get_mut(&owner) {
-                        pending_wire_events.extend(lv.handle_key_down(
-                            key,
-                            *mods,
-                            scene,
-                            collection_targets,
-                        ));
-                    }
-                }
-                CollectionTarget::TreeScroll { owner }
-                | CollectionTarget::TreeRow { owner, .. }
-                | CollectionTarget::TreeChevron { owner, .. } => {
-                    let SceneHost {
-                        collections,
-                        scene,
-                        collection_targets,
-                        pending_wire_events,
-                        ..
-                    } = self;
-                    if let Some(CollectionWidget::TreeView(tv)) = collections.get_mut(&owner) {
-                        pending_wire_events.extend(tv.handle_key_down(
-                            key,
-                            *mods,
-                            scene,
-                            collection_targets,
-                        ));
-                    }
-                }
-                CollectionTarget::GridScroll { owner }
-                | CollectionTarget::GridCell { owner, .. }
-                | CollectionTarget::GridHeader { owner, .. }
-                | CollectionTarget::GridEditor { owner } => {
-                    let SceneHost {
-                        collections,
-                        scene,
-                        collection_targets,
-                        pending_wire_events,
-                        ..
-                    } = self;
-                    if let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) {
-                        pending_wire_events.extend(dg.handle_key_down(
-                            key,
-                            *mods,
-                            scene,
-                            collection_targets,
-                        ));
-                    }
-                }
-            },
-            SceneEvent::TextInput { text, .. } => match target {
-                CollectionTarget::GridEditor { owner } => {
-                    self.ensure_fonts_for_text(text);
-                    let SceneHost {
-                        collections, scene, ..
-                    } = self;
-                    if let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) {
-                        dg.update_editor_draft(text.clone(), scene);
-                    }
-                }
-                CollectionTarget::GridScroll { owner }
-                | CollectionTarget::GridCell { owner, .. }
-                    if !text.is_empty() && !text.chars().any(char::is_control) =>
-                {
-                    self.ensure_fonts_for_text(text);
-                    let SceneHost {
-                        collections,
-                        scene,
-                        collection_targets,
-                        ..
-                    } = self;
-                    if let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner)
-                        && !dg.is_editing()
-                    {
-                        let _ = dg.begin_edit(Some(text), scene, collection_targets);
-                    }
-                }
-                _ => {}
-            },
-            SceneEvent::A11yAction { payload, .. } => match target {
-                CollectionTarget::TreeRow {
-                    owner,
-                    visible_index,
-                }
-                | CollectionTarget::TreeChevron {
-                    owner,
-                    visible_index,
-                } => match payload.as_str() {
-                    "expand" | "collapse" => {
-                        let expand = payload == "expand";
-                        let SceneHost {
-                            collections,
-                            scene,
-                            collection_targets,
-                            pending_wire_events,
-                            ..
-                        } = self;
-                        if let Some(CollectionWidget::TreeView(tv)) = collections.get_mut(&owner) {
-                            pending_wire_events.extend(tv.handle_a11y_expand_collapse(
-                                visible_index,
-                                expand,
-                                scene,
-                                collection_targets,
-                            ));
-                        }
-                        self.ensure_fonts_for_collection_owner(owner);
-                    }
-                    "click" if !clicked_collection_nodes.contains(&node) => {
-                        self.dispatch_collection_click(target);
-                    }
-                    _ => {}
-                },
-                CollectionTarget::GridCell {
-                    owner,
-                    row_index,
-                    col_index,
-                } => {
-                    if payload == "click" && !clicked_collection_nodes.contains(&node) {
-                        self.dispatch_collection_click(target);
-                    } else if let Some(val) = payload.strip_prefix("set-value:") {
-                        self.ensure_fonts_for_text(val);
-                        let SceneHost {
-                            collections,
-                            scene,
-                            collection_targets,
-                            pending_wire_events,
-                            ..
-                        } = self;
-                        if let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) {
-                            if let Some(sel_ev) = dg.handle_cell_click(
-                                row_index,
-                                col_index,
-                                scene,
-                                collection_targets,
-                            ) {
-                                pending_wire_events.push(sel_ev);
-                            }
-                            if dg.begin_edit(Some(val), scene, collection_targets).is_ok()
-                                && let Ok(edit_ev) = dg.commit_edit(scene, collection_targets)
-                            {
-                                pending_wire_events.push(edit_ev);
-                            }
-                        }
-                    }
-                }
-                CollectionTarget::ListHeader { .. }
-                | CollectionTarget::ListRow { .. }
-                | CollectionTarget::GridHeader { .. }
-                    if payload == "click" && !clicked_collection_nodes.contains(&node) =>
-                {
-                    self.dispatch_collection_click(target);
-                }
-                _ => {}
-            },
-            SceneEvent::HoverChange { hovered, .. } => match target {
-                CollectionTarget::ListHeader { owner, col_index } => {
-                    let SceneHost {
-                        collections,
-                        scene,
-                        collection_targets,
-                        ..
-                    } = self;
-                    if let Some(CollectionWidget::ListView(lv)) = collections.get_mut(&owner) {
-                        let next = if *hovered {
-                            Some(col_index)
-                        } else if lv.hovered_header == Some(col_index) {
-                            None
-                        } else {
-                            lv.hovered_header
-                        };
-                        lv.set_hovered_header(next, scene, collection_targets);
-                    }
-                }
-                CollectionTarget::ListRow { owner, item_index } => {
-                    let SceneHost {
-                        collections,
-                        scene,
-                        collection_targets,
-                        ..
-                    } = self;
-                    if let Some(CollectionWidget::ListView(lv)) = collections.get_mut(&owner) {
-                        let next = if *hovered {
-                            Some(item_index)
-                        } else if lv.hovered_row == Some(item_index) {
-                            None
-                        } else {
-                            lv.hovered_row
-                        };
-                        lv.set_hovered_row(next, scene, collection_targets);
-                    }
-                }
-                CollectionTarget::TreeRow {
-                    owner,
-                    visible_index,
-                }
-                | CollectionTarget::TreeChevron {
-                    owner,
-                    visible_index,
-                } => {
-                    let SceneHost {
-                        collections,
-                        scene,
-                        collection_targets,
-                        ..
-                    } = self;
-                    if let Some(CollectionWidget::TreeView(tv)) = collections.get_mut(&owner) {
-                        let next = if *hovered {
-                            Some(visible_index)
-                        } else if tv.hovered_row == Some(visible_index) {
-                            None
-                        } else {
-                            tv.hovered_row
-                        };
-                        tv.set_hovered_row(next, scene, collection_targets);
-                    }
-                }
-                CollectionTarget::GridHeader { owner, col_index } => {
-                    let SceneHost {
-                        collections,
-                        scene,
-                        collection_targets,
-                        ..
-                    } = self;
-                    if let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) {
-                        let next = if *hovered {
-                            Some(col_index)
-                        } else if dg.hovered_header == Some(col_index) {
-                            None
-                        } else {
-                            dg.hovered_header
-                        };
-                        dg.set_hovered_header(next, scene, collection_targets);
-                    }
-                }
-                CollectionTarget::GridCell {
-                    owner, row_index, ..
-                } => {
-                    let SceneHost {
-                        collections,
-                        scene,
-                        collection_targets,
-                        ..
-                    } = self;
-                    if let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) {
-                        let next = if *hovered {
-                            Some(row_index)
-                        } else if dg.hovered_row == Some(row_index) {
-                            None
-                        } else {
-                            dg.hovered_row
-                        };
-                        dg.set_hovered_row(next, scene, collection_targets);
-                    }
-                }
-                _ => {}
-            },
-            SceneEvent::FocusChange { node, focused } => {
-                if !*focused
-                    && self.scene.focused() != Some(*node)
-                    && let CollectionTarget::GridEditor { owner } = target
-                {
-                    let SceneHost {
-                        collections,
-                        scene,
-                        collection_targets,
-                        ..
-                    } = self;
-                    if let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) {
-                        dg.dismiss_editor_on_blur(scene, collection_targets);
-                    }
-                }
-            }
-            _ => {}
-        }
-        true
-    }
-
-    fn dispatch_collection_click(&mut self, target: CollectionTarget) {
-        let focus_id = match target {
-            CollectionTarget::ListHeader { owner, col_index } => {
-                if let Some(CollectionWidget::ListView(lv)) = self.collections.get(&owner) {
-                    if let Some(ev) = lv.handle_header_click(col_index) {
-                        self.pending_wire_events.push(ev);
-                    }
-                    (!lv.disabled).then(|| lv.scroll_node_id())
-                } else {
-                    None
-                }
-            }
-            CollectionTarget::ListRow { owner, item_index } => {
-                let SceneHost {
-                    collections,
-                    scene,
-                    collection_targets,
-                    pending_wire_events,
-                    ..
-                } = self;
-                if let Some(CollectionWidget::ListView(lv)) = collections.get_mut(&owner) {
-                    if let Some(ev) = lv.handle_row_click(item_index, scene, collection_targets) {
-                        pending_wire_events.push(ev);
-                    }
-                    (!lv.disabled).then(|| lv.scroll_node_id())
-                } else {
-                    None
-                }
-            }
-            CollectionTarget::TreeRow {
-                owner,
-                visible_index,
-            } => {
-                let SceneHost {
-                    collections,
-                    scene,
-                    collection_targets,
-                    pending_wire_events,
-                    ..
-                } = self;
-                if let Some(CollectionWidget::TreeView(tv)) = collections.get_mut(&owner) {
-                    if let Some(ev) = tv.handle_row_click(visible_index, scene, collection_targets)
-                    {
-                        pending_wire_events.push(ev);
-                    }
-                    (!tv.disabled).then(|| tv.scroll_node_id())
-                } else {
-                    None
-                }
-            }
-            CollectionTarget::TreeChevron {
-                owner,
-                visible_index,
-            } => {
-                let focus = {
-                    let SceneHost {
-                        collections,
-                        scene,
-                        collection_targets,
-                        pending_wire_events,
-                        ..
-                    } = self;
-                    if let Some(CollectionWidget::TreeView(tv)) = collections.get_mut(&owner) {
-                        pending_wire_events.extend(tv.handle_chevron_click(
-                            visible_index,
-                            scene,
-                            collection_targets,
-                        ));
-                        (!tv.disabled).then(|| tv.scroll_node_id())
-                    } else {
-                        None
-                    }
-                };
-                self.ensure_fonts_for_collection_owner(owner);
-                focus
-            }
-            CollectionTarget::GridHeader { owner, col_index } => {
-                if let Some(CollectionWidget::DataGrid(dg)) = self.collections.get(&owner) {
-                    if let Some(ev) = dg.handle_header_click(col_index) {
-                        self.pending_wire_events.push(ev);
-                    }
-                    (!dg.disabled).then(|| dg.scroll_node_id())
-                } else {
-                    None
-                }
-            }
-            CollectionTarget::GridCell {
-                owner,
-                row_index,
-                col_index,
-            } => {
-                let SceneHost {
-                    collections,
-                    scene,
-                    collection_targets,
-                    pending_wire_events,
-                    ..
-                } = self;
-                if let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) {
-                    if let Some(ev) =
-                        dg.handle_cell_click(row_index, col_index, scene, collection_targets)
-                    {
-                        pending_wire_events.push(ev);
-                    }
-                    (!dg.disabled).then(|| dg.scroll_node_id())
-                } else {
-                    None
-                }
-            }
-            CollectionTarget::ListScroll { .. }
-            | CollectionTarget::TreeScroll { .. }
-            | CollectionTarget::GridScroll { .. }
-            | CollectionTarget::GridEditor { .. } => None,
-        };
-        if let Some(focus) = focus_id {
-            let _ = self.scene.set_focus(Some(focus));
-        }
-    }
-
     /// Intercept events originating from synthetic projected `split-pane` nodes
     /// so synthetic `NodeId`s never leak onto the wire.
     fn handle_split_scene_event(&mut self, ev: &SceneEvent) -> bool {
@@ -4422,11 +5102,20 @@ impl SceneHost {
             | SceneEvent::KeyDown { node, .. }
             | SceneEvent::KeyUp { node, .. }
             | SceneEvent::TextInput { node, .. }
+            | SceneEvent::SelectionChange { node, .. }
+            | SceneEvent::Wheel { node, .. }
             | SceneEvent::Scroll { node, .. }
+            | SceneEvent::ViewportWindow { node, .. }
+            | SceneEvent::DragStart { node, .. }
+            | SceneEvent::DragOver { node, .. }
+            | SceneEvent::Drop { node, .. }
+            | SceneEvent::DragEnd { node, .. }
             | SceneEvent::A11yAction { node, .. }
             | SceneEvent::Mark { node, .. }
             | SceneEvent::BufferError { node, .. }
             | SceneEvent::ViewportChange { node, .. }
+            | SceneEvent::BrushChange { node, .. }
+            | SceneEvent::LassoChange { node, .. }
             | SceneEvent::Size { node, .. } => *node,
         };
         if !is_synth_split_node(node) {
@@ -4612,6 +5301,23 @@ fn format_mods(mods: Modifiers) -> String {
     mod_parts.join(",")
 }
 
+fn format_mods_plus(mods: Modifiers) -> String {
+    let mut mod_parts = Vec::with_capacity(4);
+    if mods.ctrl {
+        mod_parts.push("ctrl");
+    }
+    if mods.alt {
+        mod_parts.push("alt");
+    }
+    if mods.shift {
+        mod_parts.push("shift");
+    }
+    if mods.meta {
+        mod_parts.push("meta");
+    }
+    mod_parts.join("+")
+}
+
 fn format_key_payload(key: &SceneKey, mods: Modifiers) -> String {
     let key_str: &str = match key {
         SceneKey::Tab => "Tab",
@@ -4660,19 +5366,19 @@ fn wparam_to_button(wparam: WPARAM) -> PointerButton {
     }
 }
 
-/// `SPI_GETCLIENTAREAANIMATION`: whether the OS allows UI animation.
-fn client_area_animation() -> bool {
-    let mut animations = 1i32;
-    // SAFETY: SPI_GETCLIENTAREAANIMATION writes one Win32 BOOL.
-    unsafe {
-        SystemParametersInfoW(
-            SPI_GETCLIENTAREAANIMATION,
-            0,
-            (&mut animations as *mut i32).cast(),
-            0,
-        )
-    };
-    animations != 0
+fn encode_clipboard_paste_payload(
+    clip: crate::clipboard::read::ClipboardText,
+    total_rows: usize,
+    active_row: Option<usize>,
+) -> String {
+    match clip {
+        crate::clipboard::read::ClipboardText::Text(text) => {
+            let active = active_row.map_or_else(String::new, |r| r.to_string());
+            format!("text\0{total_rows}\0{active}\0{text}")
+        }
+        crate::clipboard::read::ClipboardText::Oversized => "oversized".to_owned(),
+        crate::clipboard::read::ClipboardText::Unavailable => "unavailable".to_owned(),
+    }
 }
 
 fn vk_to_key(vk: u16) -> Option<SceneKey> {
@@ -4721,6 +5427,48 @@ fn apply_cursor(cursor: CursorKind) {
     }
 }
 
+fn first_focusable_in_subtree(scene: &Scene, node_id: NodeId) -> Option<NodeId> {
+    let node = scene.node(node_id)?;
+    if !node.is_enabled() {
+        return None;
+    }
+    if node.is_focus_eligible() {
+        return Some(node_id);
+    }
+    for &cid in &node.children {
+        if let Some(found) = first_focusable_in_subtree(scene, cid) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn collect_focusable_landmarks(scene: &Scene, node_id: NodeId, out: &mut Vec<(NodeId, NodeId)>) {
+    let Some(node) = scene.node(node_id) else {
+        return;
+    };
+    if !node.is_enabled() {
+        return;
+    }
+    if node.a11y.landmark
+        && let Some(first_focusable) = first_focusable_in_subtree(scene, node_id)
+    {
+        out.push((node_id, first_focusable));
+    }
+    for &cid in &node.children {
+        collect_focusable_landmarks(scene, cid, out);
+    }
+}
+
+pub(super) fn parse_density_attr(value: Option<&str>) -> Option<Density> {
+    match value.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("compact") => Some(Density::Compact),
+        Some(v) if v.eq_ignore_ascii_case("standard") => Some(Density::Standard),
+        Some(v) if v.eq_ignore_ascii_case("comfortable") => Some(Density::Comfortable),
+        _ => None,
+    }
+}
+
 fn is_color_attr(key: &str) -> bool {
     matches!(
         key,
@@ -4746,56 +5494,108 @@ fn is_color_attr(key: &str) -> bool {
             | "text-edit-selection"
             | "text-edit-caret"
             | "text-edit-placeholder-color"
+            | "layer-fill"
+            | "layer-stroke"
+            | "layer-hover-fill"
+            | "layer-hover-stroke"
+            | "canvas-brush-style"
+            | "canvas-scale-bar-style"
+            | "canvas-focus-ring"
     )
 }
 
 fn is_token_color_attr(key: &str, value: &str) -> bool {
-    (is_color_attr(key) && value.starts_with('@'))
-        || (key == "canvas-focus-ring" && value.contains('@'))
+    is_color_attr(key) && tokens::has_color_token(value)
+}
+
+fn is_metric_attr(key: &str) -> bool {
+    matches!(
+        key,
+        "layout-w"
+            | "layout-h"
+            | "layout-min-w"
+            | "layout-min-h"
+            | "layout-max-w"
+            | "layout-max-h"
+            | "layout-gap"
+            | "layout-row-gap"
+            | "layout-col-gap"
+            | "layout-pad"
+            | "layout-margin"
+            | "font-size"
+            | "text-line-height"
+    )
+}
+
+pub(super) fn is_token_metric_attr(key: &str, value: &str) -> bool {
+    is_metric_attr(key) && value.contains('@')
 }
 
 pub(super) fn is_semantic_attr(key: &str, value: &str) -> bool {
-    key == "text-style" || key == "text-tone" || is_token_color_attr(key, value)
+    key == "text-style"
+        || key == "text-tone"
+        || key == "density"
+        || is_token_color_attr(key, value)
+        || is_token_metric_attr(key, value)
 }
 
 pub(super) fn has_non_empty(attrs: &BTreeMap<String, String>, key: &str) -> bool {
     attrs.get(key).is_some_and(|v| !v.trim().is_empty())
 }
 
+fn format_metric_dip(v: f32) -> String {
+    if v.fract().abs() < f32::EPSILON {
+        format!("{}", v as i32)
+    } else {
+        format!("{v}")
+    }
+}
+
 pub(super) fn resolve_attr_value<'a>(
     tokens: &SceneTokens,
+    density: Density,
     key: &str,
     value: &'a str,
 ) -> std::borrow::Cow<'a, str> {
-    if key == "canvas-focus-ring"
-        && value.contains('@')
-        && let Some((outer, inner)) = value.split_once(';')
-    {
-        let resolve_part = |part: &str| {
-            let trimmed = part.trim();
-            if trimmed.starts_with('@') {
-                tokens.resolve_color(trimmed).unwrap_or_default()
-            } else {
-                trimmed.to_owned()
+    if is_color_attr(key) && tokens::has_color_token(value) {
+        return std::borrow::Cow::Owned(tokens.resolve_color_attr(value));
+    }
+    if is_metric_attr(key) && value.contains('@') {
+        if value.contains(',') {
+            let mut out = String::with_capacity(value.len());
+            for (idx, part) in value.split(',').enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                let trimmed = part.trim();
+                if trimmed.starts_with('@') {
+                    if let Some(dip) = tokens::resolve_metric_for(density, trimmed) {
+                        out.push_str(&format_metric_dip(dip));
+                    }
+                } else {
+                    out.push_str(trimmed);
+                }
             }
-        };
-        return std::borrow::Cow::Owned(format!("{};{}", resolve_part(outer), resolve_part(inner)));
+            return std::borrow::Cow::Owned(out);
+        }
+        return std::borrow::Cow::Owned(
+            tokens::resolve_metric_for(density, value)
+                .map(format_metric_dip)
+                .unwrap_or_default(),
+        );
     }
-    if is_color_attr(key) && value.starts_with('@') {
-        std::borrow::Cow::Owned(tokens.resolve_color(value).unwrap_or_default())
-    } else {
-        std::borrow::Cow::Borrowed(value)
-    }
+    std::borrow::Cow::Borrowed(value)
 }
 
 pub(super) fn apply_text_shortcuts(
     scene: &mut Scene,
     tokens: &SceneTokens,
+    density: Density,
     id: NodeId,
     attrs: &BTreeMap<String, String>,
 ) {
     if let Some(style_name) = attrs.get("text-style")
-        && let Some(preset) = tokens.resolve_text_style(style_name)
+        && let Some(preset) = tokens.resolve_text_style_for(density, style_name)
     {
         if !has_non_empty(attrs, "font-family") {
             scene.set_attr(id, "font-family", preset.font_family);
@@ -4835,7 +5635,8 @@ fn default_attr_value(key: &str) -> &'static str {
         "layout-pos" => "relative",
         "layout-inset" => ",,,",
         "clip" | "multiline" | "edit-multiline" | "read-only" | "edit-read-only" | "focusable"
-        | "a11y-disabled" | "a11y-read-only" | "a11y-invalid" => "false",
+        | "text-tabular" | "a11y-disabled" | "a11y-read-only" | "a11y-invalid"
+        | "a11y-landmark" | "a11y-required" => "false",
         "enabled" | "edit-enabled" => "true",
         "cursor" => "default",
         "capture-pointer" => "none",
@@ -4844,6 +5645,16 @@ fn default_attr_value(key: &str) -> &'static str {
         "text-align" => "start",
         "text-wrap" => "wrap",
         "scroll-axis" => "y",
+        "scrollbar-mode" => "overlay",
+        "virtual-window-start" => "0",
+        "virtual-overscan" => "6",
+        "layout-sticky" => "none",
+        "drag-channel" => "default",
+        "drag-threshold" => "4",
+        "drag-axis" => "both",
+        "drag-ghost" => "clone",
+        "drop-modes" => "before,after",
+        "drop-axis" => "auto",
         "image-fit" => "contain",
         "input-mode" | "edit-input-mode" => "plain",
         "font-size" => "14",
@@ -4861,9 +5672,9 @@ mod token_engine_tests {
     use crate::wire::Tree;
     use crate::wire_builder::Commands;
 
+    use super::SceneHost;
     use super::system_facts::{ContrastPalette, Rgba};
     use super::tokens::DEFAULT_WINUI_ACCENT;
-    use super::{CollectionWidget, SceneHost};
 
     fn aquatic_hc() -> ContrastPalette {
         ContrastPalette {
@@ -5080,36 +5891,12 @@ mod token_engine_tests {
         cmd.attr(1, "layout-w", Some("600"));
         cmd.attr(1, "layout-h", Some("600"));
 
-        // 1. ListView with NO collection-theme carrier
+        // 1. Pure-Roc grid container using semantic @grid.* tokens
         cmd.element(2, 1, 0, "prim-box");
-        cmd.attr(2, "spec-kind", Some("list-view"));
-        cmd.attr(2, "lv-columns", Some("name,fill,80,start,default,Name"));
-        cmd.element(3, 2, 0, "ui-list-row");
-        cmd.attr(3, "key", Some("r1"));
-        cmd.element(4, 3, 0, "ui-list-cell");
-        cmd.text(5, 4, 0, "Alpha");
+        cmd.attr(2, "spec-kind", Some("data-grid"));
+        cmd.attr(2, "fill", Some("@grid.bg"));
 
-        // 2. TreeView with NO collection-theme carrier
-        cmd.element(6, 1, 0, "prim-box");
-        cmd.attr(6, "spec-kind", Some("tree-view"));
-        cmd.element(7, 6, 0, "ui-tree-node");
-        cmd.attr(7, "key", Some("n1"));
-        cmd.attr(7, "label", Some("Root"));
-
-        // 3. DataGrid with NO grid-theme carrier
-        cmd.element(8, 1, 0, "prim-box");
-        cmd.attr(8, "spec-kind", Some("data-grid"));
-        cmd.attr(
-            8,
-            "dg-columns",
-            Some("col1\u{001F}120\u{001F}start\u{001F}false"),
-        );
-        cmd.element(9, 8, 0, "ui-grid-row");
-        cmd.attr(9, "key", Some("g1"));
-        cmd.element(10, 9, 0, "ui-grid-cell");
-        cmd.attr(10, "value", Some("42"));
-
-        // 4. ComboBox with NO choice-theme carrier
+        // 2. ComboBox with NO choice-theme carrier
         cmd.element(11, 1, 0, "prim-box");
         cmd.attr(11, "spec-kind", Some("combo-box"));
         cmd.attr(11, "selected", Some("a"));
@@ -5117,69 +5904,32 @@ mod token_engine_tests {
         cmd.attr(12, "key", Some("a"));
         cmd.attr(12, "label", Some("Option A"));
 
-        // 5. SplitPane with NO split-theme carrier
+        // 3. SplitPane with NO split-theme carrier
         cmd.element(13, 1, 0, "prim-box");
         cmd.attr(13, "spec-kind", Some("split-pane"));
         cmd.element(14, 13, 0, "prim-box");
         cmd.element(15, 13, 0, "prim-box");
 
-        // 6. ListView WITH explicit collection-theme carrier (must stay honored!)
-        cmd.element(16, 1, 0, "prim-box");
-        cmd.attr(16, "spec-kind", Some("list-view"));
-        cmd.attr(16, "lv-columns", Some("name,fill,80,start,default,Name"));
-        cmd.element(17, 16, 0, "prim-box");
-        cmd.attr(17, "spec-kind", Some("collection-theme"));
-        cmd.attr(17, "lv-bg", Some("#112233FF"));
-
         cmd.apply(&mut tree).unwrap();
 
         let root_key = tree.key(1).unwrap();
-        let lv_id = NodeId(tree.key(2).unwrap() as u64);
-        let tv_id = NodeId(tree.key(6).unwrap() as u64);
-        let dg_id = NodeId(tree.key(8).unwrap() as u64);
+        let dg_id = NodeId(tree.key(2).unwrap() as u64);
         let cb_id = NodeId(tree.key(11).unwrap() as u64);
         let sp_id = NodeId(tree.key(13).unwrap() as u64);
-        let lv_explicit_id = NodeId(tree.key(16).unwrap() as u64);
 
         let mut host = SceneHost::new(null_mut(), false, "Widget Token Palette Test");
         host.sync_wire_tree(&tree, root_key).unwrap();
 
         // Initially Light defaults
-        if let Some(CollectionWidget::ListView(lv)) = host.collections.get(&lv_id) {
-            assert!(lv.uses_host_tokens);
-            assert_eq!(lv.palette.bg, "#FFFFFFB3");
-            assert_eq!(lv.palette.pill, "#005FB8FF");
-        } else {
-            panic!("expected ListView");
-        }
-        if let Some(CollectionWidget::ListView(lv)) = host.collections.get(&lv_explicit_id) {
-            assert!(!lv.uses_host_tokens);
-            assert_eq!(lv.palette.bg, "#112233FF");
-        } else {
-            panic!("expected explicit ListView");
-        }
+        let light_grid_bg = host.scene.node(dg_id).unwrap().paint_props.fill;
+        assert_eq!(light_grid_bg, parse_color("#FFFFFFB3"));
 
         // Switch SceneHost to Dark mode live (0 Roc turns!)
         host.set_appearance(true, [0x00, 0x78, 0xD4], None, None);
 
-        if let Some(CollectionWidget::ListView(lv)) = host.collections.get(&lv_id) {
-            assert_eq!(lv.palette.bg, "#FFFFFF0D");
-            assert_eq!(lv.palette.pill, "#60CDFFFF");
-        } else {
-            panic!("expected ListView");
-        }
-        if let Some(CollectionWidget::TreeView(tv)) = host.collections.get(&tv_id) {
-            assert_eq!(tv.palette.pill, "#60CDFFFF");
-            assert_eq!(tv.palette.text, "#FFFFFFFF");
-        } else {
-            panic!("expected TreeView");
-        }
-        if let Some(CollectionWidget::DataGrid(dg)) = host.collections.get(&dg_id) {
-            assert_eq!(dg.palette.editor_bg, "#1E1E1EB3");
-            assert_eq!(dg.palette.cell_focus_border, "#60CDFFFF");
-        } else {
-            panic!("expected DataGrid");
-        }
+        let dark_grid_bg = host.scene.node(dg_id).unwrap().paint_props.fill;
+        assert_eq!(dark_grid_bg, parse_color("#FFFFFF0D"));
+
         let cb = host.choices.get(&cb_id).expect("expected ComboBox");
         assert_eq!(cb.palette.fill, "#FFFFFF0F");
         assert_eq!(cb.palette.popup_fill, "#2C2C2CFF");
@@ -5188,11 +5938,6 @@ mod token_engine_tests {
         let sp = host.split_panes.get(&sp_id).expect("expected SplitPane");
         assert_eq!(sp.palette.hover, "#FFFFFF0B");
         assert_eq!(sp.palette.grip, "#FFFFFF8B");
-
-        // Explicit theme carrier ListView remains untouched!
-        if let Some(CollectionWidget::ListView(lv)) = host.collections.get(&lv_explicit_id) {
-            assert_eq!(lv.palette.bg, "#112233FF");
-        }
     }
 
     #[test]
@@ -5387,5 +6132,1460 @@ mod token_engine_tests {
         ));
         assert!(super::fonts::needs_extended_fonts("Freight 貨物"));
         assert!(super::fonts::needs_extended_fonts("Status 🚀"));
+    }
+
+    #[test]
+    fn live_uia_combobox_expand_collapse_and_treegrid_toggle_actions() {
+        let _uia_guard = super::a11y::lock_live_uia_test();
+        use std::ffi::c_void;
+        use std::ptr::{null, null_mut};
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::{Duration, Instant};
+
+        use windows::Win32::Foundation::HWND as WinRsHwnd;
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+        use windows::Win32::System::Variant::VARIANT;
+        use windows::Win32::UI::Accessibility::{
+            CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
+            IUIAutomation, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
+            TreeScope_Descendants, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
+            UIA_ExpandCollapsePatternId, UIA_NamePropertyId,
+        };
+        use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG,
+            PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOWNOACTIVATE, ShowWindow,
+            TranslateMessage, WM_CLOSE, WM_DESTROY, WM_GETOBJECT, WM_PAINT, WNDCLASSEXW,
+            WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW,
+        };
+        use windows_sys::core::w;
+
+        use std::cell::RefCell;
+
+        use super::a11y::{A11yShell, handle_wm_getobject_for_hwnd, is_placeholder};
+        use super::{SceneHandle, SceneWireEvent, lookup_host};
+        use crate::win32::SCENE_A11Y_ACTION;
+
+        const TEST_CLASS: *const u16 = w!("RocSceneHostComboTreeGridUiaTest");
+
+        thread_local! {
+            static EVENTS_LOG: RefCell<Option<Arc<Mutex<Vec<SceneWireEvent>>>>> =
+                const { RefCell::new(None) };
+        }
+
+        unsafe extern "system" fn wndproc(
+            hwnd: HWND,
+            message: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if message == WM_GETOBJECT
+                && let Some(deferred) = handle_wm_getobject_for_hwnd(hwnd, wparam, lparam)
+            {
+                return deferred.into_lresult();
+            }
+            if message == WM_PAINT
+                && let Some(host) = lookup_host(hwnd)
+            {
+                let (a11y, anns) = match host.try_borrow_mut() {
+                    Ok(mut h) => {
+                        let _ = h.handle_wm_paint();
+                        if is_placeholder(hwnd) {
+                            (h.sync_a11y(), h.take_pending_announcements())
+                        } else {
+                            (None, Vec::new())
+                        }
+                    }
+                    Err(_) => (None, Vec::new()),
+                };
+                if let Some(ev) = a11y {
+                    ev.raise();
+                }
+                A11yShell::raise_pending_announcements(anns);
+                return 0;
+            }
+            if message == SCENE_A11Y_ACTION
+                && let Some(host) = lookup_host(hwnd)
+            {
+                let (a11y, anns, wire) = match host.try_borrow_mut() {
+                    Ok(mut h) => {
+                        let (_, a11y) = h.handle_message(message, wparam, lparam);
+                        (a11y, h.take_pending_announcements(), h.drain_wire_events())
+                    }
+                    Err(_) => {
+                        // SAFETY: Re-post while busy.
+                        unsafe { PostMessageW(hwnd, SCENE_A11Y_ACTION, 0, 0) };
+                        return 0;
+                    }
+                };
+                if let Some(ev) = a11y {
+                    ev.raise();
+                }
+                A11yShell::raise_pending_announcements(anns);
+                if !wire.is_empty() {
+                    EVENTS_LOG.with(|slot| {
+                        if let Some(log) = slot.borrow().as_ref()
+                            && let Ok(mut g) = log.lock()
+                        {
+                            g.extend(wire);
+                        }
+                    });
+                }
+                return 0;
+            }
+            if message == WM_CLOSE {
+                // SAFETY: Destroy our own test window.
+                unsafe { DestroyWindow(hwnd) };
+                return 0;
+            }
+            if message == WM_DESTROY {
+                // SAFETY: Exit test UI message loop.
+                unsafe { PostQuitMessage(0) };
+                return 0;
+            }
+            // SAFETY: Default window proc.
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+
+        let log: Arc<Mutex<Vec<SceneWireEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ui_log = Arc::clone(&log);
+        let (ready_tx, ready_rx) = mpsc::channel::<(usize, usize, usize)>();
+
+        let ui_thread = std::thread::spawn(move || {
+            EVENTS_LOG.with(|slot| *slot.borrow_mut() = Some(ui_log));
+            // SAFETY: Create live test window hosting ComboBox + pure-Roc TreeGrid.
+            unsafe {
+                let instance = GetModuleHandleW(null());
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(wndproc),
+                    hInstance: instance,
+                    lpszClassName: TEST_CLASS,
+                    ..WNDCLASSEXW::default()
+                };
+                let _ = RegisterClassExW(&wc);
+                let hwnd = CreateWindowExW(
+                    WS_EX_CONTROLPARENT,
+                    TEST_CLASS,
+                    w!("Combo & TreeGrid UIA Test"),
+                    WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                    80,
+                    80,
+                    680,
+                    480,
+                    null_mut(),
+                    null_mut(),
+                    instance,
+                    null(),
+                );
+                assert!(!hwnd.is_null());
+
+                let mut tree = Tree::new();
+                let mut c = Commands::new();
+                c.element(1, 0, 0, "prim-box")
+                    .attr(1, "layout-dir", Some("column"))
+                    .attr(1, "layout-gap", Some("12"))
+                    .attr(1, "layout-w", Some("100%"))
+                    .attr(1, "layout-h", Some("100%"))
+                    // 1. ComboBox
+                    .element(2, 1, 0, "prim-box")
+                    .attr(2, "spec-kind", Some("combo-box"))
+                    .attr(2, "a11y-name", Some("Theme"))
+                    .attr(2, "selected", Some("light"))
+                    .element(3, 2, 0, "ui-choice")
+                    .attr(3, "key", Some("light"))
+                    .attr(3, "label", Some("Light"))
+                    .element(5, 2, 0, "ui-choice")
+                    .attr(5, "key", Some("dark"))
+                    .attr(5, "label", Some("Dark"))
+                    // 2. Pure-Roc TreeGrid
+                    .element(10, 1, 0, "prim-box")
+                    .attr(10, "spec-kind", Some("tree-grid"))
+                    .attr(10, "a11y-role", Some("tree-grid"))
+                    .attr(10, "a11y-name", Some("Departments"))
+                    .attr(10, "a11y-row-count", Some("2"))
+                    .attr(10, "a11y-col-count", Some("2"))
+                    .attr(10, "layout-dir", Some("column"))
+                    .attr(10, "layout-w", Some("400"))
+                    .attr(10, "layout-h", Some("200"))
+                    .element(11, 10, 0, "prim-box")
+                    .attr(11, "a11y-role", Some("row"))
+                    .attr(11, "a11y-name", Some("Engineering"))
+                    .attr(11, "a11y-row-index", Some("0"))
+                    .attr(11, "a11y-level", Some("1"))
+                    .attr(11, "a11y-expanded", Some("false"))
+                    .attr(11, "a11y-actions", Some("expand,collapse"))
+                    .attr(11, "layout-dir", Some("row"))
+                    .attr(11, "layout-h", Some("32"))
+                    .element(12, 11, 0, "prim-box")
+                    .attr(12, "a11y-role", Some("cell"))
+                    .attr(12, "a11y-row-index", Some("0"))
+                    .attr(12, "a11y-col-index", Some("0"))
+                    .element(13, 12, 0, "prim-text")
+                    .text(14, 13, 0, "Engineering")
+                    .element(15, 11, 0, "prim-box")
+                    .attr(15, "a11y-role", Some("cell"))
+                    .attr(15, "a11y-row-index", Some("0"))
+                    .attr(15, "a11y-col-index", Some("1"))
+                    .element(16, 15, 0, "prim-text")
+                    .text(17, 16, 0, "42")
+                    .element(20, 10, 0, "prim-box")
+                    .attr(20, "a11y-role", Some("row"))
+                    .attr(20, "a11y-name", Some("Operations"))
+                    .attr(20, "a11y-row-index", Some("1"))
+                    .attr(20, "a11y-level", Some("1"))
+                    .attr(20, "a11y-expanded", Some("true"))
+                    .attr(20, "a11y-actions", Some("expand,collapse"))
+                    .attr(20, "layout-dir", Some("row"))
+                    .attr(20, "layout-h", Some("32"))
+                    .element(21, 20, 0, "prim-box")
+                    .attr(21, "a11y-role", Some("cell"))
+                    .attr(21, "a11y-row-index", Some("1"))
+                    .attr(21, "a11y-col-index", Some("0"))
+                    .element(22, 21, 0, "prim-text")
+                    .text(23, 22, 0, "Operations")
+                    .element(24, 20, 0, "prim-box")
+                    .attr(24, "a11y-role", Some("cell"))
+                    .attr(24, "a11y-row-index", Some("1"))
+                    .attr(24, "a11y-col-index", Some("1"))
+                    .element(25, 24, 0, "prim-text")
+                    .text(26, 25, 0, "18");
+                c.apply(&mut tree).expect("apply combo+treegrid tree");
+
+                let root_key = tree.key(1).unwrap();
+                let eng_key = tree.key(11).unwrap();
+                let ops_key = tree.key(20).unwrap();
+                let handle = SceneHandle::new(hwnd, false, "Combo & TreeGrid UIA Test".to_owned());
+                {
+                    let mut host = handle.borrow_mut();
+                    let _ = host.sync_wire_tree(&tree, root_key).expect("sync");
+                    let _ = host.present();
+                }
+
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                ready_tx.send((hwnd as usize, eng_key, ops_key)).unwrap();
+
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                drop(handle);
+            }
+            EVENTS_LOG.with(|slot| *slot.borrow_mut() = None);
+        });
+
+        let (hwnd_raw, eng_key, ops_key) = ready_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("UI thread ready");
+
+        let _com = crate::win32::com::Apartment::mta().expect("MTA COM");
+        let client_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+                .expect("CUIAutomation");
+            let root = uia
+                .ElementFromHandle(WinRsHwnd(hwnd_raw as *mut c_void))
+                .expect("ElementFromHandle");
+
+            let wait_el = |name: &str, ctrl_type: Option<i32>| -> IUIAutomationElement {
+                let deadline = Instant::now() + Duration::from_secs(4);
+                loop {
+                    let cond = if let Some(ct) = ctrl_type {
+                        let nc = uia
+                            .CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from(name))
+                            .unwrap();
+                        let tc = uia
+                            .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(ct))
+                            .unwrap();
+                        uia.CreateAndCondition(&nc, &tc).unwrap()
+                    } else {
+                        uia.CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from(name))
+                            .unwrap()
+                    };
+                    if let Ok(el) = root.FindFirst(TreeScope_Descendants, &cond) {
+                        return el;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out finding UIA element {name:?}"
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            };
+
+            // 1. ComboBox Expand/Collapse + ControllerFor.
+            let combo = wait_el("Theme", Some(UIA_ComboBoxControlTypeId.0));
+            let combo_ec: IUIAutomationExpandCollapsePattern = combo
+                .GetCurrentPatternAs(UIA_ExpandCollapsePatternId)
+                .expect("ComboBox ExpandCollapsePattern");
+            assert_eq!(
+                combo_ec.CurrentExpandCollapseState().unwrap(),
+                ExpandCollapseState_Collapsed
+            );
+            combo_ec.Expand().expect("ComboBox Expand()");
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                if combo_ec.CurrentExpandCollapseState().ok() == Some(ExpandCollapseState_Expanded)
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(
+                combo_ec.CurrentExpandCollapseState().unwrap(),
+                ExpandCollapseState_Expanded,
+                "ComboBox Expand() must open popup and report Expanded"
+            );
+            let controllers = combo.CurrentControllerFor().expect("CurrentControllerFor");
+            assert_eq!(
+                controllers.Length().expect("ControllerFor.Length"),
+                1,
+                "Expanded ComboBox must expose popup HWND via ControllerFor"
+            );
+
+            combo_ec.Collapse().expect("ComboBox Collapse()");
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                if combo_ec.CurrentExpandCollapseState().ok() == Some(ExpandCollapseState_Collapsed)
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(
+                combo_ec.CurrentExpandCollapseState().unwrap(),
+                ExpandCollapseState_Collapsed,
+                "ComboBox Collapse() must close popup and report Collapsed"
+            );
+            let ctrl_after = combo
+                .CurrentControllerFor()
+                .map(|a| a.Length().unwrap_or(0))
+                .unwrap_or(0);
+            assert_eq!(ctrl_after, 0, "Collapsed ComboBox must clear ControllerFor");
+
+            // 2. TreeGrid Row Expand & Collapse emit `"toggle"` wire events.
+            let eng_row = wait_el("Engineering", None);
+            let eng_ec: IUIAutomationExpandCollapsePattern = eng_row
+                .GetCurrentPatternAs(UIA_ExpandCollapsePatternId)
+                .expect("TreeGrid branch row ExpandCollapsePattern");
+            assert_eq!(
+                eng_ec.CurrentExpandCollapseState().unwrap(),
+                ExpandCollapseState_Collapsed
+            );
+            eng_ec.Expand().expect("TreeGrid row Expand()");
+
+            let ops_row = wait_el("Operations", None);
+            let ops_ec: IUIAutomationExpandCollapsePattern = ops_row
+                .GetCurrentPatternAs(UIA_ExpandCollapsePatternId)
+                .expect("TreeGrid expanded branch row ExpandCollapsePattern");
+            assert_eq!(
+                ops_ec.CurrentExpandCollapseState().unwrap(),
+                ExpandCollapseState_Expanded
+            );
+            ops_ec.Collapse().expect("TreeGrid row Collapse()");
+
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                if let Ok(guard) = log.lock() {
+                    let saw_eng = guard.iter().any(|e| {
+                        e.node == eng_key && e.event == "a11y-action" && e.payload == "expand"
+                    });
+                    let saw_ops = guard.iter().any(|e| {
+                        e.node == ops_key && e.event == "a11y-action" && e.payload == "collapse"
+                    });
+                    if saw_eng && saw_ops {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let drained = log.lock().unwrap().clone();
+            assert!(
+                drained.iter().any(|e| e.node == eng_key
+                    && e.event == "a11y-action"
+                    && e.payload == "expand"),
+                "TreeGrid Expand() must emit a11y-action expand for 'eng', got {drained:?}"
+            );
+            assert!(
+                drained.iter().any(|e| {
+                    e.node == ops_key && e.event == "a11y-action" && e.payload == "collapse"
+                }),
+                "TreeGrid Collapse() must emit a11y-action collapse for 'ops', got {drained:?}"
+            );
+        }));
+
+        // SAFETY: Shut down test window cleanly.
+        unsafe { PostMessageW(hwnd_raw as HWND, WM_CLOSE, 0, 0) };
+        let _ = ui_thread.join();
+        if let Err(payload) = client_res {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    #[test]
+    fn live_uia_scene_host_100k_datagrid_realize_preserves_runtime_id() {
+        let _uia_guard = super::a11y::lock_live_uia_test();
+        use std::ffi::c_void;
+        use std::ptr::{null, null_mut};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        use windows::Win32::Foundation::HWND as WinRsHwnd;
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, SAFEARRAY};
+        use windows::Win32::System::Ole::{
+            SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
+            SafeArrayUnaccessData,
+        };
+        use windows::Win32::System::Variant::VARIANT;
+        use windows::Win32::UI::Accessibility::{
+            CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationGridPattern,
+            IUIAutomationItemContainerPattern, IUIAutomationVirtualizedItemPattern,
+            TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_DataGridControlTypeId,
+            UIA_GridPatternId, UIA_ItemContainerPatternId, UIA_NamePropertyId,
+            UIA_VirtualizedItemPatternId,
+        };
+        use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG,
+            PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOWNOACTIVATE, ShowWindow,
+            TranslateMessage, WM_CLOSE, WM_DESTROY, WM_GETOBJECT, WM_PAINT, WNDCLASSEXW,
+            WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW,
+        };
+        use windows_sys::core::w;
+
+        use super::a11y::{A11yShell, handle_wm_getobject_for_hwnd, is_placeholder};
+        use super::{SceneHandle, lookup_host};
+        use crate::win32::SCENE_A11Y_ACTION;
+
+        const TOTAL_ROWS: usize = 100_000;
+        const TARGET_ROW: usize = 75_000;
+        const TEST_CLASS: *const u16 = w!("RocSceneHost100kGridUiaTest");
+
+        fn build_100k_window_tree(
+            start: usize,
+            count: usize,
+            find_result: Option<&str>,
+        ) -> (Tree, usize) {
+            let mut tree = Tree::new();
+            let mut c = Commands::new();
+            let end = (start + count).min(TOTAL_ROWS);
+            c.element(1, 0, 0, "prim-box")
+                .attr(1, "spec-kind", Some("data-grid"))
+                .attr(1, "a11y-role", Some("grid"))
+                .attr(1, "a11y-name", Some("Virtual grid"))
+                .attr(1, "a11y-col-count", Some("2"))
+                .attr(1, "layout-dir", Some("column"))
+                .attr(1, "layout-w", Some("100%"))
+                .attr(1, "layout-h", Some("100%"));
+            if let Some(res) = find_result {
+                c.attr(1, "a11y-find-result", Some(res));
+            }
+            // Header row
+            c.element(2, 1, 0, "prim-box")
+                .attr(2, "a11y-role", Some("header"))
+                .attr(2, "layout-dir", Some("row"))
+                .attr(2, "layout-h", Some("32"))
+                .element(3, 2, 0, "prim-box")
+                .attr(3, "a11y-role", Some("column-header"))
+                .attr(3, "a11y-name", Some("Row"))
+                .attr(3, "a11y-col-index", Some("0"))
+                .attr(3, "layout-w", Some("140"))
+                .element(4, 2, 0, "prim-box")
+                .attr(4, "a11y-role", Some("column-header"))
+                .attr(4, "a11y-name", Some("Code"))
+                .attr(4, "a11y-col-index", Some("1"))
+                .attr(4, "layout-w", Some("140"));
+            // Virtual scroll viewport mounting ONLY `[start..end)`
+            c.element(5, 1, 0, "prim-scroll")
+                .attr(5, "scroll-axis", Some("y"))
+                .attr(5, "virtual-count", Some(&TOTAL_ROWS.to_string()))
+                .attr(5, "virtual-row-height", Some("32"))
+                .attr(5, "virtual-window-start", Some(&start.to_string()))
+                .attr(5, "virtual-overscan", Some("4"))
+                .attr(5, "layout-grow", Some("1"))
+                .attr(5, "layout-w", Some("100%"))
+                .attr(5, "layout-h", Some("384"));
+            for (slot, row_idx) in (start..end).enumerate() {
+                let base = 100 + (slot as u32) * 10;
+                let row_name = format!("Row {row_idx}");
+                let code_val = format!("VG-{row_idx}");
+                c.element(base, 5, 0, "prim-box")
+                    .attr(base, "a11y-role", Some("row"))
+                    .attr(base, "a11y-name", Some(&row_name))
+                    .attr(base, "a11y-row-index", Some(&row_idx.to_string()))
+                    .attr(
+                        base,
+                        "a11y-stable-key",
+                        Some(&format!("vrow:vg:r-{row_idx}")),
+                    )
+                    .attr(base, "layout-dir", Some("row"))
+                    .attr(base, "layout-h", Some("32"))
+                    .element(base + 1, base, 0, "prim-box")
+                    .attr(base + 1, "a11y-role", Some("cell"))
+                    .attr(
+                        base + 1,
+                        "a11y-name",
+                        Some(&format!("Row, Row {}", row_idx + 1)),
+                    )
+                    .attr(base + 1, "a11y-value", Some(&row_name))
+                    .attr(base + 1, "a11y-row-index", Some(&row_idx.to_string()))
+                    .attr(base + 1, "a11y-col-index", Some("0"))
+                    .attr(
+                        base + 1,
+                        "a11y-stable-key",
+                        Some(&format!("vcell:vg:r-{row_idx}:0")),
+                    )
+                    .attr(base + 1, "layout-w", Some("140"))
+                    .element(base + 2, base + 1, 0, "prim-text")
+                    .text(base + 3, base + 2, 0, &row_name)
+                    .element(base + 4, base, 0, "prim-box")
+                    .attr(base + 4, "a11y-role", Some("cell"))
+                    .attr(
+                        base + 4,
+                        "a11y-name",
+                        Some(&format!("Code, Row {}", row_idx + 1)),
+                    )
+                    .attr(base + 4, "a11y-value", Some(&code_val))
+                    .attr(base + 4, "a11y-row-index", Some(&row_idx.to_string()))
+                    .attr(base + 4, "a11y-col-index", Some("1"))
+                    .attr(
+                        base + 4,
+                        "a11y-stable-key",
+                        Some(&format!("vcell:vg:r-{row_idx}:1")),
+                    )
+                    .attr(base + 4, "layout-w", Some("140"))
+                    .element(base + 5, base + 4, 0, "prim-text")
+                    .text(base + 6, base + 5, 0, &code_val);
+            }
+            c.apply(&mut tree).expect("apply 100k window wire tree");
+            let root_key = tree.key(1).unwrap();
+            (tree, root_key)
+        }
+
+        thread_local! {
+            static WIN_STATE: std::cell::RefCell<(usize, usize, Option<String>)> =
+                const { std::cell::RefCell::new((0, 20, None)) };
+        }
+
+        unsafe extern "system" fn wndproc(
+            hwnd: HWND,
+            message: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if message == WM_GETOBJECT
+                && let Some(deferred) = handle_wm_getobject_for_hwnd(hwnd, wparam, lparam)
+            {
+                return deferred.into_lresult();
+            }
+            if message == WM_PAINT
+                && let Some(host) = lookup_host(hwnd)
+            {
+                let (a11y, anns) = match host.try_borrow_mut() {
+                    Ok(mut h) => {
+                        let _ = h.handle_wm_paint();
+                        if is_placeholder(hwnd) {
+                            (h.sync_a11y(), h.take_pending_announcements())
+                        } else {
+                            (None, Vec::new())
+                        }
+                    }
+                    Err(_) => (None, Vec::new()),
+                };
+                if let Some(ev) = a11y {
+                    ev.raise();
+                }
+                A11yShell::raise_pending_announcements(anns);
+                return 0;
+            }
+            if message == SCENE_A11Y_ACTION
+                && let Some(host) = lookup_host(hwnd)
+            {
+                let (a11y, anns, wire) = match host.try_borrow_mut() {
+                    Ok(mut h) => {
+                        let (_, a11y) = h.handle_message(message, wparam, lparam);
+                        (a11y, h.take_pending_announcements(), h.drain_wire_events())
+                    }
+                    Err(_) => {
+                        // SAFETY: Re-post while busy.
+                        unsafe { PostMessageW(hwnd, SCENE_A11Y_ACTION, 0, 0) };
+                        return 0;
+                    }
+                };
+                if let Some(ev) = a11y {
+                    ev.raise();
+                }
+                A11yShell::raise_pending_announcements(anns);
+                // Simulate Roc reacting to `a11y-find` and `viewport-window`!
+                let mut needs_sync = false;
+                for ev in wire {
+                    if ev.event == "a11y-find" {
+                        let mut parts = ev.payload.splitn(4, '\0');
+                        let seq = parts.next().unwrap_or("0");
+                        let prop = parts.next().unwrap_or("");
+                        let _start_after = parts.next().unwrap_or("");
+                        let val = parts.next().unwrap_or("");
+                        let matched = match prop {
+                            "name" => val
+                                .strip_prefix("Row ")
+                                .and_then(|s| s.parse::<usize>().ok())
+                                .filter(|&idx| idx < TOTAL_ROWS),
+                            "row-index" => {
+                                val.parse::<usize>().ok().filter(|&idx| idx < TOTAL_ROWS)
+                            }
+                            _ => None,
+                        };
+                        let res = match matched {
+                            Some(idx) => format!("{seq}\0{idx}\0vrow:vg:r-{idx}\0Row {idx}"),
+                            None => format!("{seq}\0none"),
+                        };
+                        WIN_STATE.with(|s| s.borrow_mut().2 = Some(res));
+                        needs_sync = true;
+                    } else if ev.event == "viewport-window" {
+                        let mut parts = ev.payload.split(',');
+                        if let (Some(st), Some(cnt)) = (
+                            parts.next().and_then(|s| s.parse::<usize>().ok()),
+                            parts.next().and_then(|s| s.parse::<usize>().ok()),
+                        ) {
+                            WIN_STATE.with(|s| {
+                                let mut g = s.borrow_mut();
+                                g.0 = st;
+                                g.1 = cnt.max(1);
+                            });
+                            needs_sync = true;
+                        }
+                    }
+                }
+                if needs_sync {
+                    let (start, count, find_res) = WIN_STATE.with(|s| s.borrow().clone());
+                    let (tree, root_key) =
+                        build_100k_window_tree(start, count, find_res.as_deref());
+                    let post_a11y = match host.try_borrow_mut() {
+                        Ok(mut h) => {
+                            let a = h.sync_wire_tree(&tree, root_key).expect("resync 100k");
+                            let _ = h.present();
+                            a
+                        }
+                        Err(_) => None,
+                    };
+                    if let Some(ev) = post_a11y {
+                        ev.raise();
+                    }
+                }
+                return 0;
+            }
+            if message == WM_CLOSE {
+                // SAFETY: Destroy our own test window.
+                unsafe { DestroyWindow(hwnd) };
+                return 0;
+            }
+            if message == WM_DESTROY {
+                // SAFETY: Exit test UI message loop.
+                unsafe { PostQuitMessage(0) };
+                return 0;
+            }
+            // SAFETY: Default window proc.
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+
+        let read_runtime_id = |el: &IUIAutomationElement| -> Vec<i32> {
+            // SAFETY: `GetRuntimeId` returns an owned 1D `VT_I4` SAFEARRAY.
+            unsafe {
+                let sa: *mut SAFEARRAY = el.GetRuntimeId().expect("GetRuntimeId");
+                assert!(!sa.is_null());
+                let lb = SafeArrayGetLBound(sa, 1).unwrap();
+                let ub = SafeArrayGetUBound(sa, 1).unwrap();
+                let count = (ub - lb + 1) as usize;
+                let mut data: *mut c_void = null_mut();
+                SafeArrayAccessData(sa, &mut data).unwrap();
+                let slice = std::slice::from_raw_parts(data.cast::<i32>(), count).to_vec();
+                let _ = SafeArrayUnaccessData(sa);
+                let _ = SafeArrayDestroy(sa);
+                slice
+            }
+        };
+
+        let (ready_tx, ready_rx) = mpsc::channel::<usize>();
+        let ui_thread = std::thread::spawn(move || {
+            // SAFETY: Create a live test window hosting a real 100k-row DataGridWidget via SceneHost.
+            unsafe {
+                let instance = GetModuleHandleW(null());
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(wndproc),
+                    hInstance: instance,
+                    lpszClassName: TEST_CLASS,
+                    ..WNDCLASSEXW::default()
+                };
+                let _ = RegisterClassExW(&wc);
+                let hwnd = CreateWindowExW(
+                    WS_EX_CONTROLPARENT,
+                    TEST_CLASS,
+                    w!("100k Virtual DataGrid SceneHost UIA Test"),
+                    WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                    80,
+                    80,
+                    720,
+                    480,
+                    null_mut(),
+                    null_mut(),
+                    instance,
+                    null(),
+                );
+                assert!(!hwnd.is_null());
+
+                WIN_STATE.with(|s| *s.borrow_mut() = (0, 20, None));
+                let (tree, root_key) = build_100k_window_tree(0, 20, None);
+                let handle = SceneHandle::new(hwnd, false, "100k Virtual Grid".to_owned());
+                {
+                    let mut host = handle.borrow_mut();
+                    let _ = host
+                        .sync_wire_tree(&tree, root_key)
+                        .expect("sync 100k grid");
+                    let _ = host.present();
+                }
+
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                ready_tx.send(hwnd as usize).unwrap();
+
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                drop(handle);
+            }
+        });
+
+        let hwnd_raw = ready_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("100k grid UI thread ready");
+
+        let _com = crate::win32::com::Apartment::mta().expect("MTA COM");
+        let client_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+                .expect("CUIAutomation");
+            let root = uia
+                .ElementFromHandle(WinRsHwnd(hwnd_raw as *mut c_void))
+                .expect("ElementFromHandle");
+
+            let grid_el = {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let nc = uia
+                        .CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from("Virtual grid"))
+                        .unwrap();
+                    let tc = uia
+                        .CreatePropertyCondition(
+                            UIA_ControlTypePropertyId,
+                            &VARIANT::from(UIA_DataGridControlTypeId.0),
+                        )
+                        .unwrap();
+                    let cond = uia.CreateAndCondition(&nc, &tc).unwrap();
+                    if let Ok(el) = root.FindFirst(TreeScope_Descendants, &cond) {
+                        break el;
+                    }
+                    assert!(Instant::now() < deadline, "timed out finding Virtual grid");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            };
+
+            let grid_pat: IUIAutomationGridPattern = grid_el
+                .GetCurrentPatternAs(UIA_GridPatternId)
+                .expect("Virtual grid GridPattern");
+            assert_eq!(grid_pat.CurrentRowCount().unwrap(), TOTAL_ROWS as i32);
+            assert_eq!(grid_pat.CurrentColumnCount().unwrap(), 2);
+
+            let ic_pat: IUIAutomationItemContainerPattern = grid_el
+                .GetCurrentPatternAs(UIA_ItemContainerPatternId)
+                .expect("Virtual grid ItemContainerPattern");
+            let virtual_row = ic_pat
+                .FindItemByProperty(None, UIA_NamePropertyId, &VARIANT::from("Row 75000"))
+                .expect("FindItemByProperty(Row 75000)");
+            assert!(
+                virtual_row.CurrentIsOffscreen().unwrap().as_bool(),
+                "unmaterialized Row 75000 must report IsOffscreen == true"
+            );
+            let virtual_row_rid = read_runtime_id(&virtual_row);
+
+            let virtual_cell = grid_pat
+                .GetItem(TARGET_ROW as i32, 1)
+                .expect("GetItem(75000, 1) before Realize");
+            assert!(virtual_cell.CurrentIsOffscreen().unwrap().as_bool());
+            let virtual_cell_rid = read_runtime_id(&virtual_cell);
+
+            let virt_pat: IUIAutomationVirtualizedItemPattern = virtual_row
+                .GetCurrentPatternAs(UIA_VirtualizedItemPatternId)
+                .expect("VirtualizedItemPattern on Row 75000");
+            virt_pat.Realize().expect("Realize(75000)");
+
+            let realized_row = ic_pat
+                .FindItemByProperty(None, UIA_NamePropertyId, &VARIANT::from("Row 75000"))
+                .expect("FindItemByProperty(Row 75000) after Realize");
+            assert_eq!(
+                read_runtime_id(&realized_row),
+                virtual_row_rid,
+                "Row 75000 RuntimeId must match bit-for-bit across VirtualizedItem -> live PlatformNode"
+            );
+
+            let realized_cell = grid_pat
+                .GetItem(TARGET_ROW as i32, 1)
+                .expect("GetItem(75000, 1) after Realize");
+            assert_eq!(
+                read_runtime_id(&realized_cell),
+                virtual_cell_rid,
+                "Cell (75000, 1) RuntimeId must match bit-for-bit across VirtualizedItem -> live PlatformNode"
+            );
+            assert!(
+                !realized_cell.CurrentIsOffscreen().unwrap().as_bool(),
+                "realized cell (75000, 1) must be on-screen after Realize()"
+            );
+        }));
+
+        // SAFETY: Shut down test window cleanly.
+        unsafe { PostMessageW(hwnd_raw as HWND, WM_CLOSE, 0, 0) };
+        let _ = ui_thread.join();
+        if let Err(payload) = client_res {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    #[test]
+    fn scene_host_density_subtree_inheritance_zero_turn_switch_and_canvas_tokens() {
+        let mut tree = Tree::new();
+        let mut cmd = Commands::new();
+        // Root inherits window density (initially Standard)
+        cmd.element(1, 0, 0, "prim-box")
+            .attr(1, "layout-dir", Some("column"))
+            .attr(1, "layout-w", Some("400"))
+            .attr(1, "layout-h", Some("300"));
+        // Child A inherits window density with metric tokens + body text-style
+        cmd.element(2, 1, 0, "prim-box")
+            .attr(2, "layout-h", Some("@size.control-h"))
+            .attr(2, "layout-pad", Some("@space.pad-y,@space.pad-x"));
+        cmd.element(3, 2, 0, "prim-text")
+            .attr(3, "text-style", Some("body"))
+            .text(4, 3, 0, "Window density");
+        // Subtree B explicitly pinned to Comfortable
+        cmd.element(5, 1, 0, "prim-box")
+            .attr(5, "density", Some("comfortable"));
+        cmd.element(6, 5, 0, "prim-box")
+            .attr(6, "density", Some("inherit"))
+            .attr(6, "layout-h", Some("@size.control-h"));
+        cmd.element(7, 6, 0, "prim-text")
+            .attr(7, "text-style", Some("body"))
+            .text(8, 7, 0, "Pinned comfortable");
+        // Canvas layer with gradient stop tokens + @map stroke
+        cmd.element(9, 1, 0, "prim-canvas")
+            .attr(9, "canvas-world", Some("0,0,100,100"))
+            .attr(
+                9,
+                "canvas-brush-style",
+                Some("@viz.brush.fill;@viz.brush.stroke"),
+            );
+        cmd.element(10, 9, 0, "prim-layer")
+            .attr(10, "layer-kind", Some("rects"))
+            .attr(
+                10,
+                "layer-fill",
+                Some("linear(90,@viz.5*0.35@0,@viz.5*0.02@1)"),
+            )
+            .attr(10, "layer-stroke", Some("@map.land.stroke"));
+        cmd.apply(&mut tree).unwrap();
+
+        let root_key = tree.key(1).unwrap();
+        let box_a = NodeId(tree.key(2).unwrap() as u64);
+        let text_a = NodeId(tree.key(3).unwrap() as u64);
+        let box_b = NodeId(tree.key(6).unwrap() as u64);
+        let text_b = NodeId(tree.key(7).unwrap() as u64);
+        let layer_id = NodeId(tree.key(10).unwrap() as u64);
+
+        let mut host = SceneHost::new(null_mut(), false, "Density & Canvas Token Test");
+        host.sync_wire_tree(&tree, root_key).unwrap();
+        host.scene_mut().layout(400.0, 300.0, 1.0);
+
+        // Initial: window Standard (32 DIP, 14px/20lh body), pinned subtree Comfortable (38 DIP, 14px/22lh body)
+        assert_eq!(host.scene().node(box_a).unwrap().abs_rect.height(), 32.0);
+        assert_eq!(host.scene().node(box_a).unwrap().layout_props.pad.top, 5.0);
+        assert_eq!(
+            host.scene().node(box_a).unwrap().layout_props.pad.left,
+            12.0
+        );
+        assert_eq!(
+            host.scene().node(text_a).unwrap().text_props.font_size,
+            14.0
+        );
+        assert_eq!(
+            host.scene().node(text_a).unwrap().text_props.line_height,
+            Some(20.0)
+        );
+        assert_eq!(host.scene().node(box_b).unwrap().abs_rect.height(), 38.0);
+        assert_eq!(
+            host.scene().node(text_b).unwrap().text_props.line_height,
+            Some(22.0)
+        );
+        assert!(host.tokenized_nodes.contains(&layer_id));
+
+        // 0-Roc-turn live switch to Dark + Compact via SceneHost::set_tokens
+        let mut dark_compact = super::tokens::SceneTokens::default_dark();
+        dark_compact.density = super::tokens::Density::Compact;
+        host.set_tokens(dark_compact);
+        host.scene_mut().layout(400.0, 300.0, 1.0);
+
+        // Inheriting subtree updates to Compact (24 DIP, pad 3/8, 13px/18lh body)
+        assert_eq!(host.scene().node(box_a).unwrap().abs_rect.height(), 24.0);
+        assert_eq!(host.scene().node(box_a).unwrap().layout_props.pad.top, 3.0);
+        assert_eq!(host.scene().node(box_a).unwrap().layout_props.pad.left, 8.0);
+        assert_eq!(
+            host.scene().node(text_a).unwrap().text_props.font_size,
+            13.0
+        );
+        assert_eq!(
+            host.scene().node(text_a).unwrap().text_props.line_height,
+            Some(18.0)
+        );
+        // Pinned Comfortable subtree remains 38 DIP / 22lh body!
+        assert_eq!(host.scene().node(box_b).unwrap().abs_rect.height(), 38.0);
+        assert_eq!(
+            host.scene().node(text_b).unwrap().text_props.line_height,
+            Some(22.0)
+        );
+
+        // Fast-sync changing Subtree B's density from comfortable -> compact updates descendants immediately
+        let _ = tree.take_changes();
+        let mut fast = Commands::new();
+        fast.attr(5, "density", Some("compact"));
+        fast.apply(&mut tree).unwrap();
+        let changes = tree.take_changes();
+        host.sync_wire_changes(&tree, root_key, &changes).unwrap();
+        host.scene_mut().layout(400.0, 300.0, 1.0);
+        assert_eq!(host.scene().node(box_b).unwrap().abs_rect.height(), 24.0);
+        assert_eq!(
+            host.scene().node(text_b).unwrap().text_props.font_size,
+            13.0
+        );
+    }
+
+    #[test]
+    fn f6_and_shift_f6_cycle_mounted_focusable_landmarks_and_skip_empty_or_disabled() {
+        let mut tree = Tree::new();
+        let mut cmd = Commands::new();
+        cmd.element(1, 0, 0, "prim-box")
+            .attr(1, "layout-dir", Some("column"))
+            .attr(1, "layout-w", Some("400"))
+            .attr(1, "layout-h", Some("300"));
+        // Landmark 1: Navigation with two focusable buttons (first should be targeted)
+        cmd.element(2, 1, 0, "prim-box")
+            .attr(2, "a11y-role", Some("navigation"))
+            .attr(2, "a11y-landmark", Some("true"));
+        cmd.element(3, 2, 0, "prim-box")
+            .attr(3, "focusable", Some("true"))
+            .attr(3, "a11y-role", Some("button"));
+        cmd.element(4, 2, 0, "prim-box")
+            .attr(4, "focusable", Some("true"))
+            .attr(4, "a11y-role", Some("button"));
+        // Landmark 2: Empty landmark (no focusable children -> skipped)
+        cmd.element(5, 1, 0, "prim-box")
+            .attr(5, "a11y-role", Some("region"))
+            .attr(5, "a11y-landmark", Some("true"));
+        cmd.element(6, 5, 0, "prim-text")
+            .text(7, 6, 0, "Static only");
+        // Landmark 3: Disabled landmark (skipped)
+        cmd.element(8, 1, 0, "prim-box")
+            .attr(8, "a11y-landmark", Some("true"))
+            .attr(8, "a11y-disabled", Some("true"));
+        cmd.element(9, 8, 0, "prim-box")
+            .attr(9, "focusable", Some("true"));
+        // Landmark 4: Main content with focusable TextEdit
+        cmd.element(10, 1, 0, "prim-box")
+            .attr(10, "a11y-role", Some("region"))
+            .attr(10, "a11y-landmark", Some("true"));
+        cmd.element(11, 10, 0, "prim-text-edit");
+        // Landmark 5: Focusable landmark container itself
+        cmd.element(12, 1, 0, "prim-box")
+            .attr(12, "a11y-role", Some("toolbar"))
+            .attr(12, "a11y-landmark", Some("true"))
+            .attr(12, "focusable", Some("true"));
+        cmd.apply(&mut tree).unwrap();
+
+        let root_key = tree.key(1).unwrap();
+        let nav_first = NodeId(tree.key(3).unwrap() as u64);
+        let nav_second = NodeId(tree.key(4).unwrap() as u64);
+        let main_edit = NodeId(tree.key(11).unwrap() as u64);
+        let toolbar_lm = NodeId(tree.key(12).unwrap() as u64);
+
+        let mut host = SceneHost::new(null_mut(), false, "F6 Landmark Test");
+        host.sync_wire_tree(&tree, root_key).unwrap();
+        host.scene_mut().layout(400.0, 300.0, 1.0);
+
+        // No focus yet -> F6 moves to first focusable landmark (nav_first)
+        assert!(host.cycle_landmark(false));
+        assert_eq!(host.scene().focused(), Some(nav_first));
+
+        // Focus second child inside Landmark 1 -> F6 jumps to Landmark 4 (skipping 2 & 3)
+        assert!(host.scene_mut().set_focus(Some(nav_second)));
+        assert!(host.cycle_landmark(false));
+        assert_eq!(host.scene().focused(), Some(main_edit));
+
+        // F6 -> Landmark 5
+        assert!(host.cycle_landmark(false));
+        assert_eq!(host.scene().focused(), Some(toolbar_lm));
+
+        // F6 wraps around -> Landmark 1
+        assert!(host.cycle_landmark(false));
+        assert_eq!(host.scene().focused(), Some(nav_first));
+
+        // Shift+F6 wraps backwards -> Landmark 5 -> Landmark 4
+        assert!(host.cycle_landmark(true));
+        assert_eq!(host.scene().focused(), Some(toolbar_lm));
+        assert!(host.cycle_landmark(true));
+        assert_eq!(host.scene().focused(), Some(main_edit));
+
+        // End-to-end via spec_key with F6 (0 Roc wire key-down events emitted)
+        host.drain_wire_events();
+        host.spec_key(
+            main_edit,
+            None,
+            host_scene::Key::Named("F6".to_owned()),
+            host_scene::Modifiers::default(),
+        )
+        .unwrap();
+        assert_eq!(host.scene().focused(), Some(toolbar_lm));
+        assert!(
+            !host
+                .drain_wire_events()
+                .iter()
+                .any(|ev| ev.event == "key-down"),
+            "F6 landmark cycling must be host-internal without emitting key-down"
+        );
+    }
+
+    #[test]
+    fn scene_host_forwards_selection_change_and_focused_wheel_wire_events() {
+        let mut tree = Tree::new();
+        let mut cmd = Commands::new();
+        cmd.element(1, 0, 0, "prim-scroll")
+            .attr(1, "scroll-axis", Some("y"))
+            .attr(1, "layout-w", Some("300"))
+            .attr(1, "layout-h", Some("100"));
+        cmd.element(2, 1, 0, "prim-box")
+            .attr(2, "layout-dir", Some("column"))
+            .attr(2, "layout-w", Some("300"))
+            .attr(2, "layout-h", Some("300"));
+        cmd.element(3, 2, 0, "prim-text-edit")
+            .attr(3, "layout-w", Some("200"))
+            .attr(3, "layout-h", Some("36"))
+            .attr(3, "value", Some("1234"))
+            .attr(3, "wheel-policy", Some("capture-when-focused"));
+        cmd.apply(&mut tree).unwrap();
+
+        let root_key = tree.key(1).unwrap();
+        let edit_wire = tree.key(3).unwrap();
+        let edit_node = NodeId(edit_wire as u64);
+
+        let mut host = SceneHost::new(null_mut(), false, "Selection & Wheel Wire Test");
+        host.sync_wire_tree(&tree, root_key).unwrap();
+        host.scene_mut().layout(300.0, 100.0, 1.0);
+        host.drain_wire_events();
+
+        assert!(host.scene_mut().set_focus(Some(edit_node)));
+        assert!(host.scene_mut().select_all_text(edit_node));
+        host.scene_mut().wheel(
+            50.0,
+            18.0,
+            0.0,
+            -48.0,
+            host_scene::Modifiers {
+                ctrl: true,
+                shift: true,
+                ..host_scene::Modifiers::default()
+            },
+        );
+        host.collect_scene_events();
+        let wire_events = host.drain_wire_events();
+
+        assert!(
+            wire_events.iter().any(|ev| {
+                ev.node == edit_wire && ev.event == "selection-change" && ev.payload == "0,4"
+            }),
+            "expected selection-change wire event 0,4, got {wire_events:?}"
+        );
+        assert!(
+            wire_events.iter().any(|ev| {
+                ev.node == edit_wire && ev.event == "wheel" && ev.payload == "0,-48,ctrl+shift"
+            }),
+            "expected wheel wire event 0,-48,ctrl+shift, got {wire_events:?}"
+        );
+    }
+
+    #[test]
+    fn scene_host_scroll_targets_virtual_window_and_nul_dnd_wire_events() {
+        let mut tree = Tree::new();
+        let mut cmd = Commands::new();
+        cmd.element(1, 0, 0, "prim-scroll");
+        cmd.attr(1, "layout-w", Some("300"));
+        cmd.attr(1, "layout-h", Some("200"));
+        cmd.attr(1, "scroll-axis", Some("y"));
+        cmd.attr(1, "scroll-target", Some("orders-grid"));
+        cmd.attr(1, "virtual-count", Some("10000"));
+        cmd.attr(1, "virtual-row-height", Some("32"));
+        cmd.attr(1, "virtual-window-start", Some("0"));
+        cmd.attr(1, "virtual-overscan", Some("4"));
+
+        cmd.element(2, 1, 0, "prim-box");
+        cmd.attr(2, "layout-w", Some("300"));
+        cmd.attr(2, "layout-h", Some("32"));
+        cmd.attr(2, "layout-sticky", Some("top"));
+
+        cmd.element(3, 1, 0, "prim-box");
+        cmd.attr(3, "layout-w", Some("300"));
+        cmd.attr(3, "layout-h", Some("32"));
+        cmd.attr(3, "drag-source", Some("row,a"));
+        cmd.attr(3, "drag-channel", Some("rows"));
+        cmd.attr(3, "drop-zone", Some("row,a"));
+        cmd.attr(3, "drop-accepts", Some("rows"));
+
+        cmd.element(4, 1, 0, "prim-box");
+        cmd.attr(4, "layout-w", Some("300"));
+        cmd.attr(4, "layout-h", Some("32"));
+        cmd.attr(4, "drag-source", Some("row,b"));
+        cmd.attr(4, "drag-channel", Some("rows"));
+        cmd.attr(4, "drop-zone", Some("row,b"));
+        cmd.attr(4, "drop-accepts", Some("rows"));
+
+        cmd.apply(&mut tree).unwrap();
+        let root_key = tree.key(1).unwrap();
+        let row_a = NodeId(tree.key(3).unwrap() as u64);
+        let row_b = NodeId(tree.key(4).unwrap() as u64);
+
+        let mut host = SceneHost::new(null_mut(), false, "VirtualDnD");
+        host.sync_wire_tree(&tree, root_key).unwrap();
+        host.layout_scene_with_splits(300.0, 200.0, 1.0);
+        assert!(host.has_scroll_target("orders-grid"));
+        assert!(!host.has_scroll_target("missing"));
+
+        // Drain initial hydration viewport-window event (comma-delimited).
+        let init_events = host.drain_wire_events();
+        assert!(
+            init_events
+                .iter()
+                .any(|ev| { ev.event == "viewport-window" && ev.payload.starts_with("0,") }),
+            "expected initial comma-delimited viewport-window event, got {init_events:?}"
+        );
+
+        // Execute ServiceCommand(122) ToIndex via SceneScrollCommand.
+        let before_work = crate::work::Work::now();
+        assert!(
+            host.execute_scroll_command(&super::SceneScrollCommand::ToIndex {
+                target: "orders-grid".to_owned(),
+                index: 500,
+                align: host_scene::ScrollAlign::Start,
+                behavior: host_scene::ScrollBehavior::Instant,
+            })
+        );
+        let win_events = host.drain_wire_events();
+        assert!(
+            win_events
+                .iter()
+                .any(|ev| ev.event == "viewport-window" && ev.payload.contains(",10000,16000,")),
+            "expected shifted viewport-window event at scroll_y=16000, got {win_events:?}"
+        );
+        let delta = crate::work::Work::since(before_work);
+        assert!(delta.get(crate::work::Op::VirtualWindowShift) >= 1);
+        assert!(delta.get(crate::work::Op::StickyResolve) >= 1);
+
+        // Scroll back to top and drive spec_drag_drop from row 3 -> row 4 (After).
+        assert!(
+            host.execute_scroll_command(&super::SceneScrollCommand::ToOffset {
+                target: "orders-grid".to_owned(),
+                x: None,
+                y: Some(0.0),
+                behavior: host_scene::ScrollBehavior::Instant,
+            })
+        );
+        let _ = host.drain_wire_events();
+
+        let before_dnd = crate::work::Work::now();
+        host.spec_drag_drop(row_a, row_b, host_scene::DropPlacement::After)
+            .unwrap();
+        let dnd_events = host.drain_wire_events();
+        assert!(
+            dnd_events
+                .iter()
+                .any(|ev| { ev.event == "drag-start" && ev.payload == "row,a\0rows" })
+        );
+        assert!(
+            dnd_events
+                .iter()
+                .any(|ev| { ev.event == "drop" && ev.payload == "row,a\0row,b\0rows\0after" })
+        );
+        assert!(
+            dnd_events
+                .iter()
+                .any(|ev| { ev.event == "drag-end" && ev.payload == "row,a\0rows\0accepted" })
+        );
+        let dnd_delta = crate::work::Work::since(before_dnd);
+        assert!(dnd_delta.get(crate::work::Op::DndHitTest) >= 1);
+    }
+
+    #[test]
+    fn radio_group_arrow_keys_sync_focus_click_next_and_skip_raw_key_down() {
+        use host_scene::{Key as SceneKey, Modifiers};
+
+        let mut host = SceneHost::new(null_mut(), false, "RadioGroup Test");
+        let mut cmd = Commands::new();
+        cmd.element(1, 0, 0, "prim-box");
+        cmd.attr(1, "spec-kind", Some("radio-group"));
+        cmd.attr(1, "a11y-role", Some("group"));
+
+        for (k, disabled) in [(2u32, false), (3, true), (4, false)] {
+            cmd.element(k, 1, 0, "prim-box");
+            cmd.attr(k, "a11y-role", Some("radio"));
+            cmd.attr(
+                k,
+                "focusable",
+                Some(if disabled { "false" } else { "true" }),
+            );
+            if disabled {
+                cmd.attr(k, "a11y-disabled", Some("true"));
+            }
+        }
+        let mut tree = Tree::new();
+        cmd.apply(&mut tree).unwrap();
+        host.sync_wire_tree(&tree, 1).unwrap();
+
+        assert!(host.scene_mut().set_focus(Some(NodeId(2))));
+        host.drain_wire_events();
+
+        // ArrowDown skips disabled radio 3, moves focus to 4, synthesizes click on 4,
+        // and does not emit raw arrow key-down.
+        host.scene_mut()
+            .key_down(SceneKey::ArrowDown, Modifiers::default());
+        host.collect_scene_events();
+        assert_eq!(host.scene().focused(), Some(NodeId(4)));
+        let evs = host.drain_wire_events();
+        assert!(
+            evs.iter().any(|e| e.node == 4 && e.event == "click"),
+            "expected synthesized click on radio 4, got {evs:?}"
+        );
+        assert!(
+            !evs.iter().any(|e| e.event == "key-down"),
+            "raw arrow key-down must be skipped to prevent double-stepping, got {evs:?}"
+        );
+
+        // ArrowDown from last enabled radio 4 wraps back to 2.
+        host.scene_mut()
+            .key_down(SceneKey::ArrowDown, Modifiers::default());
+        host.collect_scene_events();
+        assert_eq!(host.scene().focused(), Some(NodeId(2)));
+        let wrap_evs = host.drain_wire_events();
+        assert!(wrap_evs.iter().any(|e| e.node == 2 && e.event == "click"));
+    }
+
+    #[test]
+    fn editable_data_grid_editor_focus_lifecycle_and_arrow_navigation() {
+        use host_scene::{Key as SceneKey, Modifiers};
+
+        let mut host = SceneHost::new(null_mut(), false, "DataGrid Test");
+
+        // Mount a 2x2 data-grid (rows 2, 5; cells (3,4) and (6,7); editor 8).
+        let build_grid = |with_editor: bool| {
+            let mut cmd = Commands::new();
+            cmd.element(1, 0, 0, "prim-box");
+            cmd.attr(1, "spec-kind", Some("data-grid"));
+            cmd.attr(1, "a11y-role", Some("grid"));
+
+            for (row_k, cell_a, cell_b) in [(2u32, 3u32, 4u32), (5, 6, 7)] {
+                cmd.element(row_k, 1, 0, "prim-box");
+                cmd.attr(row_k, "spec-kind", Some("grid-row"));
+
+                for (cell_k, col_key) in [(cell_a, "name"), (cell_b, "qty")] {
+                    cmd.element(cell_k, row_k, 0, "prim-box");
+                    cmd.attr(cell_k, "spec-kind", Some("grid-cell"));
+                    cmd.attr(cell_k, "spec-col-key", Some(col_key));
+                    cmd.attr(cell_k, "focusable", Some("true"));
+                    cmd.attr(cell_k, "a11y-role", Some("cell"));
+                }
+            }
+            if with_editor {
+                cmd.element(8, 3, 0, "prim-text-edit");
+                cmd.attr(8, "spec-kind", Some("grid-editor"));
+                cmd.attr(8, "focusable", Some("true"));
+            }
+            let mut tree = Tree::new();
+            cmd.apply(&mut tree).unwrap();
+            tree
+        };
+
+        let tree_closed = build_grid(false);
+        host.sync_wire_tree(&tree_closed, 1).unwrap();
+
+        // Focus cell (row 0, col 0) = NodeId(3).
+        assert!(host.scene_mut().set_focus(Some(NodeId(3))));
+        host.drain_wire_events();
+
+        // ArrowRight moves focus to (row 0, col 1) = NodeId(4).
+        host.scene_mut()
+            .key_down(SceneKey::ArrowRight, Modifiers::default());
+        host.collect_scene_events();
+        assert_eq!(host.scene().focused(), Some(NodeId(4)));
+
+        // ArrowDown moves focus to (row 1, col 1) = NodeId(7).
+        host.scene_mut()
+            .key_down(SceneKey::ArrowDown, Modifiers::default());
+        host.collect_scene_events();
+        assert_eq!(host.scene().focused(), Some(NodeId(7)));
+
+        // ArrowLeft moves focus to (row 1, col 0) = NodeId(6).
+        host.scene_mut()
+            .key_down(SceneKey::ArrowLeft, Modifiers::default());
+        host.collect_scene_events();
+        assert_eq!(host.scene().focused(), Some(NodeId(6)));
+
+        // ArrowUp moves focus back to (row 0, col 0) = NodeId(3).
+        host.scene_mut()
+            .key_down(SceneKey::ArrowUp, Modifiers::default());
+        host.collect_scene_events();
+        assert_eq!(host.scene().focused(), Some(NodeId(3)));
+
+        // Mounting a `grid-editor` inside the focused `grid-cell` auto-focuses the editor!
+        let tree_open = build_grid(true);
+        host.sync_wire_tree(&tree_open, 1).unwrap();
+        assert_eq!(host.scene().focused(), Some(NodeId(8)));
+
+        // Unmounting the focused `grid-editor` restores focus to its parent `grid-cell`!
+        host.sync_wire_tree(&tree_closed, 1).unwrap();
+        assert_eq!(host.scene().focused(), Some(NodeId(3)));
+    }
+
+    #[test]
+    fn tab_close_button_enter_space_synthesizes_click_without_key_down_bubble() {
+        use host_scene::{Key as SceneKey, Modifiers};
+
+        let mut host = SceneHost::new(null_mut(), false, "TabClose Test");
+        let mut cmd = Commands::new();
+        cmd.element(1, 0, 0, "prim-box");
+        cmd.element(2, 1, 0, "prim-box");
+        cmd.attr(2, "a11y-role", Some("tab"));
+        cmd.attr(2, "focusable", Some("true"));
+        cmd.listen(2, 1, "key-down");
+
+        cmd.element(3, 2, 0, "prim-box");
+        cmd.attr(3, "spec-kind", Some("tab-close"));
+        cmd.attr(3, "a11y-role", Some("button"));
+        cmd.attr(3, "focusable", Some("true"));
+        cmd.listen(3, 2, "click");
+
+        let mut tree = Tree::new();
+        cmd.apply(&mut tree).unwrap();
+        host.sync_wire_tree(&tree, 1).unwrap();
+
+        assert!(host.scene_mut().set_focus(Some(NodeId(3))));
+        host.drain_wire_events();
+
+        for key in [SceneKey::Enter, SceneKey::Space] {
+            host.scene_mut().key_down(key, Modifiers::default());
+            host.collect_scene_events();
+            let evs = host.drain_wire_events();
+            assert!(
+                evs.iter().any(|e| e.node == 3 && e.event == "click"),
+                "expected click on tab-close, got {evs:?}"
+            );
+            assert!(
+                !evs.iter().any(|e| e.event == "key-down"),
+                "tab-close Enter/Space must not emit bubbling key-down, got {evs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn menu_arrow_navigation_tab_dismiss_and_killfocus_ring_suppression() {
+        use host_scene::{Key as SceneKey, Modifiers};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_TAB;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{WM_KEYDOWN, WM_KILLFOCUS, WM_SETFOCUS};
+
+        let mut host = SceneHost::new(null_mut(), false, "Menu Test");
+        let mut cmd = Commands::new();
+        cmd.element(1, 0, 0, "prim-box");
+        cmd.attr(1, "overlay-kind", Some("menu"));
+        cmd.attr(1, "spec-kind", Some("menu"));
+        cmd.attr(1, "a11y-role", Some("menu"));
+
+        // Focusable `hosted_menu_panel` wrapper (no role).
+        cmd.element(2, 1, 0, "prim-box");
+        cmd.attr(2, "focusable", Some("true"));
+
+        // Menu items: 3 (enabled), 4 (disabled), 5 (enabled).
+        for (k, disabled) in [(3u32, false), (4, true), (5, false)] {
+            cmd.element(k, 2, 0, "prim-box");
+            cmd.attr(k, "a11y-role", Some("menu-item"));
+            cmd.attr(
+                k,
+                "focusable",
+                Some(if disabled { "false" } else { "true" }),
+            );
+            if disabled {
+                cmd.attr(k, "a11y-disabled", Some("true"));
+            }
+        }
+
+        let mut tree = Tree::new();
+        cmd.apply(&mut tree).unwrap();
+        host.sync_wire_tree(&tree, 1).unwrap();
+
+        // WM_SETFOCUS lands directly on first enabled MenuItem (3), not invisible panel (2).
+        let _ = host.handle_message(WM_SETFOCUS, 0, 0);
+        assert_eq!(host.scene().focused(), Some(NodeId(3)));
+        assert!(host.scene().has_window_focus());
+        host.drain_wire_events();
+
+        // ArrowDown skips disabled item 4 -> focuses 5.
+        host.scene_mut()
+            .key_down(SceneKey::ArrowDown, Modifiers::default());
+        host.collect_scene_events();
+        assert_eq!(host.scene().focused(), Some(NodeId(5)));
+
+        // ArrowDown wraps back to 3.
+        host.scene_mut()
+            .key_down(SceneKey::ArrowDown, Modifiers::default());
+        host.collect_scene_events();
+        assert_eq!(host.scene().focused(), Some(NodeId(3)));
+
+        // End jumps to 5; Home jumps to 3.
+        host.scene_mut()
+            .key_down(SceneKey::End, Modifiers::default());
+        host.collect_scene_events();
+        assert_eq!(host.scene().focused(), Some(NodeId(5)));
+
+        host.scene_mut()
+            .key_down(SceneKey::Home, Modifiers::default());
+        host.collect_scene_events();
+        assert_eq!(host.scene().focused(), Some(NodeId(3)));
+
+        // WM_KILLFOCUS suppresses window focus visuals while keeping logical focus.
+        let _ = host.handle_message(WM_KILLFOCUS, 0, 0);
+        assert!(!host.scene().has_window_focus());
+        assert_eq!(host.scene().focused(), Some(NodeId(3)));
+        assert!(!host.scene().node(NodeId(3)).unwrap().is_focused);
+
+        // WM_SETFOCUS restores window focus visuals on item 3.
+        let _ = host.handle_message(WM_SETFOCUS, 0, 0);
+        assert!(host.scene().has_window_focus());
+        assert!(host.scene().node(NodeId(3)).unwrap().is_focused);
+
+        // Tab in a non-modal menu overlay dismisses the menu instead of focusing panel 2.
+        host.drain_wire_events();
+        let (handled, _) = host.handle_message(WM_KEYDOWN, VK_TAB as usize, 0);
+        assert!(handled);
+        assert_eq!(host.scene().focused(), Some(NodeId(3)));
+        let tab_evs = host.drain_wire_events();
+        assert!(
+            tab_evs
+                .iter()
+                .any(|e| e.node == 1 && e.event == "overlay-dismiss"),
+            "Tab in non-modal menu must emit overlay-dismiss on menu root, got {tab_evs:?}"
+        );
     }
 }

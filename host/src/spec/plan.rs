@@ -283,6 +283,76 @@ mod tests {
     }
 
     #[test]
+    fn reads_resize_window_step() {
+        let source = plan(&[
+            PROTOCOL,
+            "test",
+            "responsive",
+            "1",
+            "2",
+            "3",
+            "resize-window",
+            "800",
+            "700",
+        ]);
+        let parsed = Plan::read(&source).unwrap();
+        assert_eq!(parsed.steps.len(), 1);
+        assert_eq!(parsed.steps[0].command, "resize-window");
+        assert_eq!(parsed.steps[0].args, ["800", "700"]);
+    }
+
+    #[test]
+    fn reads_virtual_scroll_and_drag_drop_steps() {
+        let source = plan(&[
+            PROTOCOL,
+            "test",
+            "virtual-dnd",
+            "1",
+            "2",
+            "5",
+            "scroll-to-index",
+            "1",
+            "test-id",
+            "grid",
+            "5000",
+            "2",
+            "2",
+            "7",
+            "expect-window",
+            "1",
+            "test-id",
+            "grid",
+            "4994",
+            "22",
+            "100000",
+            "3",
+            "2",
+            "8",
+            "drag-drop",
+            "1",
+            "test-id",
+            "row-a",
+            "1",
+            "test-id",
+            "row-b",
+            "before",
+        ]);
+        let parsed = Plan::read(&source).unwrap();
+        assert_eq!(parsed.steps.len(), 3);
+        let (loc0, args0) = Locator::read(&parsed.steps[0].args).unwrap();
+        assert_eq!(loc0.controls, [("test-id", "grid")]);
+        assert_eq!(args0, ["5000"]);
+        let (loc1, args1) = Locator::read(&parsed.steps[1].args).unwrap();
+        assert_eq!(loc1.controls, [("test-id", "grid")]);
+        assert_eq!(args1, ["4994", "22", "100000"]);
+        let (src, rest) = Locator::read(&parsed.steps[2].args).unwrap();
+        let (dst, rest) = Locator::read(rest).unwrap();
+        assert_eq!(src.controls, [("test-id", "row-a")]);
+        assert_eq!(dst.controls, [("test-id", "row-b")]);
+        assert_eq!(rest, ["before"]);
+    }
+
+    #[test]
     fn rejects_incompatible_and_incomplete_plans() {
         for fields in [
             &["v0", "test", "bad"][..],

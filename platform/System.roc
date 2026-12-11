@@ -5,6 +5,11 @@ import ServiceWire
 import WaitHost
 
 ## Native Windows clocks, regional presentation, secure entropy, and machine identity.
+##
+## **When to use:** Read monotonic or wall clocks, query Windows regional
+## settings, format timestamps, draw CSPRNG bytes, or sleep in worker tasks.
+## **Where to start:** No grant is required. Call `System.monotonic`,
+## `System.regional_settings`, `System.format_timestamps`, or `System.sleep!`.
 System := [].{
 
 	## `Unavailable`: Windows could not supply the value. `Refused`: the request
@@ -16,8 +21,12 @@ System := [].{
 	RegionalFailure : [Unavailable, Refused, TimedOut]
 
 	## Formatting runs off the UI thread; `TimedOut` means Windows took longer
-	## than 15 seconds to answer.
+	## than 15 seconds to answer. `TooLarge` means more than 64 instants were
+	## passed; `OutsideRange` means a timestamp fell outside Windows' supported
+	## date range.
 	FormatFailure : [Unavailable, Refused, TimedOut, TooLarge, OutsideRange]
+
+	## Why `secure_random` failed. `TooLarge` means more than 65,536 bytes were requested.
 	RandomFailure : [Unavailable, Refused, TooLarge]
 
 	## Why a worker task's clock reading failed: Windows could not supply it
@@ -41,8 +50,13 @@ System := [].{
 			if (later < earlier) Err(OutOfOrder) else Ok(later - earlier)
 	}
 
+	## User format locale tag (for example `"en-AU"`) and active Windows time zone name.
 	RegionalSettings : { format_locale : Str, zone : [WindowsZone(Str), UnnamedZone] }
+
+	## Formatted date and time strings returned for one timestamp.
 	FormattedTime : { date : Str, time : Str }
+
+	## Formatting options for `format_timestamps` (defaults to `Local` and `ShortDate`).
 	TimestampProps := { zone : [Local, Utc] ?? Local, date : [ShortDate, LongDate] ?? ShortDate }
 
 	## Windows user locale formatting conventions returned by `GetLocaleInfoEx`.
@@ -61,6 +75,10 @@ System := [].{
 		list_separator : Str,
 		short_date_pattern : Str,
 		short_time_pattern : Str,
+		percent_symbol : Str,
+
+		## Windows `LOCALE_IFIRSTDAYOFWEEK` convention: `0` = Monday .. `6` = Sunday.
+		first_day_of_week : U8,
 	}.{
 
 		## Compare all locale formatting conventions for equality.
@@ -372,7 +390,10 @@ decode_locale_info = |bytes| {
 	(negative_sign, at6) = ServiceWire.get_str(bytes, at5 + 3) ? |err| Wire(err)
 	(list_separator, at7) = ServiceWire.get_str(bytes, at6) ? |err| Wire(err)
 	(short_date_pattern, at8) = ServiceWire.get_str(bytes, at7) ? |err| Wire(err)
-	(short_time_pattern, end) = ServiceWire.get_str(bytes, at8) ? |err| Wire(err)
+	(short_time_pattern, at9) = ServiceWire.get_str(bytes, at8) ? |err| Wire(err)
+	(percent_symbol, at10) = ServiceWire.get_str(bytes, at9) ? |err| Wire(err)
+	first_day_of_week = bytes.get(at10) ? |_| Wire(ShortOperand)
+	end = at10 + 1
 	if end != bytes.len() {
 		return Err(TrailingBytes)
 	}
@@ -389,6 +410,8 @@ decode_locale_info = |bytes| {
 		list_separator,
 		short_date_pattern,
 		short_time_pattern,
+		percent_symbol,
+		first_day_of_week,
 	})
 }
 
@@ -431,7 +454,7 @@ expect {
 		and [1, 2, 5, 6].map(|code| read_random(answer(30, code))) == [Err(Unavailable), Err(TooLarge), Err(Refused), Err(Unavailable)]
 }
 
-## A locale info answer decodes all twelve Windows formatting fields including UTF-8 currency symbols.
+## A locale info answer decodes all fourteen Windows formatting fields including UTF-8 currency symbols.
 expect {
 	body =
 		[]
@@ -447,6 +470,8 @@ expect {
 			|> ServiceWire.put_str(";")
 			|> ServiceWire.put_str("dd.MM.yyyy")
 			|> ServiceWire.put_str("HH:mm")
+			|> ServiceWire.put_str("%")
+			|> List.append(0)
 	expected : System.LocaleInfo
 	expected = {
 		locale_tag: "de-DE",
@@ -461,6 +486,8 @@ expect {
 		list_separator: ";",
 		short_date_pattern: "dd.MM.yyyy",
 		short_time_pattern: "HH:mm",
+		percent_symbol: "%",
+		first_day_of_week: 0,
 	}
 	read_locale_info(Answered({ tag: 87, payload: [0].concat(body), handles: [] })) == Ok(expected)
 }
@@ -481,6 +508,8 @@ expect {
 			|> ServiceWire.put_str(",")
 			|> ServiceWire.put_str("d/MM/yyyy")
 			|> ServiceWire.put_str("h:mm tt")
+			|> ServiceWire.put_str("%")
+			|> List.append(0)
 	short_numeric =
 		[]
 			|> ServiceWire.put_str("en-AU")
@@ -493,6 +522,7 @@ expect {
 	decode_locale_info([]) == Err(Wire(ShortOperand))
 		and decode_locale_info(short_numeric) == Err(Wire(ShortOperand))
 		and decode_locale_info(invalid_utf8) == Err(Wire(InvalidUtf8))
-		and decode_locale_info(valid.drop_last(1)) == Err(Wire(ShortText))
+		and decode_locale_info(valid.drop_last(1)) == Err(Wire(ShortOperand))
+		and decode_locale_info(valid.drop_last(2)) == Err(Wire(ShortText))
 		and decode_locale_info(valid.append(0)) == Err(TrailingBytes)
 }

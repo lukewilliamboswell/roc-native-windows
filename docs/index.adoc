@@ -3,23 +3,71 @@
 :toc: left
 :toclevels: 2
 
-roc-native-windows is a Roc platform for desktop apps. Roc Signals
-connects application state to a tree of `Ui` controls. The Rust host
-creates the corresponding Win32 controls and routes events back to Roc.
+roc-native-windows is a Roc platform for native Windows desktop apps. Roc
+Signals connects application state to pure-Roc Fluent 2 controls, and the Rust
+host renders each window onto a single DirectComposition surface with Windows
+UI Automation and routes input events back to Roc.
 
-App authors can start at xref:apps.adoc#get-started[Create a Windows app]
-and refer to xref:ui.adoc#controls[the control reference], or use
-xref:advanced.adoc#advanced-seam[the `Advanced` authoring seam] when building
-custom controls, viewers, or pure-Roc UI packages. Contributors can
-start at xref:contributing.adoc#verify-native-windows[Run the examples on Windows].
-To find out why an app is slow, see xref:observatory.adoc#observatory[Record and read performance].
+Start at xref:apps.adoc#get-started[Create a Windows app] to build and package
+your first app, then use xref:ui.adoc#controls[the control reference] alongside
+the topic guides for xref:guide-shells-and-grids.adoc#shells-and-grids[shells and grids],
+xref:guide-forms-and-formatting.adoc#forms-and-formatting[forms and formatting],
+xref:guide-graphics-charts-maps.adoc#graphics-charts-maps[graphics, charts, and maps],
+and xref:guide-desktop-integration.adoc#desktop-integration[desktop integration].
+Read xref:security.adoc#security[capability-oriented security and grants] for
+how startup grants, object capabilities, linker dead-stripping, and trust
+boundaries work. When you need custom controls or pure-Roc UI packages, see
+xref:advanced.adoc#advanced-seam[the `Advanced` authoring seam]. To diagnose
+performance, see xref:observatory.adoc#observatory[Record and read performance];
+contributors can start at
+xref:contributing.adoc#verify-native-windows[Run the examples on Windows].
 
 Browse the https://github.com/lukewilliamboswell/roc-native-windows[source repository]
 and the https://github.com/lukewilliamboswell/roc-native-windows/releases[platform releases].
 
+[#module-map]
+== Platform module map
+
+Import every platform module directly from `pf` (for example `import pf.Engine`, `import pf.Grants`, `import pf.Ui`, `import pf.Charts`).
+
+[cols="2,2,2,4",options="header"]
+|===
+| Tier | Module | Grant | Purpose
+| *Core* _(every app)_ | `Engine` | None (`Grants.http` for `Engine.http`) | Reactive `Signal`s, `Cell`s, `Table`s, queries, storage, media, timers, HTTP, app lifecycle.
+| *Core* _(every app)_ | `Ui` | None _(per-control grants noted)_ | Pure-Roc Fluent 2 controls, layouts, dialogs, menus, inputs, data grids, tree grids, list views, `Ui.asset`.
+| *Core* _(every app)_ | `Grants` | — | Startup capability and link declarations (`Grants.none`, `Grants.use([...])`).
+| *Rich UI & Data* _(pure Roc)_ | `Canvas` | None | Retained 2D vector graphics (`Canvas.view`, `Canvas.data_table`, `Canvas.Geometry`, layers, pan/zoom).
+| *Rich UI & Data* _(pure Roc)_ | `Charts` | None | Statistical and micro charts, legends, chart cards, crosshairs, and `Charts.Core` scales and SVG export.
+| *Rich UI & Data* _(pure Roc)_ | `Dashboard` | None | Adaptive shell, responsive breakpoints, density scoping, command palette, drawers, toasts, KPI cards, and status bar.
+| *Rich UI & Data* _(pure Roc)_ | `Format` | None | Synchronous locale-aware formatting for numbers, currency, compact SI, dates, durations, and RFC 4180 CSV/TSV.
+| *Rich UI & Data* _(pure Roc)_ | `Forms` | None | Form layouts, `Forms.Check` validation, `number_box`, searchable choice, date-range and masked inputs, `UndoStack`, and wizards.
+| *Rich UI & Data* _(pure Roc)_ | `GeoMap` | None | Thematic geographic maps with accessible palettes, spatial layers, HUD chrome, and companion table twin.
+| *Native OS & Workers* _(opt-in)_ | `Files` | `Grants.files` | Folder capabilities, bookmarks, async file/folder pickers, scoped writes, worker file builders.
+| *Native OS & Workers* _(opt-in)_ | `Clipboard` | `Grants.clipboard` | Text clipboard actions paired with native copy buttons.
+| *Native OS & Workers* _(opt-in)_ | `Cmd` | `Grants.cmd` | Subprocess execution and piped streaming from worker tasks.
+| *Native OS & Workers* _(opt-in)_ | `Tcp` | `Grants.tcp` | Endpoint-granted TCP and TLS connections from worker tasks.
+| *Native OS & Workers* _(opt-in)_ | `Tray` | `Grants.tray` | Windows notification area (system tray) icon, Fluent context menu, and clean exit commands.
+| *Native OS & Workers* _(opt-in)_ | `Notifications` | `Grants.notifications` | Native Windows 11 toast notifications, action buttons, grouping, and activation routing.
+| *Native OS & Workers* _(opt-in)_ | `Print` | `Grants.print` | User-confirmed native Windows printing via `PrintDlgExW` and banded high-DPI spooling.
+| *Native OS & Workers* _(opt-in)_ | `SingleInstance` | `Grants.single_instance` | Single-instance session coordination and warm-launch URL/file activation forwarding.
+| *Native OS & Workers* _(opt-in)_ | `System` | None _(ambient)_ | Monotonic/wall clocks, regional settings, locale info, timestamp formatting, CSPRNG, `sleep!`, `machine_id`.
+| *Native OS & Workers* _(opt-in)_ | `Worker` | `Grants.workers` | Background Roc tasks, streaming tasks, and prepared stateful workers.
+| *Extensibility Seam* | `Advanced` | None | Nested namespaces: `Advanced.Primitives`, `Advanced.Tokens`, `Advanced.Overlay`, `Advanced.Layout`, `Advanced.Wire`.
+|===
+
 include::apps.adoc[leveloffset=+1]
 
 include::ui.adoc[leveloffset=+1]
+
+include::guide-shells-and-grids.adoc[leveloffset=+1]
+
+include::guide-forms-and-formatting.adoc[leveloffset=+1]
+
+include::guide-graphics-charts-maps.adoc[leveloffset=+1]
+
+include::guide-desktop-integration.adoc[leveloffset=+1]
+
+include::security.adoc[leveloffset=+1]
 
 include::advanced.adoc[leveloffset=+1]
 

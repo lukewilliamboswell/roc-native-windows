@@ -1,22 +1,31 @@
-app [main, native] { pf: platform "../../../platform/main.roc" }
+app [grants, main] { pf: platform "../../../platform/main.roc" }
 
 import HttpStyle
+import pf.Dashboard
 import pf.Engine exposing [Elem, Signal]
-import pf.Win
+import pf.Format
+import pf.Grants
+import pf.System
+import pf.Ui
 
 main : Engine.Program(_)
-main = Engine.program_store({}, |_boot| store, |_boot| view())
+main = Engine.program_store(
+	{ url_schemes: ["roc-http"], storage_keys: ["window-placement"] },
+	|boot| store_with_boot(boot),
+	|boot| view(boot),
+)
 
 allowed_origins : List(Str)
 allowed_origins = ["https://example.com", "https://example.test", "http://127.0.0.1:48393"]
 
-native = Win.Features.use([Win.Features.http({ origins: allowed_origins }), Win.Features.image_codecs, Win.Features.taskbar, Win.Features.clipboard])
+## Zero extra desktop grants: `url_schemes` and `on_placement_change` need none.
+grants = Grants.use([Grants.http({ origins: allowed_origins }), Grants.image_codecs, Grants.taskbar, Grants.clipboard])
 
 Request : { url : Str, serial : U64, phase : Phase }
 
 Phase : [Idle, Starting, Fetching(StartMark), Finishing(StartMark, Transfer)]
 
-StartMark : Try(Win.System.Mark, Win.System.Failure)
+StartMark : Try(System.Mark, System.Failure)
 
 Transfer : [Received({ status : U16, size : U64, preview : Str }), Failed(Str)]
 
@@ -24,20 +33,59 @@ DiagnosticReference : [AwaitingReference, NoReference, Reference(Str)]
 
 ResponseBadge : [IdleBadge, FetchingBadge, CancelledBadge, StatusBadge(U16), ErrorBadge]
 
+initial_error_announce : Ui.AnnouncementEvent
+initial_error_announce = { seq: 0, text: "", politeness: Assertive, kind: ActionAborted, activity: "http-error" }
+
+store_with_boot = |boot| {
+	boot_url = match Engine.boot_url(boot) {
+		Ok(raw) => raw
+		Err(NoUrl) => ""
+	}
+	initial_url = parse_deep_link_url(boot_url) ?? "https://example.com"
+	Engine.store(
+		HttpDemo,
+		{
+			url: Engine.cell(initial_url),
+			boot_url: Engine.cell(boot_url),
+			request: Engine.cell(empty_request),
+			reference_for: Engine.cell(0.U64),
+			reference: Engine.cell(NoReference),
+			completed: Engine.cell(""),
+			formatted_metrics: Engine.cell(""),
+			status: Engine.cell("Enter a URL and press Fetch."),
+			error_banner: Engine.cell(""),
+			error_announce: Engine.cell(initial_error_announce),
+			badge: Engine.cell(IdleBadge),
+			body: Engine.cell(""),
+			copy_feedback: Engine.cell(""),
+			diagnostics_open: Engine.cell(Bool.False),
+			toasts: Engine.cell(Dashboard.ToastQueue.empty({})),
+			saved_placement: Engine.cell(""),
+			placement_display: Engine.cell(""),
+		}.Engine.Cells,
+	)
+}
+
 store = Engine.store(
 	HttpDemo,
 	{
 		url: Engine.cell("https://example.com"),
+		boot_url: Engine.cell(""),
 		request: Engine.cell(empty_request),
 		reference_for: Engine.cell(0.U64),
 		reference: Engine.cell(NoReference),
 		completed: Engine.cell(""),
+		formatted_metrics: Engine.cell(""),
 		status: Engine.cell("Enter a URL and press Fetch."),
 		error_banner: Engine.cell(""),
+		error_announce: Engine.cell(initial_error_announce),
 		badge: Engine.cell(IdleBadge),
 		body: Engine.cell(""),
 		copy_feedback: Engine.cell(""),
 		diagnostics_open: Engine.cell(Bool.False),
+		toasts: Engine.cell(Dashboard.ToastQueue.empty({})),
+		saved_placement: Engine.cell(""),
+		placement_display: Engine.cell(""),
 	}.Engine.Cells,
 )
 
@@ -46,11 +94,71 @@ cells = store.cells()
 empty_request : Request
 empty_request = { url: "", serial: 0, phase: Idle }
 
-view : () -> Elem(Engine.StoreRoot(_))
-view = || {
+## Extract a target URL from `roc-http://inspect?url=https://example.com`.
+parse_deep_link_url : Str -> Try(Str, [NoTarget])
+parse_deep_link_url = |raw| {
+	trimmed = raw.trim()
+	if !trimmed.starts_with("roc-http://") {
+		return Err(NoTarget)
+	}
+	match trimmed.split_on("?") {
+		[_, query, ..] => {
+			for param in query.split_on("&") {
+				if param.starts_with("url=") {
+					value = param.drop_prefix("url=").trim()
+					if !value.is_empty() {
+						return Ok(value)
+					}
+				}
+			}
+			Err(NoTarget)
+		}
+		_ => Err(NoTarget)
+	}
+}
+
+format_placement_display : Ui.WindowPlacement -> Str
+format_placement_display = |p| {
+	mode = match p.mode {
+		Normal => "normal"
+		Maximized => "maximized"
+		Minimized => "minimized"
+		Fullscreen => "fullscreen"
+	}
+	"${p.x.to_str()},${p.y.to_str()},${p.width.to_str()}x${p.height.to_str()},${mode}"
+}
+
+encode_placement : Ui.WindowPlacement -> Str
+encode_placement = |p| {
+	mode = match p.mode {
+		Normal => "normal"
+		Maximized => "maximized"
+		Minimized => "minimized"
+		Fullscreen => "fullscreen"
+	}
+	"${p.x.to_str()},${p.y.to_str()},${p.width.to_str()},${p.height.to_str()},${mode},${p.dpi.to_str()}"
+}
+
+startup_from_boot : Engine.Boot -> Ui.WindowStartup
+startup_from_boot = |boot|
+	match Engine.boot_storage(boot, "window-placement") {
+		Ok(raw) => match Ui.decode_window_placement(raw) {
+			Ok(p) => {
+				position: At({ x: p.x, y: p.y }),
+				size: Size({ width: p.width, height: p.height }),
+				state: p.mode,
+			}
+			Err(_) => {}
+		}
+		Err(_) => {}
+	}
+
+view : Engine.Boot -> Elem(Engine.StoreRoot(_))
+view = |boot| {
 	design = HttpStyle.{}
 	request = cells.request.signal()
-	progress = request.map(|pending| if (pending.phase != Idle) Win.Ui.Progress.Indeterminate else Win.Ui.Progress.Idle)
+	progress = request.map(|pending| if (pending.phase != Idle) Ui.Progress.Indeterminate else Ui.Progress.Idle)
+	is_fetching = request.map(|pending| pending.phase != Idle)
 	url = cells.url.signal()
 	start = { url, previous: request }.Signal.map(|{ url: typed, previous }| { url: typed.trim(), serial: previous.serial + 1, phase: Starting })
 	details = { completed: cells.completed.signal(), reference: cells.reference.signal() }.Signal.map(
@@ -74,28 +182,51 @@ view = || {
 		|{ status, error }| if (!error.is_empty()) "Request failed" else status,
 	)
 	status_bar_trailing = badge.map(badge_label)
-	content = Win.Ui.vstack(
+	response_state = { body: cells.body.signal(), fetching: is_fetching }.Signal.map(
+		|{ body, fetching }|
+			if !body.is_empty() {
+				HasBody
+			} else if fetching {
+				Loading
+			} else {
+				Empty
+			},
+	)
+	begin_fetch = |r| [
+		cells.request.set(r),
+		cells.status.set("Fetching…"),
+		cells.error_banner.set(""),
+		cells.badge.set(FetchingBadge),
+		cells.body.set(""),
+		cells.formatted_metrics.set(""),
+		cells.copy_feedback.set(""),
+		cells.reference_for.set(r.serial),
+		cells.reference.set(AwaitingReference),
+		cells.completed.set(""),
+	]
+	content = Ui.vstack(
 		design.page,
 		[
-			Win.Ui.hstack(
+			Ui.announce(cells.error_announce.signal()),
+			Ui.hstack(
 				design.header_bar,
 				[
-					Win.Ui.hstack(
+					Ui.hstack(
 						design.header,
 						[
-							Win.Ui.asset_image(Engine.const(Win.asset("app-art")), { description: Decorative, width: 28, height: 28 }),
-							Win.Ui.text_with("HTTP", design.title),
+							Ui.asset_image(Engine.const(Ui.asset("app-art")), { description: Decorative, width: 28, height: 28 }),
+							Ui.text_with("HTTP", design.title),
 						],
 					),
-					Win.Ui.badge(badge.map(badge_label), { tone: badge.map(badge_tone) }),
+					Ui.badge(badge.map(badge_label), { tone: badge.map(badge_tone) }),
 				],
 			),
-			Win.Ui.panel(
+			Ui.panel(
 				design.request_panel,
-				Win.Ui.vstack(
+				Ui.vstack(
 					design.request,
 					[
-						Win.Ui.text_field(
+						Ui.text_field(
 							url,
 							{
 								label: "URL",
@@ -104,10 +235,10 @@ view = || {
 								on_input: Engine.handle(|typed| [cells.url.set(typed)]),
 							},
 						),
-						Win.Ui.hstack(
+						Ui.hstack(
 							design.request_actions,
 							[
-								Win.Ui.button(
+								Ui.button(
 									"Fetch",
 									{
 										emphasis: Accent,
@@ -115,29 +246,16 @@ view = || {
 										tooltip: Engine.const("Send an HTTP GET request to the URL above"),
 										enter_action: WindowDefault,
 										enabled: start.map(|r| !r.url.is_empty()),
-										on_press: Engine.handle_by(
-											start,
-											|r, _| [
-												cells.request.set(r),
-												cells.status.set("Fetching…"),
-												cells.error_banner.set(""),
-												cells.badge.set(FetchingBadge),
-												cells.body.set(""),
-												cells.copy_feedback.set(""),
-												cells.reference_for.set(r.serial),
-												cells.reference.set(AwaitingReference),
-												cells.completed.set(""),
-											],
-										),
+										on_press: Engine.handle_by(start, |r, _| begin_fetch(r)),
 									},
 								),
-								Win.Ui.button(
+								Ui.button(
 									"Cancel",
 									{
 										emphasis: Subtle,
 										icon: Engine.const(IconGlyph(Close)),
 										tooltip: Engine.const("Cancel the active HTTP request"),
-										enabled: request.map(|r| r.phase != Idle),
+										enabled: is_fetching,
 										on_press: Engine.handle(
 											|_| [
 												cells.request.update(|r| { ..r, phase: Idle }),
@@ -150,10 +268,10 @@ view = || {
 										),
 									},
 								),
-								Win.Ui.progress_ring(progress, { label: "Fetch activity", size: 20 }),
-								Win.Ui.panel(
+								Ui.progress_ring(progress, { label: "Fetch activity", size: 20 }),
+								Ui.panel(
 									design.request_progress,
-									Win.Ui.progress_bar(progress, { label: "Request progress", height: design.progress_height }),
+									Ui.progress_bar(progress, { label: "Request progress", height: design.progress_height }),
 								),
 							],
 						),
@@ -162,35 +280,70 @@ view = || {
 			),
 			Engine.when(
 				cells.error_banner.signal().map(|message| !message.is_empty()),
-				|| Win.Ui.info_bar({
+				|| Ui.info_bar({
 					severity: Engine.const(Critical),
 					title: Engine.const("Request failed"),
 					message: cells.error_banner.signal(),
 					dismiss: Dismissible(Engine.handle(|_| [cells.error_banner.set("")])),
 				}),
-				|| Win.Ui.vstack({}, []),
+				|| Ui.vstack({}, []),
 			),
-			Win.Ui.panel(
+			Ui.panel(
 				design.response_panel,
-				Win.Ui.vstack(
+				Ui.vstack(
 					design.response,
 					[
-						Win.Ui.status_text(cells.status.signal(), { text: design.response_status }),
+						Ui.status_text(cells.status.signal(), { text: design.response_status }),
 						Engine.when(
-							cells.body.signal().map(|body| !body.is_empty()),
-							|| Win.Ui.panel(
+							cells.formatted_metrics.signal().map(|m| !m.is_empty()),
+							|| Ui.text_with(cells.formatted_metrics.signal(), design.diagnostic_line),
+							|| Ui.empty(),
+						),
+						Engine.when(
+							response_state.map(|s| s == HasBody),
+							|| Ui.panel(
 								design.response_well,
-								Win.Ui.scroll_view(
+								Ui.scroll_view(
 									design.response_scroll,
-									Win.Ui.text_with(cells.body.signal(), design.response_body),
+									Ui.text_with(cells.body.signal(), design.response_body),
 								),
 							),
-							|| Win.Ui.vstack({}, []),
+							|| Engine.when(
+								response_state.map(|s| s == Loading),
+								|| Engine.element(
+									"prim-box",
+									[Engine.test_id("response-skeleton")],
+									[
+										Dashboard.skeleton({
+											shape: TextBlock({ lines: 3, last_line_pct: 65 }),
+											label: "Loading HTTP response",
+										}),
+									],
+								),
+								|| Dashboard.empty_state({
+									icon: Download,
+									size: Compact,
+									title: Engine.const("No response yet"),
+									description: Engine.const("Enter an allowlisted URL above or fetch example.com."),
+									primary_action: Ui.button(
+										"Fetch example.com",
+										{
+											emphasis: Subtle,
+											on_press: Engine.handle_by(
+												request,
+												|previous, _| [cells.url.set("https://example.com")].concat(
+													begin_fetch({ url: "https://example.com", serial: previous.serial + 1, phase: Starting }),
+												),
+											),
+										},
+									),
+								}),
+							),
 						),
-						Win.Ui.hstack(
+						Ui.hstack(
 							design.copy_row,
 							[
-								Win.Ui.copy_button(
+								Ui.copy_button(
 									"Copy request details",
 									{
 										icon: Engine.const(IconGlyph(Copy)),
@@ -198,48 +351,79 @@ view = || {
 										enabled: details.map(|value| !value.is_empty()),
 										text: details,
 										on_result: Engine.handle(
-											|result| [
-												cells.copy_feedback.set(copy_result_message(result)),
-											],
+											|result| {
+												msg = copy_result_message(result)
+												if result == Copied {
+													[
+														cells.copy_feedback.set(msg),
+														cells.toasts.update(|q| q.push({ title: "Copied details", message: msg, severity: Success }).0),
+													]
+												} else {
+													[cells.copy_feedback.set(msg)]
+												}
+											},
 										),
 									},
 								),
-								Win.Ui.status_text(cells.copy_feedback.signal(), { text: design.copy_feedback }),
+								Ui.status_text(cells.copy_feedback.signal(), { text: design.copy_feedback }),
 							],
 						),
 					],
 				),
 			),
-			Win.Ui.expander(
+			Ui.expander(
 				{
 					title: Engine.const("Request diagnostics"),
 					subtitle: Engine.const("Allowed origins, reference ID and transfer summary"),
 					expanded: cells.diagnostics_open.signal(),
 					on_toggle: Engine.handle(|open| [cells.diagnostics_open.set(open)]),
 				},
-				Win.Ui.vstack(
+				Ui.vstack(
 					design.diagnostics,
 					[
-						Win.Ui.text_with("Allowed origins", design.diagnostic_heading),
-						Win.Ui.text_with(Engine.const(origins_summary), design.diagnostic_line),
-						Win.Ui.divider({}),
-						Win.Ui.text_with("Latest request", design.diagnostic_heading),
-						Win.Ui.text_with(reference_line, design.diagnostic_line),
-						Win.Ui.text_with(
+						Ui.text_with("Allowed origins", design.diagnostic_heading),
+						Ui.text_with(Engine.const(origins_summary), design.diagnostic_line),
+						Ui.divider({}),
+						Ui.text_with("Latest request", design.diagnostic_heading),
+						Ui.text_with(reference_line, design.diagnostic_line),
+						Ui.text_with(
 							cells.completed.signal().map(|summary| if (summary.is_empty()) "No completed request yet." else summary),
 							design.diagnostic_line,
+						),
+						Engine.when(
+							cells.boot_url.signal().map(|raw| !raw.is_empty()),
+							|| Ui.text_with(cells.boot_url.signal().map(|raw| "Launch URL: ${raw}"), design.diagnostic_line),
+							|| Ui.empty(),
 						),
 					],
 				),
 			),
+			Engine.when(
+				cells.placement_display.signal().map(|p| !p.is_empty()),
+				|| Engine.element(
+					"prim-text",
+					[
+						Engine.test_id("window-placement"),
+						Engine.attr("color", "@text.secondary"),
+						Engine.attr("text-style", "caption"),
+					],
+					[Engine.text_s(cells.placement_display.signal())],
+				),
+				|| Ui.empty(),
+			),
+			Engine.watch(
+				cells.saved_placement.signal(),
+				|encoded| if (encoded.is_empty()) [] else [Engine.command(Engine.storage_set(Local, { key: "window-placement", value: encoded }))],
+				Engine.ignore({}),
+			),
 			Engine.watch_latest(
 				request,
-				|r| if (r.phase == Starting) [Win.System.monotonic({})] else [],
+				|r| if (r.phase == Starting) [System.monotonic({})] else [],
 				Engine.react(|r, mark| [cells.request.set({ ..r, phase: Fetching(mark) })]),
 			),
 			Engine.watch_latest(
 				cells.reference_for.signal(),
-				|serial| if (serial == 0) [] else [Win.System.secure_random(16)],
+				|serial| if (serial == 0) [] else [System.secure_random(16)],
 				Engine.react(
 					|_, result| [
 						cells.reference.set(
@@ -262,18 +446,27 @@ view = || {
 			Engine.watch_latest(
 				request,
 				|r| match r.phase {
-					Finishing(_, _) => [Win.System.monotonic({})]
+					Finishing(_, _) => [System.monotonic({})]
 					_ => []
 				},
 				Engine.react(completed),
 			),
 		],
 	)
-	Win.Ui.window(
+	Ui.window(
 		{
 			appearance: Engine.const(design.appearance),
+			startup: startup_from_boot(boot),
+			on_placement_change: Handle(Engine.handle(|p| [cells.saved_placement.set(encode_placement(p)), cells.placement_display.set(format_placement_display(p))])),
 			taskbar_progress: progress,
-			status_bar: StatusBar({ text: status_bar_text, trailing: [{ text: status_bar_trailing, width: 120 }] }),
+			status_bar: StatusBar(Dashboard.status_bar({ text: status_bar_text, trailing: [{ text: status_bar_trailing, width: 120 }] })),
+			toast_layer: ToastLayer(
+				Dashboard.toast_stack({
+					queue: cells.toasts.signal(),
+					on_queue_change: Engine.handle(|q| [cells.toasts.set(q)]),
+					on_action: Engine.handle(|{ id, .. }| [cells.toasts.update(|q| q.dismiss(id))]),
+				}),
+			),
 		},
 		content,
 	)
@@ -288,7 +481,7 @@ badge_label = |state| match state {
 	ErrorBadge => "Failed"
 }
 
-badge_tone : ResponseBadge -> Win.Ui.SemanticTone
+badge_tone : ResponseBadge -> Ui.SemanticTone
 badge_tone = |state| match state {
 	IdleBadge => Secondary
 	FetchingBadge => Accent
@@ -304,9 +497,10 @@ badge_tone = |state| match state {
 	ErrorBadge => Critical
 }
 
-copy_result_message : Win.Ui.CopyResult -> Str
+copy_result_message : Ui.CopyResult -> Str
 copy_result_message = |result| match result {
 	Copied => "Request details copied."
+	NotGranted => "Clipboard copy requires Grants.clipboard."
 	TooLarge => "Request details are too large to copy."
 	InvalidText => "Request details could not be copied."
 	Unavailable => "Clipboard is busy; try again."
@@ -329,27 +523,33 @@ answered = |request, result| {
 completed : Request, StartMark -> List(Engine.Write(_))
 completed = |request, finished| match request.phase {
 	Finishing(started, transfer) => {
-		elapsed = match (started, finished) {
+		(elapsed, formatted_duration) = match (started, finished) {
 			(Ok(first), Ok(last)) => match last.elapsed_ms_since(first) {
-				Ok(ms) => "${ms.to_str()} ms"
-				Err(_) => "elapsed time unavailable"
+				Ok(ms) => ("${ms.to_str()} ms", Format.duration_ms(ms.to_i64_wrap(), {}))
+				Err(_) => ("elapsed time unavailable", "n/a")
 			}
-			_ => "elapsed time unavailable"
+			_ => ("elapsed time unavailable", "n/a")
 		}
 		writes = match transfer {
 			Received(reply) => {
 				base = "HTTP ${reply.status.to_str()} · ${reply.size.to_str()} bytes"
+				metrics = "Transfer: ${Format.bytes(reply.size, {})} in ${formatted_duration}"
 				[
 					cells.status.set("${base} · ${elapsed}"),
+					cells.formatted_metrics.set(metrics),
 					cells.error_banner.set(""),
 					cells.badge.set(StatusBadge(reply.status)),
 					cells.completed.set("${base}\nElapsed: ${elapsed}"),
 					cells.body.set(reply.preview),
+					# Title intentionally avoids "HTTP 200" prefix so UIA live-region probe sees exact single status announcement.
+					cells.toasts.update(|q| q.push({ title: "Response ready", message: metrics, severity: Success }).0),
 				]
 			}
 			Failed(message) => [
 				cells.status.set("Request failed · ${elapsed}"),
+				cells.formatted_metrics.set("Elapsed: ${formatted_duration}"),
 				cells.error_banner.set(message),
+				cells.error_announce.update(|prev| { seq: prev.seq + 1, text: "Request failed: ${message}", politeness: Assertive, kind: ActionAborted, activity: "http-error" }),
 				cells.badge.set(ErrorBadge),
 				cells.completed.set("${message}\nElapsed: ${elapsed}"),
 			]
@@ -375,3 +575,7 @@ expect badge_tone(StatusBadge(404)) == Warning
 expect badge_tone(StatusBadge(503)) == Critical
 expect badge_tone(ErrorBadge) == Critical
 expect copy_result_message(Copied) == "Request details copied."
+expect parse_deep_link_url("roc-http://inspect?url=https://example.test/api") == Ok("https://example.test/api")
+expect parse_deep_link_url("https://example.com") == Err(NoTarget)
+expect encode_placement({ x: 40, y: 50, width: 640, height: 520, mode: Normal, dpi: 96 }) == "40,50,640,520,normal,96"
+expect Engine.mounts(main) > 0

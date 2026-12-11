@@ -172,6 +172,8 @@ fn read_setup(
         regional: crate::spec::regional::Regional::default(),
         machine_id: None,
         worker_limit: 32,
+        launch_url: None,
+        launch_files: Vec::new(),
     };
     let mut size = (640, 520);
     for step in plan
@@ -221,6 +223,13 @@ fn read_setup(
                     return Err(step.problem("env name must be nonempty and contain no '=' or NUL"));
                 }
                 options.env.push(((*key).into(), (*value).into()));
+            }
+            ("setup-launch-url", [url]) => {
+                options.launch_url = Some((*url).to_owned());
+            }
+            ("setup-launch-file", [path]) => {
+                let resolved = fixture_path(path).map_err(parse)?;
+                options.launch_files.push(resolved);
             }
             ("setup-worker-pool", [count]) => {
                 options.worker_limit = number(count).map_err(parse)?;
@@ -344,7 +353,7 @@ fn verify_fresh(windows: &Windows) -> Result<()> {
         for surface in &surfaces {
             match (app.surface.at(surface.id), twin.at(surface.id)) {
                 (Some(incremental), Some(fresh)) => {
-                    let lines = incremental.verify_matches(fresh);
+                    let lines = incremental.verify_matches(fresh, &app.tree);
                     problems.extend(
                         lines
                             .into_iter()
@@ -454,7 +463,13 @@ impl Windows {
             let handle = surface.handle;
             if self.mounted.get(&surface.id) != Some(&handle) {
                 if !surface.is_dialog {
-                    size_window(handle, self.size)?;
+                    let (w, h) = with_app(|app| {
+                        Ok(app
+                            .surface
+                            .bounds(surface.id)
+                            .clamp_dip(self.size.0 as u32, self.size.1 as u32))
+                    })?;
+                    size_window(handle, (w as i32, h as i32))?;
                 }
                 if self.visible {
                     // Showing a window can synchronously send its window
@@ -528,17 +543,22 @@ impl Windows {
     }
 }
 
+/// Real keyboard, mouse, pen, touch and raw input, client or non-client.
+/// A spec run drops it so a person using the machine can't steer a test.
 fn desktop_input(message: u32) -> bool {
-    matches!(
-        message,
-        WM_KEYFIRST..=WM_KEYLAST
-            | WM_MOUSEFIRST..=WM_MOUSELAST
-            | WM_NCMOUSEMOVE..=WM_NCXBUTTONDBLCLK
-            | WM_MOUSEHOVER
-            | WM_MOUSELEAVE
-            | WM_NCMOUSEHOVER
-            | WM_NCMOUSELEAVE
-    )
+    /// `WM_NCPOINTERUPDATE..=WM_NCPOINTERUP`.
+    const WM_NCPOINTER: std::ops::RangeInclusive<u32> = 0x0241..=0x0243;
+    super::turn_executor::is_client_input(message)
+        || WM_NCPOINTER.contains(&message)
+        || matches!(
+            message,
+            WM_NCMOUSEMOVE
+                ..=WM_NCXBUTTONDBLCLK
+                    | WM_MOUSEHOVER
+                    | WM_MOUSELEAVE
+                    | WM_NCMOUSEHOVER
+                    | WM_NCMOUSELEAVE
+        )
 }
 
 /// Wait for the next message, such as the wake-up an effect thread posts
@@ -847,11 +867,203 @@ impl App {
                 self.one_surface(&locator).map(|_| ())
             }
             ("tab" | "shift-tab", []) => self.spec_tab(step.command == "shift-tab"),
+            ("resize-window", [width, height]) => {
+                self.spec_resize_window(number(width)?, number(height)?)
+            }
+            ("move-window", [x, y]) => self.spec_move_window(number(x)?, number(y)?),
+            ("set-window-mode", [mode]) => self.spec_set_window_mode(mode),
+            ("tray-click", []) => self.spec_tray_event(crate::tray::TrayEventKind::Click),
+            ("tray-double-click", []) => {
+                self.spec_tray_event(crate::tray::TrayEventKind::DoubleClick)
+            }
+            ("tray-middle-click", []) => {
+                self.spec_tray_event(crate::tray::TrayEventKind::MiddleClick)
+            }
+            ("tray-context-menu", []) => {
+                self.spec_tray_event(crate::tray::TrayEventKind::ContextMenu)
+            }
+            ("tray-restart-explorer", []) => {
+                let tray = self
+                    .tray
+                    .as_mut()
+                    .ok_or("tray-restart-explorer requires Grants.tray")?;
+                tray.inject_taskbar_created();
+                self.poll()
+            }
+            ("expect-tray-tooltip", [want]) => {
+                let tray = self
+                    .tray
+                    .as_ref()
+                    .ok_or("expect-tray-tooltip requires Grants.tray")?;
+                let got = tray.current_tooltip().unwrap_or_default();
+                expect(got.as_str(), *want)
+            }
+            ("expect-window-hidden", []) => {
+                if !self.surface.is_primary_hidden_to_tray() {
+                    return Err("expected primary window to be hidden to tray".into());
+                }
+                Ok(())
+            }
+            ("expect-window-visible", []) => {
+                if self.surface.is_primary_hidden_to_tray() {
+                    return Err(
+                        "expected primary window to be visible, but it is hidden to tray".into(),
+                    );
+                }
+                Ok(())
+            }
+            ("expect-toast", [tag, title_sub]) => {
+                let tag_filter = (!tag.is_empty()).then_some(*tag);
+                let title_filter = (!title_sub.is_empty()).then_some(*title_sub);
+                let spec = self.effects.spec()?;
+                if spec.notifications.find(tag_filter, title_filter).is_none() {
+                    return Err(format!(
+                        "no pending toast matching tag={tag:?} title_contains={title_sub:?} (pending count: {})",
+                        spec.notifications.count()
+                    ));
+                }
+                Ok(())
+            }
+            ("expect-toast-count", [count]) => {
+                let want: usize = number(count)?;
+                expect(self.effects.spec()?.notifications.count(), want)
+            }
+            ("activate-toast", [tag, action_id]) => {
+                let action = (!action_id.is_empty()).then_some(*action_id);
+                self.effects
+                    .spec_mut()?
+                    .notifications
+                    .activate(tag, action)?;
+                self.poll()
+            }
+            ("dismiss-toast", [tag, reason]) => {
+                let parsed = crate::notifications::DismissReason::parse_spec(reason)
+                    .ok_or_else(|| format!("unknown toast dismiss reason {reason:?}"))?;
+                self.effects
+                    .spec_mut()?
+                    .notifications
+                    .dismiss_from_spec(tag, parsed)?;
+                self.poll()
+            }
+            ("set-notification-status", [status]) => {
+                let parsed = crate::notifications::NotificationStatus::parse_spec(status)
+                    .ok_or_else(|| format!("unknown notification status {status:?}"))?;
+                self.effects.spec_mut()?.notifications.set_status(parsed);
+                Ok(())
+            }
+            ("stub-print", ["ok", copies, range]) => {
+                let copies: u32 = number(copies)?;
+                let page_range = (!range.is_empty()).then(|| (*range).to_owned());
+                self.effects
+                    .spec_mut()?
+                    .printer
+                    .stub(crate::print::StubPrintOutcome::Ok {
+                        copies,
+                        page_range,
+                        dpi: 150,
+                    });
+                Ok(())
+            }
+            ("stub-print", ["cancelled"]) => {
+                self.effects
+                    .spec_mut()?
+                    .printer
+                    .stub(crate::print::StubPrintOutcome::Cancelled);
+                Ok(())
+            }
+            ("stub-print", ["unavailable"]) => {
+                self.effects
+                    .spec_mut()?
+                    .printer
+                    .stub(crate::print::StubPrintOutcome::PrinterUnavailable);
+                Ok(())
+            }
+            ("stub-print", ["spool-failed", code]) => {
+                let code: u32 = number(code)?;
+                self.effects
+                    .spec_mut()?
+                    .printer
+                    .stub(crate::print::StubPrintOutcome::SpoolFailed(code));
+                Ok(())
+            }
+            ("expect-printed", [doc_name, pages, copies]) => {
+                let spec = self.effects.spec()?;
+                let job = spec
+                    .printer
+                    .last_job()
+                    .ok_or("no print job has completed yet")?;
+                expect(job.doc_name.as_str(), *doc_name)?;
+                let want_pages: u32 = number(pages)?;
+                expect(job.pages_printed, want_pages)?;
+                if !copies.is_empty() {
+                    let want_copies: u32 = number(copies)?;
+                    expect(job.copies, want_copies)?;
+                }
+                Ok(())
+            }
+            ("expect-print-pixel", [page, x, y, hex]) => {
+                let page_num: u32 = number(page)?;
+                let px: u32 = number(x)?;
+                let py: u32 = number(y)?;
+                let (wr, wg, wb) = parse_spec_hex_rgb(hex)?;
+                let spec = self.effects.spec()?;
+                let job = spec
+                    .printer
+                    .last_job()
+                    .ok_or("no print job has completed yet")?;
+                let recorded = job
+                    .pages
+                    .iter()
+                    .find(|p| p.page_number == page_num)
+                    .ok_or_else(|| format!("printed job has no page {page_num}"))?;
+                if px >= recorded.width || py >= recorded.height {
+                    return Err(format!(
+                        "pixel ({px}, {py}) out of bounds for printed page {}x{}",
+                        recorded.width, recorded.height
+                    ));
+                }
+                let idx = (py as usize * recorded.width as usize + px as usize) * 4;
+                let (gb, gg, gr) = (
+                    recorded.bgra[idx],
+                    recorded.bgra[idx + 1],
+                    recorded.bgra[idx + 2],
+                );
+                if (gr, gg, gb) != (wr, wg, wb) {
+                    return Err(format!(
+                        "printed pixel at ({px}, {py}) was #{gr:02X}{gg:02X}{gb:02X}, expected #{wr:02X}{wg:02X}{wb:02X}"
+                    ));
+                }
+                Ok(())
+            }
+            ("second-instance", args) => self.spec_second_instance(args),
+            ("save-file-at", [path]) => {
+                self.effects.spec_mut()?.save_file_queue.push_back(
+                    crate::effects::StubSaveFileOutcome::SaveAt((*path).to_owned()),
+                );
+                Ok(())
+            }
+            ("cancel-save-file", []) => {
+                self.effects
+                    .spec_mut()?
+                    .save_file_queue
+                    .push_back(crate::effects::StubSaveFileOutcome::Cancel);
+                Ok(())
+            }
             ("folder", []) => Ok(()),
             ("folder", [name]) => self.spec_folder(name),
             ("clipboard-busy", []) => {
                 self.effects.spec_mut()?.clipboard_busy = true;
                 Ok(())
+            }
+            ("set-clipboard-text", [text]) => {
+                self.effects.spec_set_clipboard_text(text)?;
+                self.poll()
+            }
+            ("set-clipboard-image", [path]) => {
+                let bytes = read_clipboard_image_fixture(path)?;
+                let pixels = crate::raster::decode_bytes(&bytes)?;
+                self.effects.spec_set_clipboard_image(pixels)?;
+                self.poll()
             }
             ("expect-clipboard", [count, text]) => {
                 let spec = self.effects.spec()?;
@@ -909,14 +1121,23 @@ impl App {
                 true,
             ),
             ("advance-time", [milliseconds]) => {
-                self.effects
-                    .spec_mut()?
-                    .simulated
-                    .advance(number(milliseconds)?)?;
+                let delta: i64 = number(milliseconds)?;
+                let now_ms = {
+                    let spec = self.effects.spec_mut()?;
+                    spec.simulated.advance(delta)?;
+                    if let Ok(delta_u64) = u64::try_from(delta) {
+                        spec.notifications.advance_time_ms(delta_u64);
+                    }
+                    spec.simulated.mono
+                };
                 while self.effects.expire_simulated_http() {
                     self.poll()?;
                 }
-                Ok(())
+                let placements = self.surface.spec_advance_placement_timers(now_ms);
+                for (id, placement) in placements {
+                    self.deliver_window_placement(id, placement)?;
+                }
+                self.poll()
             }
             // Deliver every live interval's tick, then pump once, as
             // production does when completions queue between ticks.
@@ -965,7 +1186,7 @@ impl App {
             ("expect-status", panes) => {
                 let surface = self.default_spec_surface()?;
                 self.prepare_surface(&surface, false)?;
-                let texts = self.surface.active()?.status_texts();
+                let texts = self.surface.active()?.status_texts(&self.tree);
                 expect(
                     texts
                         .iter()
@@ -1034,9 +1255,22 @@ impl App {
                 _,
             ) => self.control_step(step),
             ("expect-shader" | "expect-shader-pixel", _) => self.control_step(step),
-            ("wheel" | "ctrl-wheel" | "pinch" | "drag" | "expect-canvas-pixel", _) => {
-                self.control_step(step)
-            }
+            (
+                "wheel"
+                | "ctrl-wheel"
+                | "pinch"
+                | "drag"
+                | "shift-drag"
+                | "alt-lasso"
+                | "click-mark"
+                | "expect-canvas-pixel"
+                | "expect-mark-count"
+                | "expect-a11y-label"
+                | "scroll-to-index"
+                | "expect-window",
+                _,
+            ) => self.control_step(step),
+            ("drag-drop", _) => self.spec_drag_drop_step(step),
             _ => Err("unknown step or invalid arguments".into()),
         }
     }
@@ -1044,6 +1278,130 @@ impl App {
     fn run_simulated(&mut self, number: usize) -> Result<()> {
         let response = self.effects.spec_mut()?.simulated.run(number)?;
         self.effects.send_simulated(response);
+        self.poll()
+    }
+
+    fn spec_resize_window(&mut self, width_dip: u32, height_dip: u32) -> Result<()> {
+        if !(1..=16_384).contains(&width_dip) || !(1..=16_384).contains(&height_dip) {
+            return Err("resize-window dimensions must be in 1..=16384 DIPs".into());
+        }
+        let surface = self
+            .surface
+            .all()
+            .into_iter()
+            .find(|s| !s.is_dialog)
+            .ok_or("resize-window requires an open top-level window")?;
+        let (clamped_w, clamped_h) = self
+            .surface
+            .bounds(surface.id)
+            .clamp_dip(width_dip, height_dip);
+        size_window(surface.handle, (clamped_w as i32, clamped_h as i32))?;
+        if let Some(target) = self.surface.at_mut(surface.id) {
+            target.resize(&self.tree)?;
+        }
+        self.sync_media_snapshot();
+        let now_ms = self.effects.spec()?.simulated.mono;
+        if let Some(placement) = self.surface.spec_update_placement(
+            surface.id,
+            |mut p| {
+                p.width = clamped_w;
+                p.height = clamped_h;
+                p
+            },
+            now_ms,
+        ) {
+            self.deliver_window_placement(surface.id, placement)?;
+        }
+        self.poll()
+    }
+
+    fn spec_move_window(&mut self, x: i32, y: i32) -> Result<()> {
+        let surface = self
+            .surface
+            .all()
+            .into_iter()
+            .find(|s| !s.is_dialog)
+            .ok_or("move-window requires an open top-level window")?;
+        let now_ms = self.effects.spec()?.simulated.mono;
+        if let Some(placement) = self.surface.spec_update_placement(
+            surface.id,
+            |mut p| {
+                p.x = x;
+                p.y = y;
+                p
+            },
+            now_ms,
+        ) {
+            self.deliver_window_placement(surface.id, placement)?;
+        }
+        self.poll()
+    }
+
+    fn spec_set_window_mode(&mut self, mode: &str) -> Result<()> {
+        let surface = self
+            .surface
+            .all()
+            .into_iter()
+            .find(|s| !s.is_dialog)
+            .ok_or("set-window-mode requires an open top-level window")?;
+        let parsed = match mode {
+            "normal" => host_desktop::placement::WindowMode::Normal,
+            "maximized" => host_desktop::placement::WindowMode::Maximized,
+            "minimized" => host_desktop::placement::WindowMode::Minimized,
+            "fullscreen" => host_desktop::placement::WindowMode::Fullscreen,
+            _ => return Err(format!("unknown window mode {mode:?}")),
+        };
+        if parsed == host_desktop::placement::WindowMode::Minimized
+            && let Some(wrapper) = self.surface.minimize_target(&self.tree, surface.id)
+        {
+            self.deliver_control_event(wrapper, "minimize-request", String::new())?;
+            return self.poll();
+        }
+        let now_ms = self.effects.spec()?.simulated.mono;
+        if let Some(placement) = self.surface.spec_update_placement(
+            surface.id,
+            |mut p| {
+                p.mode = parsed;
+                p
+            },
+            now_ms,
+        ) {
+            self.deliver_window_placement(surface.id, placement)?;
+        }
+        self.poll()
+    }
+
+    fn spec_tray_event(&mut self, kind: crate::tray::TrayEventKind) -> Result<()> {
+        let tray = self
+            .tray
+            .as_mut()
+            .ok_or("tray spec step requires Grants.tray")?;
+        tray.inject_event(kind, Some((200, 200)));
+        self.poll()
+    }
+
+    fn spec_second_instance(&mut self, raw_args: &[&str]) -> Result<()> {
+        let policy = super::launch_policy_from_declarations(self.effects.declarations())?;
+        let mut resolved_args = Vec::with_capacity(raw_args.len());
+        for &arg in raw_args {
+            // Leave URIs (scheme:...) untouched; resolve relative file fixtures to real paths.
+            let is_uri = arg
+                .find(':')
+                .is_some_and(|i| i >= host_desktop::launch::MIN_SCHEME_LEN);
+            if is_uri {
+                resolved_args.push(arg.to_owned());
+            } else if let Ok(path) = fixture_path(arg) {
+                resolved_args.push(path.to_string_lossy().into_owned());
+            } else {
+                resolved_args.push(arg.to_owned());
+            }
+        }
+        let classified = host_desktop::launch::classify_launch_args(&resolved_args, &policy);
+        self.effects.deliver_single_instance_activation(
+            classified.url.as_deref(),
+            &classified.launch_files,
+            classified.refused_count,
+        )?;
         self.poll()
     }
 
@@ -1237,8 +1595,29 @@ impl App {
                     .shader_pixel(key, number(x)?, number(y)?)?;
                 expect_pixel("shader", pixel, hex, tolerance)
             }
-            ("wheel" | "ctrl-wheel" | "pinch" | "drag", _) => {
-                self.spec_canvas_gesture(&surface, key, step.command, args)
+            (
+                "wheel" | "ctrl-wheel" | "pinch" | "drag" | "shift-drag" | "alt-lasso"
+                | "click-mark",
+                _,
+            ) => self.spec_canvas_gesture(&surface, key, step.command, args),
+            ("scroll-to-index", [index]) => {
+                let idx: u64 = number(index)?;
+                let host = self.spec_scene_host(&surface, key)?;
+                let events = {
+                    let mut host = host.try_borrow_mut().map_err(|_| "the scene is busy")?;
+                    host.spec_scroll_to_index(host_scene::NodeId(key as u64), idx)?;
+                    host.drain_wire_events()
+                };
+                self.deliver_scene_events(events)
+            }
+            ("expect-window", [start, count, total]) => {
+                let expected: (u64, u64, u64) = (number(start)?, number(count)?, number(total)?);
+                let host = self.spec_scene_host(&surface, key)?;
+                let actual = host
+                    .try_borrow_mut()
+                    .map_err(|_| "the scene is busy")?
+                    .spec_virtual_window(host_scene::NodeId(key as u64))?;
+                expect(actual, expected)
             }
             ("expect-canvas-pixel", [x, y, hex, tolerance]) => {
                 let host = self.spec_scene_host(&surface, key)?;
@@ -1247,6 +1626,34 @@ impl App {
                     .map_err(|_| "the scene is busy")?
                     .spec_pixel(host_scene::NodeId(key as u64), number(x)?, number(y)?)?;
                 expect_pixel("canvas", pixel, hex, tolerance)
+            }
+            ("expect-mark-count", [layer_key, expected]) => {
+                let host = self.spec_scene_host(&surface, key)?;
+                let expected: usize = number(expected)?;
+                let actual = host
+                    .try_borrow_mut()
+                    .map_err(|_| "the scene is busy")?
+                    .canvas_layer_visible_mark_count(key, layer_key)
+                    .ok_or_else(|| format!("canvas layer {layer_key:?} not found"))?;
+                if actual == expected {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "expected {expected} visible marks on layer {layer_key:?}, found {actual}"
+                    ))
+                }
+            }
+            ("expect-a11y-label", [layer_key, mark_id, expected]) => {
+                let host = self.spec_scene_host(&surface, key)?;
+                let id: u32 = number(mark_id)?;
+                let actual = host
+                    .try_borrow_mut()
+                    .map_err(|_| "the scene is busy")?
+                    .canvas_mark_a11y_label(key, layer_key, id)
+                    .ok_or_else(|| {
+                        format!("a11y label for mark {id} on layer {layer_key:?} not found")
+                    })?;
+                expect(actual.as_str(), *expected)
             }
             ("expect-visible", []) => Ok(()),
             ("focus", []) => self.spec_focus(&surface, key),
@@ -1456,7 +1863,7 @@ impl App {
                             }
                             self.deliver_control_event(key, "select", (*value).to_owned())
                         }
-                        Some("tree-view")
+                        Some("tree-view" | "tree-grid")
                             if matches!(
                                 &self.tree.node(key).kind,
                                 Kind::Element(tag) if crate::scene::is_primitive_tag(tag)
@@ -1544,6 +1951,42 @@ impl App {
             .ok_or_else(|| "the locator does not name a primitive in a scene".into())
     }
 
+    /// `(drag-drop SRC_LOCATOR DST_LOCATOR PLACEMENT)` (`before | after | inside`):
+    /// drives the deterministic `host-scene` in-scene drag-and-drop sequence.
+    fn spec_drag_drop_step(&mut self, step: &Step<'_>) -> Result<()> {
+        let (src_loc, rest) = Locator::read(&step.args)?;
+        let (dst_loc, rest) = Locator::read(rest)?;
+        let [placement_word] = rest else {
+            return Err(
+                "drag-drop expects source locator, destination locator, and placement".into(),
+            );
+        };
+        let placement = match *placement_word {
+            "before" => host_scene::DropPlacement::Before,
+            "after" => host_scene::DropPlacement::After,
+            "inside" => host_scene::DropPlacement::Inside,
+            _ => return Err("drag-drop placement must be before, after, or inside".into()),
+        };
+        let (src_surface, src_key) = self.one_control(&src_loc)?;
+        let (dst_surface, dst_key) = self.one_control(&dst_loc)?;
+        self.prepare_surface(&src_surface, true)?;
+        let src_host = self.spec_scene_host(&src_surface, src_key)?;
+        let dst_host = self.spec_scene_host(&dst_surface, dst_key)?;
+        if !Rc::ptr_eq(&src_host, &dst_host) {
+            return Err("drag-drop source and destination must be in the same scene".into());
+        }
+        let events = {
+            let mut host = src_host.try_borrow_mut().map_err(|_| "the scene is busy")?;
+            host.spec_drag_drop(
+                host_scene::NodeId(src_key as u64),
+                host_scene::NodeId(dst_key as u64),
+                placement,
+            )?;
+            host.drain_wire_events()
+        };
+        self.deliver_scene_events(events)
+    }
+
     /// `wheel`, `ctrl-wheel`, `pinch` and `drag` on a primitive: drive its
     /// scene directly, as normalized input would, and deliver what it
     /// reports. Positions are permille of the element's box.
@@ -1585,6 +2028,28 @@ impl App {
                         (permille(x1)?, permille(y1)?),
                         steps,
                     )?;
+                }
+                ("shift-drag", [x0, y0, x1, y1, steps]) => {
+                    let steps: u32 = number(steps)?;
+                    if !(1..=1000).contains(&steps) {
+                        return Err("a shift-drag takes 1 to 1000 steps".into());
+                    }
+                    host.spec_shift_drag(
+                        node,
+                        (permille(x0)?, permille(y0)?),
+                        (permille(x1)?, permille(y1)?),
+                        steps,
+                    )?;
+                }
+                ("alt-lasso", coords) if coords.len() >= 6 && coords.len().is_multiple_of(2) => {
+                    let mut pts = Vec::with_capacity(coords.len() / 2);
+                    for pair in coords.as_chunks::<2>().0 {
+                        pts.push((permille(pair[0])?, permille(pair[1])?));
+                    }
+                    host.spec_alt_lasso(node, &pts)?;
+                }
+                ("click-mark", [layer_key, mark_id]) => {
+                    host.spec_click_mark(node, layer_key, number(mark_id)?)?;
                 }
                 _ => return Err("unknown step or invalid arguments".into()),
             }
@@ -1743,10 +2208,13 @@ impl App {
                     .collection_grid_paste(owner, text)?;
                 self.deliver_scene_events(events)
             }
-            ("fill-cell", [text]) => host
-                .try_borrow_mut()
-                .map_err(|_| "the scene is busy")?
-                .collection_grid_fill_cell(owner, text),
+            ("fill-cell", [text]) => {
+                let events = host
+                    .try_borrow_mut()
+                    .map_err(|_| "the scene is busy")?
+                    .collection_grid_fill_cell(owner, text)?;
+                self.deliver_scene_events(events)
+            }
             ("commit-cell", []) => {
                 let ev = host
                     .try_borrow_mut()
@@ -1754,10 +2222,13 @@ impl App {
                     .collection_grid_commit_cell(owner)?;
                 self.deliver_scene_events(ev.into_iter().collect())
             }
-            ("cancel-cell", []) => host
-                .try_borrow_mut()
-                .map_err(|_| "the scene is busy")?
-                .collection_grid_cancel_cell(owner),
+            ("cancel-cell", []) => {
+                let events = host
+                    .try_borrow_mut()
+                    .map_err(|_| "the scene is busy")?
+                    .collection_grid_cancel_cell(owner)?;
+                self.deliver_scene_events(events)
+            }
             _ => Err("invalid grid arguments".into()),
         }
     }
@@ -1977,7 +2448,7 @@ impl App {
             while let Some(key) = walk.pop() {
                 let node = self.tree.node(key);
                 if key != root
-                    && (matches!(&node.kind, Kind::Element(tag) if matches!(tag.as_str(), "ui-window" | "ui-windows" | "ui-dialog"))
+                    && (matches!(&node.kind, Kind::Element(tag) if matches!(tag.as_str(), "ui-window" | "ui-windows"))
                         || crate::scene::overlay::bridge::parse_overlay_spec(&self.tree, key)
                             .is_some_and(|spec| {
                                 spec.kind == crate::scene::overlay::OverlayKind::Dialog
@@ -2045,6 +2516,7 @@ impl App {
                                     | "combo-box"
                                     | "list-view"
                                     | "tree-view"
+                                    | "tree-grid"
                                     | "data-grid"
                                     | "tabs"
                                     | "date-picker"
@@ -2101,6 +2573,20 @@ fn read_regional_fixture(path: &str) -> Result<Vec<u8>> {
         .map_err(|error| error.to_string())?;
     if data.len() as u64 > MAX_BYTES {
         return Err("regional or random fixture exceeds 65,536 bytes".into());
+    }
+    Ok(data)
+}
+
+fn read_clipboard_image_fixture(path: &str) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let max_bytes = crate::clipboard::MAX_READ_IMAGE_BYTES as u64;
+    let file = std::fs::File::open(fixture_path(path)?).map_err(|error| error.to_string())?;
+    let mut data = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut data)
+        .map_err(|error| error.to_string())?;
+    if data.len() as u64 > max_bytes {
+        return Err("clipboard image fixture exceeds 32 MiB".into());
     }
     Ok(data)
 }
@@ -2203,6 +2689,25 @@ fn expect<T: PartialEq + Debug>(actual: T, expected: T) -> Result<()> {
     }
 }
 
+fn parse_spec_hex_rgb(raw: &str) -> Result<(u8, u8, u8)> {
+    let hex = raw
+        .trim()
+        .strip_prefix('#')
+        .ok_or_else(|| format!("expected #RRGGBB color hex, got {raw:?}"))?;
+    if hex.len() != 6 && hex.len() != 8 {
+        return Err(format!(
+            "expected #RRGGBB or #RRGGBBAA color hex, got {raw:?}"
+        ));
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16)
+        .map_err(|_| format!("invalid red hex component in {raw:?}"))?;
+    let g = u8::from_str_radix(&hex[2..4], 16)
+        .map_err(|_| format!("invalid green hex component in {raw:?}"))?;
+    let b = u8::from_str_radix(&hex[4..6], 16)
+        .map_err(|_| format!("invalid blue hex component in {raw:?}"))?;
+    Ok((r, g, b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2270,6 +2775,17 @@ mod tests {
         }
         Windows::new((16, 16), false).messages().unwrap();
         assert_eq!(*observed.borrow(), [CHECKPOINT]);
+    }
+
+    #[test]
+    fn scenario_ignores_pen_touch_and_raw_input() {
+        // Windows won't post these, so classify them directly:
+        // WM_TOUCH, WM_NCPOINTERUPDATE, WM_POINTERDOWN, WM_INPUT.
+        for message in [0x0240, 0x0241, 0x0246, 0x00FF] {
+            assert!(desktop_input(message), "{message:#06x}");
+        }
+        assert!(!desktop_input(WM_PAINT));
+        assert!(!desktop_input(CHECKPOINT));
     }
 
     #[test]

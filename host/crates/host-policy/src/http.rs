@@ -1,4 +1,4 @@
-//! An app grants exact HTTP origins in `Win.Features.http({ origins })`.
+//! An app grants exact HTTP origins in `Grants.http({ origins })`.
 //! The same parsed target is used for policy decisions and WinHTTP
 //! connection parameters.
 
@@ -39,7 +39,7 @@ impl Policy {
         Ok(Self(Arc::new(canonical)))
     }
 
-    /// Decode the grant `Win.Features.http` sends the host (a 32-bit
+    /// Decode the grant `Grants.http` sends the host (a 32-bit
     /// little-endian count, then each origin as a 32-bit length and its
     /// UTF-8 bytes) and validate it as [`Policy::from_origins`] does.
     pub fn from_grant(bytes: &[u8]) -> Result<Self, GrantError> {
@@ -162,7 +162,7 @@ fn decode_origins(bytes: &[u8]) -> Option<Vec<String>> {
 /// Why an HTTP grant was refused.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GrantError {
-    /// The grant's bytes are not the encoding `Win.Features.http` sends.
+    /// The grant's bytes are not the encoding `Grants.http` sends.
     Malformed,
     /// More origins than [`MAX_ORIGINS`].
     TooMany(usize),

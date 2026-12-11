@@ -289,7 +289,7 @@ expect {
 		and dark_encoded == "dark;off;#0078D4FF;1;false;Segoe UI Variable Text"
 }
 
-## All four Windows 11 High Contrast themes from docs/design/fluent/tokens.json round-trip cleanly.
+## All four built-in Windows 11 High Contrast themes (Aquatic, Desert, Dusk, Night Sky) round-trip cleanly.
 expect {
 	aquatic = SystemFacts.ContrastPalette.{
 		window: SystemFacts.rgb(0x20, 0x20, 0x20),

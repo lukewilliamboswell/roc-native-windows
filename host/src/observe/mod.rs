@@ -1107,7 +1107,10 @@ pub(crate) mod tests {
                  lead(ts_ns) OVER (ORDER BY ts_ns) AS next FROM samples)",
             );
             assert!(count(&db, "SELECT count(*) FROM samples") >= 15);
-            assert!(gap < 400_000_000, "samples stopped for {gap} ns");
+            // The writer is held for 1.5 s. A sampler that waited for it
+            // would leave a gap at least that long; the margin below it
+            // absorbs scheduling delays on slow CI runners.
+            assert!(gap < 1_000_000_000, "samples stopped for {gap} ns");
             drop(db);
         }
 

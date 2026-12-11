@@ -1,35 +1,62 @@
-app [main, native] { pf: platform "../../../platform/main.roc" }
+app [grants, main] { pf: platform "../../../platform/main.roc" }
 
 import FluentStyle
 import GalleryData
+import pf.Advanced
+import pf.Canvas
+import pf.Charts
+import pf.Dashboard
 import pf.Engine exposing [Elem, Signal]
-import pf.Win
+import pf.Files
+import pf.Format
+import pf.Forms
+import pf.Grants
+import pf.Tray
+import pf.Ui
 
 main : Engine.Program(_)
-main = Engine.program_store({}, |_| store, |_| view())
+main = Engine.program_store(
+	{ media: Dashboard.breakpoint_queries },
+	|boot| store.with_initial(cells.breakpoint, Dashboard.initial_breakpoint(boot)),
+	|boot| view(Dashboard.initial_breakpoint(boot)),
+)
 
-native = Win.Features.use([Win.Features.direct3d, Win.Features.clipboard, Win.Features.files])
+grants = Grants.use([Grants.direct3d, Grants.clipboard, Grants.files, Grants.tray])
 
 initial_appearance : GalleryData.AppearanceChoice
 initial_appearance = {
 	mode: "system",
 	theme: "default",
 	backdrop: "mica",
+	density: "standard",
 }
 
-initial_date : Win.Ui.DateSelection
-initial_date = match Win.Ui.CivilDate.from_parts({ year: 2026, month: 12, day: 9 }) {
+initial_breakpoint_value : Dashboard.Breakpoint
+initial_breakpoint_value = Expanded
+
+initial_placement : Ui.WindowPlacement
+initial_placement = {
+	x: 0,
+	y: 0,
+	width: 1120,
+	height: 740,
+	mode: Normal,
+	dpi: 96,
+}
+
+initial_date : Ui.DateSelection
+initial_date = match Ui.CivilDate.from_parts({ year: 2026, month: 12, day: 9 }) {
 	Ok(d) => Date(d)
 	Err(_) => NoDate
 }
 
-initial_time : Win.Ui.TimeSelection
-initial_time = match Win.Ui.CivilTime.from_parts({ hour: 14, minute: 30 }) {
+initial_time : Ui.TimeSelection
+initial_time = match Ui.CivilTime.from_parts({ hour: 14, minute: 30 }) {
 	Ok(t) => Time(t)
 	Err(_) => NoTime
 }
 
-initial_sort : Win.Ui.ColumnSort
+initial_sort : Ui.ColumnSort
 initial_sort = Unsorted
 
 initial_metrics_table : Engine.Table(U64, GalleryData.MetricRow)
@@ -38,14 +65,73 @@ initial_metrics_table = GalleryData.initial_metrics.fold(
 	|table, row| table.insert(row.id, row),
 )
 
+initial_announcement : Ui.AnnouncementEvent
+initial_announcement = {
+	seq: 0,
+	text: "",
+	politeness: Polite,
+	kind: Other,
+	activity: "fluent.gallery",
+}
+
+initial_toasts : Dashboard.ToastQueue
+initial_toasts = Dashboard.ToastQueue.empty({ max_visible: 3, max_queued: 6 })
+
+initial_number_qty : Forms.NumberSelection
+initial_number_qty = Number(IntVal(24))
+
+initial_number_price : Forms.NumberSelection
+initial_number_price = Number(DecVal(Forms.Decimal.{ unscaled: 14950, scale: 2 }))
+
+initial_range_f64 : Forms.RangeF64
+initial_range_f64 = Forms.RangeF64.{ low: 20.0, high: 80.0 }
+
+initial_range_parsed : Forms.DateRange
+initial_range_parsed = match Forms.parse_date_range("2026-12-01..2026-12-15") {
+	Ok(r) => r
+	Err(_) => crash "invalid static date range"
+}
+
+initial_date_range : Forms.DateRangeSelection
+initial_date_range = Range(initial_range_parsed)
+
+initial_tags : List(Forms.TagItem(Str))
+initial_tags = [
+	{ key: "fluent2", label: "Fluent 2" },
+	{ key: "uia", label: "UI Automation" },
+]
+
+initial_wizard_undo : Forms.UndoStack(Str)
+initial_wizard_undo = Forms.UndoStack.init("Fluent Studio")
+
+initial_chips : List({ key : Str, label : Str, selected : Bool })
+initial_chips = [
+	{ key: "mica", label: "Mica", selected: Bool.True },
+	{ key: "rounded", label: "Rounded", selected: Bool.True },
+	{ key: "high-contrast", label: "High Contrast", selected: Bool.False },
+]
+
 store = Engine.store(
 	FluentGallery,
 	{
-		# Shell & appearance
+		# Shell, breakpoints, placement, tray, overlays & accessibility
 		appearance: Engine.cell(initial_appearance),
+		prev_theme: Engine.cell("default"),
+		breakpoint: Engine.cell(initial_breakpoint_value),
+		placement: Engine.cell(initial_placement),
 		category: Engine.cell("tokens"),
 		nav_search: Engine.cell(""),
-		# Basic Input
+		palette_open: Engine.cell(Bool.False),
+		inspector_open: Engine.cell(Bool.False),
+		tray_menu_open: Engine.cell(Bool.False),
+		tray_status: Engine.cell("Tray icon ready"),
+		quit_requested: Engine.cell(Bool.False),
+		toasts: Engine.cell(initial_toasts),
+		announcement: Engine.cell(initial_announcement),
+		# Tokens page custom Advanced control
+		adv_flyout_open: Engine.cell(Bool.False),
+		adv_swatch_clicks: Engine.cell(0.U32),
+		# Basic Input & Forms Wizard
 		click_count: Engine.cell(0.U32),
 		basic_note: Engine.cell("Press any button or link to test Fluent 2 state transitions."),
 		feat_rounded: Engine.cell(Bool.True),
@@ -53,43 +139,85 @@ store = Engine.store(
 		feat_focus: Engine.cell(Bool.False),
 		toggle_backdrop: Engine.cell(Bool.True),
 		toggle_compact: Engine.cell(Bool.False),
-		density: Engine.cell("standard"),
 		accent_role: Engine.cell("cta"),
 		corner_radius: Engine.cell(8.I32),
-		luminance_range: Engine.cell(Win.Ui.RangeValue.{ low: 20, high: 80 }),
-		# Text & Pickers
+		luminance_range: Engine.cell(Ui.RangeValue.{ low: 20, high: 80 }),
+		forms_qty: Engine.cell(initial_number_qty),
+		forms_price: Engine.cell(initial_number_price),
+		forms_price_range: Engine.cell(initial_range_f64),
+		forms_range_committed: Engine.cell("20.0 - 80.0"),
+		wizard_step: Engine.cell(0.U64),
+		wizard_project: Engine.cell("Fluent Studio"),
+		wizard_email: Engine.cell("design@fluent.example"),
+		wizard_budget: Engine.cell(Number(IntVal(5000))),
+		wizard_undo: Engine.cell(initial_wizard_undo),
+		wizard_status: Engine.cell("Complete the 3 steps to provision a workspace."),
+		# Text & Pickers + Forms suite
 		display_name: Engine.cell("Fluent 2 Gallery"),
 		passphrase: Engine.cell("fluent"),
-		notes_draft: Engine.cell("Fluent 2 brings rounded geometry, layered Mica surfaces,\nand crisp Segoe Fluent Icons across every control."),
+		notes_draft: Engine.cell("Fluent 2 brings rounded geometry, layered Mica surfaces,\nand Segoe Fluent Icons across every control."),
 		quick_search: Engine.cell(""),
 		quick_submitted: Engine.cell("Press Enter to run a command."),
 		release_date: Engine.cell(initial_date),
 		deploy_time: Engine.cell(initial_time),
 		copy_feedback: Engine.cell(""),
+		forms_owner_email: Engine.cell("ada@fluent.example"),
+		forms_phone: Engine.cell("5552345678"),
+		forms_sku: Engine.cell("FL2040"),
+		forms_suggest: Engine.cell(""),
+		forms_suggest_chosen: Engine.cell("Type to filter controls..."),
+		forms_region: Engine.cell(Selected("us-west")),
+		forms_tags: Engine.cell(initial_tags),
+		forms_date_range: Engine.cell(initial_date_range),
 		# Collections & Data
-		pinned_preset: Engine.cell(Win.Ui.Selection.Selected("default")),
-		catalog_selected: Engine.cell(Win.Ui.Selection.Selected("button")),
+		pinned_preset: Engine.cell(Ui.Selection.Selected("default")),
+		catalog_selected: Engine.cell(Ui.Selection.Selected("button")),
 		catalog_sort: Engine.cell(initial_sort),
-		tree_selected: Engine.cell(Win.Ui.Selection.Selected("file-colors")),
+		tree_selected: Engine.cell(Ui.Selection.Selected("file-colors")),
 		tree_expanded: Engine.cell(Set.from_list(["root-design", "dir-tokens", "dir-controls"])),
+		tree_grid_selected: Engine.cell(Ui.Selection.Selected("tg-viz")),
+		tree_grid_expanded: Engine.cell(Set.from_list(["tg-root", "tg-tokens", "tg-controls"])),
 		metrics: Engine.table(initial_metrics_table),
-		# Layout & Navigation
+		metrics_grid: Engine.cell(
+			Ui.GridController.init({
+				target: "metrics-grid",
+				pins: Dict.empty().insert("component", PinLeft),
+			}),
+		),
+		csv_export_seq: Engine.cell(0.U64),
+		csv_export_payload: Engine.cell(""),
+		csv_export_status: Engine.cell("Export table rows as CSV."),
+		priority_queue: Engine.cell(GalleryData.initial_queue),
+		queue_status: Engine.cell("Drag rows or use buttons to reorder palette priority."),
+		anchored_open: Engine.cell(Bool.False),
+		# Layout & Navigation + Dashboard widgets
 		underline_tab: Engine.cell("overview"),
 		segmented_tab: Engine.cell("desktop"),
+		doc_tabs: Engine.cell(GalleryData.initial_doc_tabs),
+		doc_selected: Engine.cell("doc-tokens"),
+		doc_counter: Engine.cell(4.U32),
 		toolbar_status: Engine.cell("Ready — choose a toolbar action."),
+		toolbar_refreshes: Engine.cell(0.U32),
 		expander_open: Engine.cell(Bool.True),
 		dropped_summary: Engine.cell("Drop any files here to test Explorer drag-and-drop routing."),
+		dash_timeframe: Engine.cell("24h"),
+		dash_chips: Engine.cell(initial_chips),
+		dash_page: Engine.cell(1.U32),
 		# Status & Overlays
 		info_banner_open: Engine.cell(Bool.True),
 		overlay_status: Engine.cell("Inspect banners, menus, tooltips, or open the ContentDialog."),
+		critical_alert_text: Engine.cell(""),
 		progress_value: Engine.cell(68.U64),
 		progress_spinning: Engine.cell(Bool.True),
+		teaching_tip_open: Engine.cell(Bool.False),
 		dialog_open: Engine.cell(Bool.False),
 		dialog_apply_accent: Engine.cell(Bool.True),
 		dialog_preset_note: Engine.cell("Apply the active Fluent 2 palette across all open windows."),
-		# Graphics & Surfaces
-		canvas_view: Engine.cell(Win.Ui.viewport_rest),
+		# Graphics & Surfaces + Charts & Format
+		canvas_view: Engine.cell(Canvas.viewport_rest),
 		canvas_selected: Engine.cell(0.U32),
+		chart_locale: Engine.cell("en-US"),
+		chart_visibility: Engine.cell(Charts.Core.SeriesVisibility.all_visible),
 	}.Engine.Cells,
 )
 
@@ -97,199 +225,724 @@ cells = store.cells()
 
 design = FluentStyle.{}
 
-choice : Str, Str -> Win.Ui.Choice
-choice = |key, label| Win.Ui.Choice.{ key, label }
+choice : Str, Str -> Ui.Choice
+choice = |key, label| Ui.Choice.{ key, label }
 
-view : () -> Elem(Engine.StoreRoot(_))
-view = || {
+push_toast : Str, Str, Dashboard.ToastSeverity -> Engine.Write(_)
+push_toast = |title, message, severity|
+	cells.toasts.update(|q| q.push({ title, message, severity }).0)
+
+push_undoable_theme_toast : Str -> Engine.Write(_)
+push_undoable_theme_toast = |label|
+	cells.toasts.update(
+		|q|
+			q.push({
+				title: "Applied ${label} theme",
+				message: "All Fluent 2 surface and @viz.* tokens updated.",
+				severity: Success,
+				action: Action({ key: "undo-theme", label: "Undo" }),
+			}).0,
+	)
+
+announce_polite : Str -> Engine.Write(_)
+announce_polite = |text|
+	cells.announcement.update(
+		|prev| {
+			seq: prev.seq + 1,
+			text,
+			politeness: Polite,
+			kind: ActionCompleted,
+			activity: "fluent.gallery.status",
+		},
+	)
+
+announce_assertive : Str -> Engine.Write(_)
+announce_assertive = |text|
+	cells.announcement.update(
+		|prev| {
+			seq: prev.seq + 1,
+			text,
+			politeness: Assertive,
+			kind: ActionAborted,
+			activity: "fluent.gallery.alert",
+		},
+	)
+
+shortcut_light : Engine.Chord
+shortcut_light = Engine.Chord.plain("l").with_alt()
+
+shortcut_dark : Engine.Chord
+shortcut_dark = Engine.Chord.plain("d").with_alt()
+
+shortcut_inspector : Engine.Chord
+shortcut_inspector = Engine.Chord.plain("i").with_ctrl()
+
+shortcut_iris : Engine.Chord
+shortcut_iris = Engine.Chord.plain("1").with_ctrl()
+
+shortcut_forest : Engine.Chord
+shortcut_forest = Engine.Chord.plain("2").with_ctrl()
+
+shell_keymap : Engine.Keymap
+shell_keymap = Engine.Keymap.prevent([
+	shortcut_light,
+	shortcut_dark,
+	shortcut_inspector,
+	shortcut_iris,
+	shortcut_forest,
+])
+
+apply_palette_command : Str -> List(Engine.Write(_))
+apply_palette_command = |key| match key {
+	"cat:tokens" => [cells.category.set("tokens"), announce_polite("Navigated to Tokens & Themes")]
+	"cat:basic-input" => [cells.category.set("basic-input"), announce_polite("Navigated to Basic Input")]
+	"cat:text-pickers" => [cells.category.set("text-pickers"), announce_polite("Navigated to Text & Pickers")]
+	"cat:collections" => [cells.category.set("collections"), announce_polite("Navigated to Collections & Data")]
+	"cat:layout" => [cells.category.set("layout"), announce_polite("Navigated to Layout & Navigation")]
+	"cat:status-overlays" => [cells.category.set("status-overlays"), announce_polite("Navigated to Status & Overlays")]
+	"cat:graphics" => [cells.category.set("graphics"), announce_polite("Navigated to Graphics & Surfaces")]
+	"theme:default" => [cells.appearance.update(|a| { ..a, theme: "default" }), push_undoable_theme_toast("Windows 11 Default")]
+	"theme:iris" => [cells.appearance.update(|a| { ..a, theme: "iris" }), push_undoable_theme_toast("Iris")]
+	"theme:forest" => [cells.appearance.update(|a| { ..a, theme: "forest" }), push_undoable_theme_toast("Forest")]
+	"theme:amber" => [cells.appearance.update(|a| { ..a, theme: "amber" }), push_undoable_theme_toast("Amber")]
+	"theme:rose" => [cells.appearance.update(|a| { ..a, theme: "rose" }), push_undoable_theme_toast("Rose")]
+	"theme:slate" => [cells.appearance.update(|a| { ..a, theme: "slate" }), push_undoable_theme_toast("Slate")]
+	"mode:light" => [cells.appearance.update(|a| { ..a, mode: "light" }), push_toast("Light mode active", "Switched color scheme to Light.", Info)]
+	"mode:dark" => [cells.appearance.update(|a| { ..a, mode: "dark" }), push_toast("Dark mode active", "Switched color scheme to Dark.", Info)]
+	"density:compact" => [cells.appearance.update(|a| { ..a, density: "compact" }), push_toast("Compact density", "28 DIP compact spacing active.", Info)]
+	"density:standard" => [cells.appearance.update(|a| { ..a, density: "standard" }), push_toast("Standard density", "32 DIP standard spacing active.", Info)]
+	"density:comfortable" => [cells.appearance.update(|a| { ..a, density: "comfortable" }), push_toast("Comfortable density", "40 DIP comfortable spacing active.", Info)]
+	"action:inspector" => [cells.inspector_open.update(|open| !open)]
+	"action:dialog" => [cells.dialog_open.set(Bool.True)]
+	_ => []
+}
+
+view : Dashboard.Breakpoint -> Elem(Engine.StoreRoot(_))
+view = |initial_bp| {
 	appearance = cells.appearance.signal()
 	category = cells.category.signal()
+	breakpoint = cells.breakpoint.signal()
 	active_cat = category.map(GalleryData.find_category)
 	status_category = active_cat.map(|c| "Category: ${c.label}")
 	status_theme = appearance.map(|a| "Theme: ${GalleryData.find_theme(a.theme).label}")
 	status_mode = appearance.map(|a| "Mode: ${GalleryData.mode_label(a.mode)}")
 	status_backdrop = appearance.map(|a| "Backdrop: ${GalleryData.backdrop_label(a.backdrop)}")
 
-	Win.Ui.window(
+	Ui.window(
 		{
 			appearance: appearance.map(GalleryData.appearance_for),
 			title: Engine.const(Title("Fluent 2 Gallery")),
 			startup: { size: Size({ width: 1120, height: 740 }) },
-			status_bar: StatusBar({
-				text: status_category,
-				trailing: [
-					{ text: status_theme, width: 196 },
-					{ text: status_mode, width: 112 },
-					{ text: status_backdrop, width: 152 },
-				],
-			}),
-		},
-		Win.Ui.vstack(
-			design.shell,
-			[
-				top_bar(),
-				Win.Ui.divider({}),
-				Win.Ui.split_pane(
-					{
-						orientation: Horizontal,
-						initial_primary: 244,
-						min_primary: 204,
-						min_secondary: 520,
-						height: Fill,
+			min_size: Engine.const(Constrained({ width: Dip(480), height: Dip(480) })),
+			on_placement_change: Handle(Engine.handle(|p| [cells.placement.set(p)])),
+			tray: Tray({
+				key: "fluent-tray",
+				icon: Engine.const(AppIcon),
+				tooltip: appearance.map(|a| "Fluent 2 Gallery — ${GalleryData.find_theme(a.theme).label}"),
+				on_event: Engine.handle(
+					|ev| match ev {
+						ContextMenu => [cells.tray_menu_open.set(Bool.True), cells.tray_status.set("Tray menu opened")]
+						Click | DoubleClick => [cells.inspector_open.update(|o| !o), cells.tray_status.set("Toggled inspector from tray")]
+						MiddleClick => [cells.palette_open.set(Bool.True), cells.tray_status.set("Opened command palette from tray")]
 					},
-					sidebar(),
-					content_pane(),
 				),
+				menu: Menu({
+					open: cells.tray_menu_open.signal(),
+					on_dismiss: Engine.handle(|_| [cells.tray_menu_open.set(Bool.False)]),
+					label: Engine.const("Fluent 2 Gallery tray"),
+					items: [
+						MenuAction({
+							key: "tray-inspector",
+							label: Engine.const("Toggle Theme Inspector"),
+							icon: IconGlyph(Settings),
+							on_select: Engine.handle(|_| [cells.tray_menu_open.set(Bool.False), cells.inspector_open.update(|o| !o)]),
+						}),
+						MenuAction({
+							key: "tray-iris",
+							label: Engine.const("Switch to Iris Theme"),
+							icon: IconGlyph(Star),
+							on_select: Engine.handle(|_| [cells.tray_menu_open.set(Bool.False), cells.appearance.update(|a| { ..a, theme: "iris" }), push_undoable_theme_toast("Iris")]),
+						}),
+						MenuSeparator,
+						MenuAction({
+							key: "tray-quit",
+							label: Engine.const("Quit Fluent 2 Gallery"),
+							on_select: Engine.handle(|_| [cells.tray_menu_open.set(Bool.False), cells.quit_requested.set(Bool.True)]),
+						}),
+					],
+				}),
+			}),
+			status_bar: StatusBar(
+				Dashboard.status_bar({
+					text: status_category,
+					trailing: [
+						{
+							text: status_theme,
+							width: 196,
+							dot: Engine.const(Dot(Accent)),
+							tooltip: Engine.const("Click to toggle Theme Inspector drawer"),
+							on_press: OnPress(Engine.handle(|_| [cells.inspector_open.update(|o| !o)])),
+						},
+						{
+							text: status_mode,
+							width: 112,
+							tooltip: Engine.const("Click to cycle Light / Dark / System mode"),
+							on_press: OnPress(Engine.handle(|_| [cells.appearance.update(|a| { ..a, mode: GalleryData.next_mode(a.mode) })])),
+						},
+						{
+							text: status_backdrop,
+							width: 152,
+							tooltip: Engine.const("Click to cycle Mica / Mica Alt / Acrylic / Solid / Glow"),
+							on_press: OnPress(Engine.handle(|_| [cells.appearance.update(|a| { ..a, backdrop: GalleryData.next_backdrop(a.backdrop) })])),
+						},
+					],
+				}),
+			),
+			toast_layer: ToastLayer(
+				Dashboard.toast_stack({
+					queue: cells.toasts.signal(),
+					on_queue_change: Engine.handle(|q| [cells.toasts.set(q)]),
+					on_action: Engine.handle_by(
+						cells.prev_theme.signal(),
+						|prev, ev|
+							if ev.action_key == "undo-theme" {
+								[
+									cells.appearance.update(|a| { ..a, theme: prev }),
+									cells.overlay_status.set("Restored previous theme from toast."),
+									announce_polite("Restored previous theme"),
+								]
+							} else {
+								[]
+							},
+					),
+					anchor: BottomEnd,
+				}),
+			),
+		},
+		Engine.element(
+			"prim-box",
+			[
+				Engine.attr("layout-dir", "column"),
+				Engine.attr("layout-align", "stretch"),
+				Engine.attr("layout-w", "100%"),
+				Engine.attr("layout-h", "100%"),
+				Engine.attr("layout-min-h", "0"),
+				Engine.on_document_key(
+					{ keymap: Engine.const(shell_keymap) },
+					Engine.handle_by(
+						appearance,
+						|cur, ev|
+							if ev.heard == shortcut_light {
+								apply_palette_command("mode:light")
+							} else if ev.heard == shortcut_dark {
+								apply_palette_command("mode:dark")
+							} else if ev.heard == shortcut_inspector {
+								apply_palette_command("action:inspector")
+							} else if ev.heard == shortcut_iris {
+								[
+									cells.prev_theme.set(cur.theme),
+									cells.appearance.update(|a| { ..a, theme: "iris" }),
+									cells.overlay_status.set("Shortcut: Applied Iris theme."),
+									push_undoable_theme_toast("Iris"),
+									announce_polite("Applied Iris theme"),
+								]
+							} else if ev.heard == shortcut_forest {
+								[
+									cells.prev_theme.set(cur.theme),
+									cells.appearance.update(|a| { ..a, theme: "forest" }),
+									cells.overlay_status.set("Shortcut: Applied Forest theme."),
+									push_undoable_theme_toast("Forest"),
+									announce_polite("Applied Forest theme"),
+								]
+							} else {
+								[]
+							},
+					),
+				),
+			],
+			[
+				Dashboard.watch_breakpoint({
+					initial: initial_bp,
+					on_change: |bp| [cells.breakpoint.set(bp)],
+				}),
+				Engine.watch(
+					cells.quit_requested.signal(),
+					|requested| if (requested) [Engine.command(Tray.quit({}))] else [],
+					Engine.ignore({}),
+				),
+				Engine.watch(
+					cells.csv_export_seq.signal().map2(cells.csv_export_payload.signal(), |seq, csv| (seq, csv)),
+					|(seq, csv)| if seq > 0 {
+						[
+							Files.save_file({
+								suggested_name: "component-metrics.csv",
+								filters: [{ label: "CSV Spreadsheet", extensions: ["csv"] }],
+								default_extension: Extension("csv"),
+								payload: Text(csv),
+							}),
+						]
+					} else {
+						[]
+					},
+					Engine.react(
+						|_, res| match res {
+							Ok(Saved({ name, bytes_written })) => {
+								size_label = Format.bytes(bytes_written, { decimals: 1 })
+								[cells.csv_export_status.set("Saved ${name} (${size_label})")]
+							}
+							Ok(Cancelled) => [cells.csv_export_status.set("Export cancelled")]
+							Err(err) => [cells.csv_export_status.set("Export failed: ${Str.inspect(err)}")]
+						},
+					),
+				),
+				Dashboard.auto_dismiss_toasts(cells.toasts.signal(), |q| [cells.toasts.set(q)]),
+				Ui.announce(cells.announcement.signal()),
+				top_bar(),
+				Ui.divider({}),
+				Engine.element(
+					"prim-box",
+					[
+						Engine.attr("layout-dir", "column"),
+						Engine.attr("layout-align", "stretch"),
+						Engine.attr("layout-grow", "1"),
+						Engine.attr("layout-w", "100%"),
+						Engine.attr("layout-min-w", "0"),
+						Engine.attr("layout-min-h", "0"),
+					],
+					[shell_navigation(breakpoint)],
+				),
+				inspector_drawer(),
+				Dashboard.command_palette({
+					open: cells.palette_open.signal(),
+					on_open_change: Engine.handle(|open| [cells.palette_open.set(open)]),
+					commands: Engine.const(GalleryData.palette_commands),
+					on_execute: Engine.handle(apply_palette_command),
+					placeholder: "Jump to a category, theme, density, or shell command...",
+				}),
 				content_dialog(),
 			],
 		),
 	)
 }
 
-# --- Top Chrome & Sidebar ---
+# --- Adaptive Shell Chrome ---
 
 top_bar : () -> Elem(Engine.StoreRoot(_))
 top_bar = || {
 	appearance = cells.appearance.signal()
-	Win.Ui.panel(
+	category = cells.category.signal()
+	breakpoint = cells.breakpoint.signal()
+	active_cat = category.map(GalleryData.find_category)
+	breadcrumbs = active_cat.map(
+		|cat| [
+			{ key: "root", label: "Fluent 2 Gallery" },
+			{ key: cat.key, label: cat.label },
+		],
+	)
+
+	Ui.panel(
 		design.top_bar_panel,
-		Win.Ui.hstack(
-			design.top_bar_row,
+		Ui.vstack(
+			design.top_bar_stack,
 			[
-				Win.Ui.hstack(
-					design.brand_row,
+				Ui.hstack(
+					design.top_bar_row,
 					[
-						Win.Ui.icon({ glyph: Engine.const(Home), size: 20, tone: Engine.const(Accent) }),
-						Win.Ui.text_with("Fluent 2 Gallery", design.brand_title),
-						Win.Ui.badge("WinUI 3 Reference", { tone: Engine.const(Accent) }),
+						Ui.hstack(
+							design.brand_row,
+							[
+								Ui.icon({ glyph: Engine.const(Home), size: 18, tone: Engine.const(Accent) }),
+								Dashboard.breadcrumb_bar({
+									items: breadcrumbs,
+									on_navigate: Engine.handle(|key| [cells.category.set(if (key == "root") "tokens" else key)]),
+									label: Engine.const("Gallery location"),
+								}),
+								Ui.badge(
+									{ bp: breakpoint, d: appearance.map(|a| a.density) }.Signal.map(
+										|s| "${GalleryData.breakpoint_label(s.bp)} · ${GalleryData.density_label(s.d)}",
+									),
+									{ tone: Engine.const(Accent) },
+								),
+							],
+						),
+						Ui.hstack(
+							design.controls_row,
+							[
+								Ui.panel(
+									design.picker_slot,
+									Ui.combo_box(
+										{
+											label: "Mode",
+											selected: appearance.map(|a| Selected(a.mode)),
+											on_select: Engine.handle(
+												|sel| match sel {
+													Selected(mode) => [cells.appearance.update(|a| { ..a, mode })]
+													NoSelection => []
+												},
+											),
+										},
+										Ui.options([
+											choice("light", "Light"),
+											choice("dark", "Dark"),
+											choice("system", "System"),
+										]),
+									),
+								),
+								Ui.panel(
+									design.theme_slot,
+									Ui.combo_box(
+										{
+											label: "Theme",
+											selected: appearance.map(|a| Selected(a.theme)),
+											on_select: Engine.handle_by(
+												appearance,
+												|cur, sel| match sel {
+													Selected(theme) => [
+														cells.prev_theme.set(cur.theme),
+														cells.appearance.update(|a| { ..a, theme }),
+													]
+													NoSelection => []
+												},
+											),
+										},
+										Ui.options(GalleryData.themes.map(|t| choice(t.key, t.label))),
+									),
+								),
+								Ui.panel(
+									design.picker_slot,
+									Ui.combo_box(
+										{
+											label: "Backdrop",
+											selected: appearance.map(|a| Selected(a.backdrop)),
+											on_select: Engine.handle(
+												|sel| match sel {
+													Selected(backdrop) => [cells.appearance.update(|a| { ..a, backdrop })]
+													NoSelection => []
+												},
+											),
+										},
+										Ui.options([
+											choice("mica", "Mica"),
+											choice("mica-alt", "Mica Alt"),
+											choice("acrylic", "Acrylic"),
+											choice("solid", "Solid"),
+											choice("glow", "Ambient Glow"),
+										]),
+									),
+								),
+								Ui.panel(
+									design.density_slot,
+									Ui.combo_box(
+										{
+											label: "Density",
+											selected: appearance.map(|a| Selected(a.density)),
+											on_select: Engine.handle(
+												|sel| match sel {
+													Selected(density) => [cells.appearance.update(|a| { ..a, density })]
+													NoSelection => []
+												},
+											),
+										},
+										Ui.options([
+											choice("compact", "Compact"),
+											choice("standard", "Standard"),
+											choice("comfortable", "Comfortable"),
+										]),
+									),
+								),
+							],
+						),
 					],
 				),
-				Win.Ui.hstack(
-					design.controls_row,
-					[
-						Win.Ui.panel(
-							design.picker_slot,
-							Win.Ui.combo_box(
-								{
-									label: "Mode",
-									selected: appearance.map(|a| Selected(a.mode)),
-									on_select: Engine.handle(
-										|sel| match sel {
-											Selected(mode) => [cells.appearance.update(|a| { ..a, mode })]
-											NoSelection => []
-										},
-									),
-								},
-								Win.Ui.options([
-									choice("light", "Light"),
-									choice("dark", "Dark"),
-									choice("system", "System"),
-								]),
+				Dashboard.command_bar({
+					label: Engine.const("Gallery actions"),
+					max_primary: breakpoint.map(|bp| if (bp == Compact) 2 else 5),
+					primary: [
+						Command({
+							key: "cmd-palette",
+							label: Engine.const("Command Palette"),
+							icon: IconGlyph(Search),
+							shortcut: "Ctrl+K",
+							on_press: Engine.handle(|_| [cells.palette_open.set(Bool.True)]),
+						}),
+						Command({
+							key: "cmd-inspector",
+							label: Engine.const("Inspector"),
+							icon: IconGlyph(Settings),
+							shortcut: "Ctrl+I",
+							on_press: Engine.handle(|_| [cells.inspector_open.update(|o| !o)]),
+						}),
+						Toggle({
+							key: "cmd-compact",
+							label: Engine.const("Compact"),
+							icon: IconGlyph(Filter),
+							checked: appearance.map(|a| a.density == "compact"),
+							on_toggle: Engine.handle(|on| [cells.appearance.update(|a| { ..a, density: if (on) "compact" else "standard" })]),
+						}),
+						Separator,
+						Split({
+							key: "cmd-theme-split",
+							label: Engine.const("Apply Iris"),
+							icon: IconGlyph(Star),
+							on_press: Engine.handle_by(
+								appearance,
+								|cur, _| [
+									cells.prev_theme.set(cur.theme),
+									cells.appearance.update(|a| { ..a, theme: "iris" }),
+									push_undoable_theme_toast("Iris"),
+								],
 							),
-						),
-						Win.Ui.panel(
-							design.theme_slot,
-							Win.Ui.combo_box(
-								{
-									label: "Theme",
-									selected: appearance.map(|a| Selected(a.theme)),
-									on_select: Engine.handle(
-										|sel| match sel {
-											Selected(theme) => [cells.appearance.update(|a| { ..a, theme })]
-											NoSelection => []
-										},
-									),
-								},
-								Win.Ui.options(GalleryData.themes.map(|t| choice(t.key, t.label))),
-							),
-						),
-						Win.Ui.panel(
-							design.picker_slot,
-							Win.Ui.combo_box(
-								{
-									label: "Backdrop",
-									selected: appearance.map(|a| Selected(a.backdrop)),
-									on_select: Engine.handle(
-										|sel| match sel {
-											Selected(backdrop) => [cells.appearance.update(|a| { ..a, backdrop })]
-											NoSelection => []
-										},
-									),
-								},
-								Win.Ui.options([
-									choice("mica", "Mica"),
-									choice("mica-alt", "Mica Alt"),
-									choice("acrylic", "Acrylic"),
-									choice("solid", "Solid"),
-									choice("glow", "Ambient Glow"),
-								]),
-							),
-						),
+							items: [
+								MenuAction({
+									key: "split-forest",
+									label: Engine.const("Forest Theme"),
+									on_select: Engine.handle_by(appearance, |cur, _| [cells.prev_theme.set(cur.theme), cells.appearance.update(|a| { ..a, theme: "forest" }), push_undoable_theme_toast("Forest")]),
+								}),
+								MenuAction({
+									key: "split-amber",
+									label: Engine.const("Amber Theme"),
+									on_select: Engine.handle_by(appearance, |cur, _| [cells.prev_theme.set(cur.theme), cells.appearance.update(|a| { ..a, theme: "amber" }), push_undoable_theme_toast("Amber")]),
+								}),
+								MenuAction({
+									key: "split-default",
+									label: Engine.const("Windows 11 Default"),
+									on_select: Engine.handle_by(appearance, |cur, _| [cells.prev_theme.set(cur.theme), cells.appearance.update(|a| { ..a, theme: "default" }), push_undoable_theme_toast("Windows 11 Default")]),
+								}),
+							],
+						}),
 					],
-				),
+					secondary: [
+						MenuAction({
+							key: "sec-toast",
+							label: Engine.const("Show sample toast"),
+							on_select: Engine.handle(|_| [push_toast("Gallery ready", "All 0.4.0 Fluent 2 controls are active.", Info)]),
+						}),
+					],
+					trailing: Ui.text_with(
+						{ bp: breakpoint, d: appearance.map(|a| a.density) }.Signal.map(
+							|s| "Shell: ${GalleryData.breakpoint_label(s.bp)} · Density: ${GalleryData.density_label(s.d)}",
+						),
+						design.mono_caption,
+					),
+				}),
 			],
 		),
 	)
 }
 
-sidebar : () -> Elem(Engine.StoreRoot(_))
-sidebar = || {
+nav_category_entries : List(Dashboard.NavEntry(Engine.StoreRoot(_)))
+nav_category_entries = GalleryData.categories.map(
+	|cat| Dashboard.NavEntry.Item({
+		key: cat.key,
+		label: Engine.const(cat.label),
+		icon: cat.icon,
+		badge: Engine.const(Label(cat.badge)),
+		tooltip: Engine.const(cat.label),
+	}),
+)
+
+nav_footer_entries : List(Dashboard.NavEntry(Engine.StoreRoot(_)))
+nav_footer_entries = [
+	Dashboard.NavEntry.Item({
+		key: "__inspector",
+		label: Engine.const("Theme Inspector"),
+		icon: Settings,
+		tooltip: Engine.const("Open Theme Inspector drawer"),
+	}),
+	Dashboard.NavEntry.Item({
+		key: "__palette",
+		label: Engine.const("Command Palette"),
+		icon: Search,
+		tooltip: Engine.const("Open Ctrl+K Command Palette"),
+	}),
+]
+
+handle_nav_select : Engine.HandlerOf(Engine.StoreRoot(_), Str)
+handle_nav_select = Engine.handle(
+	|key| match key {
+		"__inspector" => [cells.inspector_open.update(|o| !o)]
+		"__palette" => [cells.palette_open.set(Bool.True)]
+		"" => []
+		cat => [cells.category.set(cat)]
+	},
+)
+
+sidebar_header_controls : () -> Elem(Engine.StoreRoot(_))
+sidebar_header_controls = || {
 	query = cells.nav_search.signal()
 	filtered = query.map(GalleryData.filter_categories)
+	Ui.vstack(
+		design.sidebar_header,
+		[
+			Ui.search_box(
+				query,
+				{
+					label: "Search gallery",
+					placeholder: "Find controls...",
+					on_input: Engine.handle(|text| [cells.nav_search.set(text)]),
+				},
+			),
+			Engine.when(
+				filtered.map(|cats| !cats.is_empty()),
+				|| Ui.list_box(
+					{
+						label: "Categories",
+						selected: cells.category.signal().map(|k| Selected(k)),
+						on_select: Engine.handle(
+							|sel| match sel {
+								Selected(key) => [cells.category.set(key)]
+								NoSelection => []
+							},
+						),
+						visible_rows: 7,
+					},
+					Ui.options_s(filtered.map(|cats| cats.map(|c| choice(c.key, c.label)))),
+				),
+				|| Ui.vstack(
+					design.group,
+					[
+						Ui.text_with("No matching controls.", design.caption),
+						Ui.link("Clear search", { on_press: Engine.handle(|_| [cells.nav_search.set("")]) }),
+					],
+				),
+			),
+		],
+	)
+}
+
+sidebar_footer_card : () -> Elem(Engine.StoreRoot(_))
+sidebar_footer_card = || {
 	appearance = cells.appearance.signal()
 	active_theme = appearance.map(|a| GalleryData.find_theme(a.theme))
-	Win.Ui.panel(
-		design.sidebar_panel,
-		Win.Ui.vstack(
-			design.sidebar_stack,
+	Ui.panel(
+		design.sidebar_meta_card,
+		Ui.vstack(
+			design.group,
 			[
-				Win.Ui.search_box(
-					query,
-					{
-						label: "Search gallery",
-						placeholder: "Find controls...",
-						on_input: Engine.handle(|text| [cells.nav_search.set(text)]),
-					},
+				Ui.hstack(
+					design.row_between,
+					[
+						Ui.text_with(active_theme.map(|t| t.label), design.label_strong),
+						Ui.badge(active_theme.map(|t| t.accent_hex), { tone: Engine.const(Accent) }),
+					],
 				),
-				Engine.when(
-					filtered.map(|cats| !cats.is_empty()),
-					|| Win.Ui.list_box(
+				Ui.text_with(active_theme.map(|t| t.summary), design.caption),
+				Ui.divider({}),
+				Dashboard.persona({
+					name: Engine.const("Ada Lovelace"),
+					secondary: Engine.const("Fluent 2 Reviewer"),
+					size: Sm,
+					presence: Engine.const(Presence(Available)),
+				}),
+			],
+		),
+	)
+}
+
+shell_navigation : Signal(Engine.StoreRoot(_), Dashboard.Breakpoint) -> Elem(Engine.StoreRoot(_))
+shell_navigation = |breakpoint| {
+	is_expanded_bp = breakpoint.map(|bp| bp == Expanded or bp == Wide)
+	Engine.when(
+		is_expanded_bp,
+		|| Dashboard.navigation_view(
+			{
+				selected: cells.category.signal(),
+				on_select: handle_nav_select,
+				breakpoint,
+				mode: Expanded,
+				pane_width: 248,
+				label: Engine.const("Gallery navigation"),
+				header: sidebar_header_controls(),
+				footer_items: nav_footer_entries,
+				footer_slot: sidebar_footer_card(),
+			},
+			[],
+			content_pane(),
+		),
+		|| Dashboard.navigation_view(
+			{
+				selected: cells.category.signal(),
+				on_select: handle_nav_select,
+				breakpoint,
+				mode: Auto,
+				pane_width: 248,
+				pane_title: Engine.const("Fluent 2 Gallery"),
+				label: Engine.const("Gallery navigation"),
+				footer_items: nav_footer_entries,
+			},
+			nav_category_entries,
+			content_pane(),
+		),
+	)
+}
+
+inspector_drawer : () -> Elem(Engine.StoreRoot(_))
+inspector_drawer = || {
+	appearance = cells.appearance.signal()
+	active_theme = appearance.map(|a| GalleryData.find_theme(a.theme))
+	breakpoint = cells.breakpoint.signal()
+	placement = cells.placement.signal()
+
+	Dashboard.drawer(
+		{
+			open: cells.inspector_open.signal(),
+			on_close: Engine.handle(|_| [cells.inspector_open.set(Bool.False)]),
+			title: Engine.const("Theme Inspector"),
+			subtitle: active_theme.map(|t| "${t.label} (${t.accent_hex})"),
+			side: End,
+			mode: Overlay,
+			size: Standard,
+		},
+		Ui.vstack(
+			design.card_stack,
+			[
+				Dashboard.persona({
+					name: Engine.const("Ada Lovelace"),
+					secondary: Engine.const("Principal Design Engineer"),
+					tertiary: Engine.const("Fluent 2 Systems"),
+					size: Md,
+					presence: Engine.const(Presence(Available)),
+				}),
+				Ui.divider({}),
+				Dashboard.property_grid(
+					{ layout: Horizontal({ label_width: 108 }), dividers: Bool.True },
+					[
+						{ key: "theme", label: Engine.const("Active theme"), value: Ui.text_with(active_theme.map(|t| t.label), design.label_strong) },
+						{ key: "accent", label: Engine.const("Accent token"), value: Ui.text_with(active_theme.map(|t| t.accent_hex), design.mono) },
+						{ key: "mode", label: Engine.const("Color scheme"), value: Ui.text_with(appearance.map(|a| GalleryData.mode_label(a.mode)), {}) },
+						{ key: "backdrop", label: Engine.const("Backdrop"), value: Ui.text_with(appearance.map(|a| GalleryData.backdrop_label(a.backdrop)), {}) },
+						{ key: "density", label: Engine.const("Density"), value: Ui.text_with(appearance.map(|a| GalleryData.density_label(a.density)), {}) },
+						{ key: "breakpoint", label: Engine.const("Breakpoint"), value: Ui.text_with(breakpoint.map(GalleryData.breakpoint_label), {}) },
 						{
-							label: "Categories",
-							selected: cells.category.signal().map(|k| Selected(k)),
-							on_select: Engine.handle(
-								|sel| match sel {
-									Selected(key) => [cells.category.set(key)]
-									NoSelection => []
-								},
+							key: "placement",
+							label: Engine.const("Placement"),
+							value: Ui.text_with(
+								placement.map(|p| "${p.width.to_str()}x${p.height.to_str()} @ ${p.dpi.to_str()} DPI"),
+								design.mono_caption,
 							),
-							visible_rows: 7,
 						},
-						Win.Ui.options_s(filtered.map(|cats| cats.map(|c| choice(c.key, c.label)))),
-					),
-					|| Win.Ui.vstack(
-						design.group,
-						[
-							Win.Ui.text_with("No matching controls.", design.caption),
-							Win.Ui.link("Clear search", { on_press: Engine.handle(|_| [cells.nav_search.set("")]) }),
-						],
-					),
+						{ key: "tray", label: Engine.const("System tray"), value: Ui.text_with(cells.tray_status.signal(), design.caption) },
+					],
 				),
-				Win.Ui.panel(
-					design.sidebar_meta_card,
-					Win.Ui.vstack(
-						design.tight,
-						[
-							Win.Ui.hstack(
-								design.row_between,
-								[
-									Win.Ui.text_with(active_theme.map(|t| t.label), design.label_strong),
-									Win.Ui.badge(active_theme.map(|t| t.accent_hex), { tone: Engine.const(Accent) }),
-								],
-							),
-							Win.Ui.text_with(active_theme.map(|t| t.summary), design.caption),
-						],
-					),
+				Ui.divider({}),
+				Ui.hstack(
+					design.row,
+					[
+						Ui.button(
+							"Close inspector",
+							{
+								emphasis: Standard,
+								on_press: Engine.handle(|_| [cells.inspector_open.set(Bool.False)]),
+							},
+						),
+						Ui.button(
+							"Push status toast",
+							{
+								emphasis: Accent,
+								on_press: Engine.handle(|_| [push_toast("Inspector snapshot", "Active Fluent 2 tokens verified.", Success)]),
+							},
+						),
+					],
 				),
 			],
 		),
@@ -300,54 +953,68 @@ content_pane : () -> Elem(Engine.StoreRoot(_))
 content_pane = || {
 	category = cells.category.signal()
 	active_cat = category.map(GalleryData.find_category)
-	Win.Ui.scroll_view(
-		design.content_scroll,
-		Win.Ui.vstack(
-			design.content_page,
-			[
-				Win.Ui.vstack(
-					design.page_header,
+	Engine.element(
+		"prim-box",
+		[
+			Engine.test_id("gallery-content"),
+			Engine.attr("layout-dir", "column"),
+			Engine.attr("layout-align", "stretch"),
+			Engine.attr("layout-grow", "1"),
+			Engine.attr("layout-w", "100%"),
+			Engine.attr("layout-min-w", "0"),
+			Engine.attr("layout-min-h", "0"),
+		],
+		[
+			Ui.scroll_view(
+				design.content_scroll,
+				Ui.vstack(
+					design.content_page,
 					[
-						Win.Ui.hstack(
-							design.page_title_row,
+						Ui.vstack(
+							design.page_header,
 							[
-								Win.Ui.text_with(active_cat.map(|c| c.label), design.page_title),
-								Win.Ui.badge(active_cat.map(|c| c.badge), { tone: Engine.const(Secondary) }),
+								Ui.hstack(
+									design.page_title_row,
+									[
+										Ui.text_with(active_cat.map(|c| c.label), design.page_title),
+										Ui.badge(active_cat.map(|c| c.badge), { tone: Engine.const(Secondary) }),
+									],
+								),
+								Ui.text_with(active_cat.map(|c| c.subtitle), design.subtitle),
 							],
 						),
-						Win.Ui.text_with(active_cat.map(|c| c.subtitle), design.subtitle),
+						Ui.divider({}),
+						Engine.switch(
+							category,
+							["tokens", "basic-input", "text-pickers", "collections", "layout", "status-overlays", "graphics"],
+							|key| match key {
+								"basic-input" => basic_input_page()
+								"text-pickers" => text_pickers_page()
+								"collections" => collections_page()
+								"layout" => layout_page()
+								"status-overlays" => status_overlays_page()
+								"graphics" => graphics_page()
+								_ => tokens_page()
+							},
+						),
 					],
 				),
-				Win.Ui.divider({}),
-				Engine.switch(
-					category,
-					["tokens", "basic-input", "text-pickers", "collections", "layout", "status-overlays", "graphics"],
-					|key| match key {
-						"basic-input" => basic_input_page()
-						"text-pickers" => text_pickers_page()
-						"collections" => collections_page()
-						"layout" => layout_page()
-						"status-overlays" => status_overlays_page()
-						"graphics" => graphics_page()
-						_ => tokens_page()
-					},
-				),
-			],
-		),
+			),
+		],
 	)
 }
 
 card : Str, Str, List(Elem(ctx)) -> Elem(ctx)
-card = |title, caption, body| Win.Ui.panel(
+card = |title, caption, body| Ui.panel(
 	design.card,
-	Win.Ui.vstack(
+	Ui.vstack(
 		design.card_stack,
 		[
-			Win.Ui.vstack(
+			Ui.vstack(
 				design.card_header,
 				[
-					Win.Ui.text_with(Engine.const(title), design.section_title),
-					Win.Ui.text_with(Engine.const(caption), design.caption),
+					Ui.text_with(Engine.const(title), design.section_title),
+					Ui.text_with(Engine.const(caption), design.caption),
 				],
 			),
 		].concat(body),
@@ -360,27 +1027,30 @@ tokens_page : () -> Elem(Engine.StoreRoot(_))
 tokens_page = || {
 	appearance = cells.appearance.signal()
 	active_theme = appearance.map(|a| GalleryData.find_theme(a.theme))
-	Win.Ui.vstack(
+	adv_open = cells.adv_flyout_open.signal()
+	adv_clicks = cells.adv_swatch_clicks.signal()
+
+	Ui.vstack(
 		design.card_stack,
 		[
-			Win.Ui.grid(
+			Ui.grid(
 				design.section_grid,
 				[
 					card(
 						"Typography Ramp",
 						"Segoe UI Variable roles with tabular numeral support.",
 						[
-							Win.Ui.vstack(
+							Ui.vstack(
 								design.tight,
 								[
-									Win.Ui.text_with("Aa Display", { style: Display, tone: AccentText }),
-									Win.Ui.text_with("Title — Page header", { style: Title }),
-									Win.Ui.text_with("Subtitle — Section lead", { style: Subtitle }),
-									Win.Ui.text_with("Heading — Card heading", { style: Heading }),
-									Win.Ui.text_with("Body Strong — Emphasized control label", { style: BodyStrong }),
-									Win.Ui.text_with("Body — Standard reading copy for descriptions.", {}),
-									Win.Ui.text_with("Caption — Helper text and compact metadata", { style: Caption, tone: SecondaryText }),
-									Win.Ui.text_with("Monospace Tabular · 0123456789 · 16.67 ms", design.mono),
+									Ui.text_with("Aa Display", { style: Display, tone: AccentText }),
+									Ui.text_with("Title — Page header", { style: Title }),
+									Ui.text_with("Subtitle — Section lead", { style: Subtitle }),
+									Ui.text_with("Heading — Card heading", { style: Heading }),
+									Ui.text_with("Body Strong — Emphasized control label", { style: BodyStrong }),
+									Ui.text_with("Body — Standard reading copy for descriptions.", {}),
+									Ui.text_with("Caption — Helper text and compact metadata", { style: Caption, tone: SecondaryText }),
+									Ui.text_with("Monospace Tabular · 0123456789 · 16.67 ms", design.mono),
 								],
 							),
 						],
@@ -389,58 +1059,58 @@ tokens_page = || {
 						"Accent & Semantic Palette",
 						"Live palette summary, text tones, pills, and Segoe Fluent vector glyphs.",
 						[
-							Win.Ui.panel(
+							Ui.panel(
 								design.accent_swatch,
-								Win.Ui.vstack(
+								Ui.vstack(
 									design.tight,
 									[
-										Win.Ui.hstack(
+										Ui.hstack(
 											design.row_between,
 											[
-												Win.Ui.text_with(active_theme.map(|t| t.label), design.label_strong),
-												Win.Ui.text_with(
+												Ui.text_with(active_theme.map(|t| t.label), design.label_strong),
+												Ui.text_with(
 													appearance.map(|a| "${GalleryData.mode_label(a.mode)} · ${GalleryData.backdrop_label(a.backdrop)}"),
 													design.mono_caption,
 												),
 											],
 										),
-										Win.Ui.text_with(active_theme.map(|t| "Accent ${t.accent_hex} — ${t.summary}"), design.caption),
+										Ui.text_with(active_theme.map(|t| "Accent ${t.accent_hex} — ${t.summary}"), design.caption),
 									],
 								),
 							),
-							Win.Ui.wrap(
+							Ui.wrap(
 								design.wrap_wide,
 								[
-									Win.Ui.text_with("Primary", { tone: PrimaryText }),
-									Win.Ui.text_with("Secondary", { tone: SecondaryText }),
-									Win.Ui.text_with("Accent", { tone: AccentText }),
-									Win.Ui.text_with("Positive", { tone: PositiveText }),
-									Win.Ui.text_with("Warning", { tone: WarningText }),
-									Win.Ui.text_with("Critical", { tone: CriticalText }),
+									Ui.text_with("Primary", { tone: PrimaryText }),
+									Ui.text_with("Secondary", { tone: SecondaryText }),
+									Ui.text_with("Accent", { tone: AccentText }),
+									Ui.text_with("Positive", { tone: PositiveText }),
+									Ui.text_with("Warning", { tone: WarningText }),
+									Ui.text_with("Critical", { tone: CriticalText }),
 								],
 							),
-							Win.Ui.wrap(
+							Ui.wrap(
 								design.badge_wrap,
 								[
-									Win.Ui.badge("Primary", { tone: Engine.const(Primary) }),
-									Win.Ui.badge("Secondary", { tone: Engine.const(Secondary) }),
-									Win.Ui.badge("Accent", { tone: Engine.const(Accent) }),
-									Win.Ui.badge("Positive", { tone: Engine.const(Positive) }),
-									Win.Ui.badge("Warning", { tone: Engine.const(Warning) }),
-									Win.Ui.badge("Critical", { tone: Engine.const(Critical) }),
+									Ui.badge("Primary", { tone: Engine.const(Primary) }),
+									Ui.badge("Secondary", { tone: Engine.const(Secondary) }),
+									Ui.badge("Accent", { tone: Engine.const(Accent) }),
+									Ui.badge("Positive", { tone: Engine.const(Positive) }),
+									Ui.badge("Warning", { tone: Engine.const(Warning) }),
+									Ui.badge("Critical", { tone: Engine.const(Critical) }),
 								],
 							),
-							Win.Ui.hstack(
+							Ui.hstack(
 								design.row,
 								[
-									Win.Ui.icon({ glyph: Engine.const(Home), size: 18, tone: Engine.const(Primary) }),
-									Win.Ui.icon({ glyph: Engine.const(Settings), size: 18, tone: Engine.const(Secondary) }),
-									Win.Ui.icon({ glyph: Engine.const(Star), size: 18, tone: Engine.const(Accent) }),
-									Win.Ui.icon({ glyph: Engine.const(Check), size: 18, tone: Engine.const(Positive) }),
-									Win.Ui.icon({ glyph: Engine.const(Warning), size: 18, tone: Engine.const(Warning) }),
-									Win.Ui.icon({ glyph: Engine.const(Error), size: 18, tone: Engine.const(Critical) }),
-									Win.Ui.icon({ glyph: Engine.const(Info), size: 18, tone: Engine.const(Accent) }),
-									Win.Ui.icon({ glyph: Engine.const(Lock), size: 18, tone: Engine.const(Secondary) }),
+									Ui.icon({ glyph: Engine.const(Home), size: 18, tone: Engine.const(Primary) }),
+									Ui.icon({ glyph: Engine.const(Settings), size: 18, tone: Engine.const(Secondary) }),
+									Ui.icon({ glyph: Engine.const(Star), size: 18, tone: Engine.const(Accent) }),
+									Ui.icon({ glyph: Engine.const(Check), size: 18, tone: Engine.const(Positive) }),
+									Ui.icon({ glyph: Engine.const(Warning), size: 18, tone: Engine.const(Warning) }),
+									Ui.icon({ glyph: Engine.const(Error), size: 18, tone: Engine.const(Critical) }),
+									Ui.icon({ glyph: Engine.const(Info), size: 18, tone: Engine.const(Accent) }),
+									Ui.icon({ glyph: Engine.const(Lock), size: 18, tone: Engine.const(Secondary) }),
 								],
 							),
 						],
@@ -451,7 +1121,7 @@ tokens_page = || {
 				"Surface & Elevation Swatches",
 				"Fluent 2 layering, border hairlines, and corner radii on the active backdrop.",
 				[
-					Win.Ui.grid(
+					Ui.grid(
 						design.swatch_grid,
 						[
 							surface_swatch(design.elevated_swatch, "Elevated · r=8", "Card layer with subtle stroke."),
@@ -462,23 +1132,145 @@ tokens_page = || {
 					),
 				],
 			),
+			Ui.grid(
+				design.section_grid,
+				[
+					card(
+						"Subtree Density Scope",
+						"Dashboard.density_scope overrides Compact vs Comfortable inside one window.",
+						[
+							Ui.grid(
+								design.section_grid,
+								[
+									Dashboard.density_scope(
+										Compact,
+										Ui.panel(
+											design.inset_box,
+											Ui.vstack(
+												design.tight,
+												[
+													Ui.text_with("Compact scope (28 DIP)", design.label_strong),
+													Ui.button(
+														"Compact action",
+														{
+															emphasis: Standard,
+															on_press: Engine.handle(|_| [push_toast("Compact density", "Triggered inside Dashboard.density_scope(Compact).", Info)]),
+														},
+													),
+												],
+											),
+										),
+									),
+									Dashboard.density_scope(
+										Comfortable,
+										Ui.panel(
+											design.inset_box,
+											Ui.vstack(
+												design.tight,
+												[
+													Ui.text_with("Comfortable scope (40 DIP)", design.label_strong),
+													Ui.button(
+														"Comfortable action",
+														{
+															emphasis: Accent,
+															on_press: Engine.handle(|_| [push_toast("Comfortable density", "Triggered inside Dashboard.density_scope(Comfortable).", Info)]),
+														},
+													),
+												],
+											),
+										),
+									),
+								],
+							),
+						],
+					),
+					card(
+						"Advanced Custom Control",
+						"Custom Fluent 2 control authored directly on Advanced.{Primitives, Tokens, Overlay}.",
+						[
+							Ui.hstack(
+								design.row_between,
+								[
+									Advanced.Overlay.tooltip(
+										{ text: Engine.const("Built with Advanced.Primitives.interactive_box + Advanced.Tokens.Token") },
+										Advanced.Primitives.interactive_box(
+											{
+												a11y: Described({ role: Role(Button), name: "Inspect Advanced token swatch" }),
+												layout: { dir: Row, align: Center, gap: 8.0, pad: { top: 6.0, right: 12.0, bottom: 6.0, left: 12.0 } },
+												paint: {
+													fill: Token(ControlDefault),
+													border: Token(StrokeControlDefault),
+													border_width: Uniform(1.0),
+													radius: 6.0,
+													cursor: Pointer,
+													states: {
+														hover_fill: Token(ControlSecondary),
+														pressed_fill: Token(ControlTertiary),
+													},
+												},
+												input: {
+													focusable: Focusable,
+													on_click: OnClick(
+														Engine.handle(|_| [cells.adv_flyout_open.update(|o| !o), cells.adv_swatch_clicks.update(|n| n + 1)]),
+													),
+												},
+												test_id: "advanced-token-btn",
+											},
+											[
+												Advanced.Primitives.shape({
+													a11y: Decorative,
+													shape: { kind: Circle, fill: Token(AccentDefault), stroke: Token(StrokeControlDefault), stroke_width: 1.0 },
+													layout: { w: Px(14.0), h: Px(14.0) },
+												}),
+												Advanced.Primitives.text(
+													active_theme.map(|t| "Advanced Swatch · ${t.accent_hex}"),
+													{ style: { style: BodyStrong, color: Tone(Primary) } },
+												),
+											],
+										),
+									),
+									Ui.text_with(adv_clicks.map(|n| "Opened: ${n.to_str()}x"), design.mono_caption),
+								],
+							),
+							Advanced.Overlay.flyout(
+								{
+									open: adv_open,
+									on_dismiss: Engine.handle(|_| [cells.adv_flyout_open.set(Bool.False)]),
+									label: Engine.const("Advanced token inspector"),
+									placement: BottomStart,
+								},
+								Ui.vstack(
+									design.tight,
+									[
+										Ui.text_with("Advanced.Overlay.flyout", design.label_strong),
+										Ui.text_with(
+											active_theme.map(|t| "Host-resolved @accent.default (${t.accent_hex}) with zero Roc turns on hover."),
+											design.caption,
+										),
+									],
+								),
+							),
+						],
+					),
+				],
+			),
 		],
 	)
 }
 
-surface_swatch : Win.Ui.PanelProps, Str, Str -> Elem(ctx)
-surface_swatch = |panel_props, title, detail| Win.Ui.panel(
+surface_swatch : Ui.PanelProps, Str, Str -> Elem(ctx)
+surface_swatch = |panel_props, title, detail| Ui.panel(
 	panel_props,
-	Win.Ui.vstack(
+	Ui.vstack(
 		design.tight,
 		[
-			Win.Ui.text_with(Engine.const(title), design.label_strong),
-			Win.Ui.text_with(Engine.const(detail), design.caption),
+			Ui.text_with(Engine.const(title), design.label_strong),
+			Ui.text_with(Engine.const(detail), design.caption),
 		],
 	),
 )
 
-# --- 2. Basic Input ---
+# --- 2. Basic Input & Forms Wizard ---
 
 basic_input_page : () -> Elem(Engine.StoreRoot(_))
 basic_input_page = || {
@@ -489,199 +1281,433 @@ basic_input_page = || {
 	agg_state = { a: feat_a, b: feat_b, c: feat_c }.Signal.map(|s| GalleryData.aggregate_state(s.a, s.b, s.c))
 	radius = cells.corner_radius.signal()
 	lum = cells.luminance_range.signal()
+	density_sig = cells.appearance.signal().map(|a| a.density)
+	qty_sig = cells.forms_qty.signal()
+	price_sig = cells.forms_price.signal()
+	price_range_sig = cells.forms_price_range.signal()
 
-	Win.Ui.grid(
-		design.section_grid,
+	Ui.vstack(
+		design.card_stack,
 		[
-			card(
-				"Buttons & Hyperlinks",
-				"Four Fluent 2 button emphases with icons, disabled state, and hyperlink.",
+			Ui.grid(
+				design.section_grid,
 				[
-					Win.Ui.wrap(
-						design.wrap_row,
+					card(
+						"Buttons & Hyperlinks",
+						"Four Fluent 2 button emphases with icons, disabled state, and hyperlink.",
 						[
-							Win.Ui.button(
-								"Standard",
-								{
-									on_press: Engine.handle(|_| [cells.click_count.update(|n| n + 1), cells.basic_note.set("Pressed Standard button.")]),
-									tooltip: Engine.const("Default Fluent push button"),
-								},
-							),
-							Win.Ui.button(
-								"Accent",
-								{
-									emphasis: Accent,
-									icon: Engine.const(IconGlyph(Check)),
-									on_press: Engine.handle(|_| [cells.click_count.update(|n| n + 1), cells.basic_note.set("Pressed Accent button.")]),
-									tooltip: Engine.const("Primary call-to-action button"),
-								},
-							),
-							Win.Ui.button(
-								"Subtle",
-								{
-									emphasis: Subtle,
-									icon: Engine.const(IconGlyph(Edit)),
-									on_press: Engine.handle(|_| [cells.click_count.update(|n| n + 1), cells.basic_note.set("Pressed Subtle button.")]),
-									tooltip: Engine.const("Quiet borderless action"),
-								},
-							),
-							Win.Ui.button(
-								"Critical",
-								{
-									emphasis: Critical,
-									icon: Engine.const(IconGlyph(Delete)),
-									on_press: Engine.handle(|_| [cells.click_count.update(|n| n + 1), cells.basic_note.set("Pressed Critical button.")]),
-									tooltip: Engine.const("Destructive action button"),
-								},
-							),
-							Win.Ui.button(
-								"Disabled",
-								{
-									enabled: Engine.const(Bool.False),
-									on_press: Engine.handle(|_| []),
-								},
-							),
-							Win.Ui.link(
-								"Reset counter",
-								{
-									on_press: Engine.handle(|_| [cells.click_count.set(0), cells.basic_note.set("Counter reset to 0.")]),
-									tooltip: Engine.const("Reset button press count"),
-								},
-							),
-						],
-					),
-					Win.Ui.combo_box(
-						{
-							label: "Accent role",
-							selected: cells.accent_role.signal().map(|k| Selected(k)),
-							on_select: Engine.handle(
-								|sel| match sel {
-									Selected(key) => [cells.accent_role.set(key)]
-									NoSelection => []
-								},
-							),
-						},
-						Win.Ui.options([
-							choice("cta", "Primary call to action"),
-							choice("nav", "Navigation selection pill"),
-							choice("focus", "Keyboard focus stroke"),
-						]),
-					),
-					Win.Ui.hstack(
-						design.row_between,
-						[
-							Win.Ui.status_text(
-								{ note: cells.basic_note.signal(), clicks: click_count }.Signal.map(|s| "${s.note} (${s.clicks.to_str()} clicks)"),
-								{ text: design.caption },
-							),
-							Win.Ui.badge(click_count.map(|n| "Clicks: ${n.to_str()}"), { tone: Engine.const(Accent) }),
-						],
-					),
-				],
-			),
-			card(
-				"Sliders & Histogram Range",
-				"Single slider and dual-handle range slider with distribution bins.",
-				[
-					Win.Ui.vstack(
-						design.tight,
-						[
-							Win.Ui.slider(
-								radius,
-								{
-									label: "Corner radius (DIP)",
-									range: { min: 0, max: 16 },
-									step: 1,
-									on_change: Engine.handle(|v| [cells.corner_radius.set(v)]),
-								},
-							),
-							Win.Ui.text_with(radius.map(|v| "Radius: ${v.to_str()} DIP"), design.mono_caption),
-						],
-					),
-					Win.Ui.vstack(
-						design.tight,
-						[
-							Win.Ui.range_slider(
-								lum,
-								{
-									label: Engine.const("Luminance window"),
-									range: { min: 0, max: 100 },
-									step: 5,
-									bins: Engine.const([3, 6, 11, 18, 24, 21, 16, 12, 9, 6, 4, 2]),
-									on_change: Engine.handle(|next| [cells.luminance_range.set(next)]),
-								},
-							),
-							Win.Ui.text_with(
-								lum.map(|r| "Range: ${r.low.to_str()}% to ${r.high.to_str()}%"),
-								design.mono_caption,
-							),
-						],
-					),
-				],
-			),
-			card(
-				"Checkboxes & Aggregate",
-				"Tri-state aggregate checkbox synced with three child options.",
-				[
-					Win.Ui.vstack(
-						design.group,
-						[
-							Win.Ui.aggregate_checkbox(
-								"Enable all Fluent effects",
-								{
-									state: agg_state,
-									on_change: Engine.handle(
-										|checked| [
-											cells.feat_rounded.set(checked),
-											cells.feat_motion.set(checked),
-											cells.feat_focus.set(checked),
-										],
-									),
-								},
-							),
-							Win.Ui.divider({}),
-							Win.Ui.checkbox("Rounded 8 DIP corners", { checked: feat_a, on_change: Engine.handle(|v| [cells.feat_rounded.set(v)]) }),
-							Win.Ui.checkbox("Smooth ease-out motion", { checked: feat_b, on_change: Engine.handle(|v| [cells.feat_motion.set(v)]) }),
-							Win.Ui.checkbox("High-visibility focus ring", { checked: feat_c, on_change: Engine.handle(|v| [cells.feat_focus.set(v)]) }),
-						],
-					),
-				],
-			),
-			card(
-				"Toggles & RadioGroup",
-				"Binary switches and mutually exclusive radio options.",
-				[
-					Win.Ui.vstack(
-						design.group,
-						[
-							Win.Ui.hstack(
-								design.row,
+							Ui.wrap(
+								design.wrap_row,
 								[
-									Win.Ui.toggle_switch("Adaptive Mica", { checked: cells.toggle_backdrop.signal(), on_change: Engine.handle(|v| [cells.toggle_backdrop.set(v)]) }),
-									Win.Ui.toggle_switch("Compact rows", { checked: cells.toggle_compact.signal(), on_change: Engine.handle(|v| [cells.toggle_compact.set(v)]) }),
+									Ui.button(
+										"Standard",
+										{
+											on_press: Engine.handle(|_| [cells.click_count.update(|n| n + 1), cells.basic_note.set("Pressed Standard button.")]),
+											tooltip: Engine.const("Default Fluent push button"),
+										},
+									),
+									Ui.button(
+										"Accent",
+										{
+											emphasis: Accent,
+											icon: Engine.const(IconGlyph(Check)),
+											on_press: Engine.handle(|_| [cells.click_count.update(|n| n + 1), cells.basic_note.set("Pressed Accent button.")]),
+											tooltip: Engine.const("Primary call-to-action button"),
+										},
+									),
+									Ui.button(
+										"Subtle",
+										{
+											emphasis: Subtle,
+											icon: Engine.const(IconGlyph(Edit)),
+											on_press: Engine.handle(|_| [cells.click_count.update(|n| n + 1), cells.basic_note.set("Pressed Subtle button.")]),
+											tooltip: Engine.const("Quiet borderless action"),
+										},
+									),
+									Ui.button(
+										"Critical",
+										{
+											emphasis: Critical,
+											icon: Engine.const(IconGlyph(Delete)),
+											on_press: Engine.handle(|_| [cells.click_count.update(|n| n + 1), cells.basic_note.set("Pressed Critical button.")]),
+											tooltip: Engine.const("Destructive action button"),
+										},
+									),
+									Ui.button(
+										"Disabled",
+										{
+											enabled: Engine.const(Bool.False),
+											on_press: Engine.handle(|_| []),
+										},
+									),
+									Ui.link(
+										"Reset counter",
+										{
+											on_press: Engine.handle(|_| [cells.click_count.set(0), cells.basic_note.set("Counter reset to 0.")]),
+											tooltip: Engine.const("Reset button press count"),
+										},
+									),
 								],
 							),
-							Win.Ui.radio_group(
+							Ui.combo_box(
 								{
-									label: "Control density",
-									selected: cells.density.signal(),
-									on_select: Engine.handle(|key| [cells.density.set(key)]),
+									label: "Accent role",
+									selected: cells.accent_role.signal().map(|k| Selected(k)),
+									on_select: Engine.handle(
+										|sel| match sel {
+											Selected(key) => [cells.accent_role.set(key)]
+											NoSelection => []
+										},
+									),
 								},
-								Win.Ui.radios([
-									choice("comfortable", "Comfortable"),
-									choice("standard", "Standard"),
-									choice("compact", "Compact"),
+								Ui.options([
+									choice("cta", "Primary call to action"),
+									choice("nav", "Navigation selection pill"),
+									choice("focus", "Keyboard focus stroke"),
 								]),
+							),
+							Ui.hstack(
+								design.row_between,
+								[
+									Ui.status_text(
+										{ note: cells.basic_note.signal(), clicks: click_count }.Signal.map(|s| "${s.note} (${s.clicks.to_str()} clicks)"),
+										{ text: design.caption },
+									),
+									Ui.badge(click_count.map(|n| "Clicks: ${n.to_str()}"), { tone: Engine.const(Accent) }),
+								],
 							),
 						],
 					),
+					card(
+						"Sliders & Histogram Range",
+						"Single slider and dual-handle range slider with distribution bins.",
+						[
+							Ui.vstack(
+								design.tight,
+								[
+									Ui.slider(
+										radius,
+										{
+											label: "Corner radius (DIP)",
+											range: { min: 0, max: 16 },
+											step: 1,
+											on_change: Engine.handle(|v| [cells.corner_radius.set(v)]),
+										},
+									),
+									Ui.text_with(radius.map(|v| "Radius: ${v.to_str()} DIP"), design.mono_caption),
+								],
+							),
+							Ui.vstack(
+								design.tight,
+								[
+									Ui.range_slider(
+										lum,
+										{
+											label: Engine.const("Luminance window"),
+											range: { min: 0, max: 100 },
+											step: 5,
+											bins: Engine.const([3, 6, 11, 18, 24, 21, 16, 12, 9, 6, 4, 2]),
+											on_change: Engine.handle(|next| [cells.luminance_range.set(next)]),
+										},
+									),
+									Ui.text_with(
+										lum.map(|r| "Range: ${r.low.to_str()}% to ${r.high.to_str()}%"),
+										design.mono_caption,
+									),
+								],
+							),
+						],
+					),
+					card(
+						"Checkboxes & Aggregate",
+						"Tri-state aggregate checkbox synced with three child options.",
+						[
+							Ui.vstack(
+								design.group,
+								[
+									Ui.aggregate_checkbox(
+										"Enable all Fluent effects",
+										{
+											state: agg_state,
+											on_change: Engine.handle(
+												|checked| [
+													cells.feat_rounded.set(checked),
+													cells.feat_motion.set(checked),
+													cells.feat_focus.set(checked),
+												],
+											),
+										},
+									),
+									Ui.divider({}),
+									Ui.checkbox("Rounded 8 DIP corners", { checked: feat_a, on_change: Engine.handle(|v| [cells.feat_rounded.set(v)]) }),
+									Ui.checkbox("Smooth ease-out motion", { checked: feat_b, on_change: Engine.handle(|v| [cells.feat_motion.set(v)]) }),
+									Ui.checkbox("High-visibility focus ring", { checked: feat_c, on_change: Engine.handle(|v| [cells.feat_focus.set(v)]) }),
+								],
+							),
+						],
+					),
+					card(
+						"Toggles & RadioGroup",
+						"Binary switches and live window-wide density radio options.",
+						[
+							Ui.vstack(
+								design.group,
+								[
+									Ui.hstack(
+										design.row,
+										[
+											Ui.toggle_switch("Adaptive Mica", { checked: cells.toggle_backdrop.signal(), on_change: Engine.handle(|v| [cells.toggle_backdrop.set(v)]) }),
+											Ui.toggle_switch("Compact rows", { checked: cells.toggle_compact.signal(), on_change: Engine.handle(|v| [cells.toggle_compact.set(v)]) }),
+										],
+									),
+									Ui.radio_group(
+										{
+											label: "Control density",
+											selected: density_sig,
+											on_select: Engine.handle(|density| [cells.appearance.update(|a| { ..a, density })]),
+										},
+										Ui.radios([
+											choice("comfortable", "Comfortable"),
+											choice("standard", "Standard"),
+											choice("compact", "Compact"),
+										]),
+									),
+								],
+							),
+						],
+					),
+				],
+			),
+			Ui.grid(
+				design.section_grid,
+				[
+					card(
+						"Forms NumberBox & Precision Range",
+						"Locale-aware integer/currency NumberBox with expression evaluation and paired F64 range slider.",
+						[
+							Ui.grid(
+								design.field_grid,
+								[
+									Forms.number_box(
+										qty_sig,
+										{
+											label: Engine.const("Seat count"),
+											kind: Int,
+											min: Engine.const(Number(IntVal(1))),
+											max: Engine.const(Number(IntVal(500))),
+											accepts_expression: Bool.True,
+											spin_buttons: Inline,
+											on_change: Engine.handle(|v| [cells.forms_qty.set(v)]),
+										},
+									),
+									Forms.number_box(
+										price_sig,
+										{
+											label: Engine.const("Unit price"),
+											kind: Decimal({ scale: 2, rounding: HalfEven }),
+											format: Currency({}),
+											accepts_expression: Bool.True,
+											spin_buttons: Compact,
+											on_change: Engine.handle(|v| [cells.forms_price.set(v)]),
+										},
+									),
+								],
+							),
+							Ui.text_with(
+								{ qty: qty_sig, price: price_sig }.Signal.map(
+									|s| "NumberBox: ${Forms.format_number_selection(s.qty, Grouped, Forms.LocaleNumberSpec.en_us)} seats · ${Forms.format_number_selection(s.price, Currency({}), Forms.LocaleNumberSpec.en_us)}",
+								),
+								design.mono_caption,
+							),
+							Forms.paired_range_slider_f64({
+								label: Engine.const("Budget band ($)"),
+								value: price_range_sig,
+								min: 0.0,
+								max: 100.0,
+								step: 5.0,
+								ticks: BottomRight,
+								tick_frequency: 25.0,
+								on_change: Engine.handle(
+									|next| [
+										cells.forms_price_range.set(next),
+										cells.forms_range_committed.set("${next.low.to_str()} - ${next.high.to_str()}"),
+									],
+								),
+							}),
+						],
+					),
+					forms_wizard_card(),
 				],
 			),
 		],
 	)
 }
 
-# --- 3. Text & Pickers ---
+forms_wizard_card : () -> Elem(Engine.StoreRoot(_))
+forms_wizard_card = || {
+	step_sig = cells.wizard_step.signal()
+	project_sig = cells.wizard_project.signal()
+	email_sig = cells.wizard_email.signal()
+	budget_sig = cells.wizard_budget.signal()
+	undo_sig = cells.wizard_undo.signal()
+
+	step1_check = { project: project_sig, email: email_sig }.Signal.map(
+		|s| {
+			project: Forms.Check.required("project", "wiz-project", "Project name is required", s.project),
+			email: Forms.Check.email("email", "wiz-email", "Enter a valid contact email", s.email),
+		}.Forms.Check,
+	)
+	step1_valid = step1_check.map(|c| c.is_valid())
+	step2_valid = budget_sig.map(
+		|b| match b {
+			Number(_) => Bool.True
+			NoNumber => Bool.False
+		},
+	)
+	can_advance_sig = { step: step_sig, ok1: step1_valid, ok2: step2_valid }.Signal.map(
+		|s|
+			if s.step == 0 {
+				s.ok1
+			} else if s.step == 1 {
+				s.ok2
+			} else {
+				Bool.True
+			},
+	)
+
+	card(
+		"Forms 3-Step Wizard & UndoStack",
+		"Step-gated Forms.wizard + Forms.stepper with Check validation and Undo/Redo history.",
+		[
+			Forms.stepper({
+				items: { step: step_sig, ok1: step1_valid, ok2: step2_valid }.Signal.map(
+					|s| [
+						Forms.StepperItem.{ key: "id", title: "Identity", status: if (s.step > 0) Completed else if (s.ok1) Active else Error },
+						Forms.StepperItem.{ key: "budget", title: "Budget", status: if (s.step > 1) Completed else if (s.step == 1) (if (s.ok2) Active else Error) else Upcoming },
+						Forms.StepperItem.{ key: "review", title: "Review", status: if (s.step == 2) Active else Upcoming },
+					],
+				),
+				active_step: step_sig,
+			}),
+			Forms.wizard({
+				can_advance: can_advance_sig,
+				steps: [
+					Forms.WizardStep.{
+						key: "step-identity",
+						title: "Identity",
+						status: step1_valid.map(|ok| if (ok) Completed else Error),
+						body: || Ui.vstack(
+							design.group,
+							[
+								Forms.field(
+									{
+										label: Engine.const("Project name"),
+										required: Bool.True,
+										feedback: step1_check.map(
+											|c| match c.errors().find_first(|e| e.field == "project") {
+												Ok(err) => Invalid(err.message)
+												Err(_) => Success("Valid project name")
+											},
+										),
+									},
+									Ui.text_field(
+										project_sig,
+										{
+											label: "Wizard project name",
+											label_visibility: AccessibleOnly,
+											on_input: Engine.handle(
+												|v| [
+													cells.wizard_project.set(v),
+													cells.wizard_undo.update(|u| u.push("Edit project name", v)),
+												],
+											),
+										},
+									),
+								),
+								Ui.hstack(
+									design.row,
+									[
+										Ui.button(
+											"Undo name",
+											{
+												emphasis: Subtle,
+												enabled: undo_sig.map(|u| u.can_undo()),
+												on_press: Engine.handle_by(
+													undo_sig,
+													|u, _| {
+														next = u.undo()
+														[cells.wizard_undo.set(next), cells.wizard_project.set(next.current())]
+													},
+												),
+											},
+										),
+										Ui.button(
+											"Redo name",
+											{
+												emphasis: Subtle,
+												enabled: undo_sig.map(|u| u.can_redo()),
+												on_press: Engine.handle_by(
+													undo_sig,
+													|u, _| {
+														next = u.redo()
+														[cells.wizard_undo.set(next), cells.wizard_project.set(next.current())]
+													},
+												),
+											},
+										),
+									],
+								),
+							],
+						),
+					},
+					Forms.WizardStep.{
+						key: "step-budget",
+						title: "Budget",
+						status: step2_valid.map(|ok| if (ok) Completed else Error),
+						body: || Forms.number_box(
+							budget_sig,
+							{
+								label: Engine.const("Monthly allocation"),
+								kind: Int,
+								min: Engine.const(Number(IntVal(100))),
+								max: Engine.const(Number(IntVal(100000))),
+								on_change: Engine.handle(|v| [cells.wizard_budget.set(v)]),
+							},
+						),
+					},
+					Forms.WizardStep.{
+						key: "step-review",
+						title: "Review",
+						status: Engine.const(Active),
+						body: || Ui.vstack(
+							design.tight,
+							[
+								Ui.text_with(project_sig.map(|p| "Workspace: ${p}"), design.label_strong),
+								Ui.text_with(
+									budget_sig.map(|b| "Allocation: ${Forms.format_number_selection(b, Grouped, Forms.LocaleNumberSpec.en_us)} credits"),
+									design.caption,
+								),
+							],
+						),
+					},
+				],
+				active_step: step_sig,
+				on_step_change: Engine.handle(|idx| [cells.wizard_step.set(idx)]),
+				on_finish: Engine.handle_by(
+					project_sig,
+					|proj, _| [
+						cells.wizard_status.set("Provisioned workspace: ${proj}."),
+						push_toast("Workspace provisioned", "Created ${proj} via Forms.wizard.", Success),
+						announce_polite("Provisioned workspace ${proj}"),
+					],
+				),
+			}),
+			Ui.status_text(cells.wizard_status.signal(), { text: design.caption }),
+		],
+	)
+}
+
+# --- 3. Text & Pickers + Forms Suite ---
 
 text_pickers_page : () -> Elem(Engine.StoreRoot(_))
 text_pickers_page = || {
@@ -689,6 +1715,11 @@ text_pickers_page = || {
 	appearance = cells.appearance.signal()
 	release_date = cells.release_date.signal()
 	deploy_time = cells.deploy_time.signal()
+	owner_email = cells.forms_owner_email.signal()
+	phone_sig = cells.forms_phone.signal()
+	sku_sig = cells.forms_sku.signal()
+	date_range_sig = cells.forms_date_range.signal()
+
 	token_summary = appearance.map(
 		|a| {
 			theme = GalleryData.find_theme(a.theme)
@@ -708,21 +1739,37 @@ text_pickers_page = || {
 			"Scheduled: ${d} at ${t}"
 		},
 	)
+	email_feedback = owner_email.map(
+		|em|
+			if em.trim().is_empty() {
+				Invalid("Owner email is required")
+			} else if em.contains("@") and em.contains(".") {
+				Success("Verified domain email")
+			} else {
+				Warning("Include a domain like @fluent.example")
+			},
+	)
+	range_summary = date_range_sig.map(
+		|sel| match sel {
+			Range(r) => "Selected window: ${r.start.to_iso()} to ${r.end.to_iso()} (${r.days().to_str()} days)"
+			NoRange => "No date range selected"
+		},
+	)
 
-	Win.Ui.vstack(
+	Ui.vstack(
 		design.card_stack,
 		[
-			Win.Ui.grid(
+			Ui.grid(
 				design.section_grid,
 				[
 					card(
 						"Text Fields & Validation",
 						"Standard input, masked password with inline error feedback, and disabled field.",
 						[
-							Win.Ui.vstack(
+							Ui.vstack(
 								design.field_stack,
 								[
-									Win.Ui.text_field(
+									Ui.text_field(
 										cells.display_name.signal(),
 										{
 											label: "Display name",
@@ -730,7 +1777,7 @@ text_pickers_page = || {
 											on_input: Engine.handle(|v| [cells.display_name.set(v)]),
 										},
 									),
-									Win.Ui.text_field(
+									Ui.text_field(
 										passphrase,
 										{
 											label: "Passphrase",
@@ -740,7 +1787,7 @@ text_pickers_page = || {
 											feedback: passphrase.map(|text| if (!text.is_empty() and text.to_utf8().len() < 8) Invalid("Use at least 8 characters") else Clear),
 										},
 									),
-									Win.Ui.text_field(
+									Ui.text_field(
 										Engine.const("ws-fluent-2026"),
 										{
 											label: "Workspace ID (disabled)",
@@ -756,10 +1803,10 @@ text_pickers_page = || {
 						"Multiline Area & SearchBox",
 						"Editable wrapped text area and search field with Enter-to-submit and clear button.",
 						[
-							Win.Ui.vstack(
+							Ui.vstack(
 								design.group,
 								[
-									Win.Ui.text_area(
+									Ui.text_area(
 										cells.notes_draft.signal(),
 										{
 											label: "Release notes",
@@ -767,7 +1814,7 @@ text_pickers_page = || {
 											mode: Editable(Engine.handle(|v| [cells.notes_draft.set(v)])),
 										},
 									),
-									Win.Ui.search_box(
+									Ui.search_box(
 										cells.quick_search.signal(),
 										{
 											label: "Quick command",
@@ -784,38 +1831,38 @@ text_pickers_page = || {
 											),
 										},
 									),
-									Win.Ui.status_text(cells.quick_submitted.signal(), { text: design.caption }),
+									Ui.status_text(cells.quick_submitted.signal(), { text: design.caption }),
 								],
 							),
 						],
 					),
 				],
 			),
-			Win.Ui.grid(
+			Ui.grid(
 				design.section_grid,
 				[
 					card(
 						"Date & Time Pickers",
 						"ISO civil date and 24h/12h clock pickers with keyboard-navigable popups.",
 						[
-							Win.Ui.vstack(
+							Ui.vstack(
 								design.group,
 								[
-									Win.Ui.date_field(
+									Ui.date_field(
 										release_date,
 										{
 											label: "Release date",
 											on_change: Engine.handle(|next| [cells.release_date.set(next)]),
 										},
 									),
-									Win.Ui.time_field(
+									Ui.time_field(
 										deploy_time,
 										{
 											label: "Deploy window",
 											on_change: Engine.handle(|next| [cells.deploy_time.set(next)]),
 										},
 									),
-									Win.Ui.text_with(schedule_summary, design.mono_caption),
+									Ui.text_with(schedule_summary, design.mono_caption),
 								],
 							),
 						],
@@ -824,17 +1871,17 @@ text_pickers_page = || {
 						"Clipboard Copy Button",
 						"Native clipboard command with live confirmation status.",
 						[
-							Win.Ui.vstack(
+							Ui.vstack(
 								design.group,
 								[
-									Win.Ui.panel(
+									Ui.panel(
 										design.inset_box,
-										Win.Ui.text_with(token_summary, design.mono),
+										Ui.text_with(token_summary, design.mono),
 									),
-									Win.Ui.hstack(
+									Ui.hstack(
 										design.row,
 										[
-											Win.Ui.copy_button(
+											Ui.copy_button(
 												"Copy token string",
 												{
 													text: token_summary,
@@ -853,11 +1900,109 @@ text_pickers_page = || {
 													),
 												},
 											),
-											Win.Ui.status_text(cells.copy_feedback.signal(), { text: design.caption }),
+											Ui.status_text(cells.copy_feedback.signal(), { text: design.caption }),
 										],
 									),
 								],
 							),
+						],
+					),
+				],
+			),
+			Ui.grid(
+				design.section_grid,
+				[
+					card(
+						"Forms Field & Masked Input",
+						"Forms.field with horizontal labels, required markers, 4-tone Check feedback, and Forms.masked_text_field.",
+						[
+							Forms.field(
+								{
+									label: Engine.const("Owner email"),
+									label_placement: Left(108),
+									required: Bool.True,
+									help: Engine.const("Used for release notifications"),
+									feedback: email_feedback,
+								},
+								Forms.text_field(
+									owner_email,
+									{
+										label: Engine.const("Owner email"),
+										label_visibility: AccessibleOnly,
+										clearable: Bool.True,
+										max_length: MaxChars(64),
+										show_counter: Bool.True,
+										on_input: Engine.handle(|v| [cells.forms_owner_email.set(v)]),
+									},
+								),
+							),
+							Ui.grid(
+								design.section_grid,
+								[
+									Forms.masked_text_field(
+										phone_sig,
+										{
+											label: Engine.const("Support phone"),
+											pattern: Forms.mask_us_phone,
+											on_change: Engine.handle(|v| [cells.forms_phone.set(v)]),
+										},
+									),
+									Forms.masked_text_field(
+										sku_sig,
+										{
+											label: Engine.const("Release SKU"),
+											pattern: Forms.mask_sku,
+											on_change: Engine.handle(|v| [cells.forms_sku.set(v)]),
+										},
+									),
+								],
+							),
+							Ui.text_with(
+								{ p: phone_sig, s: sku_sig }.Signal.map(|v| "Masked raw: phone=${v.p} · sku=${v.s}"),
+								design.mono_caption,
+							),
+						],
+					),
+					card(
+						"Searchable Choice, Tags & Date Range",
+						"Forms.auto_suggest_box, searchable_combo_box, tag_picker, and date_range_picker.",
+						[
+							Forms.auto_suggest_box({
+								label: Engine.const("Control lookup"),
+								value: cells.forms_suggest.signal(),
+								source: Local({ options: Engine.const(GalleryData.control_lookup_options) }),
+								on_input: Engine.handle(|q| [cells.forms_suggest.set(q)]),
+								on_submit: Engine.handle(
+									|ev| match ev {
+										SubmittedText(q) => [cells.forms_suggest_chosen.set("Query: ${q}")]
+										ChosenOption(opt) => [cells.forms_suggest.set(opt.label), cells.forms_suggest_chosen.set("Selected control: ${opt.label}")]
+									},
+								),
+							}),
+							Ui.grid(
+								design.section_grid,
+								[
+									Forms.searchable_combo_box({
+										label: Engine.const("Studio region"),
+										selected: cells.forms_region.signal(),
+										source: Local({ options: Engine.const(GalleryData.region_lookup_options) }),
+										on_select: Engine.handle(|sel| [cells.forms_region.set(sel)]),
+									}),
+									Forms.date_range_picker({
+										label: Engine.const("Sprint window"),
+										value: date_range_sig,
+										today: Engine.const(initial_range_parsed.end),
+										on_change: Engine.handle(|rng| [cells.forms_date_range.set(rng)]),
+									}),
+								],
+							),
+							Forms.tag_picker({
+								label: Engine.const("Capability tags"),
+								selected: cells.forms_tags.signal(),
+								source: Local({ options: Engine.const(GalleryData.tag_lookup_options) }),
+								on_change: Engine.handle(|tags| [cells.forms_tags.set(tags)]),
+							}),
+							Ui.text_with(range_summary, design.mono_caption),
 						],
 					),
 				],
@@ -872,28 +2017,32 @@ collections_page : () -> Elem(Engine.StoreRoot(_))
 collections_page = || {
 	sort = cells.catalog_sort.signal()
 	sorted_catalog = sort.map(|s| GalleryData.sort_catalog(GalleryData.catalog_rows, s))
+	metrics_sort = cells.metrics_grid.signal().map(|ctrl| ctrl.sort_spec())
+	tree_grid_nodes = cells.tree_grid_expanded.signal().map(GalleryData.project_tree_grid)
+	queue_sig = cells.priority_queue.signal()
+	anchored_open = cells.anchored_open.signal()
 
-	Win.Ui.vstack(
+	Ui.vstack(
 		design.card_stack,
 		[
-			Win.Ui.grid(
+			Ui.grid(
 				design.section_grid,
 				[
 					card(
 						"ListBox & TreeView",
 						"Single-select preset list and hierarchical icon tree.",
 						[
-							Win.Ui.grid(
+							Ui.grid(
 								design.section_grid,
 								[
-									Win.Ui.list_box(
+									Ui.list_box(
 										{
 											label: "Pinned palettes",
 											selected: cells.pinned_preset.signal(),
 											on_select: Engine.handle(|sel| [cells.pinned_preset.set(sel)]),
 											visible_rows: 4,
 										},
-										Win.Ui.options([
+										Ui.options([
 											choice("default", "Windows 11 Default"),
 											choice("iris", "Iris Indigo"),
 											choice("forest", "Forest Green"),
@@ -901,7 +2050,7 @@ collections_page = || {
 											choice("rose", "Rose Orchid"),
 										]),
 									),
-									Win.Ui.tree_view(
+									Ui.tree_view(
 										{
 											label: "Project explorer",
 											selected: cells.tree_selected.signal(),
@@ -918,7 +2067,7 @@ collections_page = || {
 											),
 											visible_rows: 4,
 										},
-										Win.Ui.tree_nodes(Engine.const(GalleryData.project_tree), cells.tree_expanded.signal()),
+										Ui.tree_nodes(Engine.const(GalleryData.project_tree), cells.tree_expanded.signal()),
 									),
 								],
 							),
@@ -926,9 +2075,9 @@ collections_page = || {
 					),
 					card(
 						"Sortable ListView",
-						"Click any column header to sort; status cells render semantic Fluent pills.",
+						"Virtualized ListView; click any column header to sort.",
 						[
-							Win.Ui.list_view(
+							Ui.list_view(
 								{
 									label: "Control catalog",
 									visible_rows: 4,
@@ -944,31 +2093,25 @@ collections_page = || {
 									on_column_press: Handle(Engine.handle(|col| [cells.catalog_sort.update(|cur| GalleryData.next_sort(cur, col))])),
 									sort,
 								},
-								[
-									Engine.each(
-										sorted_catalog,
-										|item| item.key,
-										|row| {
-											item = row.item()
-											Win.Ui.list_row(
-												{ key: item.map(|r| r.key) },
-												[
-													Win.Ui.list_cell(item.map(|r| r.name), { column: "name" }),
-													Win.Ui.list_cell(item.map(|r| r.category), { column: "category", tone: Engine.const(Secondary) }),
-													Win.Ui.list_cell(
-														item.map(|r| r.status),
-														{
-															column: "status",
-															tone: item.map(|r| r.tone),
-															presentation: Engine.const(Pill),
-														},
-													),
-													Win.Ui.list_cell(item.map(|r| r.version), { column: "version", tone: Engine.const(Secondary) }),
-												],
+								sorted_catalog.map(
+									|entries| {
+										var $rows = List.with_capacity(entries.len())
+										for r in entries {
+											$rows = $rows.append(
+												Ui.list_row(
+													{ key: r.key },
+													[
+														Ui.list_cell(r.name, {}),
+														Ui.list_cell(r.category, { tone: Secondary }),
+														Ui.list_cell(r.status, { tone: r.tone, presentation: Pill }),
+														Ui.list_cell(r.version, { tone: Secondary }),
+													],
+												),
 											)
-										},
-									),
-								],
+										}
+										$rows
+									},
+								),
 							),
 						],
 					),
@@ -976,50 +2119,291 @@ collections_page = || {
 			),
 			card(
 				"Editable DataGrid",
-				"Press Enter or F2 on a Score cell (0–100) to edit inline; scores colorize with Heat1..Heat6 and Pill health.",
+				"Virtualized DataGrid with PinLeft Component column, multi-sort, CustomCell coverage bars, inline Score editing, and sticky totals.",
 				[
-					Win.Ui.data_grid(
-						{
-							label: "Component quality metrics",
-							visible_rows: 4,
-							density: Compact,
-							columns: [
-								{ key: "component", heading: "Component", width: Fill },
-								{ key: "group", heading: "Category", width: Fixed(124) },
-								{ key: "score", heading: "Score", width: Fixed(92), align: End, numerals: Tabular },
-								{ key: "coverage", heading: "Coverage", width: Fixed(96), align: End, numerals: Tabular },
-								{ key: "health", heading: "Health", width: Fixed(116) },
-							],
-						},
-						Win.Ui.rows_by(
-							cells.metrics,
-							|key, _| key,
-							|_, row| {
-								value = row.signal()
-								Win.Ui.grid_row([
-									Win.Ui.grid_cell(value.map(|m| m.component), { column: "component" }),
-									Win.Ui.grid_cell(value.map(|m| m.group), { column: "group", tone: Engine.const(Secondary) }),
-									Win.Ui.grid_cell(
-										value.map(|m| m.score.to_str()),
-										{
-											column: "score",
-											editor: TextEditor(row.set_value(GalleryData.apply_metric_edit)),
-											feedback: value.map(|m| m.feedback),
-											presentation: value.map(|m| GalleryData.heat_presentation(m.score)),
+					Ui.hstack(
+						{ spacing: 10, align: Center, justify: SpaceBetween },
+						[
+							Engine.element(
+								"prim-text",
+								[
+									Engine.test_id("csv-export-status"),
+									Engine.attr("text-style", "caption"),
+									Engine.attr("color", "@text.secondary"),
+								],
+								[Engine.text_s(cells.csv_export_status.signal())],
+							),
+							Ui.button(
+								"Export CSV...",
+								{
+									on_press: Engine.handle_by(
+										cells.metrics.signal(),
+										|tbl, _| {
+											rows = tbl.to_list().map(|entry| entry.row)
+											[
+												cells.csv_export_payload.set(GalleryData.metrics_to_csv(rows)),
+												cells.csv_export_seq.update(|n| n + 1),
+											]
 										},
 									),
-									Win.Ui.grid_cell(value.map(|m| m.coverage), { column: "coverage", tone: Engine.const(Secondary) }),
-									Win.Ui.grid_cell(
-										value.map(|m| GalleryData.health_label(m.score)),
-										{
-											column: "health",
-											tone: value.map(|m| GalleryData.health_tone(m.score)),
-											presentation: Engine.const(Pill),
-										},
-									),
-								])
+									emphasis: Subtle,
+									icon: Engine.const(IconGlyph(Download)),
+								},
+							),
+						],
+					),
+					Ui.data_grid({
+						label: "Component quality metrics",
+						controller: cells.metrics_grid,
+						source: TableSource({
+							table: cells.metrics,
+							query: metrics_sort,
+							plan: |terms| { keep: |_, _| Bool.True, sort: |_, row| GalleryData.metric_sort_key(row, terms) },
+							row_key: U64.to_str,
+						}),
+						visible_rows: 5,
+						density: Compact,
+						resizable_columns: Bool.True,
+						reorderable_columns: Bool.True,
+						columns: [
+							{
+								key: "component",
+								heading: "Component",
+								width: Fill,
+								sortable: Bool.True,
+								reorderable: Bool.True,
+								pin: PinLeft,
+								cell: TextCell({ value: |_, row| row.signal().map(|m| m.component) }),
+								summary: Summary(Engine.const("5 controls (pinned)")),
 							},
-						),
+							{
+								key: "group",
+								heading: "Category",
+								width: Fixed(116),
+								sortable: Bool.True,
+								reorderable: Bool.True,
+								cell: TextCell({
+									value: |_, row| row.signal().map(|m| m.group),
+									tone: Tone(|_, _| Engine.const(Secondary)),
+								}),
+								summary: Summary(Engine.const("All groups")),
+							},
+							{
+								key: "score",
+								heading: "Score",
+								width: Fixed(88),
+								align: End,
+								numerals: Tabular,
+								sortable: Bool.True,
+								reorderable: Bool.True,
+								cell: TextCell({
+									value: |_, row| row.signal().map(|m| m.score.to_str()),
+									presentation: Presentation(|_, row| row.signal().map(|m| GalleryData.heat_presentation(m.score))),
+									feedback: Feedback(|_, row| row.signal().map(|m| m.feedback)),
+								}),
+								editor: TextEditor({
+									on_commit: |_, row| row.set_value(|m, draft| GalleryData.apply_metric_edit(m, { draft: draft })),
+								}),
+								summary: Summary(Engine.const("0-100")),
+							},
+							{
+								key: "coverage",
+								heading: "Coverage",
+								width: Fixed(136),
+								align: End,
+								numerals: Tabular,
+								cell: CustomCell(
+									|_, row| Ui.hstack(
+										design.row,
+										[
+											Ui.progress_bar(
+												row.signal().map(|m| Determinate({ completed: m.coverage_pct, total: 100 })),
+												{ label: row.signal().map(|m| "${m.component} coverage"), height: 4 },
+											),
+											Ui.text_with(row.signal().map(|m| m.coverage), design.mono_caption),
+										],
+									),
+								),
+								summary: Summary(Engine.const("Avg 90.2%")),
+							},
+							{
+								key: "health",
+								heading: "Health",
+								width: Fixed(114),
+								cell: TextCell({
+									value: |_, row| row.signal().map(|m| GalleryData.health_label(m.score)),
+									tone: Tone(|_, row| row.signal().map(|m| GalleryData.health_tone(m.score))),
+									presentation: Presentation(|_, _| Engine.const(Pill)),
+								}),
+								summary: Summary(Engine.const("Healthy")),
+							},
+						],
+					}),
+				],
+			),
+			Ui.grid(
+				design.section_grid,
+				[
+					card(
+						"Multi-Column TreeGrid",
+						"Virtualized Ui.tree_grid with sticky columns and expandable branches.",
+						[
+							Ui.tree_grid(
+								{
+									label: "Design system hierarchy",
+									visible_rows: 5,
+									density: Compact,
+									columns: [
+										{ key: "name", heading: "Module", width: Fill },
+										{ key: "kind", heading: "Kind", width: Fixed(82) },
+										{ key: "status", heading: "Metric", width: Fixed(96) },
+									],
+									selected: cells.tree_grid_selected.signal(),
+									on_select: Engine.handle(|sel| [cells.tree_grid_selected.set(sel)]),
+									on_expand: Engine.handle(
+										|ev| [
+											cells.tree_grid_expanded.update(
+												|open| match ev.expansion {
+													Expanded => open.insert(ev.key)
+													Collapsed => open.remove(ev.key)
+												},
+											),
+										],
+									),
+								},
+								tree_grid_nodes,
+							),
+						],
+					),
+					card(
+						"In-Scene Drag-Reorder & Anchored Flyout",
+						"Drag rows to reorder palette priority via Advanced.Primitives.draggable/drop_zone, or open a coordinate-anchored flyout.",
+						[
+							Ui.vstack(
+								design.tight,
+								[
+									Engine.each(
+										queue_sig.map(|items| Engine.Rows.distinct(items, |item| item.key)),
+										|row| {
+											it = row.item()
+											src_id = it.map(|i| "queue-src-${i.key}")
+											dst_id = it.map(|i| "queue-dst-${i.key}")
+											Engine.element(
+												"prim-box",
+												[
+													Engine.attr("layout-dir", "column"),
+													Engine.attr("layout-w", "100%"),
+													Engine.test_id_s(src_id),
+												].concat(
+													Advanced.Primitives.drag_source_attrs({
+														key: it.map(|i| i.key),
+														channel: "palette-queue",
+														axis: VerticalOnly,
+														ghost: CompactPill("Palette item"),
+													}),
+												),
+												[
+													Engine.element(
+														"prim-box",
+														[
+															Engine.attr("layout-dir", "column"),
+															Engine.attr("layout-w", "100%"),
+															Engine.test_id_s(dst_id),
+														].concat(
+															Advanced.Primitives.drop_zone_attrs({
+																key: it.map(|i| i.key),
+																accepts: ["palette-queue"],
+																modes: BeforeAfter,
+																axis: VerticalSplit,
+																on_drop: Engine.handle(
+																	|res| match res {
+																		Ok(ev) => [
+																			cells.priority_queue.update(
+																				|items| GalleryData.reorder_queue(items, ev.source_key, ev.target_key, ev.placement),
+																			),
+																			cells.queue_status.set(
+																				"Moved ${ev.source_key} ${
+																					match ev.placement {
+																						Before => "before"
+																						_ => "after"
+																					}
+																				} ${ev.target_key}.",
+																			),
+																		]
+																		Err(_) => []
+																	},
+																),
+															}),
+														),
+														[
+															Ui.panel(
+																design.inset_box,
+																Ui.hstack(
+																	design.row_between,
+																	[
+																		Ui.hstack(
+																			design.row,
+																			[
+																				Ui.icon({ glyph: Engine.const(Menu), size: 12, tone: Engine.const(Secondary) }),
+																				Ui.text_with(it.map(|i| i.label), design.label_strong),
+																			],
+																		),
+																		Ui.badge(it.map(|i| i.hex), { tone: Engine.const(Accent) }),
+																	],
+																),
+															),
+														],
+													),
+												],
+											)
+										},
+									),
+								],
+							),
+							Ui.text_with(
+								queue_sig.map(|items| "Queue order: ${Str.join_with(items.map(|i| i.key), " > ")}"),
+								design.mono_caption,
+							),
+							Ui.hstack(
+								design.row_between,
+								[
+									Ui.status_text(cells.queue_status.signal(), { text: design.caption }),
+									Ui.hstack(
+										design.row,
+										[
+											Ui.text_with(
+												anchored_open.map(|o| if (o) "Flyout: Open" else "Flyout: Closed"),
+												design.mono_caption,
+											),
+											Ui.button(
+												"Open anchored flyout",
+												{
+													emphasis: Subtle,
+													on_press: Engine.handle(|_| [cells.anchored_open.update(|o| !o)]),
+												},
+											),
+										],
+									),
+								],
+							),
+							Ui.anchored_flyout(
+								{
+									open: anchored_open,
+									anchor: Engine.const(Ui.AnchorRect.{ x: 760.0, y: 420.0, w: 120.0, h: 32.0 }),
+									on_dismiss: Engine.handle(|_| [cells.anchored_open.set(Bool.False)]),
+									space: WindowSpace,
+									placement: TopEnd,
+									label: Engine.const("Palette queue details"),
+								},
+								Ui.vstack(
+									design.tight,
+									[
+										Ui.text_with("Ui.anchored_flyout", design.label_strong),
+										Ui.text_with("Positioned directly at window coordinates via overlay-anchor-rect.", design.caption),
+									],
+								),
+							),
+						],
 					),
 				],
 			),
@@ -1027,24 +2411,122 @@ collections_page = || {
 	)
 }
 
-# --- 5. Layout & Navigation ---
+# --- 5. Layout & Navigation + Dashboard Executive Widgets ---
 
 layout_page : () -> Elem(Engine.StoreRoot(_))
 layout_page = || {
 	u_tab = cells.underline_tab.signal()
 	s_tab = cells.segmented_tab.signal()
+	doc_tabs = cells.doc_tabs.signal()
+	doc_sel = cells.doc_selected.signal()
+	timeframe = cells.dash_timeframe.signal()
+	chips = cells.dash_chips.signal()
+	page_num = cells.dash_page.signal()
 
-	Win.Ui.vstack(
+	Ui.vstack(
 		design.card_stack,
 		[
-			Win.Ui.grid(
+			card(
+				"Dashboard KPI Cards, Stat Strip & Gauges",
+				"Executive Dashboard.{kpi_card, stat_strip, gauge, segmented_control, chip_group, pagination_bar} widgets.",
+				[
+					Dashboard.stat_strip({
+						items: [
+							{ key: "s1", label: Engine.const("Base grid"), value: Engine.const("4 DIP") },
+							{ key: "s2", label: Engine.const("Card radius"), value: Engine.const("8 DIP") },
+							{ key: "s3", label: Engine.const("Frame rate"), value: Engine.const("60 FPS") },
+							{ key: "s4", label: Engine.const("Theme contrast"), value: Engine.const("7.4:1 AA") },
+						],
+					}),
+					Ui.grid(
+						design.kpi_grid,
+						[
+							Dashboard.kpi_card({
+								label: Engine.const("Fluent 2 Controls"),
+								value: Engine.const("42 ready"),
+								delta: Engine.const(Delta({ text: "+14 in 0.4.0", direction: Up, sentiment: Positive })),
+								comparison: Engine.const("Roc UI + DComp"),
+							}),
+							Dashboard.kpi_card({
+								label: Engine.const("Frame Budget"),
+								value: Engine.const("4.1 ms"),
+								delta: Engine.const(Delta({ text: "-18% vs 0.3", direction: Down, sentiment: Positive })),
+								comparison: Engine.const("p95 render time"),
+							}),
+							Dashboard.gauge({
+								value: Engine.const(0.94),
+								label: Engine.const("UIA Parity"),
+								value_text: Engine.const("94%"),
+								caption: Engine.const("Ring gauge"),
+								shape: Ring,
+							}),
+							Dashboard.gauge({
+								value: Engine.const(0.86),
+								label: Engine.const("Coverage"),
+								value_text: Engine.const("86%"),
+								caption: Engine.const("Semi-circle"),
+								shape: SemiCircle,
+							}),
+						],
+					),
+					Ui.hstack(
+						design.row_between,
+						[
+							Dashboard.segmented_control(
+								{
+									label: Engine.const("Telemetry window"),
+									selected: timeframe,
+									on_select: Engine.handle(|k| [cells.dash_timeframe.set(k)]),
+								},
+								[
+									{ key: "1h", label: Engine.const("1H") },
+									{ key: "24h", label: Engine.const("24H") },
+									{ key: "7d", label: Engine.const("7D") },
+								],
+							),
+							Dashboard.chip_group(
+								{
+									label: Engine.const("Active capabilities"),
+									on_clear_all: ClearAll(
+										Engine.handle(|_| [cells.dash_chips.update(|cs| cs.map(|c| { ..c, selected: Bool.False }))]),
+									),
+								},
+								[
+									Dashboard.chip({
+										label: Engine.const("Mica"),
+										variant: Filter({
+											selected: chips.map(|cs| cs.any(|c| c.key == "mica" and c.selected)),
+											on_toggle: Engine.handle(|on| [cells.dash_chips.update(|cs| cs.map(|c| if (c.key == "mica") { ..c, selected: on } else c))]),
+										}),
+									}),
+									Dashboard.chip({
+										label: Engine.const("Rounded"),
+										variant: Filter({
+											selected: chips.map(|cs| cs.any(|c| c.key == "rounded" and c.selected)),
+											on_toggle: Engine.handle(|on| [cells.dash_chips.update(|cs| cs.map(|c| if (c.key == "rounded") { ..c, selected: on } else c))]),
+										}),
+									}),
+									Dashboard.chip({ label: Engine.const("Per-Monitor DPI"), variant: Static(Accent) }),
+								],
+							),
+						],
+					),
+					Dashboard.pagination_bar({
+						page: page_num,
+						page_size: Engine.const(6),
+						total_items: Engine.const(42),
+						on_page_change: Engine.handle(|p| [cells.dash_page.set(p)]),
+					}),
+				],
+			),
+			Ui.grid(
 				design.section_grid,
 				[
 					card(
 						"Tabs — Underline & Segmented",
-						"Underline and segmented Fluent tabs with icons and badges.",
+						"Underline, segmented, and closable Document Fluent tabs with icons, badges, and dirty dot.",
 						[
-							Win.Ui.tabs(
+							Ui.tabs(
 								{
 									label: "Underline navigation",
 									selected: u_tab,
@@ -1053,16 +2535,16 @@ layout_page = || {
 									label_visibility: AccessibleOnly,
 								},
 								[
-									Win.Ui.tab_with("overview", "Overview", { icon: Engine.const(IconGlyph(Home)) }),
-									Win.Ui.tab_with("specs", "Specs", { icon: Engine.const(IconGlyph(File)), badge: Engine.const(Badge("4")) }),
-									Win.Ui.tab_with("tokens", "Tokens", { icon: Engine.const(IconGlyph(Settings)) }),
+									Ui.tab_with("overview", "Overview", { icon: Engine.const(IconGlyph(Home)) }),
+									Ui.tab_with("specs", "Specs", { icon: Engine.const(IconGlyph(File)), badge: Engine.const(Badge("4")) }),
+									Ui.tab_with("tokens", "Tokens", { icon: Engine.const(IconGlyph(Settings)) }),
 								],
 								Engine.switch(
 									u_tab,
 									["overview", "specs", "tokens"],
-									|key| Win.Ui.panel(
+									|key| Ui.panel(
 										design.inset_box,
-										Win.Ui.text_with(
+										Ui.text_with(
 											Engine.const(
 												match key {
 													"specs" => "Underline tabs highlight the active section with a 3 DIP accent pill."
@@ -1075,7 +2557,7 @@ layout_page = || {
 									),
 								),
 							),
-							Win.Ui.tabs(
+							Ui.tabs(
 								{
 									label: "Segmented view switcher",
 									selected: s_tab,
@@ -1084,15 +2566,15 @@ layout_page = || {
 									label_visibility: AccessibleOnly,
 								},
 								[
-									Win.Ui.tab_with("desktop", "Desktop", { icon: Engine.const(IconGlyph(Eye)) }),
-									Win.Ui.tab_with("compact", "Compact", { icon: Engine.const(IconGlyph(Filter)), badge: Engine.const(Badge("2x")) }),
+									Ui.tab_with("desktop", "Desktop", { icon: Engine.const(IconGlyph(Eye)) }),
+									Ui.tab_with("compact", "Compact", { icon: Engine.const(IconGlyph(Filter)), badge: Engine.const(Badge("2x")) }),
 								],
 								Engine.switch(
 									s_tab,
 									["desktop", "compact"],
-									|key| Win.Ui.panel(
+									|key| Ui.panel(
 										design.inset_box,
-										Win.Ui.text_with(
+										Ui.text_with(
 											Engine.const(
 												if key == "compact" {
 													"Compact layout tightens stack gaps to 4/8 DIP."
@@ -1105,35 +2587,99 @@ layout_page = || {
 									),
 								),
 							),
+							doc_workspace_tabs(doc_tabs, doc_sel),
 						],
 					),
 					card(
 						"Toolbar & Expander",
 						"Command toolbar with separator and collapsible settings accordion.",
 						[
-							Win.Ui.toolbar(
+							Ui.toolbar(
 								{ label: "Document commands" },
 								[
-									Win.Ui.toolbar_button("New", { key: "new", icon: Engine.const(IconGlyph(Add)), tooltip: Engine.const("Create a new token set"), on_press: Engine.handle(|_| [cells.toolbar_status.set("Toolbar: New token set created.")]) }),
-									Win.Ui.toolbar_button("Save", { key: "save", icon: Engine.const(IconGlyph(Save)), tooltip: Engine.const("Save layout changes"), on_press: Engine.handle(|_| [cells.toolbar_status.set("Toolbar: Saved layout changes.")]) }),
-									Win.Ui.toolbar_separator(),
-									Win.Ui.toolbar_button("Refresh", { key: "refresh", icon: Engine.const(IconGlyph(Refresh)), tooltip: Engine.const("Reload preview"), on_press: Engine.handle(|_| [cells.toolbar_status.set("Toolbar: Preview refreshed.")]) }),
+									Ui.toolbar_button(
+										"New",
+										{
+											key: "new",
+											icon: Engine.const(IconGlyph(Add)),
+											tooltip: Engine.const("Create a new document tab"),
+											on_press: Engine.handle_by(
+												cells.doc_counter.signal(),
+												|n, _| {
+													key = "doc-${n.to_str()}"
+													title = "Scratch-${n.to_str()}.roc"
+													[
+														cells.doc_counter.set(n + 1),
+														cells.doc_tabs.update(
+															|ts| ts.append({
+																key,
+																title,
+																dirty: Bool.True,
+																summary: "Newly created Fluent document tab #${n.to_str()}.",
+															}),
+														),
+														cells.doc_selected.set(key),
+														cells.toolbar_status.set("Created ${title}."),
+													]
+												},
+											),
+										},
+									),
+									Ui.toolbar_button(
+										"Save",
+										{
+											key: "save",
+											icon: Engine.const(IconGlyph(Save)),
+											tooltip: Engine.const("Save active document tab and clear unsaved indicator"),
+											on_press: Engine.handle_by(
+												{ tabs: doc_tabs, sel: doc_sel }.Signal,
+												|s, _| {
+													(next_tabs, saved) = save_doc_tab(s.tabs, s.sel)
+													status = match saved {
+														Ok(title) => "Saved ${title}."
+														Err(NoActiveTab) => "No active document tab to save."
+													}
+													[cells.doc_tabs.set(next_tabs), cells.toolbar_status.set(status)]
+												},
+											),
+										},
+									),
+									Ui.toolbar_separator(),
+									Ui.toolbar_button(
+										"Refresh",
+										{
+											key: "refresh",
+											icon: Engine.const(IconGlyph(Refresh)),
+											tooltip: Engine.const("Refresh preview counter and clear transient status"),
+											on_press: Engine.handle_by(
+												cells.toolbar_refreshes.signal(),
+												|count, _| {
+													next = count + 1
+													[
+														cells.toolbar_refreshes.set(next),
+														cells.copy_feedback.set(""),
+														cells.toolbar_status.set("Refreshed preview (#${next.to_str()})."),
+													]
+												},
+											),
+										},
+									),
 								],
 							),
-							Win.Ui.status_text(cells.toolbar_status.signal(), { text: design.caption }),
-							Win.Ui.divider({}),
-							Win.Ui.expander(
+							Ui.status_text(cells.toolbar_status.signal(), { text: design.caption }),
+							Ui.divider({}),
+							Ui.expander(
 								{
 									title: Engine.const("Layout spacing guidelines"),
 									subtitle: Engine.const("4 / 8 / 12 / 16 / 24 DIP Fluent 2 scale"),
 									expanded: cells.expander_open.signal(),
 									on_toggle: Engine.handle(|open| [cells.expander_open.set(open)]),
 								},
-								Win.Ui.vstack(
+								Ui.vstack(
 									design.tight,
 									[
-										Win.Ui.text_with("Card corner radius: 8 DIP · Control corner radius: 4 DIP", design.mono_caption),
-										Win.Ui.text_with("Use Elevated panels over Mica ground and Inset panels for grouped wells.", design.caption),
+										Ui.text_with("Card corner radius: 8 DIP · Control corner radius: 4 DIP", design.mono_caption),
+										Ui.text_with("Use Elevated panels over Mica ground and Inset panels for grouped wells.", design.caption),
 									],
 								),
 							),
@@ -1141,14 +2687,14 @@ layout_page = || {
 					),
 				],
 			),
-			Win.Ui.grid(
-				design.section_grid,
+			card(
+				"Nested SplitPane & FileDropTarget",
+				"Resizable two-pane container with a native Explorer drop zone.",
 				[
-					card(
-						"Nested SplitPane & FileDropTarget",
-						"Resizable two-pane container with a native Explorer drop zone.",
+					Ui.grid(
+						design.section_grid,
 						[
-							Win.Ui.split_pane(
+							Ui.split_pane(
 								{
 									orientation: Horizontal,
 									initial_primary: 148,
@@ -1156,28 +2702,28 @@ layout_page = || {
 									min_secondary: 130,
 									height: Fixed(52),
 								},
-								Win.Ui.panel(
+								Ui.panel(
 									design.split_pane_card,
-									Win.Ui.vstack(
+									Ui.vstack(
 										design.tight,
 										[
-											Win.Ui.text_with("Primary pane", design.label_strong),
-											Win.Ui.text_with("Drag splitter", design.caption),
+											Ui.text_with("Primary pane", design.label_strong),
+											Ui.text_with("Drag splitter", design.caption),
 										],
 									),
 								),
-								Win.Ui.panel(
+								Ui.panel(
 									design.split_pane_card,
-									Win.Ui.vstack(
+									Ui.vstack(
 										design.tight,
 										[
-											Win.Ui.text_with("Secondary pane", design.label_strong),
-											Win.Ui.text_with("Fills remaining width", design.caption),
+											Ui.text_with("Secondary pane", design.label_strong),
+											Ui.text_with("Fills remaining width", design.caption),
 										],
 									),
 								),
 							),
-							Win.Ui.file_drop_target(
+							Ui.file_drop_target(
 								{
 									label: "Drop design assets",
 									label_visibility: AccessibleOnly,
@@ -1194,39 +2740,13 @@ layout_page = || {
 										],
 									),
 								},
-								Win.Ui.hstack(
+								Ui.hstack(
 									design.drop_inner,
 									[
-										Win.Ui.icon({ glyph: Engine.const(Upload), size: 16, tone: Engine.const(Accent) }),
-										Win.Ui.text_with(cells.dropped_summary.signal(), design.caption),
+										Ui.icon({ glyph: Engine.const(Upload), size: 16, tone: Engine.const(Accent) }),
+										Ui.text_with(cells.dropped_summary.signal(), design.caption),
 									],
 								),
-							),
-						],
-					),
-					card(
-						"AutoFill Grid & Wrap Flow",
-						"Responsive equal-width tracks and wrapping capability chips.",
-						[
-							Win.Ui.grid(
-								design.autofill_grid,
-								[
-									metric_tile("4 DIP", "Base unit"),
-									metric_tile("8 DIP", "Card radius"),
-									metric_tile("60 FPS", "DComp frame"),
-								],
-							),
-							Win.Ui.divider({}),
-							Win.Ui.wrap(
-								design.wrap_row,
-								[
-									Win.Ui.badge("Mica Backdrop", { tone: Engine.const(Accent) }),
-									Win.Ui.badge("Rounded Frame", { tone: Engine.const(Primary) }),
-									Win.Ui.badge("Direct2D", { tone: Engine.const(Positive) }),
-									Win.Ui.badge("UI Automation", { tone: Engine.const(Secondary) }),
-									Win.Ui.badge("High Contrast", { tone: Engine.const(Warning) }),
-									Win.Ui.badge("Per-Monitor DPI", { tone: Engine.const(Accent) }),
-								],
 							),
 						],
 					),
@@ -1236,38 +2756,27 @@ layout_page = || {
 	)
 }
 
-metric_tile : Str, Str -> Elem(ctx)
-metric_tile = |figure, label| Win.Ui.panel(
-	design.inset_box,
-	Win.Ui.vstack(
-		design.tight,
-		[
-			Win.Ui.text_with(Engine.const(figure), { style: Heading, tone: AccentText, numerals: Tabular }),
-			Win.Ui.text_with(Engine.const(label), design.caption),
-		],
-	),
-)
-
 # --- 6. Status & Overlays ---
 
 status_overlays_page : () -> Elem(Engine.StoreRoot(_))
 status_overlays_page = || {
 	progress = cells.progress_value.signal()
 	spinning = cells.progress_spinning.signal()
+	tip_open = cells.teaching_tip_open.signal()
 
-	Win.Ui.vstack(
+	Ui.vstack(
 		design.card_stack,
 		[
 			card(
 				"InfoBar Severities",
 				"All four Fluent 2 notification severities with inline action and dismiss support.",
 				[
-					Win.Ui.grid(
+					Ui.grid(
 						design.section_grid,
 						[
 							Engine.when(
 								cells.info_banner_open.signal(),
-								|| Win.Ui.info_bar({
+								|| Ui.info_bar({
 									severity: Engine.const(Informational),
 									title: Engine.const("Informational"),
 									message: Engine.const("Tokens adapt to Light, Dark, and High Contrast."),
@@ -1277,19 +2786,29 @@ status_overlays_page = || {
 									}),
 									dismiss: Dismissible(Engine.handle(|_| [cells.info_banner_open.set(Bool.False)])),
 								}),
-								|| Win.Ui.link("Restore informational banner", { on_press: Engine.handle(|_| [cells.info_banner_open.set(Bool.True)]) }),
+								|| Ui.link(
+									"Restore informational banner",
+									{
+										on_press: Engine.handle(
+											|_| [
+												cells.info_banner_open.set(Bool.True),
+												announce_polite("Restored informational banner"),
+											],
+										),
+									},
+								),
 							),
-							Win.Ui.info_bar({
+							Ui.info_bar({
 								severity: Engine.const(Positive),
 								title: Engine.const("Success"),
 								message: Engine.const("All Fluent 2 Gallery specs passed cleanly."),
 							}),
-							Win.Ui.info_bar({
+							Ui.info_bar({
 								severity: Engine.const(Warning),
 								title: Engine.const("Warning"),
 								message: Engine.const("Remote sessions fall back from Mica to solid."),
 							}),
-							Win.Ui.info_bar({
+							Ui.info_bar({
 								severity: Engine.const(Critical),
 								title: Engine.const("Critical"),
 								message: Engine.const("Contrast fell below 4.5:1 on an override."),
@@ -1298,69 +2817,69 @@ status_overlays_page = || {
 					),
 				],
 			),
-			Win.Ui.grid(
+			Ui.grid(
 				design.section_grid,
 				[
 					card(
 						"Badges & Progress Indicators",
 						"All 6 semantic badge tones alongside determinate and indeterminate bars and rings.",
 						[
-							Win.Ui.wrap(
+							Ui.wrap(
 								design.badge_wrap,
 								[
-									Win.Ui.badge("Primary", { tone: Engine.const(Primary) }),
-									Win.Ui.badge("Secondary", { tone: Engine.const(Secondary) }),
-									Win.Ui.badge("Accent", { tone: Engine.const(Accent) }),
-									Win.Ui.badge("Positive", { tone: Engine.const(Positive) }),
-									Win.Ui.badge("Warning", { tone: Engine.const(Warning) }),
-									Win.Ui.badge("Critical", { tone: Engine.const(Critical) }),
+									Ui.badge("Primary", { tone: Engine.const(Primary) }),
+									Ui.badge("Secondary", { tone: Engine.const(Secondary) }),
+									Ui.badge("Accent", { tone: Engine.const(Accent) }),
+									Ui.badge("Positive", { tone: Engine.const(Positive) }),
+									Ui.badge("Warning", { tone: Engine.const(Warning) }),
+									Ui.badge("Critical", { tone: Engine.const(Critical) }),
 								],
 							),
-							Win.Ui.divider({}),
-							Win.Ui.vstack(
+							Ui.divider({}),
+							Ui.vstack(
 								design.tight,
 								[
-									Win.Ui.text_with(progress.map(|p| "Determinate progress (${p.to_str()}%)"), design.caption),
-									Win.Ui.progress_bar(progress.map(|p| Determinate({ completed: p, total: 100 })), { label: "Determinate bar", height: 6 }),
+									Ui.text_with(progress.map(|p| "Determinate progress (${p.to_str()}%)"), design.caption),
+									Ui.progress_bar(progress.map(|p| Determinate({ completed: p, total: 100 })), { label: "Determinate bar", height: 6 }),
 								],
 							),
-							Win.Ui.vstack(
+							Ui.vstack(
 								design.tight,
 								[
-									Win.Ui.text_with("Indeterminate activity", design.caption),
-									Win.Ui.progress_bar(spinning.map(|on| if (on) Indeterminate else Determinate({ completed: 100, total: 100 })), { label: "Indeterminate bar", height: 6 }),
+									Ui.text_with("Indeterminate activity", design.caption),
+									Ui.progress_bar(spinning.map(|on| if (on) Indeterminate else Determinate({ completed: 100, total: 100 })), { label: "Indeterminate bar", height: 6 }),
 								],
 							),
-							Win.Ui.hstack(
+							Ui.hstack(
 								design.ring_row,
 								[
-									Win.Ui.hstack(
+									Ui.hstack(
 										design.ring_item,
 										[
-											Win.Ui.progress_ring(progress.map(|p| Determinate({ completed: p, total: 100 })), { label: "Determinate ring", size: 28 }),
-											Win.Ui.text_with(progress.map(|p| "Determinate (${p.to_str()}%)"), design.caption),
+											Ui.progress_ring(progress.map(|p| Determinate({ completed: p, total: 100 })), { label: "Determinate ring", size: 28 }),
+											Ui.text_with(progress.map(|p| "Determinate (${p.to_str()}%)"), design.caption),
 										],
 									),
-									Win.Ui.hstack(
+									Ui.hstack(
 										design.ring_item,
 										[
-											Win.Ui.progress_ring(spinning.map(|on| if (on) Indeterminate else Determinate({ completed: 100, total: 100 })), { label: "Indeterminate ring", size: 28 }),
-											Win.Ui.text_with("Indeterminate", design.caption),
+											Ui.progress_ring(spinning.map(|on| if (on) Indeterminate else Determinate({ completed: 100, total: 100 })), { label: "Indeterminate ring", size: 28 }),
+											Ui.text_with("Indeterminate", design.caption),
 										],
 									),
 								],
 							),
-							Win.Ui.toggle_switch("Animate", { checked: spinning, on_change: Engine.handle(|v| [cells.progress_spinning.set(v)]) }),
+							Ui.toggle_switch("Animate", { checked: spinning, on_change: Engine.handle(|v| [cells.progress_spinning.set(v)]) }),
 						],
 					),
 					card(
 						"Menus, Tooltips & ContentDialog",
-						"Dropdown menu button, right-click context menu, tooltips, and modal Fluent ContentDialog.",
+						"Dropdown menu button, right-click context menu, rich tooltip, teaching tip, passive toasts, and modal ContentDialog.",
 						[
-							Win.Ui.wrap(
+							Ui.wrap(
 								design.wrap_row,
 								[
-									Win.Ui.button(
+									Ui.button(
 										"Open ContentDialog",
 										{
 											emphasis: Accent,
@@ -1369,37 +2888,133 @@ status_overlays_page = || {
 											on_press: Engine.handle(|_| [cells.dialog_open.set(Bool.True)]),
 										},
 									),
-									Win.Ui.menu_button(
+									Ui.menu_button(
 										"Theme actions",
 										{ tooltip: Engine.const("Open dropdown action menu") },
 										[
-											MenuAction({ key: "iris", label: Engine.const("Switch to Iris"), shortcut: "Ctrl+1", on_select: Engine.handle(|_| [cells.appearance.update(|a| { ..a, theme: "iris" }), cells.overlay_status.set("Menu: Applied Iris theme.")]) }),
-											MenuAction({ key: "forest", label: Engine.const("Switch to Forest"), shortcut: "Ctrl+2", on_select: Engine.handle(|_| [cells.appearance.update(|a| { ..a, theme: "forest" }), cells.overlay_status.set("Menu: Applied Forest theme.")]) }),
+											MenuAction({ key: "iris", label: Engine.const("Switch to Iris"), shortcut: "Ctrl+1", on_select: Engine.handle(|_| [cells.appearance.update(|a| { ..a, theme: "iris" }), cells.overlay_status.set("Menu: Applied Iris theme."), push_undoable_theme_toast("Iris"), announce_polite("Applied Iris theme")]) }),
+											MenuAction({ key: "forest", label: Engine.const("Switch to Forest"), shortcut: "Ctrl+2", on_select: Engine.handle(|_| [cells.appearance.update(|a| { ..a, theme: "forest" }), cells.overlay_status.set("Menu: Applied Forest theme."), push_undoable_theme_toast("Forest"), announce_polite("Applied Forest theme")]) }),
 											MenuSeparator,
-											MenuAction({ key: "reset", label: Engine.const("Reset to Windows 11 Default"), on_select: Engine.handle(|_| [cells.appearance.set(initial_appearance), cells.overlay_status.set("Menu: Restored Windows 11 Default.")]) }),
+											MenuAction({ key: "reset", label: Engine.const("Reset to Windows 11 Default"), on_select: Engine.handle(|_| [cells.appearance.set(initial_appearance), cells.overlay_status.set("Menu: Restored Windows 11 Default."), announce_polite("Restored Windows 11 Default theme")]) }),
 										],
+									),
+									Ui.button(
+										"Push Success Toast",
+										{
+											emphasis: Standard,
+											on_press: Engine.handle(
+												|_| [
+													push_toast("Tokens synchronized", "Applied Fluent 2 tokens across surfaces.", Success),
+													cells.overlay_status.set("Pushed passive Success toast."),
+													announce_polite("Tokens synchronized"),
+												],
+											),
+										},
+									),
+									Ui.button(
+										"Trigger Critical Alert",
+										{
+											emphasis: Critical,
+											on_press: Engine.handle(
+												|_| [
+													cells.critical_alert_text.set("Alert: Contrast check failed on custom override."),
+													push_toast("Contrast violation", "Override contrast dropped below 4.5:1.", Critical),
+													announce_assertive("Contrast violation: override dropped below 4.5 to 1"),
+												],
+											),
+										},
 									),
 								],
 							),
-							Win.Ui.context_menu(
+							Ui.hstack(
+								design.row,
+								[
+									Dashboard.rich_tooltip(
+										{
+											title: Engine.const("Fluent 2 Rich Tooltip"),
+											description: Engine.const("Structured title, body copy, and keyboard shortcut hint."),
+											shortcut: "Ctrl+K",
+										},
+										Ui.badge("Hover for RichTooltip", { tone: Engine.const(Accent) }),
+									),
+									Dashboard.teaching_tip(
+										{
+											open: tip_open,
+											on_close: Engine.handle(|_| [cells.teaching_tip_open.set(Bool.False)]),
+											title: Engine.const("Try Ctrl+K Command Palette"),
+											subtitle: Engine.const("Jump to any category, theme, or density preset without leaving the keyboard."),
+											primary_action: Action({
+												label: "Open Palette",
+												on_press: Engine.handle(|_| [cells.teaching_tip_open.set(Bool.False), cells.palette_open.set(Bool.True)]),
+											}),
+										},
+										Ui.button(
+											"Toggle TeachingTip",
+											{
+												emphasis: Subtle,
+												on_press: Engine.handle_by(
+													tip_open,
+													|was_open, _| [
+														cells.teaching_tip_open.set(!was_open),
+														cells.overlay_status.set(if (was_open) "Closed TeachingTip." else "Opened TeachingTip."),
+													],
+												),
+											},
+										),
+									),
+								],
+							),
+							Ui.context_menu(
 								[
 									MenuAction({ key: "ctx-light", label: Engine.const("Light mode"), on_select: Engine.handle(|_| [cells.appearance.update(|a| { ..a, mode: "light" }), cells.overlay_status.set("Context menu: Light mode.")]) }),
 									MenuAction({ key: "ctx-dark", label: Engine.const("Dark mode"), on_select: Engine.handle(|_| [cells.appearance.update(|a| { ..a, mode: "dark" }), cells.overlay_status.set("Context menu: Dark mode.")]) }),
 									MenuSeparator,
 									MenuAction({ key: "ctx-dialog", label: Engine.const("Open ContentDialog…"), on_select: Engine.handle(|_| [cells.dialog_open.set(Bool.True)]) }),
 								],
-								Win.Ui.panel(
+								Ui.panel(
 									design.inset_box,
-									Win.Ui.vstack(
+									Ui.vstack(
 										design.tight,
 										[
-											Win.Ui.text_with("Context menu target", design.label_strong),
-											Win.Ui.text_with("Right-click or press Shift+F10 on this surface to open a Fluent context menu.", design.caption),
+											Ui.text_with("Context menu target", design.label_strong),
+											Ui.text_with("Right-click or press Shift+F10 on this surface to open a Fluent context menu.", design.caption),
 										],
 									),
 								),
 							),
-							Win.Ui.status_text(cells.overlay_status.signal(), { text: design.caption }),
+							Ui.status_text(cells.overlay_status.signal(), { text: design.caption }),
+							Ui.status_text(cells.critical_alert_text.signal(), { announcement: Assertive, text: { style: Caption, tone: CriticalText } }),
+						],
+					),
+				],
+			),
+			Ui.grid(
+				design.section_grid,
+				[
+					card(
+						"Skeleton Loading States",
+						"Dashboard.skeleton shimmer placeholders aligned with Fluent 2 card geometry.",
+						[
+							Dashboard.skeleton({ shape: TextBlock({ lines: 3, last_line_pct: 65 }) }),
+							Dashboard.skeleton({ shape: KpiCardPlaceholder }),
+						],
+					),
+					card(
+						"Empty State Surface",
+						"Dashboard.empty_state with icon, clear copy, and primary recovery action.",
+						[
+							Dashboard.empty_state({
+								title: Engine.const("No pending overrides"),
+								description: Engine.const("Every control is inheriting the active Fluent 2 theme cleanly."),
+								icon: Check,
+								primary_action: Ui.button(
+									"Open Inspector",
+									{
+										emphasis: Accent,
+										on_press: Engine.handle(|_| [cells.inspector_open.set(Bool.True)]),
+									},
+								),
+							}),
 						],
 					),
 				],
@@ -1412,27 +3027,36 @@ content_dialog : () -> Elem(Engine.StoreRoot(_))
 content_dialog = || {
 	appearance = cells.appearance.signal()
 	theme_label = appearance.map(|a| GalleryData.find_theme(a.theme).label)
-	Win.Ui.dialog(
+	Ui.dialog(
 		{
 			title: Engine.const("Apply Fluent 2 preset"),
 			subtitle: theme_label.map(|name| "Confirm active ${name} surface, border, and accent tokens."),
 			open: cells.dialog_open.signal(),
+			size: Standard,
+			dismiss_on_outside: Bool.True,
 			on_close_request: Engine.handle(|_| [cells.dialog_open.set(Bool.False), cells.overlay_status.set("ContentDialog dismissed.")]),
 			footer: Footer(
-				Win.Ui.hstack(
+				Ui.hstack(
 					design.row,
 					[
-						Win.Ui.spacer(),
-						Win.Ui.button(
+						Ui.spacer(),
+						Ui.button(
 							"Apply preset",
 							{
 								emphasis: Accent,
 								enter_action: WindowDefault,
 								icon: Engine.const(IconGlyph(Check)),
-								on_press: Engine.handle(|_| [cells.dialog_open.set(Bool.False), cells.overlay_status.set("Applied Fluent 2 preset from ContentDialog.")]),
+								on_press: Engine.handle(
+									|_| [
+										cells.dialog_open.set(Bool.False),
+										cells.overlay_status.set("Applied Fluent 2 preset from ContentDialog."),
+										push_toast("Preset applied", "Updated active Fluent 2 preset.", Success),
+										announce_polite("Applied Fluent 2 preset"),
+									],
+								),
 							},
 						),
-						Win.Ui.button(
+						Ui.button(
 							"Cancel",
 							{
 								emphasis: Standard,
@@ -1443,11 +3067,11 @@ content_dialog = || {
 				),
 			),
 		},
-		Win.Ui.vstack(
+		Ui.vstack(
 			design.group,
 			[
-				Win.Ui.text_with(cells.dialog_preset_note.signal(), {}),
-				Win.Ui.checkbox(
+				Ui.text_with(cells.dialog_preset_note.signal(), {}),
+				Ui.checkbox(
 					"Keep rounded 8 DIP card surfaces",
 					{
 						checked: cells.dialog_apply_accent.signal(),
@@ -1459,9 +3083,9 @@ content_dialog = || {
 	)
 }
 
-# --- 7. Graphics & Surfaces ---
+# --- 7. Graphics & Surfaces + Charts & Format ---
 
-commit_viewport : Try(Win.Ui.ViewportChange, Win.Ui.ViewportDecodeError), Win.Ui.Viewport -> Win.Ui.Viewport
+commit_viewport : Try(Canvas.ViewportChange, Canvas.ViewportDecodeError), Canvas.Viewport -> Canvas.Viewport
 commit_viewport = |change, current| match change {
 	Ok(preview) => preview.viewport
 	Err(_) => current
@@ -1471,44 +3095,35 @@ graphics_page : () -> Elem(Engine.StoreRoot(_))
 graphics_page = || {
 	viewport = cells.canvas_view.signal()
 	selected_id = cells.canvas_selected.signal()
-	appearance = cells.appearance.signal()
-	is_dark = appearance.map(|a| a.mode == "dark")
-	accent_rgb = appearance.map(
-		|a| match GalleryData.find_theme(a.theme).accent {
-			CustomAccent(c) => c
-			SystemAccent => { red: 0, green: 120, blue: 212 }
-		},
-	)
-	paper_color = is_dark.map(|dark| Color(if (dark) Win.Ui.rgb(29, 31, 36) else Win.Ui.rgb(252, 253, 255)))
-	grid_color = is_dark.map(|dark| Color(if (dark) Win.Ui.rgba(255, 255, 255, 26) else Win.Ui.rgba(20, 30, 48, 22)))
-	ink_color = is_dark.map(|dark| Color(if (dark) Win.Ui.rgb(240, 244, 250) else Win.Ui.rgb(27, 31, 38)))
-	edge_color = is_dark.map(|dark| Color(if (dark) Win.Ui.rgba(180, 196, 220, 140) else Win.Ui.rgba(96, 112, 136, 150)))
-	band_gradient = { dark: is_dark, c: accent_rgb }.Signal.map(
-		|{ dark, c }| Gradient(
+	selected_node = selected_id.map(GalleryData.find_canvas_node)
+	nodes = GalleryData.canvas_nodes
+	locale_key = cells.chart_locale.signal()
+	fmt_readouts = locale_key.map(GalleryData.format_demo_readouts)
+	vis = cells.chart_visibility.signal()
+
+	band_gradient = Engine.const(
+		Gradient(
 			Linear({
 				angle_deg: 135.0,
 				stops: [
-					{ offset: 0.0, color: Win.Ui.rgba(c.red, c.green, c.blue, if (dark) 92 else 56) },
-					{ offset: 0.55, color: Win.Ui.rgba(c.red, c.green, c.blue, if (dark) 42 else 24) },
-					{ offset: 1.0, color: Win.Ui.rgba(c.red, c.green, c.blue, 8) },
+					Canvas.token_stop("@viz.1*0.30", 0.0),
+					Canvas.token_stop("@viz.2*0.16", 0.55),
+					Canvas.token_stop("@viz.1*0.03", 1.0),
 				],
 			}),
 		),
 	)
-	bars_gradient = { dark: is_dark, c: accent_rgb }.Signal.map(
-		|{ dark, c }| Gradient(
+	bars_gradient = Engine.const(
+		Gradient(
 			Linear({
 				angle_deg: 90.0,
 				stops: [
-					{ offset: 0.0, color: Win.Ui.rgba(c.red, c.green, c.blue, if (dark) 220 else 210) },
-					{ offset: 1.0, color: Win.Ui.rgba(c.red, c.green, c.blue, if (dark) 64 else 48) },
+					Canvas.token_stop("@viz.1*0.85", 0.0),
+					Canvas.token_stop("@viz.1*0.24", 1.0),
 				],
 			}),
 		),
 	)
-	accent_rgba = accent_rgb.map(|c| Color(Win.Ui.rgb(c.red, c.green, c.blue)))
-	selected_node = selected_id.map(GalleryData.find_canvas_node)
-	nodes = GalleryData.canvas_nodes
 
 	on_mark = Engine.handle(
 		|event| match event {
@@ -1520,19 +3135,19 @@ graphics_page = || {
 		},
 	)
 
-	Win.Ui.vstack(
+	Ui.vstack(
 		design.card_stack,
 		[
 			card(
 				"Retained Vector Canvas",
-				"Drag to pan, Ctrl+wheel or pinch to zoom, click any pipeline node, or animate back with Reset view.",
+				"Host-resolved @viz.* token canvas — zero Roc turns on Light/Dark theme flip. Drag to pan, Ctrl+wheel to zoom, click any node.",
 				[
-					Win.Ui.canvas(
+					Canvas.view(
 						{
-							description: Described({ label: Engine.const("Fluent 2 rendering pipeline"), details: Engine.const(Details("Four interactive architecture nodes over gradient elevation bars")) }),
+							description: Described({ label: Engine.const("Fluent 2 rendering pipeline"), details: Engine.const(Details("Four interactive architecture nodes over @viz.* gradient elevation bars")) }),
 							width: Fill,
-							height: Fixed(300),
-							world: Engine.const(Win.Ui.world_rect(0.0, 0.0, 780.0, 260.0)),
+							height: Fixed(260),
+							world: Engine.const(Canvas.world_rect(0.0, 0.0, 780.0, 260.0)),
 							fit: Fill,
 							test_id: "fluent-canvas",
 							interaction: Interactive({
@@ -1540,7 +3155,7 @@ graphics_page = || {
 								motion: Animate({ duration_ms: 250, ease: EaseOut }),
 								on_viewport: Handle(Engine.handle(|change| [cells.canvas_view.update(|cur| commit_viewport(change, cur))])),
 								zoom: Zoom({ min: 0.75, max: 6.0 }),
-								pan: Pan(ClampToWorld),
+								pan: Pan(Unbounded),
 								wheel: CtrlWheelZooms,
 								inertia: Bool.False,
 								on_mark: Handle(on_mark),
@@ -1550,12 +3165,12 @@ graphics_page = || {
 							{
 								key: "paper",
 								kind: Rects({ x: Engine.const([-10000.0]), y: Same(Engine.const(-10000.0)), w: Same(Engine.const(20000.0)), h: Same(Engine.const(20000.0)) }),
-								fill: Same(paper_color),
+								fill: Same(Engine.const(Token("@viz.paper"))),
 							},
 							{
 								key: "hero-gradient",
 								kind: Rects({ x: Engine.const([16.0]), y: Same(Engine.const(16.0)), w: Same(Engine.const(748.0)), h: Same(Engine.const(228.0)) }),
-								fill_gradient: band_gradient,
+								fill_gradient: FillGradient(band_gradient),
 							},
 							{
 								key: "grid-h",
@@ -1564,8 +3179,8 @@ graphics_page = || {
 									y: Engine.const([70.0, 70.0, 140.0, 140.0, 210.0, 210.0]),
 									runs: Engine.const([2, 2, 2]),
 								}),
-								stroke: Same(grid_color),
-								stroke_width: 1.0,
+								stroke: Same(Engine.const(Token("@viz.gridline"))),
+								stroke_width: Same(Engine.const(1.0)),
 							},
 							{
 								key: "elevation-bars",
@@ -1575,7 +3190,7 @@ graphics_page = || {
 									w: Same(Engine.const(76.0)),
 									h: PerMark(Engine.const([74.0, 102.0, 62.0, 92.0])),
 								}),
-								fill_gradient: bars_gradient,
+								fill_gradient: FillGradient(bars_gradient),
 							},
 							{
 								key: "edges",
@@ -1584,33 +3199,33 @@ graphics_page = || {
 									y: Engine.const([120.0, 80.0, 140.0, 95.0]),
 									runs: Engine.const([4]),
 								}),
-								stroke: Same(edge_color),
-								stroke_width: 2.5,
+								stroke: Same(Engine.const(Token("@viz.axis"))),
+								stroke_width: Same(Engine.const(2.5)),
 								join: Round,
 								cap: Round,
 							},
 							{
 								key: "selection-ring",
 								kind: Symbols({
-									symbol: Engine.const(InlineGeometry(Win.Ui.unit_circle)),
+									symbol: Engine.const(InlineGeometry(Canvas.Geometry.unit_circle)),
 									x: selected_node.map(|n| [n.x]),
 									y: selected_node.map(|n| [n.y]),
 									size: Same(Engine.const(42.0)),
 								}),
-								stroke: Same(accent_rgba),
-								stroke_width: 3.0,
+								stroke: Same(Engine.const(Token("@viz.1"))),
+								stroke_width: Same(Engine.const(3.0)),
 							},
 							{
 								key: "nodes",
 								kind: Symbols({
-									symbol: Engine.const(InlineGeometry(Win.Ui.unit_circle)),
+									symbol: Engine.const(InlineGeometry(Canvas.Geometry.unit_circle)),
 									x: Engine.const(nodes.map(|n| n.x)),
 									y: Engine.const(nodes.map(|n| n.y)),
 									size: Same(Engine.const(28.0)),
 								}),
-								fill: Same(accent_rgba),
-								stroke: Same(paper_color),
-								stroke_width: 2.5,
+								fill: Same(Engine.const(Token("@viz.1"))),
+								stroke: Same(Engine.const(Token("@viz.paper"))),
+								stroke_width: Same(Engine.const(2.5)),
 								pick: PickFill,
 								a11y: Labelled({ name: "Pipeline stages", role_description: "stage", labels: Engine.const(nodes.map(|n| n.label)) }),
 							},
@@ -1624,61 +3239,206 @@ graphics_page = || {
 									anchor: Bottom,
 									offset_y: -20.0,
 								}),
-								fill: Same(ink_color),
+								fill: Same(Engine.const(Token("@viz.label"))),
 							},
 							{
 								key: "hud-title",
 								kind: Labels({
 									x: Engine.const([26.0]),
 									y: Engine.const([28.0]),
-									text: Engine.const(["Direct2D Retained Scene · Linear Gradient + Interactive Viewport"]),
+									text: Engine.const(["Direct2D Retained Scene · @viz.* Host Tokens + Interactive Viewport"]),
 									font_size: Same(Engine.const(11.0)),
 									anchor: Left,
 								}),
-								fill: Same(ink_color),
+								fill: Same(Engine.const(Token("@viz.label"))),
 								space: ScreenSpace,
 							},
 						],
 					),
-					Win.Ui.hstack(
+					Ui.hstack(
 						design.row_between,
 						[
-							Win.Ui.vstack(
+							Ui.vstack(
 								design.tight,
 								[
-									Win.Ui.status_text(
+									Ui.status_text(
 										selected_node.map(|n| "Selected: ${n.label} — ${n.role} (${n.value})"),
 										{ text: design.label_strong },
 									),
-									Win.Ui.text_with(
-										viewport.map(|v| "Viewport: ${GalleryData.format_zoom(v.scale)} · Pan (${GalleryData.format_pan(v.tx)}, ${GalleryData.format_pan(v.ty)})"),
+									Ui.text_with(
+										viewport.map(|v| "Viewport: ${GalleryData.format_zoom(v.scale_x)} · Pan (${GalleryData.format_pan(v.tx)}, ${GalleryData.format_pan(v.ty)})"),
 										design.mono_caption,
 									),
 								],
 							),
-							Win.Ui.hstack(
+							Ui.hstack(
 								design.row,
 								[
-									Win.Ui.button(
+									Ui.button(
 										"Zoom 1.5x",
 										{
 											emphasis: Standard,
 											icon: Engine.const(IconGlyph(Search)),
 											tooltip: Engine.const("Animate smoothly to 1.5x zoom"),
-											on_press: Engine.handle(|_| [cells.canvas_view.set({ tx: -90.0, ty: -36.0, scale: 1.5 })]),
+											on_press: Engine.handle(|_| [cells.canvas_view.set({ tx: -90.0, ty: -36.0, scale_x: 1.5, scale_y: 1.5 })]),
 										},
 									),
-									Win.Ui.button(
+									Ui.button(
 										"Reset view",
 										{
 											emphasis: Subtle,
 											icon: Engine.const(IconGlyph(Refresh)),
-											enabled: viewport.map(|v| v != Win.Ui.viewport_rest),
+											enabled: viewport.map(|v| v != Canvas.viewport_rest),
 											tooltip: Engine.const("Animate smoothly back to the default viewport"),
-											on_press: Engine.handle(|_| [cells.canvas_view.set(Win.Ui.viewport_rest)]),
+											on_press: Engine.handle(|_| [cells.canvas_view.set(Canvas.viewport_rest)]),
 										},
 									),
 								],
+							),
+						],
+					),
+				],
+			),
+			card(
+				"Micro-Charts & Format Readouts",
+				"Charts.{sparkline, spark_bar, bullet_chart} paired with synchronous Format locale formatting.",
+				[
+					Ui.grid(
+						design.section_grid,
+						[
+							Ui.vstack(
+								design.group,
+								[
+									Ui.hstack(
+										design.row_between,
+										[
+											Ui.text_with("Frame Rate Sparkline", design.label_strong),
+											Charts.sparkline({
+												values: Engine.const(GalleryData.spark_fps_values),
+												curve: MonotoneX,
+												reference_value: Ref(60.0),
+											}),
+										],
+									),
+									Ui.hstack(
+										design.row_between,
+										[
+											Ui.text_with("Frame Time Bars (ms)", design.label_strong),
+											Charts.spark_bar({
+												values: Engine.const(GalleryData.spark_frame_ms),
+												highlight_max: Bool.True,
+											}),
+										],
+									),
+									Ui.vstack(
+										design.tight,
+										[
+											Ui.text_with("Quality Target Bullet Chart", design.label_strong),
+											Charts.bullet_chart({
+												value: Engine.const(92.0),
+												target: Engine.const(95.0),
+												ranges: [60.0, 85.0, 100.0],
+												label: Engine.const("Quality score vs 95 target"),
+											}),
+										],
+									),
+								],
+							),
+							Ui.vstack(
+								design.group,
+								[
+									Ui.combo_box(
+										{
+											label: "Format locale",
+											selected: locale_key.map(|k| Selected(k)),
+											on_select: Engine.handle(
+												|sel| match sel {
+													Selected(key) => [cells.chart_locale.set(key)]
+													NoSelection => []
+												},
+											),
+										},
+										Ui.options([
+											choice("en-US", "English (US)"),
+											choice("de-DE", "Deutsch (DE)"),
+											choice("ja-JP", "Japanese (JP)"),
+										]),
+									),
+									Ui.text_with(
+										fmt_readouts.map(|r| "Compact: ${r.compact_val} · Currency: ${r.currency_val}"),
+										design.mono,
+									),
+									Ui.text_with(
+										fmt_readouts.map(|r| "Delta: ${r.delta_val} · Size: ${r.bytes_val} · Build: ${r.duration_val}"),
+										design.mono_caption,
+									),
+								],
+							),
+						],
+					),
+				],
+			),
+			card(
+				"Core Analytical Charts",
+				"Charts.{line_chart, bar_chart, donut_chart} adapting across Light, Dark, and all 6 Fluent themes.",
+				[
+					Charts.legend({
+						items: Engine.const([
+							{ key: "dcomp", label: "DirectComposition", token: "@viz.1" },
+							{ key: "legacy", label: "Legacy GDI", token: "@viz.2" },
+						]),
+						visibility: vis,
+						on_toggle: Engine.handle(|key| [cells.chart_visibility.update(|v| v.toggle(key))]),
+					}),
+					Ui.grid(
+						design.chart_grid,
+						[
+							Ui.panel(
+								design.inset_box,
+								Ui.vstack(
+									design.tight,
+									[
+										Ui.text_with("Render Throughput (LineChart)", design.label_strong),
+										Charts.line_chart({
+											series: Engine.const(GalleryData.throughput_line_series),
+											description: Described({ label: Engine.const("Render throughput trend") }),
+											curve: MonotoneX,
+											visibility: vis,
+											height: Fixed(180),
+										}),
+									],
+								),
+							),
+							Ui.panel(
+								design.inset_box,
+								Ui.vstack(
+									design.tight,
+									[
+										Ui.text_with("Controls vs Specs (BarChart)", design.label_strong),
+										Charts.bar_chart({
+											categories: Engine.const(GalleryData.bar_categories),
+											series: Engine.const(GalleryData.bar_series),
+											description: Described({ label: Engine.const("Controls and specs by category") }),
+											show_value_labels: Bool.True,
+											height: Fixed(180),
+										}),
+									],
+								),
+							),
+							Ui.panel(
+								design.inset_box,
+								Ui.vstack(
+									design.tight,
+									[
+										Ui.text_with("Platform Mix (DonutChart)", design.label_strong),
+										Charts.donut_chart({
+											slices: Engine.const(GalleryData.donut_slices),
+											description: Described({ label: Engine.const("Platform architecture mix") }),
+											center_kpi: CenterKpi({ value: Engine.const("68%"), caption: Engine.const("Roc UI") }),
+											height: Fixed(180),
+										}),
+									],
+								),
 							),
 						],
 					),
@@ -1688,10 +3448,325 @@ graphics_page = || {
 	)
 }
 
+doc_tab_glyph : Str -> Ui.Glyph
+doc_tab_glyph = |key| match key {
+	"doc-shell" => Settings
+	"doc-charts" => Star
+	_ => File
+}
+
+close_doc_tab : List(GalleryData.DocTab), Str, Str -> (List(GalleryData.DocTab), Str)
+close_doc_tab = |tabs, selected, target| {
+	var $kept = List.with_capacity(tabs.len())
+	var $removed_idx = tabs.len()
+	var $i = 0.U64
+	for tab in tabs {
+		if tab.key == target {
+			$removed_idx = $i
+		} else {
+			$kept = $kept.append(tab)
+		}
+		$i = $i + 1
+	}
+	next_selected =
+		if selected != target {
+			selected
+		} else if $kept.is_empty() {
+			""
+		} else {
+			fallback_idx = $removed_idx.min($kept.len() - 1)
+			match $kept.get(fallback_idx) {
+				Ok(tab) => tab.key
+				Err(_) => ""
+			}
+		}
+	($kept, next_selected)
+}
+
+## Clear the dirty flag on the active document tab and return its title.
+save_doc_tab : List(GalleryData.DocTab), Str -> (List(GalleryData.DocTab), Try(Str, [NoActiveTab]))
+save_doc_tab = |tabs, selected| {
+	initial_saved : Try(Str, [NoActiveTab])
+	initial_saved = Err(NoActiveTab)
+	var $saved = initial_saved
+	var $updated = List.with_capacity(tabs.len())
+	for tab in tabs {
+		if tab.key == selected {
+			$saved = Ok(tab.title)
+			$updated = $updated.append({ ..tab, dirty: Bool.False })
+		} else {
+			$updated = $updated.append(tab)
+		}
+	}
+	($updated, $saved)
+}
+
+doc_workspace_tabs : Signal(Engine.StoreRoot(_), List(GalleryData.DocTab)), Signal(Engine.StoreRoot(_), Str) -> Elem(Engine.StoreRoot(_))
+doc_workspace_tabs = |doc_tabs, doc_sel| {
+	has_tabs = doc_tabs.map(|ts| !ts.is_empty())
+	add_tab_writes = |n, _| {
+		key = "doc-${n.to_str()}"
+		[
+			cells.doc_counter.set(n + 1),
+			cells.doc_tabs.update(
+				|ts| ts.append({
+					key,
+					title: "Scratch-${n.to_str()}.roc",
+					dirty: Bool.True,
+					summary: "Newly created Fluent document tab #${n.to_str()}.",
+				}),
+			),
+			cells.doc_selected.set(key),
+		]
+	}
+	add_tab_click = Engine.handle_by(cells.doc_counter.signal(), add_tab_writes)
+	add_tab_a11y = Engine.handle_by(cells.doc_counter.signal(), add_tab_writes)
+	tab_strip = Engine.element(
+		"prim-box",
+		[
+			Engine.attr("layout-dir", "row"),
+			Engine.attr("layout-wrap", "wrap"),
+			Engine.attr("layout-align", "center"),
+			Engine.attr("layout-gap", "2"),
+			Engine.attr("layout-w", "100%"),
+			Engine.attr("border-color", "@stroke.divider"),
+			Engine.attr("border-width", "0,0,1,0"),
+			Engine.attr("spec-kind", "tabs"),
+			Engine.attr("a11y-role", "tablist"),
+			Engine.attr("a11y-name", "Document workspace"),
+		],
+		[
+			Engine.each(
+				doc_tabs.map(|ts| Engine.Rows.distinct(ts, |t| t.key)),
+				|row| {
+					tab = row.item()
+					key_sig = tab.map(|t| t.key)
+					title_sig = tab.map(|t| t.title)
+					dirty_sig = tab.map(|t| t.dirty)
+					is_sel = { k: key_sig, sel: doc_sel.lift_row() }.Signal.map(|s| s.k == s.sel)
+					fg_rest = is_sel.map(|sel| if (sel) "@tab.selected.text" else "@tab.text")
+					select_tab_click = Engine.handle_by(key_sig, |k, _| [cells.doc_selected.set(k)])
+					select_tab_a11y = Engine.handle_by(key_sig, |k, _| [cells.doc_selected.set(k)])
+					close_ctx = { key: key_sig, tabs: doc_tabs.lift_row(), sel: doc_sel.lift_row() }.Signal
+					close_tab_writes = |s, _| {
+						(next_tabs, next_sel) = close_doc_tab(s.tabs, s.sel, s.key)
+						[cells.doc_tabs.set(next_tabs), cells.doc_selected.set(next_sel)]
+					}
+					close_tab_click = Engine.handle_by(close_ctx, close_tab_writes)
+					close_tab_a11y = Engine.handle_by(close_ctx, close_tab_writes)
+					Engine.element(
+						"prim-box",
+						[
+							Engine.attr("layout-dir", "row"),
+							Engine.attr("layout-align", "center"),
+							Engine.attr("layout-min-h", "@size.tab-h"),
+							Engine.attr("layout-pad", "2,4,2,8"),
+							Engine.attr("layout-gap", "4"),
+							Engine.attr("radius", "6"),
+							Engine.attr("border-width", "1,1,0,1"),
+							Engine.attr_s("fill", is_sel.map(|sel| if (sel) "@card.default" else "@subtle.transparent")),
+							Engine.attr_s("hover-fill", is_sel.map(|sel| if (sel) "@card.default" else "@tab.hover.fill")),
+							Engine.attr_s("border-color", is_sel.map(|sel| if (sel) "@stroke.card.default" else "@subtle.transparent")),
+						],
+						[
+							Engine.element(
+								"prim-box",
+								[
+									Engine.attr("layout-dir", "row"),
+									Engine.attr("layout-align", "center"),
+									Engine.attr("layout-gap", "6"),
+									Engine.attr("cursor", "pointer"),
+									Engine.attr("focusable", "true"),
+									Engine.attr_s("spec-choice-key", key_sig),
+									Engine.attr("a11y-role", "tab"),
+									Engine.attr_s("a11y-name", title_sig),
+									Engine.attr_s("a11y-selected", is_sel.map(|sel| if (sel) "true" else "false")),
+									Engine.attr("a11y-actions", "click,focus"),
+									Engine.on_click(select_tab_click),
+									Engine.on("a11y-click", select_tab_a11y),
+								],
+								[
+									Ui.icon({ glyph: key_sig.map(doc_tab_glyph), size: 14, tone: is_sel.map(|sel| if (sel) Primary else Secondary) }),
+									Engine.element(
+										"prim-text",
+										[
+											Engine.attr("text-style", "caption"),
+											Engine.attr_s("color", fg_rest),
+										],
+										[Engine.text_s(title_sig)],
+									),
+									Engine.when(
+										dirty_sig,
+										|| Engine.element(
+											"prim-box",
+											[
+												Engine.attr("layout-w", "6"),
+												Engine.attr("layout-h", "6"),
+												Engine.attr("radius", "3"),
+												Engine.attr("fill", "@accent.default"),
+											],
+											[],
+										),
+										|| Ui.empty(),
+									),
+								],
+							),
+							Engine.element(
+								"prim-box",
+								[
+									Engine.attr("layout-dir", "row"),
+									Engine.attr("layout-align", "center"),
+									Engine.attr("layout-justify", "center"),
+									Engine.attr("layout-w", "22"),
+									Engine.attr("layout-h", "22"),
+									Engine.attr("radius", "4"),
+									Engine.attr("fill", "@subtle.transparent"),
+									Engine.attr("hover-fill", "@subtle.secondary"),
+									Engine.attr("pressed-fill", "@subtle.tertiary"),
+									Engine.attr("cursor", "pointer"),
+									Engine.attr("focusable", "true"),
+									Engine.attr("capture-pointer", "true"),
+									Engine.attr("a11y-role", "button"),
+									Engine.attr_s("a11y-name", title_sig.map(|t| "Close ${t}")),
+									Engine.attr_s("tooltip", title_sig.map(|t| "Close ${t}")),
+									Engine.attr("a11y-actions", "click,focus"),
+									Engine.on_click(close_tab_click),
+									Engine.on("a11y-click", close_tab_a11y),
+								],
+								[
+									Engine.element(
+										"prim-text",
+										[
+											Engine.attr("font-family", "Segoe Fluent Icons"),
+											Engine.attr("font-size", "10"),
+											Engine.attr("color", "@text.secondary"),
+											Engine.attr("hover-color", "@text.primary"),
+										],
+										[Engine.text("\u(E711)")],
+									),
+								],
+							),
+						],
+					)
+				},
+			),
+			Engine.element(
+				"prim-box",
+				[
+					Engine.attr("layout-dir", "row"),
+					Engine.attr("layout-align", "center"),
+					Engine.attr("layout-justify", "center"),
+					Engine.attr("layout-w", "28"),
+					Engine.attr("layout-h", "28"),
+					Engine.attr("layout-margin", "0,0,0,4"),
+					Engine.attr("radius", "4"),
+					Engine.attr("fill", "@subtle.transparent"),
+					Engine.attr("hover-fill", "@subtle.secondary"),
+					Engine.attr("pressed-fill", "@subtle.tertiary"),
+					Engine.attr("cursor", "pointer"),
+					Engine.attr("focusable", "true"),
+					Engine.attr("capture-pointer", "true"),
+					Engine.attr("a11y-role", "button"),
+					Engine.attr("a11y-name", "New tab"),
+					Engine.attr("tooltip", "New tab"),
+					Engine.attr("a11y-actions", "click,focus"),
+					Engine.on_click(add_tab_click),
+					Engine.on("a11y-click", add_tab_a11y),
+				],
+				[
+					Engine.element(
+						"prim-text",
+						[
+							Engine.attr("font-family", "Segoe Fluent Icons"),
+							Engine.attr("font-size", "12"),
+							Engine.attr("color", "@text.secondary"),
+							Engine.attr("hover-color", "@text.primary"),
+						],
+						[Engine.text("\u(E710)")],
+					),
+				],
+			),
+		],
+	)
+	tab_body = Engine.element(
+		"prim-box",
+		[
+			Engine.attr("layout-dir", "column"),
+			Engine.attr("layout-align", "stretch"),
+			Engine.attr("layout-w", "100%"),
+			Engine.attr("a11y-role", "tabpanel"),
+		],
+		[
+			Ui.panel(
+				design.inset_box,
+				Engine.when(
+					has_tabs,
+					|| Ui.text_with(
+						{ sel: doc_sel, tabs: doc_tabs }.Signal.map(
+							|s| match s.tabs.find_first(|t| t.key == s.sel) {
+								Ok(tab) => "${tab.title}: ${tab.summary}"
+								Err(_) => "Select a document tab (${s.tabs.len().to_str()} open)."
+							},
+						),
+						design.caption,
+					),
+					|| Ui.hstack(
+						design.row_between,
+						[
+							Ui.text_with("All document tabs closed.", design.caption),
+							Ui.button(
+								"Restore tabs",
+								{
+									emphasis: Subtle,
+									icon: Engine.const(IconGlyph(Refresh)),
+									on_press: Engine.handle(|_| [cells.doc_tabs.set(GalleryData.initial_doc_tabs), cells.doc_selected.set("doc-tokens")]),
+								},
+							),
+						],
+					),
+				),
+			),
+		],
+	)
+	Ui.vstack(
+		design.tight,
+		[
+			Ui.text_with("Document workspace", design.label_strong),
+			tab_strip,
+			tab_body,
+		],
+	)
+}
+
 # --- Main module expects ---
+
+expect {
+	(after_shell, sel_after_shell) = close_doc_tab(GalleryData.initial_doc_tabs, "doc-shell", "doc-shell")
+	(after_all, sel_after_all) = close_doc_tab([{ key: "only", title: "Only.roc", dirty: Bool.False, summary: "" }], "only", "only")
+	after_shell.len() == 2
+		and sel_after_shell == "doc-charts"
+		and after_all.is_empty()
+		and sel_after_all == ""
+}
 
 expect initial_appearance.backdrop == "mica"
 expect initial_appearance.theme == "default"
+expect initial_appearance.density == "standard"
 expect initial_date != NoDate
 expect initial_time != NoTime
 expect initial_metrics_table.len() == 5
+expect Forms.format_number_selection(initial_number_qty, Grouped, Forms.LocaleNumberSpec.en_us) == "24"
+expect Forms.format_number_selection(initial_number_price, Currency({}), Forms.LocaleNumberSpec.en_us) == "$149.50"
+expect initial_range_parsed.start.to_iso() == "2026-12-01"
+expect initial_range_parsed.end.to_iso() == "2026-12-15"
+expect initial_range_parsed.days() == 15
+expect {
+	(after_save, saved_title) = save_doc_tab(GalleryData.initial_doc_tabs, "doc-tokens")
+	first_dirty = after_save.first().map_ok(|t| t.dirty) ?? Bool.True
+	(_, missing_save) = save_doc_tab([], "doc-tokens")
+	saved_title == Ok("Tokens.roc")
+		and !first_dirty
+		and missing_save == Err(NoActiveTab)
+}
+
+expect GalleryData.format_demo_readouts("de-DE").compact_val == "1,5M"

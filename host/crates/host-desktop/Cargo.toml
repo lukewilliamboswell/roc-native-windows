@@ -1,0 +1,12 @@
+[package]
+name = "host-desktop"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Pure state machines, XML/wire codecs, and layout geometry for Windows desktop integrations"
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,17 +1,31 @@
-## A native Windows platform driven by roc-signals. The Rust host applies
-## the incremental command stream to Win32 controls and sends native events
-## back to Roc. Each UI call runs on the window thread, and workers use
-## separate Roc instances with platform-provided file effects.
+## Native Windows desktop platform built on DirectComposition, Fluent 2,
+## and `roc-signals`.
 ##
-## Engine, Layout, Wire, and Worker build on the released roc-signals engine
-## package.
+## ## Where to Start
+##
+## - **Tier 1 (Core — every app):** `Engine` (reactive state, tables, effects,
+##   and app lifecycle), `Ui` (Fluent 2 controls, layout, dialogs, and
+##   `Ui.asset`), and `Grants` (startup capability grants; default to
+##   `grants = Grants.none`).
+## - **Tier 2 (Rich UI & Data — pure Roc, zero grants):** `Canvas` (retained
+##   2D vector graphics and `Canvas.Geometry`), `Charts` (statistical and micro
+##   charts plus `Charts.Core`), `Dashboard` (adaptive shell, breakpoints,
+##   density scoping, overlays, KPI widgets, and status bar), `Format`
+##   (synchronous locale formatting and CSV), `Forms` (form layout, `Check`
+##   validation, `number_box`, searchable choice, `date_range_picker`,
+##   `masked_text_field`, `UndoStack`, and `wizard`), and `GeoMap` (accessible
+##   thematic maps).
+## - **Tier 3 (Opt-in OS & Workers):** `Files`, `Clipboard`, `Cmd`, `Tcp`,
+##   `Tray`, `Notifications`, `Print`, `SingleInstance`, `System`, and `Worker`.
+## - **Low-Level Extensibility:** `Advanced` (`Primitives`, `Tokens`,
+##   `Overlay`, `Layout`, `Wire`) for custom controls and handwritten codecs.
 platform ""
 	requires {
 		[Store : st] for main : Engine.Program(st),
-		native : Features.Config
+		grants : Grants.Config
 	}
-	exposes [Advanced, Clipboard, Cmd, Engine, Features, Files, Geometry, Layout, System, Tcp, Ui, Win, Wire, Worker]
-	packages { engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.9.0/engine-89c4j6jKR5nMdnByvNgPPwJN8QZZJx22PJq2TpicHTcf.tar.zst" }
+	exposes [Advanced, Canvas, Charts, Clipboard, Cmd, Dashboard, Engine, Files, Format, Forms, GeoMap, Grants, Notifications, Print, SingleInstance, System, Tcp, Tray, Ui, Worker]
+	packages { engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.10.0/engine-DEgjeYswFwzf74NtPnnwgoTVc2rToDkrsjxUhHRS5nAF.tar.zst" }
 	provides {
 		"roc_engine_ask": ask_for_host!,
 		"roc_engine_drop": drop_for_host,
@@ -53,16 +67,20 @@ platform ""
 		"roc_tcp_start_tls": TcpHost.start_tls!,
 		"roc_tcp_write": TcpHost.write!,
 		"roc_wait_sleep": WaitHost.sleep!,
-		"roc_windows_register_clipboard": FeatureHost.clipboard!,
-		"roc_windows_register_cmd": FeatureHost.cmd!,
-		"roc_windows_register_direct3d": FeatureHost.direct3d!,
-		"roc_windows_register_files": FeatureHost.files!,
-		"roc_windows_register_grid": FeatureHost.grid!,
-		"roc_windows_register_http": FeatureHost.http!,
-		"roc_windows_register_image_codecs": FeatureHost.image_codecs!,
-		"roc_windows_register_taskbar": FeatureHost.taskbar!,
-		"roc_windows_register_tcp": FeatureHost.tcp!,
-		"roc_windows_register_workers": FeatureHost.workers!,
+		"roc_windows_register_clipboard": GrantHost.clipboard!,
+		"roc_windows_register_clipboard_read": GrantHost.clipboard_read!,
+		"roc_windows_register_cmd": GrantHost.cmd!,
+		"roc_windows_register_direct3d": GrantHost.direct3d!,
+		"roc_windows_register_files": GrantHost.files!,
+		"roc_windows_register_http": GrantHost.http!,
+		"roc_windows_register_image_codecs": GrantHost.image_codecs!,
+		"roc_windows_register_notifications": GrantHost.notifications!,
+		"roc_windows_register_print": GrantHost.print!,
+		"roc_windows_register_single_instance": GrantHost.single_instance!,
+		"roc_windows_register_taskbar": GrantHost.taskbar!,
+		"roc_windows_register_tcp": GrantHost.tcp!,
+		"roc_windows_register_tray": GrantHost.tray!,
+		"roc_windows_register_workers": GrantHost.workers!,
 	}
 	targets: {
 		inputs_dir: "targets/",
@@ -72,13 +90,14 @@ platform ""
 
 import engine.EngineHost
 import Advanced
+import Canvas
+import Charts
 import Clipboard
 import Cmd
 import CmdHost
+import Dashboard
 import Effects
 import Engine
-import FeatureHost
-import Features
 import Files
 import FluentCollections
 import FluentControls
@@ -86,19 +105,24 @@ import FluentDataGrid
 import FluentLayout
 import FluentOverlays
 import FluentPickers
-import Geometry
+import Format
+import Forms
+import GeoMap
+import GrantHost
+import Grants
 import Hosted
 import JobInputHost
-import Layout
+import Notifications
+import Print
 import ProgramCore
+import SingleInstance
 import StreamHost
 import System
 import Tcp
 import TcpHost
+import Tray
 import Ui
 import WaitHost
-import Win
-import Wire
 import Worker
 import WorkerRuntime
 
@@ -115,23 +139,23 @@ Handle : Box(EngineHost.App(Store))
 version_for_host : () -> U32
 version_for_host = || (ProgramCore.driver(main)).version
 
-## The program's declaration sections (2, 6, 10, 11, 12, 14 and 15), which tell
+## The program's declaration sections (2, 6, 10, 11, 12, 14, 15 and 16), which tell
 ## the host what to read before mount: storage keys, media queries, the zone
-## span, session keys, declared environment variables, the startup profile and
-## the worker memory budget.
+## span, session keys, declared environment variables, the startup profile,
+## the worker memory budget, and launch URL schemes / file handling.
 keys_for_host : () -> List(U8)
 keys_for_host = || ((ProgramCore.driver(main)).keys)()
 
-## The startup pass: run the app's `native` registrations in list order and
+## The startup pass: run the app's `grants` registrations in list order and
 ## answer each one's result byte. The host calls this once, on the window
 ## thread, before any other Roc code runs and before it mounts the app.
 register_for_host! : () => List(U8)
-register_for_host! = || FeatureHost.run_all!(native)
+register_for_host! = || GrantHost.run_all!(grants)
 
-## Mount with the boot bytes the host read for those declarations.
-init_for_host! : List(U8) => Step
-init_for_host! = |boot| {
-	(state, cmds, work) = ((ProgramCore.driver(main)).init)(boot)
+## Mount with the boot bytes and staged launch file handles the host prepared.
+init_for_host! : List(U8), List(Box(U64)) => Step
+init_for_host! = |boot, launch_handles| {
+	(state, cmds, work) = ProgramCore.init_with_handles(main, boot, launch_handles)
 	{ cmds, state: Box.box(state), work }
 }
 

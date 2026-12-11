@@ -340,7 +340,7 @@ mod tests {
     #[test]
     fn a_procedural_shader_has_no_texture_bindings() {
         let meter = Reflection::read(include_bytes!(
-            "../../../examples/workers/assets/stock-variance.cso"
+            "../../../tests/workers-fixture/assets/stock-variance.cso"
         ))
         .unwrap();
         assert_eq!(meter.textures, [false, false]);

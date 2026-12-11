@@ -19,10 +19,31 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
-/// `WorkFault` class byte for `Interrupted` (allocations.adoc, W worker
-/// failures 16-23; `platform/WorkerRuntime.roc`).
+/// `WorkFault` class bytes (`allocations.adoc`, `platform/WorkerRuntime.roc`).
+const WORK_FAULT_CONTRACT: u8 = 1;
+const WORK_FAULT_OUT_OF_MEMORY: u8 = 3;
+const WORK_FAULT_APP_CRASH: u8 = 4;
+const WORK_FAULT_UNAVAILABLE: u8 = 6;
+const WORK_FAULT_INTERNAL: u8 = 8;
 const WORK_FAULT_INTERRUPTED: u8 = 16;
 const BUDGET_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Classify a worker crash message by the engine/platform prefix convention:
+/// `"contract: ..."` -> `Contract` (1), `"internal: ..."` -> `Internal` (8),
+/// everything else -> `AppCrash` (4).
+fn crash_fault_class(message: Option<&str>) -> u8 {
+    let Some(text) = message else {
+        return WORK_FAULT_APP_CRASH;
+    };
+    let raw = text.strip_prefix("Roc crashed: ").unwrap_or(text);
+    if raw.starts_with("contract: ") {
+        WORK_FAULT_CONTRACT
+    } else if raw.starts_with("internal: ") {
+        WORK_FAULT_INTERNAL
+    } else {
+        WORK_FAULT_APP_CRASH
+    }
+}
 
 /// Production function-pointer factory registered by `roc_windows_register_workers`.
 pub(super) type WorkerBodyFn =
@@ -569,7 +590,7 @@ fn handle_attempt_complete(
                         )
                     }
                     None => {
-                        let answer = service_answer(true, 11, 0, &[6]);
+                        let answer = service_answer(true, 11, 0, &[WORK_FAULT_UNAVAILABLE]);
                         let bytes = answer.len() as u64;
                         (
                             WorkerOutcome::Failed,
@@ -680,7 +701,8 @@ fn handle_attempt_complete(
                         &stats,
                     ));
                 }
-                let answer = service_answer(true, 11, 0, &[4]);
+                let fault = crash_fault_class(stats.crash_message.as_deref());
+                let answer = service_answer(true, 11, 0, &[fault]);
                 completion_event =
                     Some((EffectEvent::Completed, answer.len() as u64, "lost-crash"));
                 if live.delivers {
@@ -705,7 +727,7 @@ fn handle_attempt_complete(
                         &stats,
                     ));
                 }
-                let answer = service_answer(true, 11, 0, &[3]);
+                let answer = service_answer(true, 11, 0, &[WORK_FAULT_OUT_OF_MEMORY]);
                 completion_event =
                     Some((EffectEvent::Completed, answer.len() as u64, "lost-memory"));
                 if live.delivers {
@@ -775,7 +797,7 @@ fn handle_attempt_complete(
                         &stats,
                     ));
                 }
-                let answer = service_answer(true, 11, 0, &[6]);
+                let answer = service_answer(true, 11, 0, &[WORK_FAULT_UNAVAILABLE]);
                 completion_event =
                     Some((EffectEvent::Completed, answer.len() as u64, "unavailable"));
                 if live.delivers {
@@ -1532,6 +1554,8 @@ mod tests {
                 regional: Default::default(),
                 machine_id: None,
                 worker_limit: 2,
+                launch_url: None,
+                launch_files: Vec::new(),
             })
             .unwrap();
         if scheduler::env_budget_override_mib().is_none() {
@@ -1557,6 +1581,8 @@ mod tests {
                 regional: Default::default(),
                 machine_id: None,
                 worker_limit: 1,
+                launch_url: None,
+                launch_files: Vec::new(),
             })
             .unwrap();
 
@@ -1893,5 +1919,26 @@ mod tests {
         }
         assert!(coord.work_done());
         assert_eq!(destroyed.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn crash_fault_class_distinguishes_contract_internal_and_app_crash() {
+        assert_eq!(
+            crash_fault_class(Some("Roc crashed: contract: bad worker payload")),
+            WORK_FAULT_CONTRACT
+        );
+        assert_eq!(
+            crash_fault_class(Some("Roc crashed: internal: Core.refresh: hole")),
+            WORK_FAULT_INTERNAL
+        );
+        assert_eq!(
+            crash_fault_class(Some("internal: invariant violated")),
+            WORK_FAULT_INTERNAL
+        );
+        assert_eq!(
+            crash_fault_class(Some("Roc crashed: user bug")),
+            WORK_FAULT_APP_CRASH
+        );
+        assert_eq!(crash_fault_class(None), WORK_FAULT_APP_CRASH);
     }
 }

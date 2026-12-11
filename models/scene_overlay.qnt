@@ -6,19 +6,19 @@
  * `ScenePopup` surfaces for `Menu`, `Submenu`, `Flyout` and `Tooltip`, and the
  * owned top-level `ModalDialog` that disables its owner while it is open.
  *
- * Grounded in:
- * - `docs/design/fluent/flyout.md` (light dismiss, focus on open and close,
- *   nesting only when the target is inside the open flyout),
- * - `docs/design/fluent/menu.md` (Escape closes one submenu level; outside
- *   click and item invoke close the whole menu chain; at most 3 levels),
- * - `docs/design/fluent/tooltip.md` (one tooltip at a time, never focusable,
- *   closed by key down, pointer press and focus loss),
- * - `docs/design/fluent/dialog.md` (one dialog per owner, no light dismiss,
- *   focus trapped, `EnableWindow(owner, FALSE)` while open, focus restored to
- *   the element saved on open),
- * - the shell's `ScenePopup` and `DismissReason` (`Escape`, `FocusLost`,
- *   `Programmatic`) in `host/src/scene/popup.rs`, and `Scene::cancel_capture`
- *   in `host-scene` for pointer capture.
+ * Behavior modeled:
+ * - Flyout: light dismiss, focus on open and close, nesting only when the
+ *   target is inside the open flyout.
+ * - Menu: Escape closes one submenu level; outside click and item invoke
+ *   close the whole menu chain; at most 3 levels.
+ * - Tooltip: one tooltip at a time, never focusable, closed by key down,
+ *   pointer press, and focus loss.
+ * - Dialog: one dialog per owner, no light dismiss, focus trapped,
+ *   `EnableWindow(owner, FALSE)` while open, focus restored to the element
+ *   saved on open.
+ * - Implementation: the shell's `ScenePopup` and `DismissReason` (`Escape`,
+ *   `FocusLost`, `Programmatic`) in `host/src/scene/popup.rs`, and
+ *   `Scene::cancel_capture` in `host-scene` for pointer capture.
  *
  * Scope & Fidelity Notes:
  * - The stack is ordered bottom to top. A `ModalDialog` is always at the
@@ -64,7 +64,7 @@ module scene_overlay {
   /// chain would be 5; the tooltip slot is checked separately).
   pure val MAX_STACK: int = 5
 
-  /// Menu plus at most two submenu levels (`menu.md`: keep at most 3 levels).
+  /// Menu plus at most two submenu levels (3 levels max).
   pure val MAX_MENU_DEPTH: int = 3
 
   /// Bound on monotonic overlay identities.

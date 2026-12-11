@@ -19,6 +19,8 @@ pub(super) const BOOKMARK_TIMED_OUT: u8 = 3;
 /// The host could not run the reopen: its work queue was full or the open
 /// ended without an answer.
 pub(super) const BOOKMARK_REFUSED: u8 = 4;
+/// `Grants.files` was not registered.
+pub(super) const BOOKMARK_NOT_GRANTED: u8 = 253;
 
 pub(super) const PATH_NOT_FOUND: u8 = 1;
 pub(super) const PATH_WRONG_KIND: u8 = 2;
@@ -30,6 +32,8 @@ pub(super) const PATH_TIMED_OUT: u8 = 6;
 /// The host could not run the open: its work queue was full or the open
 /// ended without an answer.
 pub(super) const PATH_REFUSED: u8 = 7;
+/// `Grants.files` was not registered.
+pub(super) const PATH_NOT_GRANTED: u8 = 253;
 
 const ERROR_FILE_NOT_FOUND: i32 = 2;
 const ERROR_PATH_NOT_FOUND: i32 = 3;
@@ -167,12 +171,20 @@ pub(super) fn path_err() -> Vec<u8> {
     service_answer(true, 54, 0, &[])
 }
 
+pub(super) fn path_not_granted() -> Vec<u8> {
+    service_answer(true, 54, 0, &[253])
+}
+
 pub(super) fn bookmark_ok(token: &str) -> Vec<u8> {
     service_answer(true, 55, 0, token.as_bytes())
 }
 
 pub(super) fn bookmark_err() -> Vec<u8> {
     service_answer(true, 56, 0, &[])
+}
+
+pub(super) fn bookmark_not_granted() -> Vec<u8> {
+    service_answer(true, 56, 0, &[253])
 }
 
 pub(super) fn open_bookmark_err(code: u8) -> Vec<u8> {
@@ -415,6 +427,8 @@ mod tests {
             regional: Default::default(),
             machine_id: None,
             worker_limit: 4,
+            launch_url: None,
+            launch_files: Vec::new(),
         }
     }
 
@@ -823,9 +837,9 @@ mod tests {
         fx.start(1, 51, 0, &[], &mut reader).unwrap();
         assert!(reader.done());
         let Event::Turn { payload, .. } = next_event(&mut fx, &receive) else {
-            panic!("expected unavailable error when files feature is unregistered");
+            panic!("expected NotGranted error when files feature is unregistered");
         };
-        assert_eq!(payload, open_folder_err(PATH_UNAVAILABLE));
+        assert_eq!(payload, open_folder_err(PATH_NOT_GRANTED));
 
         let mut req = Vec::new();
         put_str(&mut req, "bm-anything");
@@ -833,8 +847,8 @@ mod tests {
         fx.start(2, 50, 0, &[], &mut reader).unwrap();
         assert!(reader.done());
         let Event::Turn { payload, .. } = next_event(&mut fx, &receive) else {
-            panic!("expected unavailable error for open_bookmark when unregistered");
+            panic!("expected NotGranted error for open_bookmark when unregistered");
         };
-        assert_eq!(payload, open_bookmark_err(BOOKMARK_UNAVAILABLE));
+        assert_eq!(payload, open_bookmark_err(BOOKMARK_NOT_GRANTED));
     }
 }

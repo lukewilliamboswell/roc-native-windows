@@ -16,13 +16,17 @@ use taffy::prelude::{AvailableSpace, Size, TaffyTree};
 use vello_cpu::{PixelMetadata, Pixmap};
 
 use crate::attrs::{
-    InputProps, LayoutProps, PaintProps, ScrollProps, ShapeProps, StateInherit, TextEditProps,
-    TextProps, apply_a11y_attr, parse_align, parse_align_self, parse_bool, parse_color,
-    parse_dimension, parse_edges, parse_elevation_border, parse_f32, parse_fill_rule,
-    parse_gradient, parse_grid_columns, parse_image_fit, parse_inset, parse_justify,
-    parse_length_pct_auto, parse_pick, parse_shadows, parse_shape_bars, parse_signed_edges,
-    parse_state_inherit, parse_stroke_cap, parse_stroke_dash, parse_stroke_join,
-    parse_stroke_scaling, parse_transform, parse_transitions, resolve_font_stack,
+    DragProps, DropProps, InputProps, LayoutProps, PaintProps, ScrollProps, ShapeProps,
+    StateInherit, TextEditProps, TextProps, apply_a11y_attr, parse_a11y_announce, parse_align,
+    parse_align_self, parse_bool, parse_color, parse_dimension, parse_drag_axis, parse_drag_ghost,
+    parse_drop_accepts, parse_drop_axis, parse_drop_modes, parse_edges, parse_elevation_border,
+    parse_f32, parse_fill_rule, parse_gradient, parse_grid_line, parse_grid_span,
+    parse_grid_tracks, parse_image_fit, parse_inset, parse_justify, parse_length_pct_auto,
+    parse_max_length, parse_pick, parse_scrollbar_mode, parse_selection_range, parse_shadows,
+    parse_shape_bars, parse_signed_edges, parse_state_inherit, parse_sticky, parse_stroke_cap,
+    parse_stroke_dash, parse_stroke_join, parse_stroke_scaling, parse_transform, parse_transitions,
+    parse_virtual_count, parse_virtual_overscan, parse_virtual_row_height, parse_wheel_policy,
+    resolve_font_stack,
 };
 use crate::buffer::{BufferErrorCode, PreparedBuffer};
 use crate::canvas::{
@@ -32,20 +36,23 @@ use crate::canvas::{
 use crate::text_edit::{DefaultWordBreaker, TextEditState, WordBreaker};
 use crate::transition::{AnimValue, NodeTransitions, TransitionProp};
 use crate::types::{
-    A11yProps, CapturePolicy, ColorBrush, CursorKind, DamageTracker, EdgeWidths, FillRule,
-    GridColumns, ImageFit, InputMode, Key, LayoutDir, MarkEventKind, Modifiers, NodeId, NodeKind,
-    PickMode, PointerButton, PointerKind, SceneEvent, ScrollAxis, ShapeKind, TextAlign, TextWrap,
-    Transform2D,
+    A11yAnnouncement, A11yChecked, A11yProps, A11yRole, CapturePolicy, ColorBrush, CursorKind,
+    DamageTracker, DragAxis, DragGhost, DropAxis, DropPlacement, EdgeWidths, FillRule, ImageFit,
+    InputMode, Key, LayoutDir, MarkEventKind, Modifiers, NodeId, NodeKind, PickMode, PointerButton,
+    PointerKind, SceneChromeColors, SceneEvent, ScrollAlign, ScrollAxis, ScrollBehavior,
+    ScrollbarMode, ShapeKind, TextAlign, TextWrap, Transform2D, WheelPolicy,
 };
 use crate::viewport::{
-    GestureSource, KEY_PAN_DIP, KEY_ZOOM_STEP, Motion, ViewportChange, ViewportFrame,
-    ViewportGesture, ViewportPhase, ViewportState, WHEEL_ZOOM_PER_NOTCH, WheelMode,
+    BrushAxis, BrushState, DragMode, GestureSource, KEY_PAN_DIP, KEY_ZOOM_STEP, LassoState, Motion,
+    SelectionGesture, ViewportChange, ViewportFrame, ViewportGesture, ViewportPhase, ViewportState,
+    WHEEL_ZOOM_PER_NOTCH, WheelMode,
 };
 
 /// Context inherited from a parent container while building the Taffy layout tree.
 #[derive(Clone, Copy)]
 struct ParentLayoutContext {
     dir: Option<LayoutDir>,
+    is_grid: bool,
     is_stack: bool,
     is_scroll: bool,
     is_root_scroll: bool,
@@ -57,6 +64,7 @@ impl ParentLayoutContext {
     const fn root() -> Self {
         Self {
             dir: None,
+            is_grid: false,
             is_stack: false,
             is_scroll: false,
             is_root_scroll: false,
@@ -83,6 +91,115 @@ struct TextLayoutCacheKey {
     font_rev: u64,
 }
 
+/// Built-in Fluent 2 scrollbar gutter/hit-zone width in logical DIPs.
+pub(crate) const SCROLLBAR_GUTTER_DIP: f64 = 12.0;
+/// Built-in Fluent 2 scrollbar resting thumb thickness in logical DIPs.
+pub(crate) const SCROLLBAR_THUMB_REST_DIP: f64 = 6.0;
+/// Built-in Fluent 2 scrollbar hovered/pressed thumb thickness in logical DIPs.
+pub(crate) const SCROLLBAR_THUMB_HOVER_DIP: f64 = 10.0;
+/// Built-in Fluent 2 scrollbar minimum thumb length in logical DIPs.
+pub(crate) const SCROLLBAR_MIN_THUMB_DIP: f64 = 24.0;
+/// Duration of smooth programmatic scroll animations in milliseconds.
+const SMOOTH_SCROLL_DURATION_MS: u64 = 180;
+/// Edge auto-scroll margin in DIPs during active in-scene drag-and-drop.
+const DND_AUTO_SCROLL_MARGIN_DIP: f64 = 36.0;
+/// Peak edge auto-scroll speed in DIPs per second.
+const DND_AUTO_SCROLL_MAX_SPEED_DIP_S: f64 = 600.0;
+
+/// Live virtual viewport window tracking state stored on a virtual `prim-scroll`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VirtualScrollState {
+    pub total_rows: u64,
+    pub row_height: f64,
+    pub mounted_start: u64,
+    pub overscan: u32,
+    pub top_chrome_h: f64,
+    pub bottom_chrome_h: f64,
+    pub body_view_h: f64,
+    pub emitted_start: u64,
+    pub emitted_count: u64,
+    pub emitted_total: u64,
+    pub has_emitted: bool,
+}
+
+/// Which scrollbar axis is hovered or dragged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ScrollbarAxis {
+    Vertical,
+    Horizontal,
+}
+
+/// Computed `f64` scrollbar geometry for a `NodeKind::Scroll` node.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScrollbarGeom {
+    pub track_rect: Rect,
+    pub thumb_rect: Rect,
+    pub track_travel: f64,
+    pub max_scroll: f64,
+    pub page_size: f64,
+}
+
+/// Active scrollbar thumb drag capture state.
+#[derive(Clone, Copy, Debug)]
+struct ScrollbarDrag {
+    node: NodeId,
+    axis: ScrollbarAxis,
+    start_pointer: f64,
+    start_scroll: f64,
+    track_travel: f64,
+    max_scroll: f64,
+}
+
+/// Smooth programmatic scroll animation (180 ms cubic ease-out).
+#[derive(Clone, Copy, Debug)]
+struct SmoothScrollAnim {
+    node: NodeId,
+    start_x: f64,
+    start_y: f64,
+    target_x: f64,
+    target_y: f64,
+    start_ms: u64,
+    duration_ms: u64,
+}
+
+/// Validated active drop target hovered during an in-scene drag.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActiveDropTarget {
+    pub node: NodeId,
+    pub target_key: String,
+    pub placement: DropPlacement,
+    pub horizontal: bool,
+}
+
+/// In-scene drag-and-drop state machine (`Idle -> Pending -> Dragging`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum DragState {
+    #[default]
+    Idle,
+    Pending {
+        source_node: NodeId,
+        source_key: String,
+        channel: String,
+        threshold: f32,
+        axis: DragAxis,
+        ghost: DragGhost,
+        start_pt: Point,
+        grab_offset: Vec2,
+    },
+    Dragging {
+        source_node: NodeId,
+        source_key: String,
+        channel: String,
+        axis: DragAxis,
+        ghost: DragGhost,
+        start_pt: Point,
+        pointer_pt: Point,
+        grab_offset: Vec2,
+        last_over: Option<ActiveDropTarget>,
+        last_auto_scroll_ms: Option<u64>,
+    },
+}
+
 /// One retained node in a `Scene`.
 pub struct SceneNode {
     pub id: NodeId,
@@ -95,21 +212,38 @@ pub struct SceneNode {
     pub text_content: String,
     pub shape_props: ShapeProps,
     pub scroll_props: ScrollProps,
+    pub drag_props: DragProps,
+    pub drop_props: DropProps,
     pub text_edit_props: TextEditProps,
     pub input_props: InputProps,
     pub a11y: A11yProps,
     pub transitions: NodeTransitions,
     pub text_edit: Option<TextEditState>,
-    /// Current scroll offset (only meaningful for `NodeKind::Scroll`).
-    pub scroll_x: f32,
-    pub scroll_y: f32,
-    /// Content dimensions inside a `NodeKind::Scroll` viewport.
-    pub content_w: f32,
-    pub content_h: f32,
+    /// Current scroll offset in logical DIPs (exact `f64` for >10^13 rows).
+    pub scroll_x: f64,
+    pub scroll_y: f64,
+    /// Measured or virtualized content dimensions in logical DIPs.
+    pub content_w: f64,
+    pub content_h: f64,
+    /// Virtual viewport state and hysteresis tracking (`prim-scroll`).
+    pub virtual_scroll: Option<Box<VirtualScrollState>>,
+    /// Descendants with `layout-sticky != None` cached per layout for O(sticky) scroll updates.
+    pub sticky_descendants: Vec<NodeId>,
     /// Layout rect relative to parent in logical DIPs.
     pub local_rect: Rect,
-    /// Resolved absolute rect in viewport logical DIPs (including ancestor scroll offsets).
+    /// Scrolled position in viewport logical DIPs before sticky clamping.
+    pub base_abs_rect: Rect,
+    /// Resolved absolute rect in viewport logical DIPs (including scroll & sticky offsets).
     pub abs_rect: Rect,
+    /// Active sticky offset applied relative to `base_abs_rect` (and ancestor sticky shifts).
+    pub sticky_offset: (f64, f64),
+    /// Whether this sticky node is currently clamped against each edge.
+    pub is_stuck_top: bool,
+    pub is_stuck_bottom: bool,
+    pub is_stuck_left: bool,
+    pub is_stuck_right: bool,
+    /// Cached flag: true if any direct child has `layout-sticky != None`.
+    pub has_sticky_children: bool,
     /// Cached Parley layout for `NodeKind::Text`.
     pub(crate) cached_text_layout: Option<Layout<ColorBrush>>,
     /// Cache key for `cached_text_layout` (width, colour, wrap mode, font rev).
@@ -140,6 +274,8 @@ pub struct SceneNode {
     reported_mismatch: Vec<u16>,
     /// Committed and live viewport of a `prim-canvas`.
     pub(crate) viewport: Option<Box<ViewportState>>,
+    /// Active brush or lasso selection preview of a `prim-canvas`.
+    pub(crate) selection_gesture: Option<SelectionGesture>,
     /// Whether this node emits `SceneEvent::Size` when its laid-out DIP size changes.
     pub observes_size: bool,
     /// Last `(width, height)` in rounded DIPs emitted via `SceneEvent::Size`.
@@ -159,6 +295,8 @@ pub struct SceneNode {
     pub is_focused: bool,
     /// Whether an ancestor's disabled state is inherited by this node.
     pub is_disabled_inherited: bool,
+    /// Whether this node carries `spec-kind="radio-group"` for roving tabindex.
+    pub is_radio_group: bool,
 }
 
 impl SceneNode {
@@ -176,6 +314,8 @@ impl SceneNode {
             text_content: String::new(),
             shape_props: ShapeProps::default(),
             scroll_props: ScrollProps::default(),
+            drag_props: DragProps::default(),
+            drop_props: DropProps::default(),
             text_edit_props,
             input_props: InputProps::default(),
             a11y: A11yProps::default(),
@@ -185,8 +325,17 @@ impl SceneNode {
             scroll_y: 0.0,
             content_w: 0.0,
             content_h: 0.0,
+            virtual_scroll: None,
+            sticky_descendants: Vec::new(),
             local_rect: Rect::ZERO,
+            base_abs_rect: Rect::ZERO,
             abs_rect: Rect::ZERO,
+            sticky_offset: (0.0, 0.0),
+            is_stuck_top: false,
+            is_stuck_bottom: false,
+            is_stuck_left: false,
+            is_stuck_right: false,
+            has_sticky_children: false,
             cached_text_layout: None,
             cached_text_layout_key: None,
             cached_display_text: None,
@@ -199,6 +348,7 @@ impl SceneNode {
             layer_resolved: None,
             reported_mismatch: Vec::new(),
             viewport: (kind == NodeKind::Canvas).then(Box::default),
+            selection_gesture: None,
             observes_size: false,
             last_reported_size: None,
             image_fit: ImageFit::default(),
@@ -208,6 +358,7 @@ impl SceneNode {
             is_pressed: false,
             is_focused: false,
             is_disabled_inherited: false,
+            is_radio_group: false,
         }
     }
 
@@ -278,6 +429,12 @@ impl SceneNode {
     #[must_use]
     pub fn viewport_state(&self) -> Option<&ViewportState> {
         self.viewport.as_deref()
+    }
+
+    /// Active brush or lasso selection preview on a `prim-canvas`.
+    #[must_use]
+    pub fn selection_gesture(&self) -> Option<&SelectionGesture> {
+        self.selection_gesture.as_ref()
     }
 
     /// Whether this node is disabled either directly or via inherited parent state.
@@ -608,6 +765,7 @@ pub struct Scene {
     pressed: Option<NodeId>,
     ime_node: Option<NodeId>,
     window_active: bool,
+    window_focused: bool,
     modal_blocked: bool,
     events: Vec<SceneEvent>,
     pending_move: Option<PendingMove>,
@@ -634,12 +792,34 @@ pub struct Scene {
     forced_colors: Option<ForcedColors>,
     /// A pointer drag panning a canvas, with the last pointer point.
     pan_drag: Option<(NodeId, Point)>,
+    /// Canvas currently running a brush or lasso selection drag.
+    selection_drag: Option<NodeId>,
     /// Canvases whose `canvas-viewport` changed in the current wire sync.
     viewport_commits: Vec<NodeId>,
     /// The keyboard-focused mark of the focused canvas.
     mark_focus: Option<FocusedMark>,
     /// Candidate marks tested by `pick_mark` since the last drain (`Op::Pick`).
     pick_candidates: u64,
+    /// Queued imperative accessibility announcements (`a11y-announce`) waiting
+    /// to be drained by `A11yTree::diff_with_sidecar`.
+    pending_announcements: Vec<A11yAnnouncement>,
+    /// Already-enqueued `(node, seq)` pairs so unchanged frame re-syncs never
+    /// double-announce.
+    seen_announcement_seqs: HashSet<(NodeId, u64)>,
+    /// Theme chrome colors for built-in scrollbars, sticky edge shadows, and DnD overlays.
+    chrome_colors: SceneChromeColors,
+    /// Active scrollbar thumb drag state.
+    scrollbar_drag: Option<ScrollbarDrag>,
+    /// Currently hovered built-in scrollbar `(scroll_node, axis)`.
+    scrollbar_hover: Option<(NodeId, ScrollbarAxis)>,
+    /// Active smooth programmatic scroll animations.
+    smooth_scrolls: Vec<SmoothScrollAnim>,
+    /// Active in-scene drag-and-drop state machine.
+    drag_state: DragState,
+    /// Counters drained into `host/src/work.rs`.
+    virtual_window_shifts: u64,
+    sticky_resolves: u64,
+    dnd_hit_tests: u64,
 }
 
 /// A keyboard- or UIA-focused mark, with its place in navigation order so
@@ -713,6 +893,7 @@ impl Scene {
             pressed: None,
             ime_node: None,
             window_active: true,
+            window_focused: true,
             modal_blocked: false,
             events: Vec::new(),
             pending_move: None,
@@ -730,10 +911,69 @@ impl Scene {
             reduced_motion: false,
             forced_colors: None,
             pan_drag: None,
+            selection_drag: None,
             viewport_commits: Vec::new(),
             mark_focus: None,
             pick_candidates: 0,
+            pending_announcements: Vec::new(),
+            seen_announcement_seqs: HashSet::new(),
+            chrome_colors: SceneChromeColors::default(),
+            scrollbar_drag: None,
+            scrollbar_hover: None,
+            smooth_scrolls: Vec::new(),
+            drag_state: DragState::Idle,
+            virtual_window_shifts: 0,
+            sticky_resolves: 0,
+            dnd_hit_tests: 0,
         }
+    }
+
+    /// Update theme chrome colors for built-in scrollbars, sticky edge shadows,
+    /// and drag-and-drop overlays (0 Roc turns on theme switch).
+    pub fn set_chrome_colors(&mut self, colors: SceneChromeColors) {
+        if self.chrome_colors != colors {
+            self.chrome_colors = colors;
+            self.damage.mark_full();
+        }
+    }
+
+    /// Active theme chrome colors.
+    #[must_use]
+    pub const fn chrome_colors(&self) -> SceneChromeColors {
+        self.chrome_colors
+    }
+
+    /// Active in-scene drag-and-drop state (for renderer & tests).
+    #[must_use]
+    pub const fn drag_state(&self) -> &DragState {
+        &self.drag_state
+    }
+
+    /// Currently hovered built-in scrollbar `(node, axis)`, if any.
+    #[must_use]
+    pub(crate) const fn scrollbar_hover(&self) -> Option<(NodeId, ScrollbarAxis)> {
+        self.scrollbar_hover
+    }
+
+    /// Currently pressed/dragged built-in scrollbar `(node, axis)`, if any.
+    #[must_use]
+    pub(crate) fn scrollbar_pressed(&self) -> Option<(NodeId, ScrollbarAxis)> {
+        self.scrollbar_drag.map(|d| (d.node, d.axis))
+    }
+
+    /// Drain the `virtual-window-shift` counter since the last drain.
+    pub fn take_virtual_window_shifts(&mut self) -> u64 {
+        std::mem::take(&mut self.virtual_window_shifts)
+    }
+
+    /// Drain the `sticky-resolve` counter since the last drain.
+    pub fn take_sticky_resolves(&mut self) -> u64 {
+        std::mem::take(&mut self.sticky_resolves)
+    }
+
+    /// Drain the `dnd-hit-test` counter since the last drain.
+    pub fn take_dnd_hit_tests(&mut self) -> u64 {
+        std::mem::take(&mut self.dnd_hit_tests)
     }
 
     /// Register raw TTF/OTF font bytes into the scene's `FontContext`.
@@ -862,12 +1102,19 @@ impl Scene {
         self.damage.clear();
     }
 
-    /// True if any node currently has an active property transition.
+    /// True if any node currently has an active property transition, smooth scroll, or drag auto-scroll.
     #[must_use]
     pub fn has_active_transitions(&self) -> bool {
-        self.nodes.values().any(|n| {
-            n.transitions.has_active() || n.viewport.as_ref().is_some_and(|v| v.needs_step())
-        })
+        !self.smooth_scrolls.is_empty()
+            || matches!(self.drag_state, DragState::Dragging { .. })
+            || self.nodes.values().any(|n| {
+                n.transitions.has_active()
+                    || n.viewport.as_ref().is_some_and(|v| v.needs_step())
+                    || n.selection_gesture.as_ref().is_some_and(|g| match g {
+                        SelectionGesture::Brush(b) => b.pending_update,
+                        SelectionGesture::Lasso(l) => l.pending_update,
+                    })
+            })
     }
 
     /// Set whether the host top-level window is active.
@@ -876,6 +1123,32 @@ impl Scene {
         self.window_active = active;
         if !active {
             self.cancel_capture();
+        }
+    }
+
+    /// True if the host Win32 window currently holds keyboard focus (`WM_SETFOCUS` / `WM_KILLFOCUS`).
+    /// Defaults to `true` so headless and screenshot tests render focus visuals normally.
+    #[must_use]
+    pub const fn has_window_focus(&self) -> bool {
+        self.window_focused
+    }
+
+    /// Update whether the host Win32 window holds keyboard focus.
+    /// When `false`, logical `focused` is preserved while focus rings and text
+    /// carets are suppressed until focus returns.
+    pub fn set_window_focused(&mut self, focused: bool) {
+        if self.window_focused == focused {
+            return;
+        }
+        self.window_focused = focused;
+        if let Some(id) = self.focused {
+            if let Some(node) = self.nodes.get(&id) {
+                self.damage.mark_rect(node.damage_bounds());
+            }
+            self.sync_interactive_states(None, None, Some(id));
+        }
+        if let Some(mark) = self.mark_focus {
+            self.touch_focus_ring(mark.canvas);
         }
     }
 
@@ -974,6 +1247,17 @@ impl Scene {
         if self.pan_drag.is_some_and(|(canvas, _)| canvas == id) {
             self.pan_drag = None;
         }
+        if self.scrollbar_drag.is_some_and(|d| d.node == id) {
+            self.scrollbar_drag = None;
+        }
+        if self.scrollbar_hover.is_some_and(|(n, _)| n == id) {
+            self.scrollbar_hover = None;
+        }
+        self.smooth_scrolls.retain(|a| a.node != id);
+        self.handle_drag_node_removed(id);
+        if self.selection_drag == Some(id) {
+            self.selection_drag = None;
+        }
         self.viewport_commits.retain(|&c| c != id);
         if self.captured == Some(id) {
             self.flush_pending_move();
@@ -1004,6 +1288,10 @@ impl Scene {
         if self.pending_move.as_ref().is_some_and(|m| m.node == id) {
             self.pending_move = None;
         }
+        // Release dedup state for recycled node IDs while preserving any
+        // already-queued announcements (e.g. a transient toast unmounting in
+        // the same frame must still be announced).
+        self.seen_announcement_seqs.retain(|&(nid, _)| nid != id);
         self.sync_interactive_states(None, None, None);
         self.validate_marks();
         self.layout_dirty = true;
@@ -1092,9 +1380,17 @@ impl Scene {
             }
             NodeKind::TextEdit => {
                 node.text_edit_props.value = text.to_owned();
+                let controlled_sel = node.text_edit_props.selection_range;
                 if let Some(edit) = node.text_edit.as_mut()
                     && edit.sync_controlled_value(text, &mut self.font_cx, &mut self.layout_cx)
                 {
+                    if let Some(range) = controlled_sel {
+                        let _ = edit.sync_controlled_selection(
+                            range,
+                            &mut self.font_cx,
+                            &mut self.layout_cx,
+                        );
+                    }
                     node.content_rev += 1;
                     let bounds = node.damage_bounds();
                     self.damage.mark_rect(bounds);
@@ -1142,6 +1438,7 @@ impl Scene {
         let pixmap = make_premul_pixmap(w16, h16, pixels);
         let old_size = node.image.as_ref().map(|img| (img.width, img.height));
         let bounds = node.damage_bounds();
+        let parent = node.parent;
         node.image = Some(SceneImage {
             width,
             height,
@@ -1152,7 +1449,82 @@ impl Scene {
             self.layout_dirty = true;
         }
         self.damage.mark_rect(bounds);
+        // When a `prim-image` is a child of a `prim-layer` (`LayerKind::Images`),
+        // bump the layer and its parent canvas so `LayerCaches` re-rasterizes.
+        if let Some(layer_id) = parent
+            && let Some(layer_node) = self.nodes.get_mut(&layer_id)
+            && layer_node.kind == NodeKind::Layer
+        {
+            layer_node.content_rev += 1;
+            let canvas_parent = layer_node.parent;
+            self.touch_canvas(canvas_parent);
+        }
         true
+    }
+
+    /// Attach a premultiplied RGBA8 bitmap to a `LayerKind::Images` layer by
+    /// `image_id`.
+    pub fn set_layer_image_premul_rgba(
+        &mut self,
+        layer: NodeId,
+        image_id: u32,
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+    ) -> bool {
+        if width == 0 || height == 0 {
+            return false;
+        }
+        let (Ok(w16), Ok(h16)) = (u16::try_from(width), u16::try_from(height)) else {
+            return false;
+        };
+        let Some(expected_len) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return false;
+        };
+        if pixels.len() != expected_len {
+            return false;
+        }
+        let Some(node) = self.nodes.get_mut(&layer) else {
+            return false;
+        };
+        let Some(props) = node.layer_props.as_mut() else {
+            return false;
+        };
+        let pixmap = make_premul_pixmap(w16, h16, pixels);
+        props.images.insert(
+            image_id,
+            SceneImage {
+                width,
+                height,
+                pixmap: Arc::new(pixmap),
+            },
+        );
+        node.content_rev += 1;
+        let parent = node.parent;
+        let bounds = node.damage_bounds();
+        self.damage.mark_rect(bounds);
+        self.touch_canvas(parent);
+        true
+    }
+
+    /// Remove a raster attachment `image_id` from a `LayerKind::Images` layer.
+    pub fn clear_layer_image(&mut self, layer: NodeId, image_id: u32) {
+        let Some(node) = self.nodes.get_mut(&layer) else {
+            return;
+        };
+        let Some(props) = node.layer_props.as_mut() else {
+            return;
+        };
+        if props.images.remove(&image_id).is_some() {
+            node.content_rev += 1;
+            let parent = node.parent;
+            let bounds = node.damage_bounds();
+            self.damage.mark_rect(bounds);
+            self.touch_canvas(parent);
+        }
     }
 
     /// Attach a premultiplied RGBA8 backdrop bitmap to a `NodeKind::Box` node.
@@ -1207,9 +1579,18 @@ impl Scene {
         };
         if node.image.take().is_some() {
             let bounds = node.damage_bounds();
+            let parent = node.parent;
             node.content_rev += 1;
             self.layout_dirty = true;
             self.damage.mark_rect(bounds);
+            if let Some(layer_id) = parent
+                && let Some(layer_node) = self.nodes.get_mut(&layer_id)
+                && layer_node.kind == NodeKind::Layer
+            {
+                layer_node.content_rev += 1;
+                let canvas_parent = layer_node.parent;
+                self.touch_canvas(canvas_parent);
+            }
         }
     }
 
@@ -1246,6 +1627,15 @@ impl Scene {
     /// Handles all layout, paint, text, shape, scroll, text-edit, input,
     /// transition, and `a11y-*` attributes from the shared wire contract.
     pub fn set_attr(&mut self, id: NodeId, key: &str, value: &str) {
+        if key == "a11y-announce" {
+            if self.nodes.contains_key(&id)
+                && let Some(ann) = parse_a11y_announce(id, value)
+                && self.seen_announcement_seqs.insert((id, ann.seq))
+            {
+                self.pending_announcements.push(ann);
+            }
+            return;
+        }
         let now_ms = self.now_ms;
         // A transform moves the whole subtree, so damage covers all of it.
         let old_subtree_bounds = matches!(key, "transform" | "scale" | "transition")
@@ -1487,10 +1877,52 @@ impl Scene {
                     layout_changed = true;
                 }
             }
-            "layout-grid-columns" => {
-                let grid_columns = parse_grid_columns(value);
-                if node.layout_props.grid_columns != grid_columns {
-                    node.layout_props.grid_columns = grid_columns;
+            "layout-grid-tracks" => {
+                let tracks = parse_grid_tracks(value);
+                if node.layout_props.grid_tracks != tracks {
+                    node.layout_props.grid_tracks = tracks;
+                    layout_changed = true;
+                }
+            }
+            "layout-grid-row-tracks" => {
+                let tracks = parse_grid_tracks(value);
+                if node.layout_props.grid_row_tracks != tracks {
+                    node.layout_props.grid_row_tracks = tracks;
+                    layout_changed = true;
+                }
+            }
+            "layout-grid-col-start" => {
+                let start = parse_grid_line(value);
+                if node.layout_props.grid_col_start != start {
+                    node.layout_props.grid_col_start = start;
+                    layout_changed = true;
+                }
+            }
+            "layout-grid-col-span" => {
+                let span_val = parse_grid_span(value);
+                if node.layout_props.grid_col_span != span_val {
+                    node.layout_props.grid_col_span = span_val;
+                    layout_changed = true;
+                }
+            }
+            "layout-grid-row-start" => {
+                let start = parse_grid_line(value);
+                if node.layout_props.grid_row_start != start {
+                    node.layout_props.grid_row_start = start;
+                    layout_changed = true;
+                }
+            }
+            "layout-grid-row-span" => {
+                let span_val = parse_grid_span(value);
+                if node.layout_props.grid_row_span != span_val {
+                    node.layout_props.grid_row_span = span_val;
+                    layout_changed = true;
+                }
+            }
+            "layout-sticky" => {
+                let sticky = parse_sticky(value);
+                if node.layout_props.sticky != sticky {
+                    node.layout_props.sticky = sticky;
                     layout_changed = true;
                 }
             }
@@ -1762,6 +2194,20 @@ impl Scene {
                     visual_changed = true;
                 }
             }
+            "overflow" => {
+                let clip = match value.trim() {
+                    "clip" | "hidden" => Some(true),
+                    "visible" => Some(false),
+                    _ => None,
+                };
+                if let Some(clip) = clip
+                    && node.paint_props.clip != clip
+                {
+                    node.paint_props.clip = clip;
+                    layout_changed = true;
+                    visual_changed = true;
+                }
+            }
             "paint-elevation-border" => {
                 let elevation = parse_elevation_border(value);
                 if node.paint_props.elevation_border != elevation {
@@ -1920,6 +2366,11 @@ impl Scene {
                     node.invalidate_text_layout();
                     visual_changed = true;
                 }
+                if node.text_edit_props.align != align {
+                    node.text_edit_props.align = align;
+                    apply_node_text_edit_props(node, &mut self.font_cx, &mut self.layout_cx);
+                    visual_changed = true;
+                }
             }
             "text-wrap" => {
                 let wrap = match value.trim() {
@@ -1957,11 +2408,16 @@ impl Scene {
                 }
             }
             "text-tabular" => {
-                let tabular = value.trim() == "true";
+                let tabular = parse_bool(value).unwrap_or(false);
                 if node.text_props.tabular != tabular {
                     node.text_props.tabular = tabular;
                     node.invalidate_text_layout();
                     layout_changed = true;
+                    visual_changed = true;
+                }
+                if node.text_edit_props.tabular != tabular {
+                    node.text_edit_props.tabular = tabular;
+                    apply_node_text_edit_props(node, &mut self.font_cx, &mut self.layout_cx);
                     visual_changed = true;
                 }
             }
@@ -2059,6 +2515,117 @@ impl Scene {
                     layout_changed = true;
                 }
             }
+            "scrollbar-mode" => {
+                let mode = parse_scrollbar_mode(value);
+                if node.scroll_props.scrollbar_mode != mode {
+                    node.scroll_props.scrollbar_mode = mode;
+                    layout_changed = true;
+                    visual_changed = true;
+                }
+            }
+            "virtual-count" => {
+                let count = parse_virtual_count(value);
+                if node.scroll_props.virtual_count != count {
+                    node.scroll_props.virtual_count = count;
+                    layout_changed = true;
+                }
+            }
+            "virtual-row-height" => {
+                let row_h = parse_virtual_row_height(value);
+                let changed = match (node.scroll_props.virtual_row_height, row_h) {
+                    (Some(a), Some(b)) => (a - b).abs() > f64::EPSILON,
+                    (None, None) => false,
+                    _ => true,
+                };
+                if changed {
+                    node.scroll_props.virtual_row_height = row_h;
+                    layout_changed = true;
+                }
+            }
+            "virtual-window-start" => {
+                let start = parse_virtual_count(value).unwrap_or(0);
+                if node.scroll_props.virtual_window_start != start {
+                    node.scroll_props.virtual_window_start = start;
+                    layout_changed = true;
+                }
+            }
+            "virtual-overscan" => {
+                let overscan =
+                    parse_virtual_overscan(value).unwrap_or(crate::attrs::DEFAULT_VIRTUAL_OVERSCAN);
+                if node.scroll_props.virtual_overscan != overscan {
+                    node.scroll_props.virtual_overscan = overscan;
+                    layout_changed = true;
+                }
+            }
+            "scroll-target" => {
+                let trimmed = value.trim();
+                let target =
+                    (!trimmed.is_empty() && trimmed.len() <= 128).then(|| trimmed.to_owned());
+                if node.scroll_props.scroll_target != target {
+                    node.scroll_props.scroll_target = target;
+                }
+            }
+
+            // --- In-scene Drag-and-Drop attrs ---
+            "drag-source" => {
+                let source = (!value.is_empty() && value.len() <= 512).then(|| value.to_owned());
+                if node.drag_props.source != source {
+                    node.drag_props.source = source;
+                }
+            }
+            "drag-channel" => {
+                let trimmed = value.trim();
+                let channel = if trimmed.is_empty() || trimmed.len() > 64 {
+                    "default".to_owned()
+                } else {
+                    trimmed.to_owned()
+                };
+                if node.drag_props.channel != channel {
+                    node.drag_props.channel = channel;
+                }
+            }
+            "drag-threshold" => {
+                let threshold = parse_f32(value).map_or(4.0, |v| v.max(0.0));
+                if (node.drag_props.threshold - threshold).abs() > f32::EPSILON {
+                    node.drag_props.threshold = threshold;
+                }
+            }
+            "drag-axis" => {
+                let axis = parse_drag_axis(value);
+                if node.drag_props.axis != axis {
+                    node.drag_props.axis = axis;
+                }
+            }
+            "drag-ghost" => {
+                let ghost = parse_drag_ghost(value);
+                if node.drag_props.ghost != ghost {
+                    node.drag_props.ghost = ghost;
+                }
+            }
+            "drop-zone" => {
+                let zone = (!value.is_empty() && value.len() <= 512).then(|| value.to_owned());
+                if node.drop_props.zone != zone {
+                    node.drop_props.zone = zone;
+                }
+            }
+            "drop-accepts" => {
+                let accepts = parse_drop_accepts(value);
+                if node.drop_props.accepts != accepts {
+                    node.drop_props.accepts = accepts;
+                }
+            }
+            "drop-modes" => {
+                let modes = parse_drop_modes(value);
+                if node.drop_props.modes != modes {
+                    node.drop_props.modes = modes;
+                }
+            }
+            "drop-axis" => {
+                let axis = parse_drop_axis(value);
+                if node.drop_props.axis != axis {
+                    node.drop_props.axis = axis;
+                }
+            }
 
             // --- Image attrs ---
             "image-fit" => {
@@ -2072,8 +2639,32 @@ impl Scene {
             // --- Text-edit attrs ---
             "value" | "edit-value" => {
                 node.text_edit_props.value = value.to_owned();
+                let controlled_sel = node.text_edit_props.selection_range;
                 if let Some(edit) = node.text_edit.as_mut()
                     && edit.sync_controlled_value(value, &mut self.font_cx, &mut self.layout_cx)
+                {
+                    if let Some(range) = controlled_sel {
+                        let _ = edit.sync_controlled_selection(
+                            range,
+                            &mut self.font_cx,
+                            &mut self.layout_cx,
+                        );
+                    }
+                    visual_changed = true;
+                }
+            }
+            "max-length" => {
+                let cap = parse_max_length(value);
+                if node.text_edit_props.max_length != cap {
+                    node.text_edit_props.max_length = cap;
+                    apply_node_text_edit_props(node, &mut self.font_cx, &mut self.layout_cx);
+                }
+            }
+            "selection-range" => {
+                let range = parse_selection_range(value);
+                node.text_edit_props.selection_range = range;
+                if let (Some(edit), Some(r)) = (node.text_edit.as_mut(), range)
+                    && edit.sync_controlled_selection(r, &mut self.font_cx, &mut self.layout_cx)
                 {
                     visual_changed = true;
                 }
@@ -2164,6 +2755,12 @@ impl Scene {
             "pick" => {
                 // Takes effect on the next hit test; nothing repaints.
                 node.input_props.pick = parse_pick(value).unwrap_or_default();
+            }
+            "wheel-policy" => {
+                node.input_props.wheel_policy = parse_wheel_policy(value);
+            }
+            "spec-kind" => {
+                node.is_radio_group = value.trim() == "radio-group";
             }
 
             _ => {}
@@ -2329,7 +2926,7 @@ impl Scene {
             .filter_map(|id| {
                 let n = nodes.get(id)?;
                 (n.layout_props.dir == LayoutDir::Row
-                    && n.layout_props.grid_columns == GridColumns::None
+                    && !n.layout_props.is_grid()
                     && n.layout_props.stack_below > 0.0
                     && !n.children.is_empty())
                 .then_some((*id, n.layout_props.stack_below))
@@ -2366,6 +2963,7 @@ impl Scene {
         }
 
         self.apply_taffy_layout(&taffy, &id_map, root_id, 0.0, 0.0, Affine::IDENTITY);
+        self.collect_and_resolve_sticky(root_id);
         self.refresh_text_caches(root_id);
         self.flush_pending_scroll_events();
         self.emit_size_events(&taffy, &id_map);
@@ -2431,7 +3029,7 @@ impl Scene {
         if node.kind != NodeKind::Box {
             return false;
         }
-        if node.layout_props.grid_columns != GridColumns::None {
+        if node.layout_props.is_grid() {
             return false;
         }
         node.children
@@ -2461,7 +3059,7 @@ impl Scene {
         if node.kind != NodeKind::Box {
             return false;
         }
-        if node.layout_props.grid_columns != GridColumns::None {
+        if node.layout_props.is_grid() {
             return false;
         }
         match node.layout_props.dir {
@@ -2499,8 +3097,7 @@ impl Scene {
                 .new_leaf_with_context(taffy::Style::default(), None)
                 .expect("taffy leaf");
         };
-        let is_stack = node.layout_props.dir == LayoutDir::Stack
-            && node.layout_props.grid_columns == GridColumns::None;
+        let is_stack = node.layout_props.dir == LayoutDir::Stack && !node.layout_props.is_grid();
         let is_scroll = node.kind == NodeKind::Scroll;
         let is_root_scroll = is_scroll && self.root == Some(node_id);
         let clip_overflow = node.paint_props.clip || is_scroll;
@@ -2535,6 +3132,30 @@ impl Scene {
             }
         }
 
+        // CSS Grid children default to `min-width: auto`, which lets wide
+        // intrinsic content blow out `minmax(0, 1fr)` tracks. Clamp to
+        // `min-width: 0` unless an explicit `layout-min-w` was set.
+        if is_relative && parent.is_grid && style.min_size.width == auto() {
+            style.min_size.width = length(0.0);
+        }
+
+        // Ellipsized text inside a `Column` or `Grid` keeps its natural width
+        // when it fits, but must never exceed its container's track/column width.
+        if is_relative
+            && (parent.dir == Some(LayoutDir::Column) || parent.is_grid)
+            && !parent.is_stack
+            && node.kind == NodeKind::Text
+            && node.text_props.wrap == TextWrap::Ellipsis
+            && node.layout_props.width == auto()
+        {
+            if style.min_size.width == auto() {
+                style.min_size.width = length(0.0);
+            }
+            if style.max_size.width == auto() {
+                style.max_size.width = percent(1.0);
+            }
+        }
+
         // Defect 2: Inside a `Row` (`Ui.hstack`), `Fill`-width text (`width: Fill`)
         // must take remaining horizontal space (`flex: 1 1 auto; min-width: 0`)
         // instead of claiming a 100% flex basis that squeezes sibling buttons.
@@ -2550,6 +3171,35 @@ impl Scene {
             if style.min_size.width == auto() {
                 style.min_size.width = length(0.0);
             }
+        }
+
+        // Ellipsized or growing text inside a `Row` defaults to `min-width: auto`,
+        // which keeps its intrinsic single-line width and pushes sibling chevrons
+        // or badges off-screen instead of shrinking and truncating with `…`.
+        if is_relative
+            && parent.dir == Some(LayoutDir::Row)
+            && !parent.is_stack
+            && node.kind == NodeKind::Text
+            && (node.text_props.wrap == TextWrap::Ellipsis || node.layout_props.grow > 0.0)
+            && style.min_size.width == auto()
+        {
+            style.min_size.width = length(0.0);
+        }
+
+        // Growing or shrinking `TextEdit` inside a flex `Row` or `Column` should
+        // shrink below its 180 DIP MaxContent width (e.g. alongside inline stepper
+        // buttons) unless an explicit `layout-min-w` was set.
+        if is_relative
+            && matches!(parent.dir, Some(LayoutDir::Row | LayoutDir::Column))
+            && !parent.is_stack
+            && node.kind == NodeKind::TextEdit
+            && (node.layout_props.grow > 0.0
+                || node.layout_props.fill_width
+                || width_is_pct_100
+                || node.layout_props.shrink > 0.0)
+            && style.min_size.width == auto()
+        {
+            style.min_size.width = length(0.0);
         }
 
         // Defect 4: Direct children of a scroll container keep their natural
@@ -2600,7 +3250,7 @@ impl Scene {
             if parent.constrains_height
                 && node.kind == NodeKind::Box
                 && node.layout_props.dir == LayoutDir::Column
-                && node.layout_props.grid_columns == GridColumns::None
+                && !node.layout_props.is_grid()
                 && node.layout_props.height == auto()
                 && node.layout_props.grow == 0.0
                 && self.subtree_has_vertical_fill(node_id)
@@ -2646,6 +3296,19 @@ impl Scene {
                     y: taffy::Overflow::Scroll,
                 },
             };
+            if node.scroll_props.scrollbar_mode == ScrollbarMode::Gutter {
+                let gutter = SCROLLBAR_GUTTER_DIP as f32;
+                if matches!(node.scroll_props.axis, ScrollAxis::Y | ScrollAxis::Both) {
+                    style.padding.right = taffy::style::LengthPercentage::length(
+                        node.layout_props.pad.right + gutter,
+                    );
+                }
+                if matches!(node.scroll_props.axis, ScrollAxis::X | ScrollAxis::Both) {
+                    style.padding.bottom = taffy::style::LengthPercentage::length(
+                        node.layout_props.pad.bottom + gutter,
+                    );
+                }
+            }
         }
 
         if node.children.is_empty()
@@ -2664,12 +3327,14 @@ impl Scene {
             id_map.insert(node_id, tid);
             tid
         } else {
+            let is_grid = node.layout_props.is_grid();
             let child_parent = ParentLayoutContext {
-                dir: if node.layout_props.grid_columns != GridColumns::None {
+                dir: if is_grid {
                     None
                 } else {
                     Some(node.layout_props.dir)
                 },
+                is_grid,
                 is_stack,
                 is_scroll,
                 is_root_scroll,
@@ -2724,6 +3389,12 @@ impl Scene {
                 return;
             };
             node.local_rect = local;
+            node.base_abs_rect = abs;
+            node.sticky_offset = (0.0, 0.0);
+            node.is_stuck_top = false;
+            node.is_stuck_bottom = false;
+            node.is_stuck_left = false;
+            node.is_stuck_right = false;
             if node.abs_rect != abs || node.parent_affine != parent_affine {
                 // A node moved or resized by layout repaints where it was
                 // and where it is now (damage-clipped rendering relies on it).
@@ -2742,6 +3413,14 @@ impl Scene {
                 node.world_affine(),
             )
         };
+        let has_sticky_children = children.iter().any(|cid| {
+            self.nodes
+                .get(cid)
+                .is_some_and(|c| c.layout_props.sticky.is_sticky())
+        });
+        if let Some(node) = self.nodes.get_mut(&node_id) {
+            node.has_sticky_children = has_sticky_children;
+        }
 
         if kind == NodeKind::Canvas {
             // Layers are not laid out: they share the canvas's box and space.
@@ -2750,6 +3429,7 @@ impl Scene {
                     && (layer.abs_rect != abs || layer.parent_affine != world)
                 {
                     layer.local_rect = Rect::from_origin_size(Point::ZERO, abs.size());
+                    layer.base_abs_rect = abs;
                     layer.abs_rect = abs;
                     layer.parent_affine = world;
                     layer.transform_rev += 1;
@@ -2757,40 +3437,412 @@ impl Scene {
             }
         } else if kind == NodeKind::Scroll {
             // Measure natural content bounds from immediate children before clamping scroll.
-            let mut max_right = 0.0_f32;
-            let mut max_bottom = 0.0_f32;
+            let mut max_right = 0.0_f64;
+            let mut max_bottom = 0.0_f64;
+            let mut h_top = 0.0_f64;
+            let mut h_bot = 0.0_f64;
+            let is_virtual = self
+                .nodes
+                .get(&node_id)
+                .is_some_and(|n| n.scroll_props.is_virtual());
             for &cid in &children {
                 if let Some(&ctid) = id_map.get(&cid)
                     && let Ok(cl) = taffy.layout(ctid)
                 {
-                    max_right = max_right.max(cl.location.x + cl.size.width);
-                    max_bottom = max_bottom.max(cl.location.y + cl.size.height);
+                    max_right = max_right.max(f64::from(cl.location.x) + f64::from(cl.size.width));
+                    max_bottom =
+                        max_bottom.max(f64::from(cl.location.y) + f64::from(cl.size.height));
+                    if is_virtual && let Some(cn) = self.nodes.get(&cid) {
+                        if cn.layout_props.sticky.top {
+                            h_top += f64::from(cl.size.height);
+                        } else if cn.layout_props.sticky.bottom {
+                            h_bot += f64::from(cl.size.height);
+                        }
+                    }
                 }
             }
-            let view_w = abs.width() as f32;
-            let view_h = abs.height() as f32;
-            let content_w = max_right.max(view_w);
-            let content_h = max_bottom.max(view_h);
-            let (clamped_x, clamped_y) = {
-                let node = self.nodes.get_mut(&node_id).expect("scroll node exists");
-                node.content_w = content_w;
-                node.content_h = content_h;
-                let max_x = (content_w - view_w).max(0.0);
-                let max_y = (content_h - view_h).max(0.0);
-                node.scroll_x = scroll_x.clamp(0.0, max_x);
-                node.scroll_y = scroll_y.clamp(0.0, max_y);
-                (node.scroll_x, node.scroll_y)
-            };
 
-            let child_ox = abs.x0 - f64::from(clamped_x);
-            let child_oy = abs.y0 - f64::from(clamped_y);
-            for cid in children {
-                self.apply_taffy_layout(taffy, id_map, cid, child_ox, child_oy, world);
+            let view_w = abs.width();
+            let view_h = abs.height();
+            let gutter_w = self.nodes.get(&node_id).map_or(0.0, |n| {
+                if n.scroll_props.scrollbar_mode == ScrollbarMode::Gutter
+                    && matches!(n.scroll_props.axis, ScrollAxis::Y | ScrollAxis::Both)
+                {
+                    SCROLLBAR_GUTTER_DIP
+                } else {
+                    0.0
+                }
+            });
+            let gutter_h = self.nodes.get(&node_id).map_or(0.0, |n| {
+                if n.scroll_props.scrollbar_mode == ScrollbarMode::Gutter
+                    && matches!(n.scroll_props.axis, ScrollAxis::X | ScrollAxis::Both)
+                {
+                    SCROLLBAR_GUTTER_DIP
+                } else {
+                    0.0
+                }
+            });
+            let eff_view_w = (view_w - gutter_w).max(0.0);
+            let eff_view_h = (view_h - gutter_h).max(0.0);
+
+            if is_virtual {
+                let (clamped_x, clamped_y, body_dy, virtual_body_h) = {
+                    let node = self.nodes.get_mut(&node_id).expect("scroll node exists");
+                    let count = node.scroll_props.virtual_count.unwrap_or(0);
+                    let row_h = node
+                        .scroll_props
+                        .virtual_row_height
+                        .unwrap_or(32.0)
+                        .max(1.0);
+                    let mounted_start = node.scroll_props.virtual_window_start.min(count);
+                    let overscan = node.scroll_props.virtual_overscan;
+                    let body_view_h = (eff_view_h - h_top - h_bot).max(0.0);
+                    let virtual_body_h = (count as f64) * row_h;
+                    let virtual_content_h = h_top + virtual_body_h + h_bot;
+                    let content_w = max_right.max(eff_view_w);
+                    node.content_w = content_w;
+                    node.content_h = virtual_content_h.max(eff_view_h);
+                    let max_x = (content_w - eff_view_w).max(0.0);
+                    let max_y = (virtual_body_h - body_view_h).max(0.0);
+                    node.scroll_x = scroll_x.clamp(0.0, max_x);
+                    node.scroll_y = scroll_y.clamp(0.0, max_y);
+                    let vs = node
+                        .virtual_scroll
+                        .get_or_insert_with(|| Box::new(VirtualScrollState::default()));
+                    vs.total_rows = count;
+                    vs.row_height = row_h;
+                    vs.mounted_start = mounted_start;
+                    vs.overscan = overscan;
+                    vs.top_chrome_h = h_top;
+                    vs.bottom_chrome_h = h_bot;
+                    vs.body_view_h = body_view_h;
+                    let body_dy = (mounted_start as f64) * row_h - node.scroll_y;
+                    (node.scroll_x, node.scroll_y, body_dy, virtual_body_h)
+                };
+
+                let child_ox = abs.x0 - clamped_x;
+                let mut bottom_cursor = abs.y0 + h_top + virtual_body_h - clamped_y;
+                for cid in children {
+                    let (is_top, is_bot) = self.nodes.get(&cid).map_or((false, false), |c| {
+                        (
+                            c.layout_props.sticky.top,
+                            !c.layout_props.sticky.top && c.layout_props.sticky.bottom,
+                        )
+                    });
+                    if is_top {
+                        self.apply_taffy_layout(
+                            taffy,
+                            id_map,
+                            cid,
+                            child_ox,
+                            abs.y0 - clamped_y,
+                            world,
+                        );
+                    } else if is_bot {
+                        let local_y = id_map
+                            .get(&cid)
+                            .and_then(|&tid| taffy.layout(tid).ok())
+                            .map_or(0.0, |l| f64::from(l.location.y));
+                        let height = id_map
+                            .get(&cid)
+                            .and_then(|&tid| taffy.layout(tid).ok())
+                            .map_or(0.0, |l| f64::from(l.size.height));
+                        self.apply_taffy_layout(
+                            taffy,
+                            id_map,
+                            cid,
+                            child_ox,
+                            bottom_cursor - local_y,
+                            world,
+                        );
+                        bottom_cursor += height;
+                    } else {
+                        self.apply_taffy_layout(
+                            taffy,
+                            id_map,
+                            cid,
+                            child_ox,
+                            abs.y0 + body_dy,
+                            world,
+                        );
+                    }
+                }
+                self.maybe_emit_viewport_window(node_id);
+            } else {
+                let content_w = max_right.max(eff_view_w);
+                let content_h = max_bottom.max(eff_view_h);
+                let (clamped_x, clamped_y) = {
+                    let node = self.nodes.get_mut(&node_id).expect("scroll node exists");
+                    node.virtual_scroll = None;
+                    node.content_w = content_w;
+                    node.content_h = content_h;
+                    let max_x = (content_w - eff_view_w).max(0.0);
+                    let max_y = (content_h - eff_view_h).max(0.0);
+                    node.scroll_x = scroll_x.clamp(0.0, max_x);
+                    node.scroll_y = scroll_y.clamp(0.0, max_y);
+                    (node.scroll_x, node.scroll_y)
+                };
+
+                let child_ox = abs.x0 - clamped_x;
+                let child_oy = abs.y0 - clamped_y;
+                for cid in children {
+                    self.apply_taffy_layout(taffy, id_map, cid, child_ox, child_oy, world);
+                }
             }
         } else {
             for cid in children {
                 self.apply_taffy_layout(taffy, id_map, cid, abs.x0, abs.y0, world);
             }
+        }
+    }
+
+    /// Evaluate virtual viewport hysteresis for `scroll_node` and emit
+    /// `SceneEvent::ViewportWindow` iff a window shift is required.
+    fn maybe_emit_viewport_window(&mut self, scroll_node: NodeId) {
+        let Some(node) = self.nodes.get_mut(&scroll_node) else {
+            return;
+        };
+        let scroll_y = node.scroll_y;
+        let Some(vs) = node.virtual_scroll.as_mut() else {
+            return;
+        };
+        let count = vs.total_rows;
+        let row_h = vs.row_height.max(1.0);
+        let body_view_h = vs.body_view_h.max(0.0);
+        let overscan = u64::from(vs.overscan);
+        let trigger_margin = overscan / 2;
+
+        let first_in_view: u64 = if count == 0 {
+            0
+        } else {
+            ((scroll_y / row_h).floor().max(0.0) as u64).min(count - 1)
+        };
+        let visible_rows: u64 = if count == 0 || body_view_h <= 0.0 {
+            0
+        } else {
+            (((scroll_y + body_view_h) / row_h).ceil().max(0.0) as u64)
+                .saturating_sub(first_in_view)
+                .max(1)
+                .min(count - first_in_view)
+        };
+        let desired_start = first_in_view.saturating_sub(overscan);
+        let desired_end = first_in_view
+            .saturating_add(visible_rows)
+            .saturating_add(overscan)
+            .min(count);
+        let desired_count = desired_end.saturating_sub(desired_start);
+
+        let emitted_end = vs.emitted_start.saturating_add(vs.emitted_count);
+        let cond_hydration = (!vs.has_emitted && count > 0)
+            || (vs.emitted_total == 0 && count > 0)
+            || (count == 0 && vs.emitted_count > 0);
+        let cond_shrank = emitted_end > count;
+        let cond_resized = visible_rows > vs.emitted_count
+            || (i128::from(desired_count) - i128::from(vs.emitted_count)).abs()
+                > i128::from(overscan);
+        let cond_hysteresis_up =
+            vs.emitted_start > 0 && first_in_view < vs.emitted_start.saturating_add(trigger_margin);
+        let cond_hysteresis_down = emitted_end < count
+            && first_in_view
+                .saturating_add(visible_rows)
+                .saturating_add(trigger_margin)
+                > emitted_end;
+
+        if cond_hydration
+            || cond_shrank
+            || cond_resized
+            || cond_hysteresis_up
+            || cond_hysteresis_down
+        {
+            vs.emitted_start = desired_start;
+            vs.emitted_count = desired_count;
+            vs.emitted_total = count;
+            vs.has_emitted = true;
+            self.virtual_window_shifts += 1;
+            self.events.push(SceneEvent::ViewportWindow {
+                node: scroll_node,
+                start: desired_start,
+                count: desired_count,
+                total: count,
+                scroll_y,
+                view_height: body_view_h,
+            });
+        }
+    }
+
+    /// Collect sticky descendants under each enclosing `prim-scroll` (pre-order)
+    /// and resolve their scrollport-clamped rects.
+    fn collect_and_resolve_sticky(&mut self, root_id: NodeId) {
+        let mut scroll_nodes = Vec::new();
+        self.collect_sticky_dfs(root_id, None, &mut scroll_nodes);
+        for scroll_id in scroll_nodes {
+            self.resolve_sticky_for_scroll(scroll_id);
+        }
+    }
+
+    fn collect_sticky_dfs(
+        &mut self,
+        node_id: NodeId,
+        enclosing_scroll: Option<NodeId>,
+        scroll_nodes: &mut Vec<NodeId>,
+    ) {
+        let Some((kind, is_sticky, children)) = self.nodes.get_mut(&node_id).map(|n| {
+            if n.kind == NodeKind::Scroll {
+                n.sticky_descendants.clear();
+            }
+            (
+                n.kind,
+                n.layout_props.sticky.is_sticky(),
+                n.children.clone(),
+            )
+        }) else {
+            return;
+        };
+
+        if is_sticky
+            && let Some(scroll_id) = enclosing_scroll
+            && let Some(scroll) = self.nodes.get_mut(&scroll_id)
+        {
+            scroll.sticky_descendants.push(node_id);
+        }
+
+        let next_scroll = if kind == NodeKind::Scroll {
+            scroll_nodes.push(node_id);
+            Some(node_id)
+        } else {
+            enclosing_scroll
+        };
+
+        for cid in children {
+            self.collect_sticky_dfs(cid, next_scroll, scroll_nodes);
+        }
+    }
+
+    /// Fast O(sticky) clamping pass for all sticky descendants of `scroll_id`.
+    /// Called both after full layout and on fast-path `scroll_to`.
+    fn resolve_sticky_for_scroll(&mut self, scroll_id: NodeId) {
+        let Some((sticky_ids, scroll_v, scroll_cb)) = self.nodes.get(&scroll_id).map(|s| {
+            let mut v = s.content_rect();
+            if s.scroll_props.scrollbar_mode == ScrollbarMode::Gutter {
+                if matches!(s.scroll_props.axis, ScrollAxis::Y | ScrollAxis::Both) {
+                    v.x1 = (v.x1 - SCROLLBAR_GUTTER_DIP).max(v.x0);
+                }
+                if matches!(s.scroll_props.axis, ScrollAxis::X | ScrollAxis::Both) {
+                    v.y1 = (v.y1 - SCROLLBAR_GUTTER_DIP).max(v.y0);
+                }
+            }
+            let cb_x0 = v.x0 - s.scroll_x;
+            let cb_y0 = v.y0 - s.scroll_y;
+            let cb = Rect::new(
+                cb_x0,
+                cb_y0,
+                cb_x0 + s.content_w.max(v.width()),
+                cb_y0 + s.content_h.max(v.height()),
+            );
+            (s.sticky_descendants.clone(), v, cb)
+        }) else {
+            return;
+        };
+
+        if sticky_ids.is_empty() {
+            return;
+        }
+
+        // 1. Undo any previously applied sticky offsets so every node in this
+        // scrollport starts from its exact scrolled `base_abs_rect`.
+        let mut prev_offsets: Vec<(NodeId, (f64, f64))> = Vec::with_capacity(sticky_ids.len());
+        for &sid in &sticky_ids {
+            let old = self.nodes.get(&sid).map_or((0.0, 0.0), |n| n.sticky_offset);
+            prev_offsets.push((sid, old));
+            if old.0 != 0.0 || old.1 != 0.0 {
+                self.offset_subtree_abs_only(sid, -old.0, -old.1);
+                if let Some(n) = self.nodes.get_mut(&sid) {
+                    n.sticky_offset = (0.0, 0.0);
+                    n.is_stuck_top = false;
+                    n.is_stuck_bottom = false;
+                    n.is_stuck_left = false;
+                    n.is_stuck_right = false;
+                }
+            }
+        }
+
+        // 2. Clamp in pre-order (ancestors like sticky-top header resolve before
+        // sticky-left cells inside them).
+        for (sid, old_off) in prev_offsets {
+            let Some((sticky, inset, base, parent_id)) = self.nodes.get(&sid).map(|n| {
+                (
+                    n.layout_props.sticky,
+                    n.layout_props.inset,
+                    n.abs_rect,
+                    n.parent,
+                )
+            }) else {
+                continue;
+            };
+            if !sticky.is_sticky() {
+                continue;
+            }
+            let cb = match parent_id {
+                Some(pid) if pid == scroll_id => scroll_cb,
+                Some(pid) => self
+                    .nodes
+                    .get(&pid)
+                    .map_or(scroll_cb, SceneNode::content_rect),
+                None => scroll_cb,
+            };
+
+            let resolve_inset = |lpa: taffy::style::LengthPercentageAuto, ref_len: f64| -> f64 {
+                use taffy::MaybeResolve;
+                f64::from(
+                    lpa.maybe_resolve(Some(ref_len as f32), |_, _| 0.0)
+                        .unwrap_or(0.0),
+                )
+            };
+            let inset_top = resolve_inset(inset[0], scroll_v.height());
+            let inset_right = resolve_inset(inset[1], scroll_v.width());
+            let inset_bottom = resolve_inset(inset[2], scroll_v.height());
+            let inset_left = resolve_inset(inset[3], scroll_v.width());
+
+            let mut sticky_dy = 0.0_f64;
+            if sticky.top {
+                let min_y = scroll_v.y0 + inset_top;
+                let max_y = (cb.y1 - base.height()).max(base.y0);
+                let target_y0 = base.y0.max(min_y).min(max_y);
+                sticky_dy = target_y0 - base.y0;
+            } else if sticky.bottom {
+                let max_y1 = scroll_v.y1 - inset_bottom;
+                let min_y1 = (cb.y0 + base.height()).min(base.y1);
+                let target_y1 = base.y1.min(max_y1).max(min_y1);
+                sticky_dy = target_y1 - base.y1;
+            }
+
+            let mut sticky_dx = 0.0_f64;
+            if sticky.left {
+                let min_x = scroll_v.x0 + inset_left;
+                let max_x = (cb.x1 - base.width()).max(base.x0);
+                let target_x0 = base.x0.max(min_x).min(max_x);
+                sticky_dx = target_x0 - base.x0;
+            } else if sticky.right {
+                let max_x1 = scroll_v.x1 - inset_right;
+                let min_x1 = (cb.x0 + base.width()).min(base.x1);
+                let target_x1 = base.x1.min(max_x1).max(min_x1);
+                sticky_dx = target_x1 - base.x1;
+            }
+
+            if sticky_dx != 0.0 || sticky_dy != 0.0 {
+                self.offset_subtree_abs_only(sid, sticky_dx, sticky_dy);
+            }
+            if let Some(n) = self.nodes.get_mut(&sid) {
+                n.sticky_offset = (sticky_dx, sticky_dy);
+                n.is_stuck_top = sticky.top && sticky_dy > 0.5;
+                n.is_stuck_bottom = sticky.bottom && sticky_dy < -0.5;
+                n.is_stuck_left = sticky.left && sticky_dx > 0.5;
+                n.is_stuck_right = sticky.right && sticky_dx < -0.5;
+            }
+            if (sticky_dx - old_off.0).abs() > 1e-6 || (sticky_dy - old_off.1).abs() > 1e-6 {
+                self.refresh_affines_below(sid);
+            }
+            self.sticky_resolves += 1;
         }
     }
 
@@ -2913,17 +3965,150 @@ impl Scene {
     /// `(scroll_y, viewport_height)` in DIPs, or `None` if `scroll_node` is not
     /// a scroll container in this scene.
     #[must_use]
-    pub fn visible_scroll_range(&self, scroll_node: NodeId) -> Option<(f32, f32)> {
+    pub fn visible_scroll_range(&self, scroll_node: NodeId) -> Option<(f64, f64)> {
         let node = self.nodes.get(&scroll_node)?;
-        (node.kind == NodeKind::Scroll).then(|| (node.scroll_y, node.abs_rect.height() as f32))
+        (node.kind == NodeKind::Scroll).then(|| (node.scroll_y, node.abs_rect.height()))
     }
 
-    /// Scroll a `prim-scroll` node to offset `(x, y)` DIPs, clamped to
+    /// Current virtual viewport window `(emitted_start, emitted_count, total_rows)`
+    /// for a virtual `prim-scroll` node, or `None` if not in virtual mode.
+    #[must_use]
+    pub fn virtual_window(&self, scroll_node: NodeId) -> Option<(u64, u64, u64)> {
+        let node = self.nodes.get(&scroll_node)?;
+        let vs = node.virtual_scroll.as_deref()?;
+        Some((vs.emitted_start, vs.emitted_count, vs.total_rows))
+    }
+
+    /// Compute `(max_scroll_x, max_scroll_y)` in exact `f64` DIPs for a scroll node.
+    #[must_use]
+    pub(crate) fn scroll_max_offsets(node: &SceneNode) -> (f64, f64) {
+        let gutter_w = if node.scroll_props.scrollbar_mode == ScrollbarMode::Gutter
+            && matches!(node.scroll_props.axis, ScrollAxis::Y | ScrollAxis::Both)
+        {
+            SCROLLBAR_GUTTER_DIP
+        } else {
+            0.0
+        };
+        let gutter_h = if node.scroll_props.scrollbar_mode == ScrollbarMode::Gutter
+            && matches!(node.scroll_props.axis, ScrollAxis::X | ScrollAxis::Both)
+        {
+            SCROLLBAR_GUTTER_DIP
+        } else {
+            0.0
+        };
+        let eff_view_w = (node.abs_rect.width() - gutter_w).max(0.0);
+        let eff_view_h = (node.abs_rect.height() - gutter_h).max(0.0);
+        let max_x = (node.content_w - eff_view_w).max(0.0);
+        let max_y = if let Some(vs) = node.virtual_scroll.as_deref() {
+            let virtual_body_h = (vs.total_rows as f64) * vs.row_height.max(1.0);
+            (virtual_body_h - vs.body_view_h).max(0.0)
+        } else {
+            (node.content_h - eff_view_h).max(0.0)
+        };
+        (max_x, max_y)
+    }
+
+    /// Compute built-in Fluent 2 scrollbar geometry for `node` along `axis`.
+    #[must_use]
+    pub(crate) fn scrollbar_geom(node: &SceneNode, axis: ScrollbarAxis) -> Option<ScrollbarGeom> {
+        if node.kind != NodeKind::Scroll
+            || node.scroll_props.scrollbar_mode == ScrollbarMode::Hidden
+        {
+            return None;
+        }
+        let (max_x, max_y) = Self::scroll_max_offsets(node);
+        let has_v =
+            matches!(node.scroll_props.axis, ScrollAxis::Y | ScrollAxis::Both) && max_y > 0.5;
+        let has_h =
+            matches!(node.scroll_props.axis, ScrollAxis::X | ScrollAxis::Both) && max_x > 0.5;
+        let corner = if has_v && has_h {
+            SCROLLBAR_GUTTER_DIP
+        } else {
+            0.0
+        };
+        let r = node.abs_rect;
+        match axis {
+            ScrollbarAxis::Vertical => {
+                if !has_v || r.height() <= 0.0 || r.width() <= 0.0 {
+                    return None;
+                }
+                let track_len = (r.height() - corner).max(0.0);
+                if track_len <= 0.0 {
+                    return None;
+                }
+                let view_len = node
+                    .virtual_scroll
+                    .as_deref()
+                    .map_or(r.height(), |vs| vs.body_view_h.max(1.0));
+                let content_len = node
+                    .virtual_scroll
+                    .as_deref()
+                    .map_or(node.content_h, |vs| {
+                        (vs.total_rows as f64) * vs.row_height.max(1.0)
+                    })
+                    .max(view_len);
+                let thumb_len = ((view_len / content_len) * track_len)
+                    .clamp(SCROLLBAR_MIN_THUMB_DIP.min(track_len), track_len);
+                let travel = (track_len - thumb_len).max(0.0);
+                let frac = if max_y > 0.0 {
+                    (node.scroll_y / max_y).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let thumb_pos = frac * travel;
+                let x0 = (r.x1 - SCROLLBAR_GUTTER_DIP).max(r.x0);
+                let track_rect = Rect::new(x0, r.y0, r.x1, r.y0 + track_len);
+                let thumb_rect =
+                    Rect::new(x0, r.y0 + thumb_pos, r.x1, r.y0 + thumb_pos + thumb_len);
+                Some(ScrollbarGeom {
+                    track_rect,
+                    thumb_rect,
+                    track_travel: travel,
+                    max_scroll: max_y,
+                    page_size: view_len,
+                })
+            }
+            ScrollbarAxis::Horizontal => {
+                if !has_h || r.height() <= 0.0 || r.width() <= 0.0 {
+                    return None;
+                }
+                let track_len = (r.width() - corner).max(0.0);
+                if track_len <= 0.0 {
+                    return None;
+                }
+                let view_len = r.width();
+                let content_len = node.content_w.max(view_len);
+                let thumb_len = ((view_len / content_len) * track_len)
+                    .clamp(SCROLLBAR_MIN_THUMB_DIP.min(track_len), track_len);
+                let travel = (track_len - thumb_len).max(0.0);
+                let frac = if max_x > 0.0 {
+                    (node.scroll_x / max_x).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let thumb_pos = frac * travel;
+                let y0 = (r.y1 - SCROLLBAR_GUTTER_DIP).max(r.y0);
+                let track_rect = Rect::new(r.x0, y0, r.x0 + track_len, r.y1);
+                let thumb_rect =
+                    Rect::new(r.x0 + thumb_pos, y0, r.x0 + thumb_pos + thumb_len, r.y1);
+                Some(ScrollbarGeom {
+                    track_rect,
+                    thumb_rect,
+                    track_travel: travel,
+                    max_scroll: max_x,
+                    page_size: view_len,
+                })
+            }
+        }
+    }
+
+    /// Scroll a `prim-scroll` node to exact `f64` offset `(x, y)` DIPs, clamped to
     /// `0..=content - viewport` along each axis its `scroll-axis` allows (the
     /// other axis keeps its offset). Emits `SceneEvent::Scroll` when the offset
-    /// changes. Called before the next `layout`, the request is clamped and
-    /// reported once that layout has measured the content.
-    pub fn scroll_to(&mut self, scroll_node: NodeId, x: f32, y: f32) {
+    /// changes (and `SceneEvent::ViewportWindow` for virtual viewports iff
+    /// hysteresis triggers). Called before the next `layout`, the request is
+    /// clamped and reported once that layout has measured the content.
+    pub fn scroll_to(&mut self, scroll_node: NodeId, x: f64, y: f64) {
         let layout_stale = self.layout_dirty;
         let Some(node) = self.nodes.get_mut(&scroll_node) else {
             return;
@@ -2937,12 +4122,9 @@ impl Scene {
             ScrollAxis::Both => (true, true),
         };
         let (max_x, max_y) = if layout_stale {
-            (f32::INFINITY, f32::INFINITY)
+            (f64::INFINITY, f64::INFINITY)
         } else {
-            (
-                (node.content_w - node.abs_rect.width() as f32).max(0.0),
-                (node.content_h - node.abs_rect.height() as f32).max(0.0),
-            )
+            Self::scroll_max_offsets(node)
         };
         let next_x = if allow_x {
             x.clamp(0.0, max_x)
@@ -2954,13 +4136,12 @@ impl Scene {
         } else {
             node.scroll_y
         };
-        if (next_x - node.scroll_x).abs() <= f32::EPSILON
-            && (next_y - node.scroll_y).abs() <= f32::EPSILON
-        {
+        if (next_x - node.scroll_x).abs() <= 1e-9 && (next_y - node.scroll_y).abs() <= 1e-9 {
             return;
         }
         let dx = next_x - node.scroll_x;
         let dy = next_y - node.scroll_y;
+        let is_virtual = node.virtual_scroll.is_some();
         node.scroll_x = next_x;
         node.scroll_y = next_y;
         if layout_stale {
@@ -2974,16 +4155,174 @@ impl Scene {
         let bounds = node.damage_bounds();
         let children = node.children.clone();
         for cid in children {
-            self.offset_subtree_rects(cid, -f64::from(dx), -f64::from(dy));
+            self.offset_subtree_rects(cid, -dx, -dy);
             self.refresh_affines_below(cid);
         }
+        self.resolve_sticky_for_scroll(scroll_node);
         self.damage.mark_rect(bounds);
-        self.push_scroll_event(scroll_node);
+        if is_virtual {
+            self.maybe_emit_viewport_window(scroll_node);
+        } else {
+            self.push_scroll_event(scroll_node);
+        }
+    }
+
+    /// Programmatically scroll a virtual `prim-scroll` to logical row `index`.
+    pub fn scroll_to_index(
+        &mut self,
+        scroll_node: NodeId,
+        index: u64,
+        align: ScrollAlign,
+        behavior: ScrollBehavior,
+    ) {
+        let Some((cur_x, cur_y, target_y)) = self.nodes.get(&scroll_node).and_then(|n| {
+            if n.kind != NodeKind::Scroll {
+                return None;
+            }
+            let vs = n.virtual_scroll.as_deref()?;
+            if vs.total_rows == 0 {
+                return Some((n.scroll_x, n.scroll_y, 0.0));
+            }
+            let row_h = vs.row_height.max(1.0);
+            let clamped_idx = index.min(vs.total_rows - 1);
+            let row_top = (clamped_idx as f64) * row_h;
+            let row_bot = row_top + row_h;
+            let body_view_h = vs.body_view_h;
+            let raw_y = match align {
+                ScrollAlign::Start => row_top,
+                ScrollAlign::Center => row_top - (body_view_h - row_h) * 0.5,
+                ScrollAlign::End => row_bot - body_view_h,
+                ScrollAlign::Nearest => {
+                    if row_top < n.scroll_y {
+                        row_top
+                    } else if row_bot > n.scroll_y + body_view_h {
+                        row_bot - body_view_h
+                    } else {
+                        n.scroll_y
+                    }
+                }
+            };
+            let (_, max_y) = Self::scroll_max_offsets(n);
+            Some((n.scroll_x, n.scroll_y, raw_y.clamp(0.0, max_y)))
+        }) else {
+            return;
+        };
+
+        self.start_or_jump_scroll(scroll_node, cur_x, target_y, behavior, (cur_x, cur_y));
+    }
+
+    /// Programmatically scroll a `prim-scroll` to exact `f64` offsets.
+    pub fn scroll_to_offset(
+        &mut self,
+        scroll_node: NodeId,
+        x: Option<f64>,
+        y: Option<f64>,
+        behavior: ScrollBehavior,
+    ) {
+        let Some((cur_x, cur_y, target_x, target_y)) = self.nodes.get(&scroll_node).and_then(|n| {
+            if n.kind != NodeKind::Scroll {
+                return None;
+            }
+            let (max_x, max_y) = Self::scroll_max_offsets(n);
+            let tx = x
+                .filter(|v| v.is_finite())
+                .map_or(n.scroll_x, |v| v.clamp(0.0, max_x));
+            let ty = y
+                .filter(|v| v.is_finite())
+                .map_or(n.scroll_y, |v| v.clamp(0.0, max_y));
+            Some((n.scroll_x, n.scroll_y, tx, ty))
+        }) else {
+            return;
+        };
+        self.start_or_jump_scroll(scroll_node, target_x, target_y, behavior, (cur_x, cur_y));
+    }
+
+    /// Programmatically scroll a `prim-scroll` by `(dx, dy)` DIPs.
+    pub fn scroll_by_delta(
+        &mut self,
+        scroll_node: NodeId,
+        dx: f64,
+        dy: f64,
+        behavior: ScrollBehavior,
+    ) {
+        if !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        let Some((cur_x, cur_y, max_x, max_y)) = self.nodes.get(&scroll_node).and_then(|n| {
+            if n.kind != NodeKind::Scroll {
+                return None;
+            }
+            let (mx, my) = Self::scroll_max_offsets(n);
+            Some((n.scroll_x, n.scroll_y, mx, my))
+        }) else {
+            return;
+        };
+        let target_x = (cur_x + dx).clamp(0.0, max_x);
+        let target_y = (cur_y + dy).clamp(0.0, max_y);
+        self.start_or_jump_scroll(scroll_node, target_x, target_y, behavior, (cur_x, cur_y));
+    }
+
+    fn start_or_jump_scroll(
+        &mut self,
+        scroll_node: NodeId,
+        target_x: f64,
+        target_y: f64,
+        behavior: ScrollBehavior,
+        current: (f64, f64),
+    ) {
+        self.smooth_scrolls.retain(|a| a.node != scroll_node);
+        if behavior == ScrollBehavior::Instant || self.reduced_motion || self.layout_dirty {
+            self.scroll_to(scroll_node, target_x, target_y);
+        } else if (target_x - current.0).abs() > 1e-6 || (target_y - current.1).abs() > 1e-6 {
+            self.smooth_scrolls.push(SmoothScrollAnim {
+                node: scroll_node,
+                start_x: current.0,
+                start_y: current.1,
+                target_x,
+                target_y,
+                start_ms: self.now_ms,
+                duration_ms: SMOOTH_SCROLL_DURATION_MS,
+            });
+        }
+    }
+
+    fn step_smooth_scrolls(&mut self, now_ms: u64) -> bool {
+        if self.smooth_scrolls.is_empty() {
+            return false;
+        }
+        let anims = std::mem::take(&mut self.smooth_scrolls);
+        let mut remaining = Vec::new();
+        for anim in anims {
+            if !self.is_live_in_tree(anim.node) {
+                continue;
+            }
+            let elapsed = now_ms.saturating_sub(anim.start_ms);
+            if elapsed >= anim.duration_ms || anim.duration_ms == 0 {
+                self.scroll_to(anim.node, anim.target_x, anim.target_y);
+            } else {
+                let u = (elapsed as f64) / (anim.duration_ms as f64);
+                let eased = 1.0 - (1.0 - u).powi(3);
+                let x = anim.start_x + (anim.target_x - anim.start_x) * eased;
+                let y = anim.start_y + (anim.target_y - anim.start_y) * eased;
+                self.scroll_to(anim.node, x, y);
+                remaining.push(anim);
+            }
+        }
+        self.smooth_scrolls = remaining;
+        !self.smooth_scrolls.is_empty()
     }
 
     fn flush_pending_scroll_events(&mut self) {
         for id in std::mem::take(&mut self.pending_scroll_events) {
-            self.push_scroll_event(id);
+            let is_virtual = self
+                .nodes
+                .get(&id)
+                .is_some_and(|n| n.virtual_scroll.is_some());
+            if is_virtual {
+                self.maybe_emit_viewport_window(id);
+            } else {
+                self.push_scroll_event(id);
+            }
         }
     }
 
@@ -2998,8 +4337,8 @@ impl Scene {
             node: scroll_node,
             x: node.scroll_x,
             y: node.scroll_y,
-            view_w: node.abs_rect.width() as f32,
-            view_h: node.abs_rect.height() as f32,
+            view_w: node.abs_rect.width(),
+            view_h: node.abs_rect.height(),
             content_w: node.content_w,
             content_h: node.content_h,
         });
@@ -3011,8 +4350,9 @@ impl Scene {
 
     /// Hit-test a logical DIP point `(x_dip, y_dip)` against the committed tree.
     ///
-    /// Returns the front-most (deepest, last-child) node containing the point,
-    /// respecting `clip`, `prim-scroll` viewport clipping, `scale`, `radius`,
+    /// Returns the front-most (deepest, highest sticky rank, last-child) node
+    /// containing the point, respecting `clip`, `prim-scroll` viewport clipping,
+    /// `scale`, `radius`, `layout-sticky` stacking rank (`3 -> 2 -> 1 -> 0`),
     /// and `ShapeKind::Circle`.
     #[must_use]
     pub fn hit_test(&self, x_dip: f32, y_dip: f32) -> Option<NodeId> {
@@ -3034,10 +4374,28 @@ impl Scene {
             // the hit node.
             return (inside_box && node.input_props.pick != PickMode::None).then_some(node_id);
         }
-        // Children are painted in order, so reverse order is front-to-back.
-        for &child_id in node.children.iter().rev() {
-            if let Some(hit) = self.hit_test_node(child_id, local_pt) {
-                return Some(hit);
+        // Children are painted in sticky rank order (0 -> 1 -> 2 -> 3), DOM order
+        // within each rank; hit-testing runs in exact reverse (3 -> 2 -> 1 -> 0,
+        // reverse DOM order within each rank).
+        if !node.has_sticky_children {
+            for &child_id in node.children.iter().rev() {
+                if let Some(hit) = self.hit_test_node(child_id, local_pt) {
+                    return Some(hit);
+                }
+            }
+        } else {
+            for rank in (0u8..=3u8).rev() {
+                for &child_id in node.children.iter().rev() {
+                    let child_rank = self
+                        .nodes
+                        .get(&child_id)
+                        .map_or(0, |c| c.layout_props.sticky.paint_rank());
+                    if child_rank == rank
+                        && let Some(hit) = self.hit_test_node(child_id, local_pt)
+                    {
+                        return Some(hit);
+                    }
+                }
             }
         }
         point_hits_node(node, local_pt, inside_box).then_some(node_id)
@@ -3106,11 +4464,71 @@ impl Scene {
         let Some(node) = self.nodes.get(&node_id) else {
             return;
         };
+        if node.is_radio_group || node.a11y.role == Some(A11yRole::RadioGroup) {
+            if !node.is_enabled() {
+                return;
+            }
+            if node.is_focus_eligible() {
+                out.push(node_id);
+            }
+            let mut radios = Vec::new();
+            let mut other = Vec::new();
+            for &cid in &node.children {
+                self.collect_radio_group_members(cid, &mut radios, &mut other);
+            }
+            // Roving tabindex: a radio group contributes a single Tab stop:
+            // the currently focused radio (if inside this group so Tab/Shift+Tab
+            // cleanly exits), else the checked/selected enabled radio, else the
+            // first enabled radio.
+            if let Some(tab_stop) = self
+                .focused
+                .filter(|f| radios.contains(f))
+                .or_else(|| {
+                    radios.iter().copied().find(|&r| {
+                        self.nodes.get(&r).is_some_and(|n| {
+                            n.a11y.checked == Some(A11yChecked::True)
+                                || n.a11y.selected == Some(true)
+                        })
+                    })
+                })
+                .or_else(|| radios.first().copied())
+            {
+                out.push(tab_stop);
+            }
+            out.extend(other);
+            return;
+        }
         if node.is_focus_eligible() {
             out.push(node_id);
         }
         for &cid in &node.children {
             self.collect_focusable(cid, out);
+        }
+    }
+
+    fn collect_radio_group_members(
+        &self,
+        node_id: NodeId,
+        radios: &mut Vec<NodeId>,
+        other: &mut Vec<NodeId>,
+    ) {
+        let Some(node) = self.nodes.get(&node_id) else {
+            return;
+        };
+        if !node.is_enabled() {
+            return;
+        }
+        if node.a11y.role == Some(A11yRole::Radio) {
+            if node.is_focus_eligible() {
+                radios.push(node_id);
+            }
+            return;
+        }
+        if node.is_focus_eligible() {
+            other.push(node_id);
+        }
+        for &cid in &node.children {
+            self.collect_radio_group_members(cid, radios, other);
         }
     }
 
@@ -3162,9 +4580,10 @@ impl Scene {
         // Gesture boundary: flush any pending coalesced move first.
         self.flush_pending_move();
         // Cancel any prior active capture cleanly before starting a new press.
-        if self.captured.is_some() {
+        if self.captured.is_some() || !matches!(self.drag_state, DragState::Idle) {
             self.cancel_capture();
         }
+        self.scrollbar_drag = None;
 
         let Some(hit) = self.hit_test(x_dip, y_dip) else {
             let old_pressed = self.pressed.take();
@@ -3173,6 +4592,15 @@ impl Scene {
             }
             return;
         };
+
+        // Built-in Fluent 2 scrollbar thumb drag & track paging take priority
+        // over inner content when clicking inside the 12 DIP scrollbar lane of
+        // the nearest scrollable ancestor.
+        if button == PointerButton::Primary
+            && self.try_scrollbar_pointer_down(hit, Point::new(f64::from(x_dip), f64::from(y_dip)))
+        {
+            return;
+        }
 
         // Focus nearest focus-eligible ancestor on primary press.
         if button == PointerButton::Primary
@@ -3192,6 +4620,13 @@ impl Scene {
                         &mut self.font_cx,
                         &mut self.layout_cx,
                     );
+                    if let Some((anchor, focus)) = edit.take_selection_change() {
+                        self.events.push(SceneEvent::SelectionChange {
+                            node: focus_target,
+                            anchor,
+                            focus,
+                        });
+                    }
                 }
                 let bounds = node.damage_bounds();
                 self.damage.mark_rect(bounds);
@@ -3206,6 +4641,33 @@ impl Scene {
         } else {
             None
         };
+
+        // Arm pending in-scene drag if an enabled ancestor declares `drag-source`
+        // and no closer descendant owns `CapturePolicy::OnPress` (e.g. column resize gripper).
+        if button == PointerButton::Primary
+            && let Some(drag_source) = self.find_ancestor(hit, |n| {
+                !n.is_effectively_disabled() && n.drag_props.source.is_some()
+            })
+        {
+            let shadowed_by_capture = capture_target
+                .is_some_and(|cap| cap != drag_source && self.is_ancestor_of(drag_source, cap));
+            if !shadowed_by_capture
+                && let Some(src) = self.nodes.get(&drag_source)
+                && let Some(source_key) = src.drag_props.source.clone()
+            {
+                let start_pt = Point::new(f64::from(x_dip), f64::from(y_dip));
+                self.drag_state = DragState::Pending {
+                    source_node: drag_source,
+                    source_key,
+                    channel: src.drag_props.channel.clone(),
+                    threshold: src.drag_props.threshold,
+                    axis: src.drag_props.axis,
+                    ghost: src.drag_props.ghost.clone(),
+                    start_pt,
+                    grab_offset: start_pt - src.abs_rect.origin(),
+                };
+            }
+        }
 
         let target = capture_target.unwrap_or(hit);
         if !self.nodes.get(&target).is_some_and(SceneNode::is_enabled) {
@@ -3235,27 +4697,40 @@ impl Scene {
             y_dip,
             button,
         });
-        // Re-picked at the press itself, never taken from hover state.
-        self.mark_press = self.pick_mark(hit, x_dip, y_dip).map(|mark| {
-            self.events
-                .push(self.mark_event(MarkEventKind::Press, &mark, button));
-            (mark, button)
-        });
-        // A primary press on a pannable canvas's background (or on a mark
-        // that does not pick) starts a drag pan.
+        // Check whether this primary press initiates a canvas brush or lasso
+        // selection gesture (`Alt+drag` lasso, `Shift+drag` brush, or explicit
+        // `drag:brush-*` / `drag:lasso`) before normal mark-press / pan.
+        let mut started_selection = false;
         if button == PointerButton::Primary
-            && self.mark_press.is_none()
             && let Some(canvas) = self.find_ancestor(hit, |n| n.kind == NodeKind::Canvas)
-            && self
-                .nodes
-                .get(&canvas)
-                .is_some_and(|n| n.is_enabled() && n.canvas_props.interaction.pan)
         {
-            if self.captured.is_none() {
-                self.captured = Some(canvas);
+            started_selection = self.try_begin_selection_drag(canvas, x_dip, y_dip);
+        }
+
+        if !started_selection {
+            // Re-picked at the press itself, never taken from hover state.
+            self.mark_press = self.pick_mark(hit, x_dip, y_dip).map(|mark| {
+                self.events
+                    .push(self.mark_event(MarkEventKind::Press, &mark, button));
+                (mark, button)
+            });
+            // A primary press on a pannable canvas's background (or on a mark
+            // that does not pick) starts a drag pan when `drag == DragMode::Pan`.
+            if button == PointerButton::Primary
+                && self.mark_press.is_none()
+                && let Some(canvas) = self.find_ancestor(hit, |n| n.kind == NodeKind::Canvas)
+                && self.nodes.get(&canvas).is_some_and(|n| {
+                    n.is_enabled()
+                        && n.canvas_props.interaction.pan
+                        && n.canvas_props.interaction.drag == DragMode::Pan
+                })
+            {
+                if self.captured.is_none() {
+                    self.captured = Some(canvas);
+                }
+                self.pan_drag = Some((canvas, Point::new(f64::from(x_dip), f64::from(y_dip))));
+                self.pan_drag_step(ViewportPhase::Begin, x_dip, y_dip);
             }
-            self.pan_drag = Some((canvas, Point::new(f64::from(x_dip), f64::from(y_dip))));
-            self.pan_drag_step(ViewportPhase::Begin, x_dip, y_dip);
         }
     }
 
@@ -3267,10 +4742,47 @@ impl Scene {
         if !self.input_open() {
             return;
         }
+        let pt = Point::new(f64::from(x_dip), f64::from(y_dip));
+        if let Some(drag) = self.scrollbar_drag {
+            if !self.is_live_in_tree(drag.node) {
+                self.scrollbar_drag = None;
+            } else {
+                let cur_ptr = match drag.axis {
+                    ScrollbarAxis::Vertical => pt.y,
+                    ScrollbarAxis::Horizontal => pt.x,
+                };
+                let d_px = cur_ptr - drag.start_pointer;
+                let next_offset = if drag.track_travel > 0.0 {
+                    (drag.start_scroll + (d_px / drag.track_travel) * drag.max_scroll)
+                        .clamp(0.0, drag.max_scroll)
+                } else {
+                    drag.start_scroll
+                };
+                if let Some((cur_x, cur_y)) =
+                    self.nodes.get(&drag.node).map(|n| (n.scroll_x, n.scroll_y))
+                {
+                    match drag.axis {
+                        ScrollbarAxis::Vertical => self.scroll_to(drag.node, cur_x, next_offset),
+                        ScrollbarAxis::Horizontal => self.scroll_to(drag.node, next_offset, cur_y),
+                    }
+                }
+                return;
+            }
+        }
+
+        if self.handle_drag_pointer_move(pt) {
+            return;
+        }
+
+        if self.selection_drag.is_some() {
+            self.selection_drag_move(x_dip, y_dip);
+            return;
+        }
         if self.pan_drag.is_some() {
             self.pan_drag_step(ViewportPhase::Update, x_dip, y_dip);
         }
         let hit = self.hit_test(x_dip, y_dip);
+        self.update_scrollbar_hover(hit, pt);
         self.update_hover(hit);
         let mark = hit.and_then(|h| self.pick_mark(h, x_dip, y_dip));
         self.set_mark_hover(mark);
@@ -3309,6 +4821,13 @@ impl Scene {
                     &mut self.font_cx,
                     &mut self.layout_cx,
                 );
+                if let Some((anchor, focus)) = edit.take_selection_change() {
+                    self.events.push(SceneEvent::SelectionChange {
+                        node: target,
+                        anchor,
+                        focus,
+                    });
+                }
             }
             let bounds = node.damage_bounds();
             self.damage.mark_rect(bounds);
@@ -3335,8 +4854,21 @@ impl Scene {
         if !self.input_open() {
             return;
         }
+        if let Some(drag) = self.scrollbar_drag.take() {
+            if let Some(node) = self.nodes.get(&drag.node) {
+                self.damage.mark_rect(node.damage_bounds());
+            }
+            return;
+        }
+        let pt = Point::new(f64::from(x_dip), f64::from(y_dip));
+        if self.handle_drag_pointer_up(pt, button) {
+            return;
+        }
         // Flush any coalesced move BEFORE terminal PointerUp so order is strictly preserved.
         self.flush_pending_move();
+        if button == PointerButton::Primary && self.selection_drag.is_some() {
+            self.selection_drag_finish(x_dip, y_dip, false);
+        }
         if button == PointerButton::Primary && self.pan_drag.is_some() {
             self.pan_drag_step(ViewportPhase::End, x_dip, y_dip);
         }
@@ -3402,6 +4934,15 @@ impl Scene {
     /// Emits `SceneEvent::PointerCancel` at most once per captured press.
     pub fn cancel_capture(&mut self) {
         self.flush_pending_move();
+        if let Some(drag) = self.scrollbar_drag.take()
+            && let Some(node) = self.nodes.get(&drag.node)
+        {
+            self.damage.mark_rect(node.damage_bounds());
+        }
+        self.cancel_drag();
+        if self.selection_drag.is_some() {
+            self.selection_drag_finish(0.0, 0.0, true);
+        }
         if let Some((_, last)) = self.pan_drag {
             self.pan_drag_step(ViewportPhase::Cancel, last.x as f32, last.y as f32);
         }
@@ -3416,8 +4957,517 @@ impl Scene {
 
     /// Clear hover when the pointer leaves the window client area.
     pub fn pointer_leave(&mut self) {
+        if let Some((sid, _)) = self.scrollbar_hover.take()
+            && let Some(node) = self.nodes.get(&sid)
+        {
+            self.damage.mark_rect(node.damage_bounds());
+        }
         self.update_hover(None);
         self.set_mark_hover(None);
+    }
+
+    // -------------------------------------------------------------------------
+    // Built-In Scrollbar Interaction & In-Scene Drag-and-Drop Helpers
+    // -------------------------------------------------------------------------
+
+    fn find_scrollbar_hit(
+        &self,
+        hit: NodeId,
+        pt: Point,
+    ) -> Option<(NodeId, ScrollbarAxis, ScrollbarGeom)> {
+        let mut cur = Some(hit);
+        let mut depth = 0usize;
+        while let Some(nid) = cur {
+            let node = self.nodes.get(&nid)?;
+            if node.kind == NodeKind::Scroll && node.is_enabled() {
+                if let Some(geom) = Self::scrollbar_geom(node, ScrollbarAxis::Vertical)
+                    && geom.track_rect.contains(pt)
+                {
+                    return Some((nid, ScrollbarAxis::Vertical, geom));
+                }
+                if let Some(geom) = Self::scrollbar_geom(node, ScrollbarAxis::Horizontal)
+                    && geom.track_rect.contains(pt)
+                {
+                    return Some((nid, ScrollbarAxis::Horizontal, geom));
+                }
+            }
+            depth += 1;
+            if depth > self.nodes.len() {
+                break;
+            }
+            cur = node.parent;
+        }
+        None
+    }
+
+    fn try_scrollbar_pointer_down(&mut self, hit: NodeId, pt: Point) -> bool {
+        let Some((scroll_id, axis, geom)) = self.find_scrollbar_hit(hit, pt) else {
+            return false;
+        };
+        let Some((cur_x, cur_y, bounds)) = self
+            .nodes
+            .get(&scroll_id)
+            .map(|n| (n.scroll_x, n.scroll_y, n.damage_bounds()))
+        else {
+            return false;
+        };
+        if geom.thumb_rect.contains(pt) {
+            let (start_pointer, start_scroll) = match axis {
+                ScrollbarAxis::Vertical => (pt.y, cur_y),
+                ScrollbarAxis::Horizontal => (pt.x, cur_x),
+            };
+            self.scrollbar_drag = Some(ScrollbarDrag {
+                node: scroll_id,
+                axis,
+                start_pointer,
+                start_scroll,
+                track_travel: geom.track_travel,
+                max_scroll: geom.max_scroll,
+            });
+            self.damage.mark_rect(bounds);
+        } else {
+            // Track click outside thumb: page by +/- page_size.
+            match axis {
+                ScrollbarAxis::Vertical => {
+                    let dir = if pt.y < geom.thumb_rect.y0 { -1.0 } else { 1.0 };
+                    self.scroll_to(scroll_id, cur_x, cur_y + dir * geom.page_size);
+                }
+                ScrollbarAxis::Horizontal => {
+                    let dir = if pt.x < geom.thumb_rect.x0 { -1.0 } else { 1.0 };
+                    self.scroll_to(scroll_id, cur_x + dir * geom.page_size, cur_y);
+                }
+            }
+        }
+        true
+    }
+
+    fn update_scrollbar_hover(&mut self, hit: Option<NodeId>, pt: Point) {
+        let next = hit
+            .and_then(|h| self.find_scrollbar_hit(h, pt))
+            .map(|(nid, axis, _)| (nid, axis));
+        if self.scrollbar_hover != next {
+            if let Some((old, _)) = self.scrollbar_hover
+                && let Some(n) = self.nodes.get(&old)
+            {
+                self.damage.mark_rect(n.damage_bounds());
+            }
+            self.scrollbar_hover = next;
+            if let Some((new_id, _)) = next
+                && let Some(n) = self.nodes.get(&new_id)
+            {
+                self.damage.mark_rect(n.damage_bounds());
+            }
+        }
+    }
+
+    fn is_drag_source_captured(&self, id: NodeId) -> bool {
+        matches!(self.drag_state, DragState::Dragging { source_node, .. } if source_node == id)
+    }
+
+    fn handle_drag_pointer_move(&mut self, pt: Point) -> bool {
+        match &self.drag_state {
+            DragState::Idle => false,
+            DragState::Pending {
+                source_node,
+                threshold,
+                start_pt,
+                ..
+            } => {
+                let source_node = *source_node;
+                let threshold = *threshold;
+                let start_pt = *start_pt;
+                if !self.is_live_in_tree(source_node)
+                    || self
+                        .nodes
+                        .get(&source_node)
+                        .is_none_or(SceneNode::is_effectively_disabled)
+                {
+                    self.drag_state = DragState::Idle;
+                    return false;
+                }
+                if (pt - start_pt).hypot() < f64::from(threshold) {
+                    return false;
+                }
+                let DragState::Pending {
+                    source_node,
+                    source_key,
+                    channel,
+                    axis,
+                    ghost,
+                    start_pt,
+                    grab_offset,
+                    ..
+                } = std::mem::replace(&mut self.drag_state, DragState::Idle)
+                else {
+                    return false;
+                };
+                self.flush_pending_move();
+                let old_pressed = self.pressed.take();
+                if old_pressed.is_some() {
+                    self.sync_interactive_states(None, old_pressed, None);
+                }
+                self.captured = Some(source_node);
+                self.events.push(SceneEvent::DragStart {
+                    node: source_node,
+                    source_key: source_key.clone(),
+                    channel: channel.clone(),
+                });
+                self.drag_state = DragState::Dragging {
+                    source_node,
+                    source_key,
+                    channel,
+                    axis,
+                    ghost,
+                    start_pt,
+                    pointer_pt: pt,
+                    grab_offset,
+                    last_over: None,
+                    last_auto_scroll_ms: Some(self.now_ms),
+                };
+                self.update_drag_over(pt);
+                self.damage.mark_full();
+                true
+            }
+            DragState::Dragging { source_node, .. } => {
+                let source_node = *source_node;
+                if !self.is_live_in_tree(source_node)
+                    || self
+                        .nodes
+                        .get(&source_node)
+                        .is_none_or(SceneNode::is_effectively_disabled)
+                {
+                    self.cancel_drag();
+                    return true;
+                }
+                if let DragState::Dragging { pointer_pt, .. } = &mut self.drag_state {
+                    *pointer_pt = pt;
+                }
+                self.update_drag_over(pt);
+                self.damage.mark_full();
+                true
+            }
+        }
+    }
+
+    fn handle_drag_pointer_up(&mut self, pt: Point, button: PointerButton) -> bool {
+        match &self.drag_state {
+            DragState::Idle => false,
+            DragState::Pending { .. } => {
+                self.drag_state = DragState::Idle;
+                false
+            }
+            DragState::Dragging { .. } => {
+                self.flush_pending_move();
+                let DragState::Dragging {
+                    source_node,
+                    source_key,
+                    channel,
+                    ..
+                } = std::mem::replace(&mut self.drag_state, DragState::Idle)
+                else {
+                    return false;
+                };
+                if self.captured == Some(source_node) {
+                    self.captured = None;
+                }
+                let old_pressed = self.pressed.take();
+                if old_pressed.is_some() {
+                    self.sync_interactive_states(None, old_pressed, None);
+                }
+                let valid_target =
+                    if button == PointerButton::Primary && self.is_live_in_tree(source_node) {
+                        self.hit_test_drop_zone(pt, source_node, &channel)
+                    } else {
+                        None
+                    };
+                let accepted = if let Some(target) = valid_target {
+                    self.events.push(SceneEvent::Drop {
+                        node: target.node,
+                        source_key: source_key.clone(),
+                        target_key: target.target_key,
+                        channel: channel.clone(),
+                        placement: target.placement,
+                    });
+                    true
+                } else {
+                    false
+                };
+                self.events.push(SceneEvent::DragEnd {
+                    node: source_node,
+                    source_key,
+                    channel,
+                    accepted,
+                });
+                self.damage.mark_full();
+                true
+            }
+        }
+    }
+
+    /// Cancel an active in-scene drag (if any), emitting `DragEnd(accepted=false)`
+    /// paired 1:1 with `DragStart` and releasing capture.
+    pub fn cancel_drag(&mut self) -> bool {
+        match std::mem::replace(&mut self.drag_state, DragState::Idle) {
+            DragState::Idle | DragState::Pending { .. } => false,
+            DragState::Dragging {
+                source_node,
+                source_key,
+                channel,
+                ..
+            } => {
+                if self.captured == Some(source_node) {
+                    self.captured = None;
+                }
+                let old_pressed = self.pressed.take();
+                if old_pressed.is_some() {
+                    self.sync_interactive_states(None, old_pressed, None);
+                }
+                self.events.push(SceneEvent::DragEnd {
+                    node: source_node,
+                    source_key,
+                    channel,
+                    accepted: false,
+                });
+                self.damage.mark_full();
+                true
+            }
+        }
+    }
+
+    fn handle_drag_node_removed(&mut self, removed_id: NodeId) {
+        let should_cancel = match &self.drag_state {
+            DragState::Idle => false,
+            DragState::Pending { source_node, .. } => {
+                *source_node == removed_id || !self.is_live_in_tree(*source_node)
+            }
+            DragState::Dragging { source_node, .. } => {
+                *source_node == removed_id || !self.is_live_in_tree(*source_node)
+            }
+        };
+        if should_cancel {
+            self.cancel_drag();
+            return;
+        }
+        let clear_over = match &self.drag_state {
+            DragState::Dragging {
+                last_over: Some(t), ..
+            } => t.node == removed_id || !self.is_live_in_tree(t.node),
+            _ => false,
+        };
+        if clear_over && let DragState::Dragging { last_over, .. } = &mut self.drag_state {
+            *last_over = None;
+        }
+    }
+
+    fn update_drag_over(&mut self, pt: Point) {
+        let (source_node, source_key, channel, prev_over) = match &self.drag_state {
+            DragState::Dragging {
+                source_node,
+                source_key,
+                channel,
+                last_over,
+                ..
+            } => (
+                *source_node,
+                source_key.clone(),
+                channel.clone(),
+                last_over.clone(),
+            ),
+            _ => return,
+        };
+        let next_over = self.hit_test_drop_zone(pt, source_node, &channel);
+        let changed = match (&prev_over, &next_over) {
+            (None, None) => false,
+            (Some(a), Some(b)) => {
+                a.node != b.node || a.target_key != b.target_key || a.placement != b.placement
+            }
+            _ => true,
+        };
+        if let DragState::Dragging { last_over, .. } = &mut self.drag_state {
+            *last_over = next_over.clone();
+        }
+        if changed && let Some(target) = next_over {
+            self.events.push(SceneEvent::DragOver {
+                node: target.node,
+                source_key,
+                target_key: target.target_key,
+                channel,
+                placement: target.placement,
+            });
+        }
+    }
+
+    fn hit_test_drop_zone(
+        &mut self,
+        pt: Point,
+        source_node: NodeId,
+        channel: &str,
+    ) -> Option<ActiveDropTarget> {
+        self.dnd_hit_tests += 1;
+        let root = self.root?;
+        let target_id = self.hit_test_drop_zone_node(root, pt, source_node, channel)?;
+        let node = self.nodes.get(&target_id)?;
+        let target_key = node.drop_props.zone.clone()?;
+        let horizontal = match node.drop_props.axis {
+            DropAxis::Horizontal => true,
+            DropAxis::Vertical => false,
+            DropAxis::Auto => node
+                .parent
+                .and_then(|pid| self.nodes.get(&pid))
+                .is_some_and(|p| {
+                    p.layout_props.dir == LayoutDir::Row
+                        || (p.layout_props.is_grid()
+                            && !p.layout_props.grid_tracks.is_empty()
+                            && p.layout_props.grid_row_tracks.len() <= 1)
+                }),
+        };
+        let r = node.abs_rect;
+        let t = if horizontal {
+            if r.width() > 0.0 {
+                (pt.x - r.x0) / r.width()
+            } else {
+                0.5
+            }
+        } else if r.height() > 0.0 {
+            (pt.y - r.y0) / r.height()
+        } else {
+            0.5
+        };
+        let placement = node.drop_props.modes.resolve(t)?;
+        Some(ActiveDropTarget {
+            node: target_id,
+            target_key,
+            placement,
+            horizontal,
+        })
+    }
+
+    fn hit_test_drop_zone_node(
+        &self,
+        node_id: NodeId,
+        pt: Point,
+        source_node: NodeId,
+        channel: &str,
+    ) -> Option<NodeId> {
+        if node_id == source_node {
+            // Never target the drag source or any node in its subtree.
+            return None;
+        }
+        let node = self.nodes.get(&node_id)?;
+        let local_pt = untransform_point(pt, node.local_affine())?;
+        let inside_box = point_in_node_bounds(node, local_pt);
+        let clips = node.paint_props.clip || node.kind == NodeKind::Scroll;
+        if clips && !inside_box {
+            return None;
+        }
+        if !node.has_sticky_children {
+            for &child_id in node.children.iter().rev() {
+                if let Some(hit) =
+                    self.hit_test_drop_zone_node(child_id, local_pt, source_node, channel)
+                {
+                    return Some(hit);
+                }
+            }
+        } else {
+            for rank in (0u8..=3u8).rev() {
+                for &child_id in node.children.iter().rev() {
+                    let child_rank = self
+                        .nodes
+                        .get(&child_id)
+                        .map_or(0, |c| c.layout_props.sticky.paint_rank());
+                    if child_rank == rank
+                        && let Some(hit) =
+                            self.hit_test_drop_zone_node(child_id, local_pt, source_node, channel)
+                    {
+                        return Some(hit);
+                    }
+                }
+            }
+        }
+        if inside_box
+            && !node.is_effectively_disabled()
+            && node.drop_props.accepts_channel(channel)
+            && !self.is_ancestor_of(source_node, node_id)
+        {
+            Some(node_id)
+        } else {
+            None
+        }
+    }
+
+    fn step_drag_auto_scroll(&mut self, now_ms: u64) -> bool {
+        let (pt, prev_ms) = match &self.drag_state {
+            DragState::Dragging {
+                pointer_pt,
+                last_auto_scroll_ms,
+                ..
+            } => (*pointer_pt, *last_auto_scroll_ms),
+            _ => return false,
+        };
+        if let DragState::Dragging {
+            last_auto_scroll_ms,
+            ..
+        } = &mut self.drag_state
+        {
+            *last_auto_scroll_ms = Some(now_ms);
+        }
+        let dt_sec = prev_ms.map_or(1.0 / 60.0, |p| {
+            (now_ms.saturating_sub(p) as f64 / 1000.0).clamp(0.0, 0.1)
+        });
+        if dt_sec <= 0.0 {
+            return true;
+        }
+
+        // Find innermost live `prim-scroll` under `pt` that can scroll near an edge.
+        let hit = self.hit_test(pt.x as f32, pt.y as f32);
+        let scroll_id = hit.and_then(|h| {
+            self.find_ancestor(h, |n| n.kind == NodeKind::Scroll && n.abs_rect.contains(pt))
+        });
+        let Some(scroll_id) = scroll_id else {
+            return true;
+        };
+        let Some((rect, axis, cur_x, cur_y, max_x, max_y)) = self.nodes.get(&scroll_id).map(|n| {
+            let (mx, my) = Self::scroll_max_offsets(n);
+            (
+                n.abs_rect,
+                n.scroll_props.axis,
+                n.scroll_x,
+                n.scroll_y,
+                mx,
+                my,
+            )
+        }) else {
+            return true;
+        };
+
+        let edge_vel = |dist: f64| -> f64 {
+            let f = ((DND_AUTO_SCROLL_MARGIN_DIP - dist.max(0.0)) / DND_AUTO_SCROLL_MARGIN_DIP)
+                .clamp(0.0, 1.0);
+            DND_AUTO_SCROLL_MAX_SPEED_DIP_S * f * f
+        };
+
+        let mut vx = 0.0_f64;
+        let mut vy = 0.0_f64;
+        if matches!(axis, ScrollAxis::Y | ScrollAxis::Both) {
+            if pt.y - rect.y0 < DND_AUTO_SCROLL_MARGIN_DIP && cur_y > 0.0 {
+                vy = -edge_vel(pt.y - rect.y0);
+            } else if rect.y1 - pt.y < DND_AUTO_SCROLL_MARGIN_DIP && cur_y < max_y {
+                vy = edge_vel(rect.y1 - pt.y);
+            }
+        }
+        if matches!(axis, ScrollAxis::X | ScrollAxis::Both) {
+            if pt.x - rect.x0 < DND_AUTO_SCROLL_MARGIN_DIP && cur_x > 0.0 {
+                vx = -edge_vel(pt.x - rect.x0);
+            } else if rect.x1 - pt.x < DND_AUTO_SCROLL_MARGIN_DIP && cur_x < max_x {
+                vx = edge_vel(rect.x1 - pt.x);
+            }
+        }
+
+        if vx != 0.0 || vy != 0.0 {
+            self.scroll_to(scroll_id, cur_x + vx * dt_sec, cur_y + vy * dt_sec);
+            self.update_drag_over(pt);
+        }
+        true
     }
 
     // -------------------------------------------------------------------------
@@ -3520,6 +5570,12 @@ impl Scene {
     // -------------------------------------------------------------------------
     // Canvas Viewports
     // -------------------------------------------------------------------------
+
+    /// Whether the OS asks for reduced motion.
+    #[must_use]
+    pub fn reduced_motion(&self) -> bool {
+        self.reduced_motion
+    }
 
     /// Set the OS reduced-motion preference: it disables inertia and
     /// animated viewport jumps, and ends any coast at once.
@@ -3674,6 +5730,388 @@ impl Scene {
         );
     }
 
+    /// Map a viewport DIP point into `canvas`'s layout space (DIPs).
+    fn canvas_layout_point(&self, canvas: NodeId, x_dip: f32, y_dip: f32) -> Option<Point> {
+        let node = self.nodes.get(&canvas)?;
+        let world_affine = node.world_affine();
+        let det = world_affine.determinant().abs();
+        let pt = Point::new(f64::from(x_dip), f64::from(y_dip));
+        if det > 1e-12 && det.is_finite() {
+            Some(world_affine.inverse() * pt)
+        } else {
+            Some(pt)
+        }
+    }
+
+    /// Mark an incremental canvas-local DIP rectangle damaged without touching
+    /// `content_rev` (so `LayerCaches` stays 100% hot during brush/lasso drags).
+    fn mark_canvas_preview_damage(&mut self, canvas: NodeId, local_rect: Rect) {
+        let Some(node) = self.nodes.get(&canvas) else {
+            return;
+        };
+        let inflated = local_rect.inflate(4.0, 4.0);
+        let vp_rect = node.world_affine().transform_rect_bbox(inflated);
+        self.damage.mark_rect(vp_rect);
+    }
+
+    fn try_begin_selection_drag(&mut self, canvas: NodeId, x_dip: f32, y_dip: f32) -> bool {
+        let Some((policy, content, bounds_dip, dip_to_world)) =
+            self.nodes.get(&canvas).and_then(|n| {
+                if !n.is_enabled() {
+                    return None;
+                }
+                let content = n.content_rect();
+                let bounds_dip = n.canvas_props.brush_bounds_in_layout(content);
+                let transform = n.canvas_transform();
+                Some((
+                    n.canvas_props.interaction,
+                    content,
+                    bounds_dip,
+                    transform.dip_to_world,
+                ))
+            })
+        else {
+            return false;
+        };
+
+        let mode = if self.input_mods.alt && policy.alt_lasso {
+            Some(DragMode::Lasso)
+        } else if self.input_mods.shift
+            && let Some(axis) = policy.shift_brush
+        {
+            Some(match axis {
+                BrushAxis::X => DragMode::BrushX,
+                BrushAxis::Y => DragMode::BrushY,
+                BrushAxis::XY => DragMode::BrushXY,
+            })
+        } else {
+            match policy.drag {
+                DragMode::Pan => None,
+                other => Some(other),
+            }
+        };
+        let Some(mode) = mode else {
+            return false;
+        };
+        let Some(pt_layout) = self.canvas_layout_point(canvas, x_dip, y_dip) else {
+            return false;
+        };
+        if bounds_dip.width() <= 0.0
+            || bounds_dip.height() <= 0.0
+            || !bounds_dip.contains(pt_layout)
+        {
+            return false;
+        }
+
+        if self.captured.is_none() {
+            self.captured = Some(canvas);
+        }
+        self.selection_drag = Some(canvas);
+        self.set_mark_hover(None);
+        let mods = self.input_mods;
+
+        match mode {
+            DragMode::BrushX | DragMode::BrushY | DragMode::BrushXY => {
+                let axis = match mode {
+                    DragMode::BrushX => BrushAxis::X,
+                    DragMode::BrushY => BrushAxis::Y,
+                    _ => BrushAxis::XY,
+                };
+                let state = BrushState {
+                    active: Some((axis, pt_layout, pt_layout)),
+                    pending_update: false,
+                };
+                let rect = state.rect(bounds_dip, content.origin(), dip_to_world);
+                let layout_rect = state.layout_rect(bounds_dip);
+                if let Some(node) = self.nodes.get_mut(&canvas) {
+                    node.selection_gesture = Some(SelectionGesture::Brush(state));
+                }
+                if let Some(r) = layout_rect {
+                    self.mark_canvas_preview_damage(canvas, r);
+                }
+                if let Some(rect) = rect {
+                    self.events.push(SceneEvent::BrushChange {
+                        node: canvas,
+                        phase: ViewportPhase::Begin,
+                        rect,
+                        mods,
+                    });
+                }
+            }
+            DragMode::Lasso => {
+                let state = LassoState::begin(pt_layout, bounds_dip, dip_to_world);
+                let origin = content.origin().to_vec2();
+                let world_points = state.points_world.clone();
+                let dip_points: Vec<Point> = state.points_dip.iter().map(|&p| p - origin).collect();
+                let b = state.bounds_dip();
+                if let Some(node) = self.nodes.get_mut(&canvas) {
+                    node.selection_gesture = Some(SelectionGesture::Lasso(state));
+                }
+                if let Some(r) = b {
+                    self.mark_canvas_preview_damage(canvas, r);
+                }
+                self.events.push(SceneEvent::LassoChange {
+                    node: canvas,
+                    phase: ViewportPhase::Begin,
+                    world_points,
+                    dip_points,
+                    mods,
+                });
+            }
+            DragMode::Pan => return false,
+        }
+        true
+    }
+
+    fn selection_drag_move(&mut self, x_dip: f32, y_dip: f32) {
+        let Some(canvas) = self.selection_drag else {
+            return;
+        };
+        let Some(pt_layout) = self.canvas_layout_point(canvas, x_dip, y_dip) else {
+            return;
+        };
+        let Some((bounds_dip, step_dip, dip_to_world)) = self.nodes.get(&canvas).map(|n| {
+            let content = n.content_rect();
+            (
+                n.canvas_props.brush_bounds_in_layout(content),
+                n.canvas_props.interaction.lasso_step_dip,
+                n.canvas_transform().dip_to_world,
+            )
+        }) else {
+            return;
+        };
+
+        let mut damage_rect: Option<Rect> = None;
+        if let Some(node) = self.nodes.get_mut(&canvas)
+            && let Some(gesture) = node.selection_gesture.as_mut()
+        {
+            match gesture {
+                SelectionGesture::Brush(brush) => {
+                    let old_r = brush.layout_rect(bounds_dip);
+                    if let Some((_, _, cur)) = brush.active.as_mut() {
+                        *cur = pt_layout;
+                        brush.pending_update = true;
+                    }
+                    let new_r = brush.layout_rect(bounds_dip);
+                    damage_rect = match (old_r, new_r) {
+                        (Some(a), Some(b)) => Some(a.union(b)),
+                        (Some(a), None) | (None, Some(a)) => Some(a),
+                        (None, None) => None,
+                    };
+                }
+                SelectionGesture::Lasso(lasso) => {
+                    let old_b = lasso.bounds_dip();
+                    if lasso.push_if_far(pt_layout, bounds_dip, step_dip, dip_to_world) {
+                        let new_b = lasso.bounds_dip();
+                        damage_rect = match (old_b, new_b) {
+                            (Some(a), Some(b)) => Some(a.union(b)),
+                            (Some(a), None) | (None, Some(a)) => Some(a),
+                            (None, None) => None,
+                        };
+                    }
+                }
+            }
+        }
+        if let Some(r) = damage_rect {
+            self.mark_canvas_preview_damage(canvas, r);
+        }
+    }
+
+    fn selection_drag_finish(&mut self, x_dip: f32, y_dip: f32, force_cancel: bool) {
+        let Some(canvas) = self.selection_drag.take() else {
+            return;
+        };
+        let pt_layout = (!force_cancel)
+            .then(|| self.canvas_layout_point(canvas, x_dip, y_dip))
+            .flatten();
+        let Some((content, bounds_dip, step_dip, dip_to_world)) =
+            self.nodes.get(&canvas).map(|n| {
+                let content = n.content_rect();
+                (
+                    content,
+                    n.canvas_props.brush_bounds_in_layout(content),
+                    n.canvas_props.interaction.lasso_step_dip,
+                    n.canvas_transform().dip_to_world,
+                )
+            })
+        else {
+            return;
+        };
+        let gesture = self
+            .nodes
+            .get_mut(&canvas)
+            .and_then(|n| n.selection_gesture.take());
+        let Some(gesture) = gesture else {
+            return;
+        };
+        let mods = self.input_mods;
+        match gesture {
+            SelectionGesture::Brush(mut brush) => {
+                let old_r = brush.layout_rect(bounds_dip);
+                if let (Some(pt), Some((_, _, cur))) = (pt_layout, brush.active.as_mut()) {
+                    *cur = pt;
+                }
+                let new_r = brush.layout_rect(bounds_dip);
+                if let Some(r) = match (old_r, new_r) {
+                    (Some(a), Some(b)) => Some(a.union(b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                } {
+                    self.mark_canvas_preview_damage(canvas, r);
+                }
+                let phase = if !force_cancel && brush.meets_threshold(bounds_dip) {
+                    ViewportPhase::End
+                } else {
+                    ViewportPhase::Cancel
+                };
+                if let Some(rect) = brush.rect(bounds_dip, content.origin(), dip_to_world) {
+                    self.events.push(SceneEvent::BrushChange {
+                        node: canvas,
+                        phase,
+                        rect,
+                        mods,
+                    });
+                }
+            }
+            SelectionGesture::Lasso(mut lasso) => {
+                let old_b = lasso.bounds_dip();
+                if let Some(pt) = pt_layout {
+                    lasso.push_if_far(pt, bounds_dip, step_dip, dip_to_world);
+                }
+                let new_b = lasso.bounds_dip();
+                if let Some(r) = match (old_b, new_b) {
+                    (Some(a), Some(b)) => Some(a.union(b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                } {
+                    self.mark_canvas_preview_damage(canvas, r);
+                }
+                let phase = if !force_cancel && lasso.is_valid_polygon() {
+                    ViewportPhase::End
+                } else {
+                    ViewportPhase::Cancel
+                };
+                let origin = content.origin().to_vec2();
+                let dip_points: Vec<Point> = lasso.points_dip.iter().map(|&p| p - origin).collect();
+                self.events.push(SceneEvent::LassoChange {
+                    node: canvas,
+                    phase,
+                    world_points: lasso.points_world,
+                    dip_points,
+                    mods,
+                });
+            }
+        }
+    }
+
+    fn flush_selection_updates(&mut self) {
+        let Some(canvas) = self.selection_drag else {
+            return;
+        };
+        let Some((content, bounds_dip, dip_to_world)) = self.nodes.get(&canvas).map(|n| {
+            let content = n.content_rect();
+            (
+                content,
+                n.canvas_props.brush_bounds_in_layout(content),
+                n.canvas_transform().dip_to_world,
+            )
+        }) else {
+            return;
+        };
+        let mods = self.input_mods;
+        let event = self
+            .nodes
+            .get_mut(&canvas)
+            .and_then(|n| n.selection_gesture.as_mut())
+            .and_then(|g| match g {
+                SelectionGesture::Brush(brush) if brush.pending_update => {
+                    brush.pending_update = false;
+                    brush
+                        .rect(bounds_dip, content.origin(), dip_to_world)
+                        .map(|rect| SceneEvent::BrushChange {
+                            node: canvas,
+                            phase: ViewportPhase::Update,
+                            rect,
+                            mods,
+                        })
+                }
+                SelectionGesture::Lasso(lasso) if lasso.pending_update => {
+                    lasso.pending_update = false;
+                    let origin = content.origin().to_vec2();
+                    // Keep throttled updates compact when > 256 vertices.
+                    let dip_points = if lasso.points_dip.len() > 256 {
+                        Vec::new()
+                    } else {
+                        lasso.points_dip.iter().map(|&p| p - origin).collect()
+                    };
+                    Some(SceneEvent::LassoChange {
+                        node: canvas,
+                        phase: ViewportPhase::Update,
+                        world_points: lasso.points_world.clone(),
+                        dip_points,
+                        mods,
+                    })
+                }
+                _ => None,
+            });
+        if let Some(ev) = event {
+            self.events.push(ev);
+        }
+    }
+
+    /// Projected viewport DIP centre of mark `mark_id` on layer `layer_key`
+    /// inside `canvas` (used by `(click-mark ...)` in the spec runner).
+    pub fn canvas_mark_center_dip(
+        &mut self,
+        canvas: NodeId,
+        layer_key: &str,
+        mark_id: u32,
+    ) -> Option<Point> {
+        let layer_id = self.find_canvas_layer(canvas, layer_key)?;
+        let _ = self.resolved_layer(layer_id)?;
+        let bounds = self.mark_dip_bounds(layer_id, mark_id)?;
+        Some(bounds.center())
+    }
+
+    /// Visible mark count on layer `layer_key` inside `canvas` (used by
+    /// `(expect-mark-count ...)` in the spec runner).
+    pub fn canvas_layer_visible_mark_count(
+        &mut self,
+        canvas: NodeId,
+        layer_key: &str,
+    ) -> Option<usize> {
+        let layer_id = self.find_canvas_layer(canvas, layer_key)?;
+        let resolved = self.resolved_layer(layer_id)?;
+        Some(resolved.draw_order().len())
+    }
+
+    /// Accessible label of mark `mark_id` on layer `layer_key` inside `canvas`
+    /// (used by `(expect-a11y-label ...)` in the spec runner).
+    pub fn canvas_mark_a11y_label(
+        &mut self,
+        canvas: NodeId,
+        layer_key: &str,
+        mark_id: u32,
+    ) -> Option<String> {
+        let layer_id = self.find_canvas_layer(canvas, layer_key)?;
+        let resolved = self.resolved_layer(layer_id)?;
+        let idx = resolved.index_of(mark_id)?;
+        resolved.labels.as_ref()?.get(idx).cloned()
+    }
+
+    fn find_canvas_layer(&self, canvas: NodeId, layer_key: &str) -> Option<NodeId> {
+        let c = self.nodes.get(&canvas)?;
+        if c.kind != NodeKind::Canvas {
+            return None;
+        }
+        c.children.iter().copied().find(|cid| {
+            self.nodes
+                .get(cid)
+                .and_then(|n| n.layer_props.as_deref())
+                .is_some_and(|p| p.key == layer_key)
+        })
+    }
+
     /// The wheel over a canvas zooms or pans it when its policy says so.
     fn canvas_wheel(&mut self, x_dip: f32, y_dip: f32, dx: f32, dy: f32, mods: Modifiers) -> bool {
         let Some(canvas) = self.canvas_at(x_dip, y_dip) else {
@@ -3746,6 +6184,7 @@ impl Scene {
 
     /// Step coasts, animations and pending updates of every canvas viewport.
     fn step_viewports(&mut self) -> bool {
+        self.flush_selection_updates();
         let canvases: Vec<NodeId> = self
             .nodes
             .values()
@@ -4285,6 +6724,14 @@ impl Scene {
         if !self.input_open() {
             return;
         }
+        if key == Key::Escape && self.cancel_drag() {
+            return;
+        }
+        if key == Key::Escape && self.selection_drag.is_some() {
+            self.selection_drag_finish(0.0, 0.0, true);
+            self.captured = None;
+            return;
+        }
         if key == Key::Tab && !mods.ctrl && !mods.alt {
             if mods.shift {
                 self.focus_prev();
@@ -4311,6 +6758,7 @@ impl Scene {
         }
 
         let mut text_changed: Option<String> = None;
+        let mut selection_changed: Option<(usize, usize)> = None;
         if let Some(node) = self.nodes.get_mut(&focused)
             && node.kind == NodeKind::TextEdit
         {
@@ -4384,6 +6832,9 @@ impl Scene {
                     }
                     _ => {}
                 }
+                if touched {
+                    selection_changed = edit.take_selection_change();
+                }
             }
             if touched {
                 self.damage.mark_rect(bounds);
@@ -4394,6 +6845,13 @@ impl Scene {
             self.events.push(SceneEvent::TextInput {
                 node: focused,
                 text,
+            });
+        }
+        if let Some((anchor, focus)) = selection_changed {
+            self.events.push(SceneEvent::SelectionChange {
+                node: focused,
+                anchor,
+                focus,
             });
         }
         self.events.push(SceneEvent::KeyDown {
@@ -4446,12 +6904,20 @@ impl Scene {
             && edit.insert_str(text, &mut self.font_cx, &mut self.layout_cx)
         {
             let committed = edit.committed_text();
+            let selection_changed = edit.take_selection_change();
             let bounds = node.damage_bounds();
             self.damage.mark_rect(bounds);
             self.events.push(SceneEvent::TextInput {
                 node: focused,
                 text: committed,
             });
+            if let Some((anchor, focus)) = selection_changed {
+                self.events.push(SceneEvent::SelectionChange {
+                    node: focused,
+                    anchor,
+                    focus,
+                });
+            }
         }
     }
 
@@ -4482,12 +6948,20 @@ impl Scene {
         let edit = node.text_edit.as_mut()?;
         let cut = edit.cut_selected_text(&mut self.font_cx, &mut self.layout_cx)?;
         let committed = edit.committed_text();
+        let selection_changed = edit.take_selection_change();
         let bounds = node.damage_bounds();
         self.damage.mark_rect(bounds);
         self.events.push(SceneEvent::TextInput {
             node: focused,
             text: committed,
         });
+        if let Some((anchor, focus)) = selection_changed {
+            self.events.push(SceneEvent::SelectionChange {
+                node: focused,
+                anchor,
+                focus,
+            });
+        }
         Some(cut)
     }
 
@@ -4510,12 +6984,20 @@ impl Scene {
             && edit.insert_str(text, &mut self.font_cx, &mut self.layout_cx)
         {
             let committed = edit.committed_text();
+            let selection_changed = edit.take_selection_change();
             let bounds = node.damage_bounds();
             self.damage.mark_rect(bounds);
             self.events.push(SceneEvent::TextInput {
                 node: focused,
                 text: committed,
             });
+            if let Some((anchor, focus)) = selection_changed {
+                self.events.push(SceneEvent::SelectionChange {
+                    node: focused,
+                    anchor,
+                    focus,
+                });
+            }
             return true;
         }
         false
@@ -4531,8 +7013,16 @@ impl Scene {
         }
         if let Some(edit) = node.text_edit.as_mut() {
             edit.select_all(&mut self.font_cx, &mut self.layout_cx);
+            let selection_changed = edit.take_selection_change();
             let bounds = node.damage_bounds();
             self.damage.mark_rect(bounds);
+            if let Some((anchor, focus)) = selection_changed {
+                self.events.push(SceneEvent::SelectionChange {
+                    node: id,
+                    anchor,
+                    focus,
+                });
+            }
             return true;
         }
         false
@@ -4614,9 +7104,17 @@ impl Scene {
         };
         if let Some(edit) = node.text_edit.as_mut() {
             let changed = edit.ime_end_composition(&mut self.font_cx, &mut self.layout_cx);
+            let selection_changed = edit.take_selection_change();
             if changed {
                 let bounds = node.damage_bounds();
                 self.damage.mark_rect(bounds);
+            }
+            if let Some((anchor, focus)) = selection_changed {
+                self.events.push(SceneEvent::SelectionChange {
+                    node: target,
+                    anchor,
+                    focus,
+                });
             }
         }
     }
@@ -4682,15 +7180,65 @@ impl Scene {
     /// `Shift` to swap axes.
     /// Over an interactive `prim-canvas` the wheel zooms (`wheel:zoom`, or
     /// `Ctrl` with `wheel:ctrl-zoom`) or pans (`wheel:scroll`) it instead.
+    /// When the focused node (or an ancestor) opts into
+    /// `wheel-policy="capture-when-focused"` and the pointer hits inside its
+    /// subtree, emits `SceneEvent::Wheel` and consumes the wheel before scroll
+    /// container fallthrough.
     pub fn wheel(&mut self, x_dip: f32, y_dip: f32, dx_dip: f32, dy_dip: f32, mods: Modifiers) {
-        if self.input_open() && self.canvas_wheel(x_dip, y_dip, dx_dip, dy_dip, mods) {
+        if !self.input_open() {
+            return;
+        }
+        if self.canvas_wheel(x_dip, y_dip, dx_dip, dy_dip, mods) {
+            return;
+        }
+        if self.focused_wheel(x_dip, y_dip, dx_dip, dy_dip, mods) {
             return;
         }
         self.scroll(x_dip, y_dip, dx_dip, dy_dip);
     }
 
-    /// Scroll the nearest `prim-scroll` ancestor of the node under the
-    /// pointer by `(delta_x, delta_y)` DIPs.
+    fn focused_wheel(
+        &mut self,
+        x_dip: f32,
+        y_dip: f32,
+        dx_dip: f32,
+        dy_dip: f32,
+        mods: Modifiers,
+    ) -> bool {
+        let Some(focused) = self.focused else {
+            return false;
+        };
+        if !self.is_live_in_tree(focused)
+            || !self
+                .nodes
+                .get(&focused)
+                .is_some_and(SceneNode::is_focus_eligible)
+        {
+            return false;
+        }
+        let Some(capture_node) = self.find_ancestor(focused, |n| {
+            n.is_enabled() && n.input_props.wheel_policy == WheelPolicy::CaptureWhenFocused
+        }) else {
+            return false;
+        };
+        let Some(hit) = self.hit_test(x_dip, y_dip) else {
+            return false;
+        };
+        if self.find_ancestor(hit, |n| n.id == capture_node).is_none() {
+            return false;
+        }
+        self.events.push(SceneEvent::Wheel {
+            node: capture_node,
+            dx: dx_dip,
+            dy: dy_dip,
+            mods,
+        });
+        true
+    }
+
+    /// Scroll `prim-scroll` ancestors of the node under the pointer by
+    /// `(delta_x, delta_y)` DIPs, chaining any unconsumed remainder to outer
+    /// scroll containers along axes they support.
     pub fn scroll(&mut self, x_dip: f32, y_dip: f32, delta_x: f32, delta_y: f32) {
         if !self.input_open() {
             return;
@@ -4698,18 +7246,56 @@ impl Scene {
         let Some(hit) = self.hit_test(x_dip, y_dip) else {
             return;
         };
-        let Some(scroll_id) = self.find_ancestor(hit, |n| n.kind == NodeKind::Scroll) else {
-            return;
-        };
-        let Some((cur_x, cur_y)) = self.nodes.get(&scroll_id).map(|n| (n.scroll_x, n.scroll_y))
-        else {
-            return;
-        };
-        self.set_scroll_offset(scroll_id, cur_x + delta_x, cur_y + delta_y);
+        let mut scroll_ancestors = Vec::new();
+        let mut cursor = Some(hit);
+        while let Some(id) = cursor {
+            let Some(node) = self.nodes.get(&id) else {
+                break;
+            };
+            if node.kind == NodeKind::Scroll {
+                scroll_ancestors.push(id);
+            }
+            cursor = node.parent;
+        }
+        let mut rem_x = f64::from(delta_x);
+        let mut rem_y = f64::from(delta_y);
+        for scroll_id in scroll_ancestors {
+            if rem_x.abs() < 1e-6 && rem_y.abs() < 1e-6 {
+                break;
+            }
+            let Some((cur_x, cur_y, axis)) = self
+                .nodes
+                .get(&scroll_id)
+                .map(|n| (n.scroll_x, n.scroll_y, n.scroll_props.axis))
+            else {
+                continue;
+            };
+            let (allow_x, allow_y) = match axis {
+                ScrollAxis::Y => (false, true),
+                ScrollAxis::X => (true, false),
+                ScrollAxis::Both => (true, true),
+            };
+            let apply_x = if allow_x { rem_x } else { 0.0 };
+            let apply_y = if allow_y { rem_y } else { 0.0 };
+            if apply_x.abs() < 1e-6 && apply_y.abs() < 1e-6 {
+                continue;
+            }
+            self.set_scroll_offset(scroll_id, cur_x + apply_x, cur_y + apply_y);
+            if let Some((after_x, after_y)) =
+                self.nodes.get(&scroll_id).map(|n| (n.scroll_x, n.scroll_y))
+            {
+                if allow_x {
+                    rem_x -= after_x - cur_x;
+                }
+                if allow_y {
+                    rem_y -= after_y - cur_y;
+                }
+            }
+        }
     }
 
     /// Set the scroll offset of a `NodeKind::Scroll` node, clamping to its content bounds.
-    pub fn set_scroll_offset(&mut self, scroll_id: NodeId, target_x: f32, target_y: f32) {
+    pub fn set_scroll_offset(&mut self, scroll_id: NodeId, target_x: f64, target_y: f64) {
         self.scroll_to(scroll_id, target_x, target_y);
     }
 
@@ -4732,6 +7318,12 @@ impl Scene {
         std::mem::take(&mut self.events)
     }
 
+    /// Drain all queued imperative accessibility announcements (`a11y-announce`)
+    /// in FIFO order.
+    pub fn drain_announcements(&mut self) -> Vec<A11yAnnouncement> {
+        std::mem::take(&mut self.pending_announcements)
+    }
+
     // -------------------------------------------------------------------------
     // Property Transitions
     // -------------------------------------------------------------------------
@@ -4744,6 +7336,12 @@ impl Scene {
     pub fn step_transitions(&mut self, now_ms: u64) -> bool {
         self.now_ms = now_ms;
         let mut any_active = self.step_viewports();
+        if self.step_smooth_scrolls(now_ms) {
+            any_active = true;
+        }
+        if self.step_drag_auto_scroll(now_ms) {
+            any_active = true;
+        }
         let mut damaged_rects = Vec::new();
         let mut refresh_text_ids = Vec::new();
         // Animated transforms move whole subtrees: damage before and after.
@@ -4990,7 +7588,7 @@ impl Scene {
 
         let own_hovered = hovered_chain.contains(&node_id);
         let own_pressed = pressed_chain.contains(&node_id);
-        let own_focused = self.focused == Some(node_id);
+        let own_focused = self.window_focused && self.focused == Some(node_id);
 
         let now_ms = self.now_ms;
         let (children, state_changed, was_active, now_active) = {
@@ -5005,7 +7603,8 @@ impl Scene {
                     {
                         let h = self.hovered == Some(pid) || (p_owner && ph);
                         let p = self.pressed == Some(pid) || (p_owner && pp);
-                        let f = self.focused == Some(pid) || (p_owner && pf);
+                        let f =
+                            (self.window_focused && self.focused == Some(pid)) || (p_owner && pf);
                         (h, p, f, pd)
                     }
                     _ => (false, false, false, false),
@@ -5121,7 +7720,8 @@ impl Scene {
             && self.nodes.get(&id).is_some_and(|n| {
                 n.is_enabled()
                     && (n.input_props.capture_pointer == CapturePolicy::OnPress
-                        || self.pan_drag.is_some_and(|(canvas, _)| canvas == id))
+                        || self.pan_drag.is_some_and(|(canvas, _)| canvas == id)
+                        || self.is_drag_source_captured(id))
             })
     }
 
@@ -5209,6 +7809,12 @@ impl Scene {
             let Some(node) = self.nodes.get_mut(&node_id) else {
                 return;
             };
+            node.base_abs_rect = Rect::new(
+                node.base_abs_rect.x0 + dx,
+                node.base_abs_rect.y0 + dy,
+                node.base_abs_rect.x1 + dx,
+                node.base_abs_rect.y1 + dy,
+            );
             node.abs_rect = Rect::new(
                 node.abs_rect.x0 + dx,
                 node.abs_rect.y0 + dy,
@@ -5220,6 +7826,25 @@ impl Scene {
         };
         for cid in children {
             self.offset_subtree_rects(cid, dx, dy);
+        }
+    }
+
+    fn offset_subtree_abs_only(&mut self, node_id: NodeId, dx: f64, dy: f64) {
+        let children = {
+            let Some(node) = self.nodes.get_mut(&node_id) else {
+                return;
+            };
+            node.abs_rect = Rect::new(
+                node.abs_rect.x0 + dx,
+                node.abs_rect.y0 + dy,
+                node.abs_rect.x1 + dx,
+                node.abs_rect.y1 + dy,
+            );
+            node.transform_rev += 1;
+            node.children.clone()
+        };
+        for cid in children {
+            self.offset_subtree_abs_only(cid, dx, dy);
         }
     }
 }
@@ -5510,7 +8135,8 @@ fn measure_text_edit_node(
 ) -> Size<f32> {
     let default_w = match avail_space.width {
         AvailableSpace::Definite(w) => w.max(0.0),
-        _ => 180.0,
+        AvailableSpace::MinContent => 0.0,
+        AvailableSpace::MaxContent => 180.0,
     };
     let line_h = (node.text_edit_props.font_size * 1.4).ceil();
     let pad_v = node.layout_props.pad.top + node.layout_props.pad.bottom;
@@ -6522,5 +9148,253 @@ mod state_paint_tests {
         assert_eq!(tall_page.height(), 900.0);
         assert!((tall_status.y1 - (900.0 - 12.0)).abs() <= 1.0);
         assert!(tall_next.y1 <= tall_status.y0);
+    }
+
+    #[test]
+    fn row_ellipsized_growing_text_shrinks_and_keeps_chevron_visible() {
+        let mut scene = Scene::new();
+        let row = NodeId(1);
+        let text = NodeId(2);
+        let chevron = NodeId(3);
+
+        scene.create_node(row, NodeKind::Box);
+        scene.set_attr(row, "layout-dir", "row");
+        scene.set_attr(row, "layout-w", "120");
+        scene.set_attr(row, "layout-h", "32");
+        scene.set_attr(row, "layout-pad", "0,8");
+        scene.set_attr(row, "layout-gap", "6");
+
+        scene.create_node(text, NodeKind::Text);
+        scene.set_attr(text, "layout-grow", "1");
+        scene.set_attr(text, "text-wrap", "ellipsis");
+        scene.set_text(
+            text,
+            "An extraordinarily long combo box option label that must truncate",
+        );
+
+        scene.create_node(chevron, NodeKind::Box);
+        scene.set_attr(chevron, "layout-w", "16");
+        scene.set_attr(chevron, "layout-h", "16");
+        scene.set_attr(chevron, "layout-shrink", "0");
+
+        scene.set_children(row, &[text, chevron]);
+        scene.set_root(Some(row));
+        scene.layout(200.0, 100.0, 1.0);
+
+        let row_rect = scene.node(row).unwrap().abs_rect;
+        let text_rect = scene.node(text).unwrap().abs_rect;
+        let chevron_rect = scene.node(chevron).unwrap().abs_rect;
+        assert!(
+            chevron_rect.x1 <= row_rect.x1 - 7.5,
+            "chevron must remain inside row bounds: row={row_rect:?} chevron={chevron_rect:?}"
+        );
+        assert!(
+            text_rect.x1 <= chevron_rect.x0,
+            "ellipsized text must shrink before chevron: text={text_rect:?} chevron={chevron_rect:?}"
+        );
+    }
+
+    #[test]
+    fn text_edit_min_content_shrinks_inside_narrow_row_with_steppers() {
+        let mut scene = Scene::new();
+        let row = NodeId(1);
+        let edit = NodeId(2);
+        let stepper = NodeId(3);
+
+        scene.create_node(row, NodeKind::Box);
+        scene.set_attr(row, "layout-dir", "row");
+        scene.set_attr(row, "layout-w", "110");
+        scene.set_attr(row, "layout-h", "32");
+
+        scene.create_node(edit, NodeKind::TextEdit);
+        scene.set_attr(edit, "layout-grow", "1");
+        scene.set_attr(edit, "layout-pad", "4,8");
+
+        scene.create_node(stepper, NodeKind::Box);
+        scene.set_attr(stepper, "layout-w", "32");
+        scene.set_attr(stepper, "layout-h", "32");
+        scene.set_attr(stepper, "layout-shrink", "0");
+
+        scene.set_children(row, &[edit, stepper]);
+        scene.set_root(Some(row));
+        scene.layout(300.0, 100.0, 1.0);
+
+        let edit_rect = scene.node(edit).unwrap().abs_rect;
+        let stepper_rect = scene.node(stepper).unwrap().abs_rect;
+        assert!(
+            (edit_rect.width() - 78.0).abs() <= 1.0,
+            "TextEdit must shrink to remaining 78 DIP instead of 180 DIP: {edit_rect:?}"
+        );
+        assert!(
+            (stepper_rect.x1 - 110.0).abs() <= 1.0,
+            "stepper must stay inside 110 DIP row: {stepper_rect:?}"
+        );
+    }
+
+    #[test]
+    fn radio_group_roving_tabindex_single_tab_stop_and_arrow_focusable() {
+        let mut scene = Scene::new();
+        let root = NodeId(1);
+        let before = NodeId(2);
+        let group = NodeId(3);
+        let r1 = NodeId(4);
+        let r2 = NodeId(5);
+        let r3 = NodeId(6);
+        let after = NodeId(7);
+
+        scene.create_node(root, NodeKind::Box);
+        for id in [before, after] {
+            scene.create_node(id, NodeKind::Box);
+            scene.set_attr(id, "focusable", "true");
+            scene.set_attr(id, "a11y-role", "button");
+        }
+        scene.create_node(group, NodeKind::Box);
+        scene.set_attr(group, "spec-kind", "radio-group");
+        scene.set_attr(group, "a11y-role", "group");
+
+        for id in [r1, r2, r3] {
+            scene.create_node(id, NodeKind::Box);
+            scene.set_attr(id, "focusable", "true");
+            scene.set_attr(id, "a11y-role", "radio");
+        }
+        scene.set_attr(r2, "a11y-checked", "true");
+
+        scene.set_children(group, &[r1, r2, r3]);
+        scene.set_children(root, &[before, group, after]);
+        scene.set_root(Some(root));
+
+        // Checked radio r2 is the group's single Tab stop.
+        assert_eq!(scene.focusable_order(), vec![before, r2, after]);
+        assert_eq!(scene.focus_next(), Some(before));
+        assert_eq!(scene.focus_next(), Some(r2));
+        assert_eq!(scene.focus_next(), Some(after));
+        assert_eq!(scene.focus_prev(), Some(r2));
+        assert_eq!(scene.focus_prev(), Some(before));
+
+        // Direct set_focus (arrow keys / clicks) still focuses any enabled radio.
+        assert!(scene.set_focus(Some(r3)));
+        assert_eq!(scene.focused(), Some(r3));
+        // Tab from r3 exits the group cleanly to `after`.
+        assert_eq!(scene.focus_next(), Some(after));
+
+        // When no radio is checked, Tab lands on the first enabled radio (skipping disabled r1).
+        scene.set_attr(r2, "a11y-checked", "false");
+        scene.set_attr(r1, "a11y-disabled", "true");
+        assert!(scene.set_focus(Some(before)));
+        assert_eq!(scene.focusable_order(), vec![before, r2, after]);
+        assert_eq!(scene.focus_next(), Some(r2));
+    }
+
+    #[test]
+    fn nested_scroll_chaining_no_overflow_at_boundary_and_mid_scroll() {
+        let mut scene = Scene::new();
+        let outer = NodeId(1);
+        let outer_content = NodeId(2);
+        let inner = NodeId(3);
+        let inner_content = NodeId(4);
+        let spacer = NodeId(5);
+
+        scene.create_node(outer, NodeKind::Scroll);
+        scene.set_attr(outer, "scroll-axis", "y");
+        scene.set_attr(outer, "layout-w", "200");
+        scene.set_attr(outer, "layout-h", "200");
+
+        scene.create_node(outer_content, NodeKind::Box);
+        scene.set_attr(outer_content, "layout-dir", "column");
+        scene.set_attr(outer_content, "layout-w", "200");
+
+        scene.create_node(inner, NodeKind::Scroll);
+        scene.set_attr(inner, "scroll-axis", "y");
+        scene.set_attr(inner, "layout-w", "200");
+        scene.set_attr(inner, "layout-h", "100");
+        scene.set_attr(inner, "layout-shrink", "0");
+
+        scene.create_node(inner_content, NodeKind::Box);
+        scene.set_attr(inner_content, "layout-w", "200");
+        scene.set_attr(inner_content, "layout-h", "80"); // no overflow initially
+
+        scene.create_node(spacer, NodeKind::Box);
+        scene.set_attr(spacer, "layout-w", "200");
+        scene.set_attr(spacer, "layout-h", "500");
+        scene.set_attr(spacer, "layout-shrink", "0");
+
+        scene.set_children(inner, &[inner_content]);
+        scene.set_children(outer_content, &[inner, spacer]);
+        scene.set_children(outer, &[outer_content]);
+        scene.set_root(Some(outer));
+        scene.layout(200.0, 200.0, 1.0);
+
+        // 1. Inner scroll has no overflow: wheel over inner chains immediately to outer.
+        scene.scroll(50.0, 50.0, 0.0, 40.0);
+        assert_eq!(scene.node(inner).unwrap().scroll_y, 0.0);
+        assert_eq!(scene.node(outer).unwrap().scroll_y, 40.0);
+
+        // Reset outer and give inner 100 DIP of overflow (200 content inside 100 viewport).
+        scene.set_scroll_offset(outer, 0.0, 0.0);
+        scene.set_attr(inner_content, "layout-h", "200");
+        scene.layout(200.0, 200.0, 1.0);
+
+        // 2. Mid-scroll: inner consumes full delta, outer stays at 0.
+        scene.scroll(50.0, 50.0, 0.0, 60.0);
+        assert_eq!(scene.node(inner).unwrap().scroll_y, 60.0);
+        assert_eq!(scene.node(outer).unwrap().scroll_y, 0.0);
+
+        // 3. Crossing boundary: inner consumes remaining 40 DIP, outer receives 30 DIP.
+        scene.scroll(50.0, 50.0, 0.0, 70.0);
+        assert_eq!(scene.node(inner).unwrap().scroll_y, 100.0);
+        assert_eq!(scene.node(outer).unwrap().scroll_y, 30.0);
+
+        // 4. Already at bottom boundary: inner consumes 0, outer receives full 25 DIP.
+        scene.scroll(50.0, 50.0, 0.0, 25.0);
+        assert_eq!(scene.node(inner).unwrap().scroll_y, 100.0);
+        assert_eq!(scene.node(outer).unwrap().scroll_y, 55.0);
+    }
+
+    #[test]
+    fn window_focus_loss_suppresses_focus_ring_without_clearing_logical_focus() {
+        let mut scene = Scene::new();
+        let root = NodeId(1);
+        let btn = NodeId(2);
+        scene.create_node(root, NodeKind::Box);
+        scene.create_node(btn, NodeKind::Box);
+        scene.set_attr(btn, "focusable", "true");
+        scene.set_attr(btn, "border-color", "#000000FF");
+        scene.set_attr(btn, "focus-border", "#005FB8FF");
+        scene.set_children(root, &[btn]);
+        scene.set_root(Some(root));
+        scene.layout(100.0, 40.0, 1.0);
+
+        assert!(scene.has_window_focus());
+        assert!(scene.set_focus(Some(btn)));
+        assert!(scene.node(btn).unwrap().is_focused);
+
+        // WM_KILLFOCUS hides focus ring while preserving logical focus.
+        scene.set_window_focused(false);
+        assert!(!scene.has_window_focus());
+        assert_eq!(scene.focused(), Some(btn));
+        assert!(!scene.node(btn).unwrap().is_focused);
+
+        // WM_SETFOCUS restores focus ring on the same node.
+        scene.set_window_focused(true);
+        assert!(scene.has_window_focus());
+        assert_eq!(scene.focused(), Some(btn));
+        assert!(scene.node(btn).unwrap().is_focused);
+    }
+
+    #[test]
+    fn overflow_attr_clip_hidden_and_visible_alias_clip() {
+        let mut scene = Scene::new();
+        let id = NodeId(1);
+        scene.create_node(id, NodeKind::Box);
+        assert!(!scene.node(id).unwrap().paint_props.clip);
+
+        scene.set_attr(id, "overflow", "clip");
+        assert!(scene.node(id).unwrap().paint_props.clip);
+
+        scene.set_attr(id, "overflow", "visible");
+        assert!(!scene.node(id).unwrap().paint_props.clip);
+
+        scene.set_attr(id, "overflow", "hidden");
+        assert!(scene.node(id).unwrap().paint_props.clip);
     }
 }

@@ -1,0 +1,236 @@
+[#graphics-charts-maps]
+= Draw vector graphics, charts, and maps
+
+`Canvas`, `Charts`, and `GeoMap` are pure-Roc visual modules backed by the host's retained Direct2D scene. None of them require a capability grant for rendering. You mount a `Canvas.view` directly for custom diagrams and plots, pick a ready-made chart from `Charts`, or assemble a thematic map with `GeoMap.map`.
+
+For basic `Canvas.view` setup and shader surfaces, see xref:ui.adoc#vector-graphics[Vector graphics canvases]. This guide covers interactive layers, statistical charts, geographic maps, and export.
+
+[#canvas-layers-and-geometry]
+== Retained 2D canvases with `Canvas`
+
+A `Canvas.view` holds a list of typed `Canvas.Layer` records inside a `world` rectangle. World-space layers paint first in list order, followed by `ScreenSpace` layers in list order, so HUD chrome, axes, and crosshairs always sit above data marks. Each layer picks one of six `LayerKind` variants:
+
+[cols="2,5",options="header"]
+|===
+| `LayerKind` | Draws and columns
+
+| `Shapes` | RGEO v1 vector paths (`InlineGeometry`, `AssetGeometry`, or `FileGeometry`), with per-feature fill, stroke, opacity, and dash.
+| `Rects` | Axis-aligned rectangles from `x`, `y`, `w`, and `h` columns with optional `rect_radius` in DIPs.
+| `Lines` | Polylines from `x` and `y` coordinate columns split by cumulative end offsets in `runs`.
+| `Symbols` | Stamps a geometry or multi-glyph atlas (`symbol_index`) at each `(x, y)` with `size` in `Screen` DIPs or `World` units and optional `rotation`.
+| `Labels` | Placed text at `(x, y)` with `anchor`, `offset_x`/`offset_y`, `numerals` (`Tabular` or `Proportional`), and `GreedyCollide` or `NoCollide`.
+| `Images` | Up to 128 textured raster quads (`x`, `y`, `w`, `h`, `image_ids`) referencing `PackagedImage`, `RawRgba`, or `FileRaster` entries.
+|===
+
+Columns accept either `Same(signal)` for a layer-wide constant or `PerMark(signal)` for one value per mark. Per-mark columns up to 256 entries and 16 KiB travel as node attributes; larger columns move automatically to binary buffer slots so updates stay cheap. Set `clip: Engine.const(ClipRect(rect))` on data layers to keep strokes and marks inside a plot box while leaving screen-space axis labels unclipped.
+
+Build inline paths with `Canvas.Geometry`:
+
+* `Canvas.Geometry.build(features)` encodes typed `MoveTo`, `LineTo`, `QuadTo`, `CubicTo`, and `Close` commands into validated RGEO v1 bytes.
+* `Canvas.Geometry.from_svg(features)` parses standard SVG `d` path strings (`M L H V C S Q T A Z`, absolute or relative).
+* `Canvas.Geometry.from_bytes(bytes)` validates prebuilt RGEO v1 buffers, including delta-encoded coordinates, multiple LODs, and R-tree spatial indices.
+* `Canvas.Geometry.arc`, `Canvas.Geometry.unit_circle`, and `Canvas.Geometry.unit_square` provide circular arcs and unit-box glyphs for `Symbols` layers.
+
+Every `Canvas.Geometry` constructor checks finite coordinates, unique feature IDs, and RGEO v1 limits (at most 32 MiB, 1,000,000 features, and 4,000,000 verbs or coordinate pairs) before anything reaches the host.
+
+=== Pan, zoom, and spatial selection
+
+A canvas is `ReadOnly` by default. Passing `interaction: Interactive(policy)` turns on keyboard focus, mark picking (`on_mark`), pointer tracking (`on_pointer_move`, `on_pointer_down`, `on_pointer_up`, `on_hover_change`), and host-previewed viewport gestures (`on_viewport`).
+
+During a drag, wheel zoom, or pinch, the host previews the new viewport at display refresh rate and streams `ViewportChange` events (`Begin`, `Update`, `End`, `Cancel`). Commit `change.viewport` to your viewport cell so signals, readouts, and decimated series stay in sync. Lock pan or zoom to one axis with `pan_axis` and `zoom_axis` (`Both`, `X`, or `Y`)—useful on time series where vertical zoom distorts the Y scale:
+
+[source,roc]
+----
+Canvas.view(
+	{
+		description: Described({ label: Engine.const("Sensor readings") }),
+		width: Fixed(720),
+		height: Fixed(260),
+		world: Engine.const(Canvas.world_rect(0.0, 0.0, 720.0, 260.0)),
+		fit: Fill,
+		reference: "series-chart",
+		brush_bounds: plot_clip,
+		interaction: Interactive({
+			viewport,
+			motion: Animate({ duration_ms: 250, ease: EaseOut }),
+			on_viewport: Handle(Engine.handle(|ev| match ev {
+				Ok(change) => [cells.viewport.set(change.viewport)]
+				Err(_) => []
+			})),
+			zoom: Zoom({ min: 1.0, max: 40.0 }),
+			zoom_axis: X,
+			pan: Pan(ClampToWorld),
+			pan_axis: X,
+			wheel: CtrlWheelZooms,
+			shift_brush: ShiftBrush(BrushX),
+			on_brush: Handle(on_brush),
+		}),
+	},
+	layers,
+)
+----
+
+To support multi-feature selection alongside normal drag-to-pan, enable `shift_brush` (`ShiftBrush(BrushX | BrushY | BrushXY)`) and `alt_lasso: AltLassoPoly` (with optional `lasso_step_dip`, default `4.0`). You can also switch primary-button drag directly via `drag: DragBrush(...)` or `DragLasso`. The host paints the preview rectangle or polygon using `@viz.brush.fill` and `@viz.brush.stroke` (overridable via `brush_style`), clips it to `brush_bounds`, and delivers `BrushEvent` / `LassoEvent` payloads with both world and DIP coordinates.
+
+=== HUD overlays, scale bar, and theme tokens
+
+Wrap a canvas in `Canvas.hud(canvas_elem, slots)` to float Fluent buttons, badges, or legends in `top_left`, `top_right`, `bottom_left`, `bottom_right`, or `bottom_center` (`inset_dip` defaults to `12.0`). Empty space between slots stays pass-through, so users can pan and pick marks right up to the corner controls.
+
+For metric or imperial map readouts, pass `scale_bar: Engine.const(ScaleBar({ meters_per_world_unit, units, anchor }))` (`units`: `Metric`, `Imperial`, or `Dual`; `anchor`: `BottomRight` or `BottomLeft`). The host repaints the scale bar directly from the live viewport transform, taking zero Roc turns while the user zooms.
+
+Use `Token(...)` colors and `Canvas.token_stop(...)` gradient stops instead of fixed RGB values wherever colors represent UI chrome or standard data series. The host resolves `@viz.*` and `@map.*` tokens during painting, so switching between Light and Dark themes repaints every canvas in zero Roc turns:
+
+Series and ramps:: `@viz.1` through `@viz.8` (color-blind-safe categorical hues), `@viz.seq.1` through `@viz.seq.5` (sequential), and `@viz.div.1` through `@viz.div.5` (diverging). Append `*0.25` to multiply alpha (for example `Canvas.token_stop("@viz.3*0.24", 0.0)`).
+Chart chrome:: `@viz.paper`, `@viz.gridline`, `@viz.axis`, `@viz.label`, `@viz.title`, `@viz.crosshair`, `@viz.positive`, `@viz.negative`, `@viz.brush.fill`, and `@viz.brush.stroke`.
+Cartographic chrome:: `@map.water`, `@map.land`, `@map.land.stroke`, `@map.separator`, `@map.label`, `@map.label.halo`, `@map.selection`, `@map.scalebar.bg`, and `@map.scalebar.ink`.
+
+Under Windows High Contrast, the host replaces canvas colors with system colors by default. Set `preserve_color_in_high_contrast: Bool.True` on a layer only when its hue carries data that cannot be lost, and back it up with a non-color cue (dash pattern, marker shape, or outline width).
+
+=== Export to PNG, clipboard, and SVG
+
+Give a `Canvas.view` a non-empty `reference` string to target it for off-screen raster export or clipboard copy:
+
+* `Canvas.export_png({ reference, scale, background, include_screen_layers })` is an `Engine.Ask(List(U8), ExportPngError)` that renders the canvas off-screen (default `scale: 2.0`, `background: Transparent`, `include_screen_layers: Bool.True`) and returns PNG bytes. It requires no capability grant.
+* `Canvas.copy_button(title, { reference, on_result, scale, background, ... })` mounts a native Fluent button that copies the canvas as both `CF_DIBV5` and `"PNG"` when clicked. Because the click itself authorizes the copy, `Canvas.copy_button` needs no ambient clipboard grant. If you need to trigger a copy from an effect handler instead, use `Clipboard.copy_canvas`, which requires `Grants.clipboard` and active user-gesture authority.
+* For crisp, resolution-independent vector files, construct a pure `Charts.Core.VectorScene` (or call `Charts.line_scene` / `Charts.bar_scene`) and serialize it with `Charts.Core.emit_svg(scene, {})`. `emit_svg` runs in pure Roc with XML escaping and optional ARIA `<title>`/`<desc>` elements (`include_aria: Bool.True` by default).
+
+[#statistical-charts]
+== Statistical and micro charts with `Charts`
+
+`Charts` builds 5 inline micro-charts and 12 full statistical charts on top of `Canvas.view` and `Charts.Core`. Every chart uses `@viz.*` tokens, WCAG redundant encodings (dash patterns on lines past 8 series, distinct `MarkerShape`s on scatter plots), and labelled UIA marks.
+
+[cols="2,3,5",options="header"]
+|===
+| Group | Functions | Best for
+
+| Micro-charts | `sparkline`, `spark_bar`, `bullet_chart`, `mini_histogram`, `win_loss_bars` | Compact KPI cards, table cells, and inline trend previews.
+| Trends & parts | `line_chart`, `area_chart`, `bar_chart`, `waterfall_chart` | Time series (`NumericX` or `TimeX`), linear or `LogY` scales, grouped/stacked/normalized comparisons, and financial bridges.
+| Distributions & correlation | `histogram`, `box_plot`, `scatter_plot`, `bubble_chart`, `heatmap_matrix` | Automatic Freedman-Diaconis/Scott/Sturges binning, Tukey IQR whiskers + outliers, OLS trendlines, and 2D matrices.
+| Proportions & schedules | `donut_chart`, `pie_chart`, `gantt_timeline` | Part-to-whole shares (with optional `CenterKpi`) and project timelines with dependency arrows and milestones.
+| Composition & export | `legend`, `chart_card`, `custom_plot`, `line_scene`, `bar_scene` | Toggle/solo legends, framed dashboard cards with Copy PNG / Export SVG / Data Table buttons, and custom `Canvas.Layer` frames.
+|===
+
+Every core chart accepts a `behavior : Charts.ChartBehavior(ctx)` record for shared options: `tooltip` (`CrosshairTooltip`, `MarkTooltip`, or `NoTooltip`), `zoom` (`ZoomX` / `ZoomXY`), `brush` (`BrushX` / `BrushXY` / `ShiftBrushX` / `ShiftBrushXY`), controlled `viewport` or `SharedCrosshair` for synchronized panels, `locale`, `reference`, and `test_id`. If you need an extra annotation layer—such as an event marker or forecast band—pass it in `extra_layers` with `slot: BelowData`, `AboveData`, or `ScreenOverlay`.
+
+=== Formatting axes, tooltips, and anchored hover readouts
+
+Pair `Charts` with `pf.Format` for synchronous, locale-aware numbers without host round-trips. Pass `Format.en_us`, `Format.de_de`, or a live `System.LocaleInfo` into `Format.number`, `Format.integer`, `Format.compact`, `Format.currency`, `Format.percent`, `Format.delta`, or `Format.bytes`.
+
+When building a custom interactive chart on `Canvas.view`, combine `Charts.Core.crosshair_layers`, `Charts.Core.crosshair_anchor`, `Format`, and `Ui.anchored_tooltip` so the hover readout tracks the snapped sample in a click-through Acrylic popup:
+
+[source,roc]
+----
+crosshair_overlay = Charts.Core.crosshair_layers(plot_frame, crosshair, crosshair_markers)
+
+tooltip_open = crosshair.map(|st| match st {
+	NoCrosshair => Bool.False
+	ActiveCrosshair(_) => Bool.True
+})
+
+tooltip_anchor = crosshair.map(|st| match Charts.Core.crosshair_anchor(plot_frame, st) {
+	NoAnchor => Ui.AnchorRect.{ x: 0.0, y: 0.0 }
+	Anchor(rect) => rect
+})
+
+series_tooltip = Ui.anchored_tooltip(
+	{ open: tooltip_open, anchor: tooltip_anchor, placement: Top, gap_dip: 8 },
+	Ui.text_with(tooltip_text, { style: Caption, numerals: Tabular }),
+)
+----
+
+Use `Charts.chart_card` to wrap a chart with a title, subtitle, `Charts.legend` (backed by `Charts.Core.SeriesVisibility`), a Reset Zoom button, `Canvas.copy_button`, an Export SVG trigger, and a toggleable `Canvas.data_table`.
+
+=== Keeping large datasets responsive
+
+Drawing 100,000 raw points onto a 640-DIP plot wastes vertex work and blurs peaks together. Decimate data before it hits the layer: `Charts.line_chart` defaults to `decimate: AutoDecimate`, and in custom plots you can call `Charts.Core.decimate_visible(points, x_min, x_max, target, mode)` on sorted-by-X data. Pick `Lttb` (Largest-Triangle-Three-Buckets) to preserve smooth curve shape, or `MinMax` to keep every narrow spike and trough visible at every zoom level.
+
+Keep hover indicators on `ScreenSpace` layers. World-space layers stay cached as pixels while `cache: AutoCache` is active, and `Charts.Core.crosshair_layers` draws its hairline and marker rings in `ScreenSpace` so sweeping the pointer across a chart never invalidates the cached data bitmap.
+
+When you outgrow the built-in charts, reach into `Charts.Core` instead of rewriting scale and gesture math. `Charts.Core.Scale` covers `LinearScale`, `LogScale`, `SymLogScale`, `PowScale`, `SqrtScale`, `TimeScale`, `BandScale`, `PointScale`, `QuantizeScale`, `ThresholdScale`, and `DivergingScale`, with `.nice(n)` bounds and `.ticks(n)` tick generation. `Charts.Core.step_brush` and `Charts.Core.viewport_for_brush` wire brush-to-zoom directly from `Canvas.BrushEvent`.
+
+[#accessible-maps]
+== Accessible thematic maps with `GeoMap`
+
+`GeoMap.map` composes a `Canvas.view`, a `@map.water` backdrop, `Canvas.hud` corner chrome (camera jump chips, selection count with clear action, zoom/reset buttons, legend, attribution), a zero-turn `scale_bar`, an optional `Ui.anchored_tooltip`, and an optional synchronized companion data table.
+
+You declare visual content as an ordered `List(GeoMap.MapLayer(ctx))`:
+
+* `RasterUnderlay`: world-anchored raster tiles or aerial imagery (`LayerKind.Images`).
+* `BaseOutline`: land and coastline vector geometry styled with `@map.land` and `@map.land.stroke`.
+* `Choropleth`: polygon regions shaded via `GeoMap.classify` (`EqualInterval`, `Quantile`, `NaturalBreaks`, `CustomBreaks`, or `Categorical`), with optional value-by-alpha (`alpha_weights: AlphaBy(...)`) and separator strokes.
+* `ProportionalSymbols`: area-proportional markers (`2 * r_max * sqrt(v / v_max)`) sorted automatically in descending order so small markers sit on top of large ones, with multi-glyph `symbol_atlas` / `symbol_index` support.
+* `FlowLines`: curved quadratic Bézier origin-destination arcs with clockwise chord offset (so `A -> B` and `B -> A` never overlap), per-flow widths, dash patterns, and arrowheads.
+* `Coverage`: translucent categorical zones pairing fill color with redundant `DashStyle` outlines (`Solid`, `Dashed`, `Dotted`, `DashDot`) and optional zoom-gated centroid glyphs (`CoverageGlyphAtlas`).
+* `SelectionHighlight`: crisp outlines over `selected_ids` using `OnlyIds` visibility.
+* `Labels`: haloed, priority-ordered place names with greedy collision avoidance.
+* `CustomLayer(Canvas.Layer(ctx))`: escape hatch to mix any raw `Canvas.Layer` into the map stack.
+
+=== `.rgeo` geometry assets and build validation
+
+Small maps can build geometry inline with `Canvas.Geometry.build`, as `examples/graphics` does for its 12 synthetic watershed regions. For real administrative boundaries or thousands of polygons, pre-project geometry into `.rgeo` (RGEO v1) files under `assets/`, declare them in `assets.json`, and pass `AssetGeometry(Ui.asset("regions"))`.
+
+During `build`, `dev`, `test`, and `package`, `windows.roc` validates every `.rgeo` asset automatically: magic bytes (`RGEO`), version `1`, coordinate encoding (`0` for raw `f32`, `1` for zigzag-delta-varint), 1 to 8 LOD levels, index flag consistency, and the 32 MiB (33,554,432 bytes) cap. Inspect any `.rgeo` file from the CLI to check its feature count, vertex count, LOD thresholds, spatial index, and world bounds:
+
+[source,powershell]
+----
+roc windows.roc -- rgeo-info assets/counties.rgeo
+----
+
+=== Raster underlays
+
+To place hillshade, bathymetry, or georeferenced imagery beneath vector layers, add a `RasterUnderlay` first in `layers`. Provide `quads` (`{ x, y, w, h, image_id }`) in world coordinates and `images` mapping each `image_id` to `PackagedImage(Ui.asset(...))`, `RawRgba({ width, height, rgba })`, or `FileRaster(file)`. Pick `sampling: Linear` for photography and elevation shading, or `Nearest` for crisp categorical rasters. `LayerKind.Images` supports up to 128 quads per layer, and packaged PNG/JPEG/BMP decoding requires `Grants.image_codecs`.
+
+=== CVD-safe palettes and High-Contrast fallbacks
+
+`GeoMap` ships with five palettes verified against WCAG 2.2 SC 1.4.11 (`>= 3.0:1` non-text contrast against `@map.water`) and pairwise CIEDE2000 distinguishability across normal vision plus Machado (2009) protanopia, deuteranopia, and tritanopia:
+
+Sequential:: `ViridisLight` (6 steps on `#F4F7FB`) and `ViridisDark` (6 steps on `#141923`).
+Diverging:: `PuOr5` (5 steps) and `PuOr7` (7 steps).
+Categorical:: `OkabeIto` (8 hues) and `CategoricalTokens` (host-resolved `@viz.1`..`@viz.8` for zero-turn theme flips).
+
+When supplying `Custom(colors)`, verify the ramp in a Roc `expect` test with `GeoMap.audit_palette(colors, GeoMap.light_canvas_bg, 10.0)`. The returned `PaletteAudit` reports `min_contrast` and `min_de_*` under all three color-vision deficiencies alongside a boolean `passes`.
+
+For Windows High Contrast / Forced Colors, pass a reactive `high_contrast` signal into `GeoMap.map`. When `high_contrast_outline_terciles: Bool.True` (the default on `Choropleth`), `GeoMap` maps classified bins onto `1.0`, `2.0`, and `3.0` DIP outline widths via `GeoMap.tercile_stroke_widths`, preserving ordinal hierarchy even when Windows overrides fill colors.
+
+=== Pairing a map with its virtualized companion table twin
+
+Dense maps expose a bounded window of UIA marks around focus (`a11y_threshold`, default `500`, max `2000`), so screen-reader and keyboard users need a full tabular view of every feature. Pass `table_twin: SplitTableTwin(...)` to `GeoMap.map` (or call `Canvas.with_table` and `Canvas.data_table` directly around any `Canvas.view`):
+
+[source,roc]
+----
+GeoMap.map({
+	# ...world, viewport, layers, jumps, scale_bar...
+	reference: "regions-map",
+	table_twin: SplitTableTwin({
+		orientation: BesideCanvas,
+		initial_map_dip: 548,
+		min_map_dip: 360,
+		min_table_dip: 260,
+		feature_bounds: Engine.const(Regions.bounds_by_id),
+		on_zoom_to_feature: Handle(on_jump),
+		table: {
+			label: Engine.const("Regions"),
+			columns: [
+				{ key: "name", heading: "Region", values: Engine.const(Regions.names), width: Fixed(124) },
+				{ key: "rainfall", heading: "Rainfall (mm)", values: Engine.const(rainfall_text), align: End, numerals: Tabular },
+			],
+			ids: Ids(Engine.const(Regions.ids)),
+			selection_mode: MultiSelect,
+			selected,
+			on_select,
+			selected_ids: selected_set,
+			on_select_ids: Handle(on_select_ids),
+		},
+	}),
+})
+----
+
+`Canvas.data_table` runs on virtualized `Ui.list_view` with no row cap, scaling to 100,000+ spatial features with search, sorting, multi-select, and `pinned_footer_ids`. `Canvas.with_table` wraps both panes as UIA landmarks and binds `F6` / `Shift+F6` to cycle focus between the map canvas and the table. Pressing `Enter` on a table row looks up its `WorldRect` in `feature_bounds` and calls `on_zoom_to_feature`, where `Canvas.Geometry.viewport_for_bounds` computes the fitted viewport to animate to that feature.
+
+[#graphics-where-next]
+== Examples and reference docs
+
+* `examples/graphics` walks through all three layers in one app: a 12,000-sample decimated time series with axis-locked zoom, brush-zoom, crosshair tooltip, and PNG/SVG/Print export; an interactive node graph; a `GeoMap.map` with choropleth, flows, proportional symbols, `Shift+drag` rect, `Alt+drag` lasso, scale bar, and split table twin; and an Analytics tab with 6 `Charts` widgets inside `Charts.chart_card`.
+* `bench/app` contains scale specs exercising 100,000-row table twins (`map-100k-table-twin-sync.scm`), 50,000-symbol atlases (`map-50k-symbols-atlas.scm`), 3,300-polygon choropleth panning (`map-3300-choropleth-pan.scm`), 100,000-point X-axis line zoom (`chart-100k-line-zoom-x.scm`), and 2x PNG export (`chart-export-png-2x.scm`).
+* Run `roc docs platform/main.roc` for full type signatures in `Canvas`, `Charts`, `GeoMap`, and `Format`.
+* See xref:accessibility.adoc#labels-and-graphics[Labels and graphics] for UIA rules on canvas marks and xref:spec-runner.adoc#write-a-spec[Write a behaviour spec] for `ctrl-wheel`, `pinch`, `drag`, and `expect-canvas-pixel` test steps.

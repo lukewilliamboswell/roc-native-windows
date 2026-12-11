@@ -24,8 +24,6 @@ dependencies = [
 [[package]]
 name = "accesskit_windows"
 version = "0.35.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2cf48dbd04039df6029473f97881c7302010896ff48fa1d967422f312f44a12c"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -289,6 +287,13 @@ dependencies = [
 
 [[package]]
 name = "host-cmd"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
+name = "host-desktop"
 version = "0.1.0"
 dependencies = [
  "proptest",
@@ -784,6 +789,7 @@ dependencies = [
  "gif",
  "host-a11y",
  "host-cmd",
+ "host-desktop",
  "host-handles",
  "host-net",
  "host-policy",

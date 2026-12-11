@@ -1,14 +1,14 @@
-# Forged: app code cannot run its configuration's registrations late.
-app [main, native] { pf: platform "../../platform/main.roc" }
+# Forged: app code cannot run its configuration's grants late.
+app [main, grants] { pf: platform "../../platform/main.roc" }
 
 import pf.Engine
+import pf.Grants
 import pf.Ui
-import pf.Win
 
 main = Engine.program_store({}, |_| store, |_| Ui.text("Forged registration probe"))
 
 store = Engine.store(Probe, { a: Engine.cell(0.U64), b: Engine.cell(0.U64) }.Engine.Cells)
 
-native = Win.Features.use([])
+grants = Grants.none
 
-late! = || native.run_all!()
+late! = || grants.run_all!()

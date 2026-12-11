@@ -1,9 +1,15 @@
-app [main, native] { pf: platform "../../../platform/main.roc" }
+app [grants, main] { pf: platform "../../../platform/main.roc" }
 
 import Server
 import TcpStyle
+import pf.Dashboard
 import pf.Engine exposing [Elem, Signal]
-import pf.Win
+import pf.Format
+import pf.Forms
+import pf.Grants
+import pf.System
+import pf.Tcp
+import pf.Ui
 import pf.Worker
 
 main : Engine.Program(_)
@@ -11,7 +17,7 @@ main = Engine.program_store({}, |_| store, |_| view()).with_workers([open.regist
 
 ## Any host on port 443, and in a dev build the loopback test server in
 ## config/dev/server.txt. Both lists come from committed files.
-native = Win.Features.use([Win.Features.workers, Win.Features.tcp({ endpoints: Server.endpoints })])
+grants = Grants.use([Grants.workers, Grants.tcp({ endpoints: Server.endpoints })])
 
 # ── The tasks ──────────────────────────────────────────────────────────
 
@@ -19,14 +25,14 @@ native = Win.Features.use([Win.Features.workers, Win.Features.tcp({ endpoints: S
 ## test server without it.
 Target : { host : Str, port : U16, security : [Tls, Plain] }
 
-ConnectProblem : [Tls(Win.Tcp.ConnectTlsError), Plain(Win.Tcp.ConnectError)]
+ConnectProblem : [Tls(Tcp.ConnectTlsError), Plain(Tcp.ConnectError)]
 
-AskProblem : [Io(Win.Tcp.IoError), Line(Win.Tcp.LineError), HeadTooLong, ClosedBeforeHeadEnd]
+AskProblem : [Io(Tcp.IoError), Line(Tcp.LineError), HeadTooLong, ClosedBeforeHeadEnd]
 
-FollowProblem : [Connect(ConnectProblem), Io(Win.Tcp.IoError), Line(Win.Tcp.LineError)]
+FollowProblem : [Connect(ConnectProblem), Io(Tcp.IoError), Line(Tcp.LineError)]
 
 ## Opens a connection and answers it. The page keeps it in its state.
-open : Worker.Task(Target, Win.Tcp.Connection, ConnectProblem)
+open : Worker.Task(Target, Tcp.Connection, ConnectProblem)
 open = Worker.task({
 	name: "roc-native-windows.example/tcp/open",
 	run!: |target| connect!(target),
@@ -37,17 +43,17 @@ open = Worker.task({
 ## The connect budget covers the lookup, every address and the handshake,
 ## whose chain check may fetch revocation data, so it is longer than the
 ## default for a host the user typed.
-connect! : Target => Try(Win.Tcp.Connection, ConnectProblem)
+connect! : Target => Try(Tcp.Connection, ConnectProblem)
 connect! = |{ host, port, security }| match security {
-	Tls => Win.Tcp.connect_tls!({ host, port, connect_timeout: Ms(15_000) }).map_err(|problem| Tls(problem))
-	Plain => Win.Tcp.connect!({ host, port, connect_timeout: Ms(15_000) }).map_err(|problem| Plain(problem))
+	Tls => Tcp.connect_tls!({ host, port, connect_timeout: Ms(15_000) }).map_err(|problem| Tls(problem))
+	Plain => Tcp.connect!({ host, port, connect_timeout: Ms(15_000) }).map_err(|problem| Plain(problem))
 }
 
 ## A request on a connection the page kept, and the connection back with
 ## the answer.
-Asked : { connection : Win.Tcp.Connection, target : Target, path : Str }
+Asked : { connection : Tcp.Connection, target : Target, path : Str }
 
-Answered : { connection : Win.Tcp.Connection, head : List(Str) }
+Answered : { connection : Tcp.Connection, head : List(Str) }
 
 ## Sends `HEAD path` on the page's connection and reads the response's
 ## head, then answers the connection with it so the next request reuses
@@ -66,7 +72,7 @@ ask = Worker.task({
 ## The response's status line and headers, up to the blank line that ends
 ## them. Nothing after it is read, so the connection is ready for the next
 ## request.
-head_lines! : Stream(Try(Str, Win.Tcp.LineError)), List(Str) => Try(List(Str), AskProblem)
+head_lines! : Stream(Try(Str, Tcp.LineError)), List(Str) => Try(List(Str), AskProblem)
 head_lines! = |lines, so_far| match Stream.next!(lines) {
 	One({ item: Ok(""), rest: _ }) => Ok(so_far)
 	One({ item: Ok(line), rest }) => if (so_far.len() >= 200) Err(HeadTooLong) else head_lines!(rest, so_far.append(line))
@@ -107,13 +113,13 @@ request = |method, { host, port, security }, path, connection| {
 
 # ── What each failure says ─────────────────────────────────────────────
 
-connect_problem : Win.Tcp.ConnectTlsError -> Str
+connect_problem : Tcp.ConnectTlsError -> Str
 connect_problem = |problem| match problem {
 	Tls(UnknownIssuer) => "The server's certificate does not lead to an authority Windows trusts."
 	Tls(Expired) => "The server's certificate has expired, or is not valid yet."
 	Tls(NameMismatch) => "The server's certificate is for another name."
 	Tls(HandshakeFailed(status)) => "The TLS handshake failed (Windows status ${status.to_str()})."
-	NotPermitted => "This app may not connect there. It may reach a host name on port 443${local_note(Server.config.local)}."
+	NotGranted => "This app may not connect there. It may reach a host name on port 443${local_note(Server.config.local)}."
 	NameNotFound => "No server has that name."
 	Refused => "The server refused the connection: nothing listens on that port."
 	Unreachable => "The network cannot reach that server."
@@ -124,9 +130,9 @@ connect_problem = |problem| match problem {
 }
 
 ## The same messages for a connect without TLS.
-plain_connect_problem : Win.Tcp.ConnectError -> Str
+plain_connect_problem : Tcp.ConnectError -> Str
 plain_connect_problem = |problem| match problem {
-	NotPermitted => connect_problem(NotPermitted)
+	NotGranted => connect_problem(NotGranted)
 	NameNotFound => connect_problem(NameNotFound)
 	Refused => connect_problem(Refused)
 	Unreachable => connect_problem(Unreachable)
@@ -142,7 +148,7 @@ local_note = |local| match local {
 	Local({ host, port }) => ", and the local test server at ${host}:${port.to_str()}"
 }
 
-io_problem : Win.Tcp.IoError -> Str
+io_problem : Tcp.IoError -> Str
 io_problem = |problem| match problem {
 	Closed => "The server closed the connection. Connect again."
 	Truncated => "The server ended the TLS stream without close_notify, so the response may be cut short."
@@ -153,7 +159,7 @@ io_problem = |problem| match problem {
 	WrongContext => "Only a worker task can use a connection."
 }
 
-line_problem : Win.Tcp.LineError -> Str
+line_problem : Tcp.LineError -> Str
 line_problem = |problem| match problem {
 	BadUtf8 => "The server sent a line that is not UTF-8."
 	Closed => io_problem(Closed)
@@ -204,7 +210,7 @@ stream_problem = |problem| match problem {
 connect_failure_title : Worker.Error(ConnectProblem) -> Str
 connect_failure_title = |problem| match problem {
 	Failed(Tls(Tls(_))) => "TLS handshake failed"
-	Failed(Tls(NotPermitted)) | Failed(Plain(NotPermitted)) => "Connection not permitted"
+	Failed(Tls(NotGranted)) | Failed(Plain(NotGranted)) => "Connection not permitted"
 	_ => "Connection failed"
 }
 
@@ -221,6 +227,25 @@ stream_failure_title = |problem| match problem {
 	_ => "Stream failed"
 }
 
+# ── Endpoint validation & timing ───────────────────────────────────────
+
+port_mask : Forms.MaskPattern
+port_mask = Forms.compile_mask("#####") ?? Forms.mask_us_postal
+
+EndpointInput : { host : Str, port : U16 }
+
+validate_endpoint : Str, Str -> Forms.Check(EndpointInput)
+validate_endpoint = |raw_host, raw_port|
+	{
+		host: Forms.Check.required("host", "tcp-host", "Enter a host name.", raw_host),
+		port: Forms.Check.port("port", "tcp-port", "Enter a TCP port from 1 to 65535.", raw_port),
+	}.Forms.Check
+
+ClockPhase : [ClockIdle, ClockStarting(U64), ClockRunning(U64, System.Mark), ClockFinishing(U64, System.Mark)]
+
+initial_clock : ClockPhase
+initial_clock = ClockIdle
+
 # ── The page ───────────────────────────────────────────────────────────
 
 ## The page's connection: none, being opened, held in state between
@@ -229,7 +254,7 @@ Session : [Disconnected, Opening(U64, Target), Connected(Held), Asking(U64, Held
 
 ## A connection the page holds, where it goes and how many requests it
 ## carried.
-Held : { connection : Win.Tcp.Connection, target : Target, requests : U64 }
+Held : { connection : Tcp.Connection, target : Target, requests : U64 }
 
 ## A streamed response, by its serial.
 Streaming : [NotStreaming, Following(U64, Fetch)]
@@ -242,6 +267,7 @@ store = Engine.store(
 	Wire,
 	{
 		host: Engine.cell(Server.config.host),
+		port: Engine.cell("443"),
 		local: Engine.cell(Server.config.local != NoLocal),
 		path: Engine.cell("/"),
 		serial: Engine.cell(0.U64),
@@ -253,20 +279,46 @@ store = Engine.store(
 		stream_status: Engine.cell("Streams a GET on a connection of its own."),
 		stream_lines: Engine.cell([]),
 		error_banner: Engine.cell(NoFailure),
+		inspector_open: Engine.cell(Bool.False),
+		bytes_received: Engine.cell(0.U64),
+		clock: Engine.cell(initial_clock),
+		last_duration: Engine.cell(""),
 	}.Engine.Cells,
 )
 
 cells = store.cells()
 
-## Where the form points: the typed host on 443 over TLS, or the dev
-## build's local test server.
-target_of : Str, Bool -> Target
-target_of = |host, local| local_target(host, local, Server.config.local)
+start_clock : Engine.Write(_)
+start_clock = cells.clock.update(
+	|phase| match phase {
+		ClockIdle => ClockStarting(1)
+		ClockStarting(seq) | ClockRunning(seq, _) | ClockFinishing(seq, _) => ClockStarting(seq + 1)
+	},
+)
 
-local_target : Str, Bool, Server.Local -> Target
-local_target = |host, local, server| match server {
+stop_clock : Engine.Write(_)
+stop_clock = cells.clock.update(
+	|phase| match phase {
+		ClockRunning(seq, started) => ClockFinishing(seq, started)
+		_ => ClockIdle
+	},
+)
+
+## Where the form points: the typed host and validated port over TLS, or the dev
+## build's local test server.
+target_of : Str, Str, Bool -> Target
+target_of = |host, raw_port, local| local_target(host, raw_port, local, Server.config.local)
+
+local_target : Str, Str, Bool, Server.Local -> Target
+local_target = |host, raw_port, local, server| match server {
 	Local({ host: local_host, port }) if local => { host: local_host, port, security: Plain }
-	_ => { host: host.trim(), port: 443, security: Tls }
+	_ => {
+		parsed_port = match Forms.Check.port("port", "tcp-port", "Invalid port", raw_port).to_try() {
+			Ok(p) => p
+			Err(_) => 443
+		}
+		{ host: host.trim(), port: parsed_port, security: Tls }
+	}
 }
 
 describe : Target -> Str
@@ -297,7 +349,7 @@ connection_badge_label = |session| match session {
 	}
 }
 
-connection_badge_tone : Session -> Win.Ui.SemanticTone
+connection_badge_tone : Session -> Ui.SemanticTone
 connection_badge_tone = |session| match session {
 	Disconnected => Secondary
 	Opening(_, _) => Accent
@@ -313,7 +365,7 @@ request_count_label = |session| match session {
 	Disconnected | Opening(_, _) => "0 requests"
 }
 
-request_count_tone : Session -> Win.Ui.SemanticTone
+request_count_tone : Session -> Ui.SemanticTone
 request_count_tone = |session| match session {
 	Asking(_, _, _) => Accent
 	Connected(held) if held.requests > 0 => Positive
@@ -326,7 +378,7 @@ stream_badge_label = |streaming, line_count| match streaming {
 	NotStreaming => if (line_count == 0) "Idle" else count(line_count, "line")
 }
 
-stream_badge_tone : Streaming, U64 -> Win.Ui.SemanticTone
+stream_badge_tone : Streaming, U64 -> Ui.SemanticTone
 stream_badge_tone = |streaming, line_count| match streaming {
 	Following(_, _) => Accent
 	NotStreaming => if (line_count > 0) Positive else Secondary
@@ -346,12 +398,17 @@ window_status_text = |{ session, streaming, error }| match error {
 	}
 }
 
+lines_byte_count : List(Str) -> U64
+lines_byte_count = |lines| lines.fold(0.U64, |acc, line| acc + line.count_utf8_bytes() + 2)
+
 view : () -> Elem(Engine.StoreRoot(_))
 view = || {
 	design = TcpStyle.{}
 	session = cells.session.signal()
 	streaming = cells.streaming.signal()
 	error_banner = cells.error_banner.signal()
+	bytes_text = cells.bytes_received.signal().map(|n| Format.bytes(n, {}))
+	duration_text = cells.last_duration.signal().map(|d| if (d.is_empty()) "—" else d)
 	status_text = { session, streaming, error: error_banner }.Signal.map(window_status_text)
 	status_trailing = session.map(connection_badge_label)
 	banner_title = error_banner.map(
@@ -366,66 +423,141 @@ view = || {
 			NoFailure => ""
 		},
 	)
-	content = Win.Ui.vstack(
+	target = target_signal()
+	endpoint_check = { host: cells.host.signal(), port: cells.port.signal() }.Signal.map(
+		|{ host, port }| validate_endpoint(host, port),
+	)
+	validation_summary = endpoint_check.map(
+		|chk| if (chk.is_valid()) "Valid host and port" else "${chk.errors().len().to_str()} validation issue(s)",
+	)
+	content = Ui.vstack(
 		design.page,
 		[
-			Win.Ui.vstack(
+			Ui.vstack(
 				design.header,
 				[
-					Win.Ui.text_with("Talk to a server over TCP", design.title),
-					Win.Ui.text_with("A worker task opens a TLS connection and answers it; the page keeps it and sends it with each request, which hands it back. Disconnect drops it.", design.subtitle),
+					Ui.text_with("Talk to a server over TCP", design.title),
+					Ui.text_with("A worker task opens a TLS connection and answers it; the page keeps it and sends it with each request, which hands it back. Disconnect drops it.", design.subtitle),
 				],
 			),
 			Engine.when(
 				error_banner.map(|banner| banner != NoFailure),
-				|| Win.Ui.info_bar({
+				|| Ui.info_bar({
 					severity: Engine.const(Critical),
 					title: banner_title,
 					message: banner_message,
 					dismiss: Dismissible(Engine.handle(|_| [cells.error_banner.set(NoFailure)])),
 				}),
-				|| Win.Ui.vstack({}, []),
+				|| Ui.vstack({}, []),
 			),
-			Win.Ui.vstack(design.cards, [connection_card(design), ask_card(design), stream_card(design)]),
+			Ui.vstack(design.cards, [connection_card(design, endpoint_check), ask_card(design), stream_card(design)]),
+			Dashboard.drawer(
+				{
+					open: cells.inspector_open.signal(),
+					on_close: Engine.handle(|_| [cells.inspector_open.set(Bool.False)]),
+					title: Engine.const("Connection inspector"),
+					subtitle: target.map(describe),
+				},
+				Ui.vstack(
+					{ spacing: 12, align: Stretch },
+					[
+						Dashboard.property_grid(
+							{},
+							[
+								{ key: "endpoint", label: Engine.const("Target"), value: Ui.text(target.map(describe)) },
+								{ key: "state", label: Engine.const("Session"), value: Ui.text(session.map(connection_badge_label)) },
+								{ key: "requests", label: Engine.const("Requests"), value: Ui.text(session.map(request_count_label)) },
+								{ key: "bytes", label: Engine.const("Received"), value: Ui.text(bytes_text) },
+								{ key: "latency", label: Engine.const("Last round-trip"), value: Ui.text(duration_text) },
+								{ key: "validation", label: Engine.const("Endpoint check"), value: Ui.text(validation_summary) },
+							],
+						),
+					],
+				),
+			),
+			Engine.watch_latest(
+				cells.clock.signal(),
+				|phase| match phase {
+					ClockStarting(_) | ClockFinishing(_, _) => [System.monotonic({})]
+					ClockIdle | ClockRunning(_, _) => []
+				},
+				Engine.react(
+					|phase, result| match (phase, result) {
+						(ClockStarting(seq), Ok(started)) => [cells.clock.set(ClockRunning(seq, started))]
+						(ClockFinishing(_, started), Ok(finished)) => match finished.elapsed_ms_since(started) {
+							Ok(ms) => [
+								cells.last_duration.set(Format.duration_ms(ms.to_i64_wrap(), {})),
+								cells.clock.set(ClockIdle),
+							]
+							Err(_) => [cells.clock.set(ClockIdle)]
+						}
+						_ => [cells.clock.set(ClockIdle)]
+					},
+				),
+			),
 		],
 	)
-	Win.Ui.window(
+	Ui.window(
 		{
 			appearance: Engine.const(design.appearance),
-			status_bar: StatusBar({ text: status_text, trailing: [{ text: status_trailing, width: 148 }] }),
+			status_bar: StatusBar(
+				Dashboard.status_bar({
+					text: status_text,
+					trailing: [
+						{ text: bytes_text, width: 88 },
+						{ text: status_trailing, width: 148 },
+					],
+				}),
+			),
 		},
-		Win.Ui.scroll_view({}, content),
+		Ui.scroll_view({}, content),
 	)
 }
 
-card : TcpStyle, Str, Signal(ctx, Str), Signal(ctx, Win.Ui.SemanticTone), Str, List(Elem(ctx)) -> Elem(ctx)
-card = |design, title, badge_text, badge_tone, explanation, body| Win.Ui.panel(
+card : TcpStyle, Str, Signal(ctx, Str), Signal(ctx, Ui.SemanticTone), Str, List(Elem(ctx)) -> Elem(ctx)
+card = |design, title, badge_text, badge_tone, explanation, body| Ui.panel(
 	design.card,
-	Win.Ui.vstack(
+	Ui.vstack(
 		design.card_body,
 		[
-			Win.Ui.hstack(
+			Ui.hstack(
 				design.card_header,
 				[
-					Win.Ui.text_with(Engine.const(title), design.card_title),
-					Win.Ui.badge(badge_text, { tone: badge_tone }),
+					Ui.text_with(Engine.const(title), design.card_title),
+					Ui.badge(badge_text, { tone: badge_tone }),
 				],
 			),
-			Win.Ui.text_with(Engine.const(explanation), design.explanation),
+			Ui.text_with(Engine.const(explanation), design.explanation),
 		].concat(body),
 	),
 )
 
-target_signal = || { host: cells.host.signal(), local: cells.local.signal() }.Signal.map(|{ host, local }| target_of(host, local))
+target_signal = || { host: cells.host.signal(), port: cells.port.signal(), local: cells.local.signal() }.Signal.map(|{ host, port, local }| target_of(host, port, local))
 
-connection_card = |design| {
+connection_card = |design, endpoint_check| {
 	session = cells.session.signal()
 	target = target_signal()
 	opening_progress = session.map(
 		|s| match s {
-			Opening(_, _) => Win.Ui.Progress.Indeterminate
-			_ => Win.Ui.Progress.Idle
+			Opening(_, _) => Ui.Progress.Indeterminate
+			_ => Ui.Progress.Idle
 		},
+	)
+	host_feedback : Signal(_, Forms.Feedback)
+	host_feedback = { chk: endpoint_check, raw: cells.host.signal() }.Signal.map(
+		|{ chk, raw }| match chk.field_feedback("host") {
+			Invalid(msg) => Invalid(msg)
+			_ => if (raw.contains(":")) Warning("Put the port in the Port field; grants admit port 443.") else Clear
+		},
+	)
+	port_feedback : Signal(_, Forms.Feedback)
+	port_feedback = { chk: endpoint_check, local: cells.local.signal() }.Signal.map(
+		|{ chk, local }|
+			if local {
+				Clear
+			} else {
+				chk.field_feedback("port")
+			},
 	)
 	card(
 		design,
@@ -434,26 +566,57 @@ connection_card = |design| {
 		session.map(connection_badge_tone),
 		"Any host on port 443, over TLS. The certificate is checked against the Windows certificate store, and there is no switch to skip that.",
 		[
-			Win.Ui.hstack(
+			Ui.hstack(
 				design.form,
 				[
-					Win.Ui.text_field(
-						cells.host.signal(),
+					Ui.flex(
+						1,
+						Forms.field(
+							{
+								label: Engine.const("Host"),
+								label_placement: AccessibleOnly,
+								density: Compact,
+								feedback: host_feedback,
+							},
+							Ui.text_field(
+								cells.host.signal(),
+								{
+									label: "Host",
+									placeholder: "example.com",
+									tooltip: Engine.const("Host name to connect to on port 443 over TLS"),
+									enabled: cells.local.signal().map(|local| !local),
+									on_input: Engine.handle(|typed| [cells.host.set(typed)]),
+								},
+							),
+						),
+					),
+					Forms.field(
 						{
-							label: "Host",
-							placeholder: "example.com",
-							tooltip: Engine.const("Host name to connect to on port 443 over TLS"),
-							enabled: cells.local.signal().map(|local| !local),
-							on_input: Engine.handle(|typed| [cells.host.set(typed)]),
+							label: Engine.const("Port"),
+							density: Compact,
+							width: Fixed(104),
+							feedback: port_feedback,
 						},
+						Forms.masked_text_field(
+							cells.port.signal(),
+							{
+								label: Engine.const("Port"),
+								label_visibility: AccessibleOnly,
+								pattern: port_mask,
+								placeholder: "443",
+								width: Fixed(96),
+								enabled: cells.local.signal().map(|local| !local),
+								on_change: Engine.handle(|raw| [cells.port.set(raw)]),
+							},
+						),
 					),
 				].concat(local_toggle(Server.config.local)),
 			),
-			Win.Ui.text_with(target.map(|t| describe(t)), design.endpoint),
-			Win.Ui.hstack(
+			Ui.text_with(target.map(|t| describe(t)), design.endpoint),
+			Ui.hstack(
 				design.actions,
 				[
-					Win.Ui.button(
+					Ui.button(
 						"Connect",
 						{
 							emphasis: Accent,
@@ -468,11 +631,12 @@ connection_card = |design| {
 									cells.session.set(Opening(serial + 1, t)),
 									cells.connection_status.set("Connecting to ${describe(t)}…"),
 									cells.error_banner.set(NoFailure),
+									start_clock,
 								],
 							),
 						},
 					),
-					Win.Ui.button(
+					Ui.button(
 						"Disconnect",
 						{
 							emphasis: Subtle,
@@ -488,10 +652,19 @@ connection_card = |design| {
 							),
 						},
 					),
-					Win.Ui.progress_ring(opening_progress, { label: "Connection activity", size: 20 }),
+					Ui.button(
+						"Inspector",
+						{
+							emphasis: Subtle,
+							icon: Engine.const(IconGlyph(Info)),
+							tooltip: Engine.const("Open the connection metrics and endpoint inspector drawer"),
+							on_press: Engine.handle(|_| [cells.inspector_open.update(|shown| !shown)]),
+						},
+					),
+					Ui.progress_ring(opening_progress, { label: "Connection activity", size: 20 }),
 				],
 			),
-			Win.Ui.status_text(cells.connection_status.signal(), { text: design.status }),
+			Ui.status_text(cells.connection_status.signal(), { text: design.status }),
 			Engine.watch_latest(
 				session.map(
 					|s| match s {
@@ -507,18 +680,20 @@ connection_card = |design| {
 					|asked, result| {
 						t = match asked {
 							Some(_, opened) => opened
-							NoneAsked => target_of("", Bool.False)
+							NoneAsked => target_of("", "443", Bool.False)
 						}
 						match result {
 							Ok(connection) => [
 								cells.session.set(Connected({ connection, target: t, requests: 0 })),
 								cells.connection_status.set("Connected to ${describe(t)}."),
 								cells.error_banner.set(NoFailure),
+								stop_clock,
 							]
 							Err(problem) => [
 								cells.session.set(Disconnected),
 								cells.connection_status.set("Not connected."),
 								cells.error_banner.set(Failure({ title: connect_failure_title(problem), message: task_problem(problem, format_connect_problem) })),
+								stop_clock,
 							]
 						}
 					},
@@ -533,7 +708,7 @@ connection_card = |design| {
 local_toggle = |local| match local {
 	NoLocal => []
 	Local(server) => [
-		Win.Ui.toggle_switch(
+		Ui.toggle_switch(
 			Engine.const("Local test server (${server.host}:${server.port.to_str()}, no TLS)"),
 			{ checked: cells.local.signal(), on_change: Engine.handle(|on| [cells.local.set(on)]) },
 		),
@@ -544,8 +719,8 @@ ask_card = |design| {
 	session = cells.session.signal()
 	asking_progress = session.map(
 		|s| match s {
-			Asking(_, _, _) => Win.Ui.Progress.Indeterminate
-			_ => Win.Ui.Progress.Idle
+			Asking(_, _, _) => Ui.Progress.Indeterminate
+			_ => Ui.Progress.Idle
 		},
 	)
 	card(
@@ -555,7 +730,7 @@ ask_card = |design| {
 		session.map(request_count_tone),
 		"Each request takes the connection from the page's state to a task, which sends HEAD and reads the response's head, and gives it back.",
 		[
-			Win.Ui.text_field(
+			Ui.text_field(
 				cells.path.signal(),
 				{
 					label: "Path",
@@ -564,10 +739,10 @@ ask_card = |design| {
 					on_input: Engine.handle(|typed| [cells.path.set(typed)]),
 				},
 			),
-			Win.Ui.hstack(
+			Ui.hstack(
 				design.actions,
 				[
-					Win.Ui.button(
+					Ui.button(
 						"Send HEAD",
 						{
 							emphasis: Accent,
@@ -582,6 +757,7 @@ ask_card = |design| {
 										cells.session.set(Asking(serial + 1, held, path)),
 										cells.answer_status.set("Sending HEAD ${path}…"),
 										cells.error_banner.set(NoFailure),
+										start_clock,
 									]
 									Connected(_) => [cells.answer_status.set("A path starts with / and has no spaces.")]
 									_ => []
@@ -589,10 +765,10 @@ ask_card = |design| {
 							),
 						},
 					),
-					Win.Ui.progress_ring(asking_progress, { label: "HEAD request activity", size: 20 }),
+					Ui.progress_ring(asking_progress, { label: "HEAD request activity", size: 20 }),
 				],
 			),
-			Win.Ui.status_text(cells.answer_status.signal(), { text: design.status }),
+			Ui.status_text(cells.answer_status.signal(), { text: design.status }),
 			output_well(design, cells.head.signal()),
 			Engine.watch_latest(
 				session.map(
@@ -610,11 +786,14 @@ ask_card = |design| {
 						(Some(_, held, _), Ok({ connection, head })) => {
 							requests = held.requests + 1
 							status = head.first() ?? "No status line"
+							bytes = lines_byte_count(head)
 							[
 								cells.session.set(Connected({ ..held, connection, requests })),
 								cells.answer_status.set("${status}: request ${requests.to_str()} on this connection."),
 								cells.head.set(keyed(head)),
+								cells.bytes_received.update(|n| n + bytes),
 								cells.error_banner.set(NoFailure),
+								stop_clock,
 							]
 						}
 						(_, Err(problem)) => [
@@ -623,6 +802,7 @@ ask_card = |design| {
 							cells.connection_status.set("Not connected."),
 							cells.answer_status.set("Request failed."),
 							cells.error_banner.set(Failure({ title: ask_failure_title(problem), message: task_problem(problem, format_ask_problem) })),
+							stop_clock,
 						]
 						(NoneAsked, Ok(_)) => []
 					},
@@ -635,7 +815,7 @@ ask_card = |design| {
 stream_card = |design| {
 	streaming = cells.streaming.signal()
 	stream_lines = cells.stream_lines.signal()
-	stream_progress = streaming.map(|s| if (s != NotStreaming) Win.Ui.Progress.Indeterminate else Win.Ui.Progress.Idle)
+	stream_progress = streaming.map(|s| if (s != NotStreaming) Ui.Progress.Indeterminate else Ui.Progress.Idle)
 	stream_badge = { streaming, count: stream_lines.map(|lines| lines.len()) }.Signal.map(|state| state)
 	card(
 		design,
@@ -644,10 +824,10 @@ stream_card = |design| {
 		stream_badge.map(|{ streaming: s, count: n }| stream_badge_tone(s, n)),
 		"A streaming task opens its own connection, sends GET, and sends each line of the response to the page as it is read.",
 		[
-			Win.Ui.hstack(
+			Ui.hstack(
 				design.actions,
 				[
-					Win.Ui.button(
+					Ui.button(
 						"Stream GET",
 						{
 							emphasis: Accent,
@@ -664,6 +844,7 @@ stream_card = |design| {
 											cells.stream_lines.set([]),
 											cells.stream_status.set("Streaming GET ${path} from ${describe(t)}…"),
 											cells.error_banner.set(NoFailure),
+											start_clock,
 										]
 									} else {
 										[cells.stream_status.set("A path starts with / and has no spaces.")]
@@ -671,7 +852,7 @@ stream_card = |design| {
 							),
 						},
 					),
-					Win.Ui.button(
+					Ui.button(
 						"Stop",
 						{
 							emphasis: Subtle,
@@ -684,10 +865,10 @@ stream_card = |design| {
 							),
 						},
 					),
-					Win.Ui.progress_ring(stream_progress, { label: "Stream activity", size: 20 }),
+					Ui.progress_ring(stream_progress, { label: "Stream activity", size: 20 }),
 				],
 			),
-			Win.Ui.status_text(cells.stream_status.signal(), { text: design.status }),
+			Ui.status_text(cells.stream_status.signal(), { text: design.status }),
 			output_well(design, stream_lines),
 			Engine.watch_latest(
 				streaming,
@@ -697,15 +878,20 @@ stream_card = |design| {
 				},
 				Engine.react(
 					|_, frame| match frame {
-						Ok(Update(text)) => [cells.stream_lines.update(|lines| lines.append({ key: lines.len().to_str(), text }))]
+						Ok(Update(text)) => [
+							cells.stream_lines.update(|lines| lines.append({ key: lines.len().to_str(), text })),
+							cells.bytes_received.update(|n| n + text.count_utf8_bytes() + 2),
+						]
 						Ok(Ended) => [
 							cells.streaming.set(NotStreaming),
 							cells.stream_status.update(|_| "The server ended the response."),
+							stop_clock,
 						]
 						Err(problem) => [
 							cells.streaming.set(NotStreaming),
 							cells.stream_status.set("Stream failed."),
 							cells.error_banner.set(Failure({ title: stream_failure_title(problem), message: stream_problem(problem) })),
+							stop_clock,
 						]
 					},
 				),
@@ -714,17 +900,16 @@ stream_card = |design| {
 	)
 }
 
-output_well = |design, lines| Win.Ui.panel(
+output_well = |design, lines| Ui.panel(
 	design.well,
-	Win.Ui.scroll_view(
+	Ui.scroll_view(
 		design.output,
-		Win.Ui.vstack(
+		Ui.vstack(
 			design.output_lines,
 			[
 				Engine.each(
-					lines,
-					|line| line.key,
-					|row| Win.Ui.text_with(row.item().map(|line| line.text), design.output_line),
+					lines.map(|items| Engine.Rows.distinct(items, |line| line.key)),
+					|row| Ui.text_with(row.item().map(|line| line.text), design.output_line),
 				),
 			],
 		),
@@ -753,7 +938,7 @@ expect {
 		connect_problem(Tls(Expired)),
 		connect_problem(Tls(NameMismatch)),
 		connect_problem(Tls(HandshakeFailed(1))),
-		connect_problem(NotPermitted),
+		connect_problem(NotGranted),
 		connect_problem(NameNotFound),
 		connect_problem(Refused),
 		connect_problem(Unreachable),
@@ -781,4 +966,8 @@ expect stream_badge_label(NotStreaming, 3) == "3 lines"
 expect connect_failure_title(Failed(Tls(Tls(Expired)))) == "TLS handshake failed"
 expect ask_failure_title(Failed(Io(Truncated))) == "TLS stream truncated"
 expect count(1, "line") == "1 line"
+expect validate_endpoint("example.com", "443").is_valid()
+expect !validate_endpoint("", "99999").is_valid()
+expect Format.bytes(2048, {}) == "2.0 KiB"
+expect Format.duration_ms(45, {}) == "45ms"
 expect Engine.mounts(main) > 0

@@ -9,8 +9,16 @@ import WorkerRuntime
 ## handing them to the pure engine. It stores no mounted application data.
 ProgramCore := [].{
 
-	## The shared program plus the platform declarations and worker registrations.
-	Program(st) :: { shared : Shared.Program(st), snapshot_declarations : List(U8), workers : List(WorkerRuntime.Registration), worker_names : List(Str), worker_budget_mib : U32 }.{
+	## The shared program builder plus the platform declarations and worker registrations.
+	Program(st) :: {
+		make_shared : List(EngineHost.HostHandle) -> Shared.Program(st),
+		snapshot_declarations : List(U8),
+		workers : List(WorkerRuntime.Registration),
+		worker_names : List(Str),
+		worker_budget_mib : U32,
+		url_schemes : List(Str),
+		accept_launch_files : Bool,
+	}.{
 
 		## Register the worker tasks the program's requests may use.
 		with_workers : Program(st), List(WorkerRuntime.Registration) -> Program(st)
@@ -44,16 +52,16 @@ ProgramCore := [].{
 
 	## Initialize directly from the sample taken at mount.
 	program_boot : Boot.ProgramProps, (Boot.Facts -> Shared.Elem(Shared.Root)) -> Program({})
-	program_boot = |props, view| wrap(props, EngineHost.program_raw({ max_inflight: props.max_inflight }, |bytes| view(boot_facts(props, bytes))))
+	program_boot = |props, view| wrap(props, |handles| EngineHost.program_raw({ max_inflight: props.max_inflight }, |bytes| view(boot_facts(props, bytes, handles))))
 
 	## Store and view receive the same checked boot sample.
 	program_store : Boot.ProgramProps, (Boot.Facts -> Shared.Store(st, h)), (Boot.Facts -> Shared.Elem(Shared.StoreRoot(st))) -> Program(st)
 	program_store = |props, start, view| wrap(
 		props,
-		EngineHost.program_raw_store(
+		|handles| EngineHost.program_raw_store(
 			{ max_inflight: props.max_inflight },
 			|bytes| {
-				facts = boot_facts(props, bytes)
+				facts = boot_facts(props, bytes, handles)
 				{ start: start(facts), view: view(facts) }
 			},
 		),
@@ -63,12 +71,12 @@ ProgramCore := [].{
 	program_startup : Boot.ProgramProps, Shared.Entries(route), (route -> Shared.Elem(Shared.Root)) -> Program({})
 	program_startup = |props, entries, view| wrap(
 		props,
-		EngineHost.program_startup(
+		|handles| EngineHost.program_startup(
 			{ max_inflight: props.max_inflight },
 			entries,
 			{
 				check: |bytes| {
-					_ = boot_facts(props, bytes)
+					_ = boot_facts(props, bytes, handles)
 					{}
 				},
 				view,
@@ -80,12 +88,12 @@ ProgramCore := [].{
 	program_startup_store : Boot.ProgramProps, Shared.Entries(route), (route -> Shared.Store(st, h)), (route -> Shared.Elem(Shared.StoreRoot(st))) -> Program(st)
 	program_startup_store = |props, entries, start, view| wrap(
 		props,
-		EngineHost.program_startup_store(
+		|handles| EngineHost.program_startup_store(
 			{ max_inflight: props.max_inflight },
 			entries,
 			{
 				check: |bytes| {
-					_ = boot_facts(props, bytes)
+					_ = boot_facts(props, bytes, handles)
 					{}
 				},
 				start,
@@ -96,46 +104,13 @@ ProgramCore := [].{
 
 	## Bind the engine driver with platform declarations and service checks.
 	driver : Program(st) -> EngineHost.Driver(st)
-	driver = |Program.({ shared, snapshot_declarations, worker_names, worker_budget_mib, .. })| {
-		with_budget = EngineHost.with_declaration(
-			shared,
-			{ section: 15, bytes: ServiceWire.put_u32([], worker_budget_mib), entries: [] },
-		)
-		# EngineHost.with_service_check requires Try({}, Str) at the engine boundary.
-		checked = EngineHost.with_service_check(
-			with_budget,
-			|kind, bytes| WorkerRuntime.check(worker_names, kind, bytes).map_err(WorkerRuntime.format_check_error),
-		)
-		plain = EngineHost.driver(checked)
-		do_init = plain.init
-		do_event = plain.event
-		do_handles = plain.handles
-		{
-			..plain,
-			init: |boot| {
-				if boot.first() == Ok(13) {
-					crash "contract: boot section 1 (location) missing section"
-				}
-				do_init(boot)
-			},
-			event: |state, cmds, work, node, handler, record| do_event(
-				state,
-				cmds,
-				work,
-				node,
-				handler,
-				if (node == 0xffffffff) Environment.prepare_result(snapshot_declarations, record) else record,
-			),
-			handles: |state, cmds, work, node, handler, record, handles| do_handles(
-				state,
-				cmds,
-				work,
-				node,
-				handler,
-				if (node == 0xffffffff) Environment.prepare_result(snapshot_declarations, record) else record,
-				handles,
-			),
-		}
+	driver = |held| driver_with_handles(held, [])
+
+	## Mount the program with boot bytes and host-staged cold-launch file handles.
+	init_with_handles : Program(st), List(U8), List(Box(U64)) -> (EngineHost.App(st), List(U8), List(U8))
+	init_with_handles = |held, boot, raw_handles| {
+		handles = raw_handles.map(EngineHost.handle_from_box)
+		((driver_with_handles(held, handles)).init)(boot)
 	}
 
 	## The worker catalogue a worker thread uses without mounting a window.
@@ -150,8 +125,57 @@ ProgramCore := [].{
 	}
 }
 
-wrap : Boot.ProgramProps, Shared.Program(st) -> ProgramCore.Program(st)
-wrap = |props, shared| {
+driver_with_handles : ProgramCore.Program(st), List(EngineHost.HostHandle) -> EngineHost.Driver(st)
+driver_with_handles = |ProgramCore.Program.({ make_shared, snapshot_declarations, worker_names, worker_budget_mib, url_schemes, accept_launch_files, .. }), launch_handles| {
+	shared = make_shared(launch_handles)
+	with_budget = EngineHost.with_declaration(
+		shared,
+		{ section: 15, bytes: ServiceWire.put_u32([], worker_budget_mib), entries: [] },
+	)
+	launch_decl_bytes = names(url_schemes).append(if (accept_launch_files) 1 else 0)
+	with_launch = EngineHost.with_declaration(
+		with_budget,
+		{ section: 16, bytes: launch_decl_bytes, entries: [] },
+	)
+	# EngineHost.with_service_check requires Try({}, Str) at the engine boundary.
+	checked = EngineHost.with_service_check(
+		with_launch,
+		|kind, bytes| WorkerRuntime.check(worker_names, kind, bytes).map_err(WorkerRuntime.format_check_error),
+	)
+	plain = EngineHost.driver(checked)
+	do_init = plain.init
+	do_event = plain.event
+	do_handles = plain.handles
+	{
+		..plain,
+		init: |boot| {
+			if boot.first() == Ok(13) {
+				crash "contract: boot section 1 (location) missing section"
+			}
+			do_init(boot)
+		},
+		event: |state, cmds, work, node, handler, record| do_event(
+			state,
+			cmds,
+			work,
+			node,
+			handler,
+			if (node == 0xffffffff) Environment.prepare_result(snapshot_declarations, record) else record,
+		),
+		handles: |state, cmds, work, node, handler, record, handles| do_handles(
+			state,
+			cmds,
+			work,
+			node,
+			handler,
+			if (node == 0xffffffff) Environment.prepare_result(snapshot_declarations, record) else record,
+			handles,
+		),
+	}
+}
+
+wrap : Boot.ProgramProps, (List(EngineHost.HostHandle) -> Shared.Program(st)) -> ProgramCore.Program(st)
+wrap = |props, make_raw| {
 	if props.zone_days > 7305 {
 		crash "contract: ProgramProps.zone_days must be at most 7305"
 	}
@@ -163,6 +187,14 @@ wrap = |props, shared| {
 		Ok(vars) => vars
 		Err(err) => crash Boot.format_env_catalogue_error(err)
 	}
+	url_schemes = match Boot.url_scheme_catalogue(props.url_schemes) {
+		Ok(schemes) => schemes
+		Err(err) => crash Boot.format_url_scheme_catalogue_error(err)
+	}
+	accept_launch_files = match props.launch_files {
+		AcceptLaunchFiles => True
+		IgnoreLaunchFiles => False
+	}
 	declarations = [
 		{ section: 2, bytes: names(props.storage_keys), entries: [] },
 		{ section: 6, bytes: names(media), entries: [] },
@@ -170,13 +202,25 @@ wrap = |props, shared| {
 		{ section: 11, bytes: names(props.session_keys), entries: [] },
 		{ section: 12, bytes: names(env_vars), entries: [] },
 	]
-	declared = declarations.fold(shared, EngineHost.with_declaration)
-	# EngineHost.with_service_check requires Try({}, Str) at the engine boundary.
-	checked = EngineHost.with_service_check(
-		declared,
-		|kind, bytes| check_media_service(media, kind, bytes).map_err(format_media_check_error),
+	make_shared = |handles| {
+		declared = declarations.fold(make_raw(handles), EngineHost.with_declaration)
+		# EngineHost.with_service_check requires Try({}, Str) at the engine boundary.
+		EngineHost.with_service_check(
+			declared,
+			|kind, bytes| check_media_service(media, kind, bytes).map_err(format_media_check_error),
+		)
+	}
+	ProgramCore.Program.(
+		{
+			make_shared,
+			snapshot_declarations: Environment.snapshot_declarations(props),
+			workers: [],
+			worker_names: [],
+			worker_budget_mib: 0,
+			url_schemes,
+			accept_launch_files,
+		},
 	)
-	ProgramCore.Program.({ shared: checked, snapshot_declarations: Environment.snapshot_declarations(props), workers: [], worker_names: [], worker_budget_mib: 0 })
 }
 
 MediaCheckError : [InvalidPayload(Environment.MediaQueryError), UndeclaredQuery(Str)]
@@ -217,9 +261,9 @@ validate_worker_budget = |budget| match budget {
 names : List(Str) -> List(U8)
 names = |declared| declared.fold(ServiceWire.put_u32([], declared.len().to_u32_wrap()), ServiceWire.put_str)
 
-boot_facts : Boot.ProgramProps, List(U8) -> Boot.Facts
-boot_facts = |props, bytes| {
-	facts = match Boot.read_environment(bytes, props.media) {
+boot_facts : Boot.ProgramProps, List(U8), List(EngineHost.HostHandle) -> Boot.Facts
+boot_facts = |props, bytes, launch_handles| {
+	facts = match Boot.read_environment_with_handles(bytes, props.media, launch_handles) {
 		Ok(boot) => boot
 		Err(err) => crash Boot.format_environment_error(err)
 	}
@@ -262,21 +306,24 @@ expect {
 	budgeted_tags = tags(budgeted_keys)
 	default_15 = default_tags.find_first(|(tag, _)| tag == 15)
 	budgeted_15 = budgeted_tags.find_first(|(tag, _)| tag == 15)
-	default_tags.map(|(tag, _)| tag) == [2, 6, 10, 11, 12, 14, 15]
+	default_tags.map(|(tag, _)| tag) == [2, 6, 10, 11, 12, 14, 15, 16]
 		and default_15 == Ok((15, [0, 0, 0, 0]))
 		and budgeted_15 == Ok((15, [0, 2, 0, 0]))
 }
 
-## Boot section 12 (env) passes cleanly through EngineHost section splitting before root (13).
+## Boot sections 12 (env) and 16 (launch-files) pass cleanly through EngineHost section splitting around root (13) and startup (14).
 expect {
 	env_program = ProgramCore.program_boot(
-		{ env_vars: ["APP_FLAG"] },
+		{ env_vars: ["APP_FLAG"], url_schemes: ["myapp"], launch_files: AcceptLaunchFiles },
 		|boot| Shared.text(Boot.boot_env(boot, "APP_FLAG") ?? "missing"),
 	)
-	driver = ProgramCore.driver(env_program)
 	put_section = |bytes, tag, body| ServiceWire.put_u32(bytes.append(tag), body.len().to_u32_wrap()).concat(body)
 	root_body = ServiceWire.put_str(ServiceWire.put_str([0], ""), "div")
-	boot_bytes = put_section(put_section(Boot.write_environment({ env: [("APP_FLAG", "enabled")] }), 13, root_body), 14, [0])
-	(_, cmds, _) = (driver.init)(boot_bytes)
+	env_with_16 = Boot.write_environment({ url: "myapp://open", env: [("APP_FLAG", "enabled")] })
+	# Split off trailing section 16 (13 bytes: tag 16 + len 8 + count 0 + refused 0) so tags ascend: 1..12, 13, 14, 16.
+	env_1_to_12 = env_with_16.drop_last(13)
+	section_16 = env_with_16.take_last(13)
+	boot_bytes = put_section(put_section(env_1_to_12, 13, root_body), 14, [0]).concat(section_16)
+	(_, cmds, _) = ProgramCore.init_with_handles(env_program, boot_bytes, [])
 	!cmds.is_empty()
 }

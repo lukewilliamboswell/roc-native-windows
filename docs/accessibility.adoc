@@ -1,12 +1,15 @@
 = Windows accessibility
 
 [#labels-and-graphics]
-== Labels, graphics, and status
+== Labels, graphics, and announcements
 
 Give a field a visible `label` signal that says what the user can enter.
 Keep the placeholder for an example or format hint. A label remains the
-field's name as its value changes. The host keeps the label beside the
-control and preserves the system's edit and selection patterns.
+field's name as its value changes, and the UI Automation provider exposes
+`UIA_LabeledByPropertyId` pointing from `TextField`, `TextArea`,
+`SearchBox`, `DatePicker`, and `TimePicker` controls to their visible
+label element. The host keeps the label beside the control and preserves
+the system's edit, text-range, and selection patterns.
 
 Supply a `description` for asset images, raster images, and shader views.
 Use `Described({ label })` for an informative graphic and add
@@ -20,80 +23,294 @@ Files uses a native slider as the keyboard and automation route for
 its image comparison. The slider and pointer events update one value.
 Workers displays its variance as text alongside its meter.
 
+[#live-announcements]
+=== Live regions and imperative announcements
+
 Mount `Ui.status_text(message, {})` once around each workflow that
-reports a meaningful result. The initial text is available for
-navigation. A later nonempty change can raise a polite live-region
-event without moving focus. `announcement: Quiet` makes the status
-available for reading without an announcement. Use ordinary text for
-frequent counts. Use the native progress control for progress. When
-Windows has disabled client-area animations, an indeterminate
-operation provides a steady busy caption.
+reports a meaningful result. The initial text is exposed as the status
+control's accessible `Name` for navigation. Later nonempty changes raise
+`UIA_LiveRegionChangedEventId` without moving keyboard focus, using one
+of three politeness levels:
+
+* `announcement: Polite` (default): sets `a11y-live="polite"`
+  (`UIA_LiveSettingPropertyId = Polite`) so assistive technology speaks
+  the update at the next pause.
+* `announcement: Assertive`: sets `a11y-live="assertive"`
+  (`UIA_LiveSettingPropertyId = Assertive`) for urgent errors or
+  interrupting status changes.
+* `announcement: Quiet`: keeps the status available for reading without
+  raising a live-region announcement.
+
+Use ordinary text for frequent counts. Use `Ui.progress_bar` or
+`Ui.progress_ring` for progress. When Windows has disabled client-area
+animations, an indeterminate operation provides a steady busy caption.
+
+For transient or repeatable notices that cannot rely on persistent text
+diffs—such as repeated invalid form submissions with the same error
+message, short-lived `Ui.toast` banners, `Ui.info_bar` alerts, or
+background worker completions—use `Ui.announce` (or `Advanced.Primitives.announce_attr`
+for custom primitives over the `a11y-announce` wire channel). The host drains each announcement once per frame and
+raises Windows `UiaRaiseNotificationEvent` (falling back to
+`UIA_LiveRegionChangedEventId` on older hosts without
+`UiaRaiseNotificationEvent`):
+
+* Each `a11y-announce` payload carries a monotonic sequence counter,
+  politeness (`polite` maps to `NotificationProcessing_MostRecent`;
+  `assertive` maps to `NotificationProcessing_ImportantMostRecent`),
+  notification kind (`action-completed`, `action-aborted`, `item-added`,
+  `item-removed`, or `other`), a stable `activity_id` for screen-reader
+  deduplication, and the display text.
+* Incrementing the sequence counter re-announces identical validation
+  messages while preventing unchanged frames from double-announcing.
+* If a transient surface such as a toast unmounts during the same turn,
+  the host falls back to the owning window's UI Automation provider so
+  the announcement is never dropped.
+
+`Ui.toast`, `Ui.info_bar`, and form validation errors emit
+`a11y-announce` automatically; applications can also emit custom worker
+or command completions through `Ui.announce`.
 
 [#editable-grid]
-== Editable grid semantics
+== Data grids, report lists, and tree grids
 
-The grid's UI Automation provider exposes mounted cells with their
-current row, column, column header, selection, and committed value.
-An invalid edit leaves the value intact and makes the validation
-message available with the affected cell. A surviving mounted cell
-keeps its runtime identity when displayed at another index. The
-provider for a removed cell returns an unavailable-element error.
+`Ui.data_grid` and multi-column `Ui.list_view` expose structured Windows
+UI Automation table and selection patterns on top of the AccessKit tree:
 
-An automation edit requests the same typed commit as a keyboard
-edit. UI Automation observes the model after the app accepts or
-rejects the draft. The provider accepts bounded text for an editable
-cell and routes it through the owning UI thread. It rejects reads
-from retired providers and changes to disabled or read-only cells.
-The host rechecks the mount, window, and editor state before applying
-queued work. These checks cover the app's own controls. Windows
-governs which desktop processes can use accessibility APIs.
+* Container (`DataGrid` or `Table`): exposes `IGridProvider` (`RowCount`,
+  `ColumnCount`, `GetItem`), `ITableProvider` (`RowOrColumnMajor`,
+  `GetColumnHeaders`, `GetRowHeaders`), and `ISelectionProvider`
+  (`GetSelection`, `CanSelectMultiple`, `IsSelectionRequired`).
+* Header bar (`Header`, `UIA_HeaderControlTypeId`): contains one
+  `HeaderItem` (`UIA_HeaderItemControlTypeId`) per column, exposing the
+  column heading, `IInvokeProvider` when sortable, and sort direction in
+  both `HelpText` and `ItemStatus`.
+* Rows and cells (`DataItem`): rows expose their label and selection
+  state; grid and report cells expose `IGridItemProvider` (`Row`,
+  `Column`, `RowSpan`, `ColumnSpan`, `ContainingGrid`),
+  `ITableItemProvider` (`GetColumnHeaderItems`, `GetRowHeaderItems`),
+  `ISelectionItemProvider` (`Select`, `AddToSelection`,
+  `RemoveFromSelection`, `SelectionContainer`), and `IValueProvider` with
+  accurate `IsReadOnly` reporting.
+
+An invalid cell edit leaves the committed value intact and makes the
+validation message available with both the affected cell and the inline
+editor (`HelpText` and invalid state), while keeping the cell's
+committed value distinct from the editor's draft. Pressing Escape closes
+the inline editor and returns keyboard focus directly to the owning cell.
+Surviving rows and cells keep stable monotonic `RuntimeId` values across
+sorts, reversals, and reorders, while retired providers for removed rows
+return `UIA_E_ELEMENTNOTAVAILABLE`.
+
+An automation edit requests the same typed commit as a keyboard edit.
+UI Automation observes the model after the app accepts or rejects the
+draft. The provider accepts bounded text for an editable cell and routes
+it through the owning UI thread. It rejects reads from retired providers
+and changes to disabled or read-only cells. The host rechecks the mount,
+window, and editor state before applying queued work. These checks cover
+the app's own controls; Windows governs which desktop processes can use
+accessibility APIs.
+
+[#tree-grid]
+=== Multi-column `TreeGrid` semantics
+
+Hierarchical multi-column tables use `a11y-role="tree-grid"`
+(`UIA_DataGridControlTypeId`) with per-row hierarchy attributes
+(`row-depth`, `row-has-children`, and `row-expanded`). Each row exposes
+its 1-based outline depth (`a11y-level`) and, when expandable,
+`IExpandCollapseProvider` (`Expand` / `Collapse` routing controlled
+`"toggle"` events back to Roc), while its cells continue to expose
+`IGridItemProvider` and `ITableItemProvider`. Keyboard navigation
+follows the WAI-ARIA Authoring Practices Guide: Right expands a
+collapsed branch or advances from column 0 into column 1 when expanded;
+Left collapses an expanded branch from column 0 or moves focus to the
+parent row when collapsed or on a leaf.
+
+[#virtualized-collections]
+== Bounded UI Automation for virtualized collections
+
+Large `Ui.data_grid`, `Ui.list_view`, and `Ui.tree_view` controls
+maintain a strict bounded UI Automation tree invariant so 100,000-row
+datasets open immediately without stalling Narrator, NVDA, JAWS, or
+Accessibility Insights:
+
+* **Bounded materialized window:** `A11yTree` materializes only the
+  active viewport rows plus overscan (at most 80 rows even on 4K
+  displays), column headers, and the focused row if scrolled off-screen.
+  `IGridProvider::RowCount` and `SizeOfSet` always report the full
+  logical count (for example, `100,000`), while
+  `FindAll(TreeScope_Descendants)` enumerates only the bounded window
+  and completes in well under 250 ms.
+* **`IItemContainerProvider` (`UIA_ItemContainerPatternId`):**
+  `FindItemByProperty` scans a lock-free collection snapshot in pure
+  Rust, supporting sequential walks (`propertyId == 0`) as well as
+  `Name`, `AutomationId`, `Value`, and `IsSelected` queries. Matches
+  inside the viewport return their live materialized node; off-screen
+  matches return a lightweight `VirtualizedItemProvider` with
+  `IsOffscreen == true` and the same stable `RuntimeId` the row will
+  hold once materialized.
+* **`IVirtualizedItemProvider` (`UIA_VirtualizedItemPatternId`):**
+  calling `Realize()` schedules a UI-thread scroll to reveal the target
+  row (`ViewportWindow::scroll_offset_to_reveal`), projects the updated
+  viewport, and syncs `A11yTree`. Once realized, subsequent lookups and
+  `IGridProvider::GetItem(row, column)` resolve directly to the live
+  materialized element with the identical `RuntimeId`.
+* **`IScrollProvider` (`UIA_ScrollPatternId`):** exposed on
+  `Ui.scroll_view`, `Ui.data_grid`, `Ui.list_view`, and `Ui.tree_view`,
+  reporting `HorizontallyScrollable`, `VerticallyScrollable`, view
+  sizes, and scroll percentages, and supporting `Scroll` and
+  `SetScrollPercent` automation requests.
 
 [#verify-uia]
 == Verify UI Automation on Windows
 
 Stage the host as described in
 xref:contributing.adoc#verify-native-windows[Run the examples on Windows],
-then run the following command from an interactive Windows desktop.
+then run the external UI Automation suite.
 
 [source,powershell]
 ----
 blueprint run test-accessibility
 ----
 
-The contributor probe launches the real examples, queries UI Automation
-from a separate MTA process, and checks names, patterns, state changes,
-and focus. Each app and client are terminated after the check. Add
-`-- -FreshStarter` to also scaffold and test a Reading List project with
-`windows.roc init`. The hosted accessibility workflow uses this option.
-For a focused run or a project created by the release launcher, invoke
-the same script directly.
+The contributor probe (`tests/accessibility/run.ps1` and
+`tests/accessibility/Probe.cs`) launches real built executables, queries
+Windows UI Automation (`IUIAutomation5`) from a separate MTA process,
+asserts `FrameworkId == "AccessKit"`, and terminates each app and probe
+client when finished.
+
+[#probe-modes]
+=== Headless and interactive probe tiers
+
+`tests/accessibility/run.ps1` separates headless COM checks from
+foreground-focus checks via `-Mode`:
+
+* `-Mode Headless` (Tier 1 — mandatory PR CI gate): runs pure COM
+  `IUIAutomation5` assertions (`ElementFromHandle`, control types,
+  `LabeledBy`, `HeaderItem`, `Grid`/`Table`/`Selection`/`Text`/`RangeValue`/
+  `ExpandCollapse`/`ItemContainer`/`VirtualizedItem`/`Scroll` patterns,
+  `LiveRegionChanged`, and `NotificationEvent`). It performs zero
+  `SetForegroundWindow`, zero `FocusedElement` polling, and zero
+  `SendInput` calls, so it runs deterministically on Windows CI runners,
+  locked desktops, and SSH sessions. It is the default, and runs the app
+  and the UIA client on a private desktop: their windows never appear on
+  screen, and your keyboard and mouse can't reach them, so you can keep
+  working while it runs.
+* `-Mode Full` (Tier 2 — interactive desktop and release gate): runs all
+  Tier 1 assertions plus interactive foreground-focus checks
+  (`HasKeyboardFocus`, `FocusedElement`, `F2` inline cell editing,
+  `Escape` overlay focus restoration, and non-stealing `http`
+  live-region focus checks), after verifying `OpenInputDesktop` and
+  clearing shell overlay windows. It drives the real keyboard, mouse and
+  foreground window, so it only runs when you ask for it; don't use the
+  machine while it runs.
+
+Each probe runs twice, with the app's animations forced on and then off
+through `ROC_HOST_ANIMATIONS`, so a result doesn't depend on the
+machine's animation setting. Pass `-Motion On`, `Off` or `System` to run
+one of them.
+
+Add `-- -FreshStarter` to also scaffold and verify a Reading List
+project with `windows.roc init`. For a focused run, a specific mode, or
+a project created by the release launcher, invoke `run.ps1` directly:
 
 [source,powershell]
 ----
-powershell.exe -NoProfile -File tests/accessibility/run.ps1 -Example workers
-powershell.exe -NoProfile -File tests/accessibility/run.ps1 -Example starter -Starter C:\work\reading-list
+powershell.exe -NoProfile -File tests/accessibility/run.ps1 -Mode Headless
+powershell.exe -NoProfile -File tests/accessibility/run.ps1 -Mode Full -FreshStarter
+powershell.exe -NoProfile -File tests/accessibility/run.ps1 -Example workers,virtual-grid
+powershell.exe -NoProfile -File tests/accessibility/run.ps1 -Mode Full -Example starter -Starter C:\work\reading-list
 ----
 
-Record the Windows version, architecture, and display preferences with
-results. Then use the keyboard and Narrator for these checks.
+[#probe-coverage]
+=== Example and fixture coverage
 
-* Reading List and Counter. Tab and Shift+Tab through all commands.
-  Add, select, mark, and remove a title. Check the editable field's
-  name and value and the counter's displayed value.
-* Todos. Set and clear dates and times. Open Notes by keyboard, enter a
-  new line, and close it. Check that focus returns to the opener or to
-  an eligible control if the opener has gone.
-* Files. Use the native picker, navigate tree and tabs, and compare photos
-  with the keyboard on the comparison slider. Check the value and
-  notice when a fingerprint is copied.
-* HTTP. Check that completion, cancellation, and failure announce a
-  useful status while keyboard focus stays where the user left it.
-  Repeat with client animations disabled.
-* Workers. Traverse the grid, select a range, and reject an invalid
-  Counted edit. Check the column, value, and feedback, then reconcile
-  and read its status.
+The default suite verifies all 10 platform examples plus the
+100,000-row virtualized grid fixture (`tests/accessibility/virtual-grid`):
 
-Repeat with a Windows contrast theme, larger Text size, and mixed
-monitor DPI when available. Run the core Reading List check on a fresh
-app from the standalone initializer. Keep native Windows evidence
-distinct from cross-build and Wine results.
+[cols="1,2,2",options="header"]
+|===
+| Example / fixture | Tier 1 (`-Mode Headless`) | Tier 2 (`-Mode Full`)
+| `counter` | `Decrease`, `Reset`, `Increase` buttons (`FrameworkId == "AccessKit"`), `Invoke` updates `Count: 1`. | Tab and Shift+Tab traversal across all buttons; Space activates the focused button.
+| `starter` | `Title` `LabeledBy` and `ValuePattern`, `Status filter` `ComboBox` `ExpandCollapse`, `Titles` `HeaderItem` (`Status`), `Grid`/`Table`/`Selection`, `Mark read`/`Mark unread`. | Keyboard focus on `Title` and traversal through toolbar and report rows.
+| `todos` | `New due date` and `New due time` `LabeledBy` and `HelpText`, repeated invalid date `NotificationEvent`, indeterminate `Complete all visible tasks` check box, modal `Notes` `TextPattern`. | Keyboard civil date validation, `Choose date` popup open/Escape focus restore, modal `Notes` Cancel focus restore.
+| `files` | `Picked files` list, enabled/disabled radio buttons, `Fingerprint` tab, described image properties, read-only `Contents` `TextPattern` (`IsReadOnlyAttribute`), `TreeItem` `ExpandCollapse`. | Native file picker focus restoration and keyboard arrow navigation on the comparison slider.
+| `http` | Loopback `Fetch` pending `"Fetching..."` and single `"HTTP 200..."` `LiveRegionChanged` events plus visible progress indicator. | `FocusedElement` stays on `URL` before and after HTTP completion (no focus steal).
+| `workers` | `Stock counts` `Grid`/`Table`/`HeaderItem`/`Selection`, read-only vs editable cells, invalid `"-2"` edit `HelpText` + `NotificationEvent` keeping committed value, stable `RuntimeId` across `Reverse order`, retired cell unavailable error. | Cell `SetFocus`, `F2` inline editor parented under the cell with draft text and validation `HelpText`, `Escape` focus restoration.
+| `appearance` | `Dark` radio `SelectionItem`, `Theme` `ComboBox` `ExpandCollapse`, conditional `Accent hue` slider enablement, toggle switches, plain `TabItem` names. | Keyboard focus and Space toggling of switches.
+| `progress` | `Transfer progress` `ProgressBar` (`RangeValue.IsReadOnly == true`, 25% value). | Read-only indicator (covered by Tier 1).
+| `fluent` | `Expander`, `DataGrid`, `TreeView`, `MenuButton` (`MenuOpened`/`MenuClosed`, `ControllerFor`), modal `ContentDialog` (`WindowOpened`/`Close`), `InfoBar`/`Toast` (`NotificationEvent`), `SearchBox` (`LabeledBy`), sliders. | Keyboard `MenuButton` open/arrow/Escape focus restore and modal `ContentDialog` Tab trap + Escape focus restore.
+| `graphics` | Retained canvas (`GraphicsDocument`/`Image`), labelled layers, virtual `GraphicsSymbol` marks (`PositionInSet`/`SizeOfSet`), bounded high-density series exposure. | Tab into canvas and arrow-key mark traversal updating `FocusedElement`.
+| `virtual-grid` | 100,000 logical rows across 4 columns (`Row`, `Code`, `Group`, `Value`), bounded `FindAll` (`< 250 ms`, `<= 80` rows), `ScrollPattern`, `ItemContainer.FindItemByProperty(Name, "Row 75000")` (`< 50 ms`, off-screen `VirtualizedItem`), `Realize()` + `Grid.GetItem(75000, 1)` preserving `RuntimeId`. | `SetFocus` on realized row `75,000` cell and Down arrow tracking smoothly to row `75,001`.
+|===
+
+[#release-certification]
+=== Manual release certification checklist
+
+Run the manual certification matrix on **Windows 11 24H2+ (x64 and
+ARM64)** across **Narrator**, **NVDA 2024+**, **JAWS 2024+**, and
+**Accessibility Insights for Windows (FastPass)**. Record the Windows
+build, architecture, screen reader version, display scale (100% / 150% /
+200%), Windows Text Size (100% / 150%), and High Contrast theme
+(Aquatic / Desert) alongside results. Run the core Reading List check on
+a fresh app from the standalone initializer, and keep native Windows
+evidence distinct from cross-build and Wine results.
+
+* [ ] *Accessibility Insights FastPass (Automated Checks and Tab Stops).*
+  Confirm zero errors on `starter`, `todos`, `files`, `workers`,
+  `appearance`, `fluent`, and `graphics`. Verify in Live Inspect that
+  every `TextField`, `TextArea`, `SearchBox`, `DatePicker`, and
+  `TimePicker` exposes `LabeledBy` pointing to its visible label, and
+  that every `ListView` and `DataGrid` column header reports
+  `ControlType: HeaderItem` inside `Header`.
+* [ ] *Narrator (Win+Ctrl+Enter, Scan Mode Off and On).*
+** `starter`: Tab to `Title` and hear `"Title, edit"`; type `"Dune"` and
+   verify character echo; Tab to `Status filter`, open with `Alt+Down`,
+   and verify item speech; add an item and navigate `Titles` with
+   `Ctrl+Alt+Arrow` to verify column header (`"Status"`) plus cell value
+   announcements.
+** `todos`: Enter `"1900-02-29"` and press `Enter`; hear
+   `"Enter a valid date."` immediately; press `Enter` a second time and
+   confirm the error is re-announced. Open `Choose date` with `Enter`,
+   navigate the calendar, press `Escape`, and confirm Narrator
+   immediately announces `"Choose date, button"`. Open `Notes`, enter
+   two lines, and verify character, word (`Ctrl+Left`/`Right`), and line
+   (`Up`/`Down`) echo.
+** `workers`: Traverse `Stock counts` with arrows and `Ctrl+Alt+Arrows`,
+   hearing column name (`"Counted"`), row name (`"Paper"`), and value
+   (`"4"`). Press `F2`, hear `"Counted, edit, 4"`, submit `"-2"`, and
+   verify the `"whole number"` error speaks while the committed value
+   remains `"4"`. Reconcile and verify the status announcement.
+** `fluent`: Open `MenuButton` with `Enter`, hear menu opened plus the
+   first item, and press `Escape` to verify focus returns to
+   `MenuButton`. Open `ContentDialog`, verify Tab loops inside the
+   dialog, and press `Escape` to restore focus to the opener. Focus or
+   hover a control with a tooltip and verify it announces without
+   stealing focus. Trigger `Toast` and `InfoBar` notices and verify
+   polite/assertive announcements without moving focus.
+** `graphics`: Tab into the Node Graph canvas, press `Right`/`Left`, and
+   verify Narrator announces each stage mark with `"X of Y"`.
+* [ ] *NVDA 2024+ (Focus Mode and Object Navigation).*
+** Repeat the `starter`, `todos`, `workers`, `files`, `http`, and
+   `fluent` checks above.
+** Verify `files` read-only `Contents` preview speaks `"read only"` and
+   supports word and line reading (`Ctrl+Right`, `Down`), and verify the
+   comparison slider value and fingerprint copy notice.
+** Verify `http` completion, cancellation, and failure announce useful
+   status text once while keyboard focus stays on `URL` (repeat with
+   client-area animations disabled).
+** Verify `virtual-grid` (100,000 rows) opens promptly with zero NVDA
+   freeze and speaks row and column coordinates accurately after
+   `PageDown` and `Ctrl+End`.
+* [ ] *JAWS 2024+ (PC Cursor and Table Layer `Insert+Space, T`).*
+** Verify `workers` `DataGrid` and `starter` `ListView` support JAWS
+   Table Layer navigation, reading column headers automatically via
+   `ITableItemProvider::GetColumnHeaderItems`.
+** Verify `todos` validation errors and `fluent` toasts speak via
+   `UiaRaiseNotificationEvent`.
+** Verify `fluent` password fields speak masked characters only (zero
+   secret leakage).
+* [ ] *Display, Text Size, and High Contrast matrix.*
+** Repeat `starter` and `fluent` at 150% DPI, 150% Windows Text Size,
+   mixed monitor DPI when available, and High Contrast Aquatic,
+   verifying UI Automation bounding rectangles align accurately with
+   rendered controls in Accessibility Insights.

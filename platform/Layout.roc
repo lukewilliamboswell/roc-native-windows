@@ -6,7 +6,7 @@ Layout := [].{
 	## Rounded offsets from the scroller's start edges, clamped at zero.
 	Scroll : SharedLayout.Scroll
 
-	## The observed content box in rounded CSS pixels.
+	## The observed content box in rounded device-independent pixels (DIPs).
 	Size : SharedLayout.Size
 
 	## Intersection with the viewport (or the ahead observation's margins).

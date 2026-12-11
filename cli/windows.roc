@@ -36,7 +36,7 @@ PackageOptions : { config : Str, target : Str, optimization : Optimization, form
 
 MsiMetadata : { id : Str, version : Str, publisher : Str }
 
-AppMetadata : { installer : MsiMetadata, icon : Try(Str, [Missing]), display_name : Try(Str, [Missing]) }
+AppMetadata : { installer : MsiMetadata, icon : Try(Str, [Missing]), display_name : Try(Str, [Missing]), aumid : Try(Str, [Missing]) }
 
 app_manifest = "windows.json"
 
@@ -56,7 +56,7 @@ RecordOptions : { path : Str, format : RecordFormat, config : Str, target : Str 
 
 RecordFixturesOptions : { path : Str, config : Str, target : Str, allow_host : Str }
 
-Command : [Help, Init(Str, Str, Bool), Build(BuildOptions), Dev(DevOptions), Test(TestOptions), Record(RecordOptions), RecordFixtures(RecordFixturesOptions), Fuzz(Bool), Package(PackageOptions)]
+Command : [Help, Init(Str, Str, Bool), Build(BuildOptions), Dev(DevOptions), Test(TestOptions), Record(RecordOptions), RecordFixtures(RecordFixturesOptions), Fuzz(Bool), Package(PackageOptions), RgeoInfo(Str)]
 
 ScaffoldFile : { path : Str, bytes : List(U8) }
 
@@ -114,6 +114,7 @@ parser =
 					record_fixtures_command,
 					fuzz_command,
 					package_command,
+					rgeo_info_command,
 					SubCmd.empty({ name: "help", description: "Show this help.", value: Help }),
 				]),
 				|command| command ?? Help,
@@ -345,6 +346,13 @@ package_command =
 		{ name: "package", description: "Build a Windows app and create an MSI installer or portable ZIP in dist/.", mapper: |options| Package(options) },
 	)
 
+rgeo_info_command : SubCmd.SubcommandParserConfig(Command)
+rgeo_info_command =
+	SubCmd.finish(
+		Param.str({ name: "path", help: "Path to a .rgeo v1 vector geometry file.", default: NoDefault }),
+		{ name: "rgeo-info", description: "Inspect an RGEO v1 file: feature/vertex counts, LOD table, index, and bounds.", mapper: |path| RgeoInfo(path) },
+	)
+
 parse_text = |args| {
 	given = if (args.first() == Ok("dev")) args.map(|arg| if (arg == "--observe") observe_default else arg) else args
 	Cli.parse_or_display_message(parser, given, |arg| Utf8(arg))
@@ -368,6 +376,7 @@ execute! = |command|
 		RecordFixtures(options) => record_fixtures!(options)
 		Fuzz(check) => fuzz!(check)
 		Package(options) => package!(options)
+		RgeoInfo(path) => rgeo_info!(path)
 	}
 
 windows_target! : () => Str
@@ -1144,6 +1153,18 @@ spec_setup = |expr| {
 			}
 			Ok(("setup-env", [key, value]))
 		}
+		Form([Word("launch-url", _), Quoted(url, url_pos)], _) => {
+			if url.is_empty() or url.to_utf8().contains(0) {
+				return Err(spec_error(url_pos, "Expected a nonempty launch URL without NUL"))
+			}
+			Ok(("setup-launch-url", [url]))
+		}
+		Form([Word("launch-file", _), Quoted(path, path_pos)], _) => {
+			if path.is_empty() or path.to_utf8().contains(0) or path.contains("..") {
+				return Err(spec_error(path_pos, "Expected a relative fixture path for launch-file"))
+			}
+			Ok(("setup-launch-file", [path]))
+		}
 		_ => Err(spec_error(at, "Unknown setup form or invalid arguments"))
 	}?
 	Ok({ pos: at, op, fields })
@@ -1263,6 +1284,67 @@ spec_step = |expr| {
 			count = spec_number(steps, "drag steps", 1, 1000)?
 			Ok(parts.concat(start).concat(finish).append(count))
 		}
+		("scroll-to-index", [locator, index]) => {
+			parts = spec_locator(locator)?
+			idx = spec_number(index, "virtual row index", 0, 9007199254740991)?
+			Ok(parts.append(idx))
+		}
+		("expect-window", [locator, start, count, total]) => {
+			parts = spec_locator(locator)?
+			s = spec_number(start, "window start", 0, 9007199254740991)?
+			c = spec_number(count, "window count", 0, 9007199254740991)?
+			t = spec_number(total, "window total", 0, 9007199254740991)?
+			Ok(parts.concat([s, c, t]))
+		}
+		("drag-drop", [src_locator, dst_locator, placement]) => {
+			src = spec_locator(src_locator)?
+			dst = spec_locator(dst_locator)?
+			place = match placement {
+				Word("before", _) => Ok("before")
+				Word("after", _) => Ok("after")
+				Word("inside", _) => Ok("inside")
+				_ => Err(spec_error(spec_position(placement), "Expected before, after, or inside"))
+			}?
+			Ok(src.concat(dst).append(place))
+		}
+		("shift-drag", [locator, x0, y0, x1, y1, steps]) => {
+			parts = spec_locator(locator)?
+			start = spec_permille_pair(x0, y0)?
+			finish = spec_permille_pair(x1, y1)?
+			count = spec_number(steps, "shift-drag steps", 1, 1000)?
+			Ok(parts.concat(start).concat(finish).append(count))
+		}
+		("alt-lasso", [locator, .. as coords]) => {
+			parts = spec_locator(locator)?
+			if coords.len() < 6 or coords.len() % 2 != 0 {
+				return Err(spec_error(spec_position(locator), "alt-lasso requires at least 3 permille (x, y) vertex pairs"))
+			}
+			var $out = parts
+			var $i = 0.U64
+			while $i < coords.len() {
+				x = coords.get($i) ?? locator
+				y = coords.get($i + 1) ?? locator
+				pair = spec_permille_pair(x, y)?
+				$out = $out.concat(pair)
+				$i = $i + 2
+			}
+			Ok($out)
+		}
+		("click-mark", [locator, Quoted(layer_key, _), mark_id]) => {
+			parts = spec_locator(locator)?
+			id = spec_number(mark_id, "mark id", 0, 4294967295)?
+			Ok(parts.concat([layer_key, id]))
+		}
+		("expect-mark-count", [locator, Quoted(layer_key, _), count]) => {
+			parts = spec_locator(locator)?
+			n = spec_number(count, "mark count", 0, 1000000)?
+			Ok(parts.concat([layer_key, n]))
+		}
+		("expect-a11y-label", [locator, Quoted(layer_key, _), mark_id, Quoted(expected, _)]) => {
+			parts = spec_locator(locator)?
+			id = spec_number(mark_id, "mark id", 0, 4294967295)?
+			Ok(parts.concat([layer_key, id, expected]))
+		}
 		("expect-list-rows", [locator, .. as keys]) => {
 			parts = spec_locator(locator)?
 			rows = spec_texts(keys, "Expected nonempty row keys in quotes")?
@@ -1327,6 +1409,13 @@ spec_step = |expr| {
 		}
 		("files", _) | ("drop-files-outside", _) => spec_texts(args, "Expected a fixture path in quotes")
 		("folder", []) | ("folder", [Quoted(_, _)]) => spec_texts(args, "Expected a fixture directory in quotes")
+		("save-file-at", [Quoted(path, path_pos)]) => {
+			if path.is_empty() or path.to_utf8().contains(0) {
+				return Err(spec_error(path_pos, "Expected a nonempty save destination path without NUL"))
+			}
+			Ok([path])
+		}
+		("cancel-save-file", []) => Ok([])
 		("await-work", []) | ("clipboard-busy", []) | ("expect-exit", []) => Ok([])
 		("pointer-down", [locator, x, y]) => {
 			parts = spec_locator(locator)?
@@ -1365,7 +1454,84 @@ spec_step = |expr| {
 			Ok(parts.append(low_val).append(high_val))
 		}
 		("close-window", [locator]) => spec_native_surface(locator, "window")
+		("resize-window", [width, height]) => {
+			w = spec_number(width, "window width in DIPs", 1, 16384)?
+			h = spec_number(height, "window height in DIPs", 1, 16384)?
+			Ok([w, h])
+		}
+		("move-window", [x, y]) => {
+			px = spec_number(x, "window x in pixels", -32768, 32767)?
+			py = spec_number(y, "window y in pixels", -32768, 32767)?
+			Ok([px, py])
+		}
+		("set-window-mode", [Word(mode, _)]) if ["normal", "maximized", "minimized", "fullscreen"].contains(mode) =>
+			Ok([mode])
+		("tray-click", []) | ("tray-double-click", []) | ("tray-middle-click", []) | ("tray-context-menu", []) | ("tray-restart-explorer", []) | ("expect-window-hidden", []) | ("expect-window-visible", []) =>
+			Ok([])
+		("expect-tray-tooltip", [Quoted(text, _)]) => Ok([text])
+		("expect-toast", [Quoted(title_sub, _)]) => Ok(["", title_sub])
+		("expect-toast", [Quoted(tag, _), Quoted(title_sub, _)]) => Ok([tag, title_sub])
+		("expect-toast-count", [count]) =>
+			spec_number(count, "expected toast count", 0, 4294967295).map_ok(|n| [n])
+		("activate-toast", [Quoted(tag, _)]) if !tag.is_empty() => Ok([tag, ""])
+		("activate-toast", [Quoted(tag, _), Quoted(action_id, _)]) if !tag.is_empty() => Ok([tag, action_id])
+		("dismiss-toast", [Quoted(tag, _)]) if !tag.is_empty() => Ok([tag, "user-canceled"])
+		("dismiss-toast", [Quoted(tag, _), Word(reason, _)]) if !tag.is_empty() and ["user-canceled", "application-hidden", "timed-out"].contains(reason) =>
+			Ok([tag, reason])
+		("set-notification-status", [Word(status, _)]) if ["enabled", "disabled-for-app", "disabled-for-user", "disabled-by-policy", "unavailable"].contains(status) =>
+			Ok([status])
+		("stub-print", [Word("ok", _)]) => Ok(["ok", "1", ""])
+		("stub-print", [Word("ok", _), copies]) => {
+			c = spec_number(copies, "print copies", 1, 999)?
+			Ok(["ok", c, ""])
+		}
+		("stub-print", [Word("ok", _), copies, Quoted(range, _)]) => {
+			c = spec_number(copies, "print copies", 1, 999)?
+			Ok(["ok", c, range])
+		}
+		("stub-print", [Word(kind, _)]) if ["cancelled", "unavailable"].contains(kind) => Ok([kind])
+		("stub-print", [Word("spool-failed", _), code]) => {
+			n = spec_number(code, "spool error code", 0, 4294967295)?
+			Ok(["spool-failed", n])
+		}
+		("expect-printed", [Quoted(doc_name, _), pages]) => {
+			p = spec_number(pages, "expected printed pages", 0, 4294967295)?
+			Ok([doc_name, p, ""])
+		}
+		("expect-printed", [Quoted(doc_name, _), pages, copies]) => {
+			p = spec_number(pages, "expected printed pages", 0, 4294967295)?
+			c = spec_number(copies, "expected printed copies", 1, 4294967295)?
+			Ok([doc_name, p, c])
+		}
+		("expect-print-pixel", [page, x, y, Quoted(hex, hex_pos)]) => {
+			p = spec_number(page, "1-based page number", 1, 256)?
+			px = spec_number(x, "pixel x", 0, 65535)?
+			py = spec_number(y, "pixel y", 0, 65535)?
+			if !hex.starts_with("#") or (hex.to_utf8().len() != 7 and hex.to_utf8().len() != 9) {
+				return Err(spec_error(hex_pos, "Expected #RRGGBB or #RRGGBBAA color hex"))
+			}
+			Ok([p, px, py, hex])
+		}
+		("second-instance", []) => Ok([])
+		("second-instance", [.. as si_args]) => {
+			var $out = []
+			for item in si_args {
+				match item {
+					Quoted(text, item_pos) => {
+						if text.is_empty() or text.to_utf8().contains(0) {
+							return Err(spec_error(item_pos, "Expected a nonempty launch argument without NUL"))
+						}
+						$out = $out.append(text)
+					}
+					_ => return Err(spec_error(at, "Expected quoted launch arguments for second-instance"))
+				}
+			}
+			Ok($out)
+		}
 		("dismiss", [locator]) => spec_native_surface(locator, "dialog")
+		("set-clipboard-text", [Quoted(value, _)]) => Ok([value])
+		("set-clipboard-image", [Quoted(path, pos)]) =>
+			spec_texts([Quoted(path, pos)], "Expected an image fixture path in quotes")
 		("expect-clipboard", [count, Quoted(value, _)]) =>
 			spec_number(count, "clipboard writes", 0, 4294967295).map_ok(|number| [number, value])
 		("screenshot", [Quoted(name, pos)]) => spec_screenshot_name(name, pos).map_ok(|stem| [stem])
@@ -2157,13 +2323,14 @@ validate_asset_file! = |path, name| {
 		"ico" => 2_097_152
 		"ttf" => 16_777_216
 		"png" | "bmp" | "jpg" | "jpeg" => 33_554_432
+		"rgeo" => 33_554_432
 		_ => return Ok({})
 	}
 	reader = File.open_reader!(path)?
 	size = reader.seek!(End(0)) ? |error| InvalidAssetData(name, Str.inspect(error))
 	if (size > limit) return Err(InvalidAssetData(name, "exceeds the ${limit.to_str()} byte limit for .${extension}"))
 	_ = reader.seek!(Start(0)) ? |error| InvalidAssetData(name, Str.inspect(error))
-	header = reader.read_exactly!(size.min(32)) ? |error| InvalidAssetData(name, Str.inspect(error))
+	header = reader.read_exactly!(size.min(60)) ? |error| InvalidAssetData(name, Str.inspect(error))
 	if (!asset_header(extension, size, header)) return Err(InvalidAssetData(name, "does not have a supported .${extension} header"))
 	Ok({})
 }
@@ -2176,7 +2343,97 @@ asset_header = |extension, size, header| match extension {
 	"ico" => size >= 22 and header.take_first(4) == [0, 0, 1, 0] and little_endian(header, 4, 2) > 0 and 6 + 16 * little_endian(header, 4, 2) < size
 	"ttf" => size >= 28 and header.take_first(4) == [0, 1, 0, 0]
 	"cso" => size >= 32 and header.take_first(4) == "DXBC".to_utf8() and little_endian(header, 24, 4) == size
+	"rgeo" => rgeo_header_valid(size, header)
 	_ => Bool.False
+}
+
+rgeo_header_valid : U64, List(U8) -> Bool
+rgeo_header_valid = |size, header| {
+	if size < 72 or header.len() < 60 {
+		return Bool.False
+	}
+	magic_ok = header.take_first(4) == "RGEO".to_utf8()
+	version = header.get(4) ?? 0
+	coord_kind = header.get(5) ?? 255
+	lod_count = header.get(6) ?? 0
+	flags = header.get(7) ?? 255
+	index_len = little_endian(header, 52, 4)
+	reserved = little_endian(header, 56, 4)
+	has_index_flag = flags.bitwise_and(1) == 1
+	magic_ok
+		and version == 1
+		and coord_kind <= 1
+		and lod_count >= 1
+		and lod_count <= 8
+		and flags.bitwise_and(0xFE) == 0
+		and reserved == 0
+		and has_index_flag == (index_len > 0)
+}
+
+rgeo_info! : Str => Try({}, _)
+rgeo_info! = |raw_path| {
+	path = Path.utf8(raw_path)
+	reader = File.open_reader!(path)?
+	size = reader.seek!(End(0)) ? |error| InvalidAssetData(raw_path, Str.inspect(error))
+	if size > 33_554_432 {
+		return Err(InvalidAssetData(raw_path, "exceeds the 33554432 byte limit for .rgeo"))
+	}
+	_ = reader.seek!(Start(0)) ? |error| InvalidAssetData(raw_path, Str.inspect(error))
+	bytes = reader.read_exactly!(size.min(60)) ? |error| InvalidAssetData(raw_path, Str.inspect(error))
+	if !rgeo_header_valid(size, bytes) {
+		return Err(InvalidAssetData(raw_path, "does not have a valid RGEO v1 header"))
+	}
+	coord_kind = bytes.get(5) ?? 0
+	coord_label = if (coord_kind == 0) "raw-f32" else "zigzag-varint"
+	lod_count = (bytes.get(6) ?? 0).to_u64()
+	feature_count = little_endian(bytes, 40, 4)
+	verb_count = little_endian(bytes, 44, 4)
+	vertex_count = little_endian(bytes, 48, 4)
+	index_len = little_endian(bytes, 52, 4)
+	Stdout.line!("RGEO v1: ${raw_path}")?
+	Stdout.line!("  size: ${size.to_str()} bytes")?
+	Stdout.line!("  coord_kind: ${coord_label} (${coord_kind.to_str()})")?
+	Stdout.line!("  features: ${feature_count.to_str()}")?
+	Stdout.line!("  verbs: ${verb_count.to_str()}")?
+	Stdout.line!("  vertices: ${vertex_count.to_str()}")?
+	Stdout.line!("  index: ${if (index_len > 0) "embedded (${index_len.to_str()} bytes)" else "none"}")?
+	Stdout.line!("  lods: ${lod_count.to_str()}")?
+	var $level = 0.U64
+	while $level < lod_count {
+		at = 60 + $level * 12
+		if at + 12 <= size {
+			thresh_bits = little_endian(bytes, at, 4).to_u32_wrap()
+			thresh = F32.from_bits(thresh_bits)
+			start = little_endian(bytes, at + 4, 4)
+			len = little_endian(bytes, at + 8, 4)
+			Stdout.line!("    lod ${$level.to_str()}: max_world_per_px=${thresh.to_str()} start=${start.to_str()} count=${len.to_str()}")?
+		}
+		$level = $level + 1
+	}
+	table_start = 60 + lod_count * 12
+	if feature_count > 0 and table_start + feature_count * 32 <= size {
+		var $min_x = F32.highest
+		var $min_y = F32.highest
+		var $max_x = F32.lowest
+		var $max_y = F32.lowest
+		var $idx = 0.U64
+		while $idx < feature_count {
+			fat = table_start + $idx * 32
+			fx0 = F32.from_bits(little_endian(bytes, fat + 16, 4).to_u32_wrap())
+			fy0 = F32.from_bits(little_endian(bytes, fat + 20, 4).to_u32_wrap())
+			fx1 = F32.from_bits(little_endian(bytes, fat + 24, 4).to_u32_wrap())
+			fy1 = F32.from_bits(little_endian(bytes, fat + 28, 4).to_u32_wrap())
+			$min_x = $min_x.min(fx0)
+			$min_y = $min_y.min(fy0)
+			$max_x = $max_x.max(fx1)
+			$max_y = $max_y.max(fy1)
+			$idx = $idx + 1
+		}
+		Stdout.line!("  bounds: x=${$min_x.to_str()} y=${$min_y.to_str()} w=${($max_x - $min_x).to_str()} h=${($max_y - $min_y).to_str()}")?
+	} else {
+		Stdout.line!("  bounds: empty")?
+	}
+	Ok({})
 }
 
 ascii_lower : Str -> Str
@@ -2217,7 +2474,7 @@ package! = |options| {
 	}
 	stage = Env.create_temp_dir_in!(Path.utf8("dist"), ".windows-")?
 	file = stage.join("candidate.${extension}")
-	saved = match write_package!(built, options.format, metadata, settings.display_name, stage, file) {
+	saved = match write_package!(built, options.format, metadata, settings.display_name, settings.aumid, stage, file) {
 		Ok({}) => Path.rename!(file, path)
 		Err(problem) => Err(problem)
 	}
@@ -2230,7 +2487,7 @@ empty_metadata : MsiMetadata
 empty_metadata = { id: "", version: "", publisher: "" }
 
 empty_app_metadata : AppMetadata
-empty_app_metadata = { installer: empty_metadata, icon: Err(Missing), display_name: Err(Missing) }
+empty_app_metadata = { installer: empty_metadata, icon: Err(Missing), display_name: Err(Missing), aumid: Err(Missing) }
 
 ManifestJsonError : [
 	TooLarge,
@@ -2252,6 +2509,7 @@ MetadataError : [
 	UnknownField(Str),
 	FieldNotString(Str),
 	InvalidDisplayName,
+	InvalidAumid,
 ]
 
 format_manifest_json_error : ManifestJsonError -> Str
@@ -2276,6 +2534,31 @@ format_metadata_error = |err| match err {
 	UnknownField(name) => "unknown field ${name}"
 	FieldNotString(key) => "${key} must be a string"
 	InvalidDisplayName => "display_name must be a Windows-safe ASCII name of at most 64 bytes"
+	InvalidAumid => "aumid must be 2 to 4 dot-separated ASCII segments (3..=128 bytes), such as Acme.TodoApp"
+}
+
+valid_aumid : Str -> Bool
+valid_aumid = |aumid| {
+	bytes = aumid.to_utf8()
+	if bytes.len() < 3 or bytes.len() > 128 {
+		return Bool.False
+	}
+	segments = aumid.split_on(".")
+	if segments.len() < 2 or segments.len() > 4 {
+		return Bool.False
+	}
+	segments.all(
+		|seg| {
+			sb = seg.to_utf8()
+			match sb.first() {
+				Ok(first) if (first >= 'A' and first <= 'Z') or (first >= 'a' and first <= 'z') =>
+					sb.drop_first(1).all(
+						|b| (b >= 'A' and b <= 'Z') or (b >= 'a' and b <= 'z') or (b >= '0' and b <= '9') or b == '_' or b == '-',
+					)
+				_ => Bool.False
+			}
+		},
+	)
 }
 
 parse_metadata : Str -> Try(AppMetadata, MetadataError)
@@ -2284,17 +2567,22 @@ parse_metadata = |source| {
 	if fields.contains("capabilities") {
 		return Err(MovedCapabilities)
 	}
-	known_fields(fields, ["id", "version", "publisher", "icon", "display_name"]) ? |UnknownField(name)| UnknownField(name)
+	known_fields(fields, ["id", "version", "publisher", "icon", "display_name", "aumid"]) ? |UnknownField(name)| UnknownField(name)
 	display_name = optional_manifest_text(fields, "display_name") ? |FieldNotString(key)| FieldNotString(key)
 	match display_name {
 		Ok(title) if !valid_display_name(title) => return Err(InvalidDisplayName)
+		_ => {}
+	}
+	aumid = optional_manifest_text(fields, "aumid") ? |FieldNotString(key)| FieldNotString(key)
+	match aumid {
+		Ok(aid) if !valid_aumid(aid) => return Err(InvalidAumid)
 		_ => {}
 	}
 	id = optional_manifest_text(fields, "id") ? |FieldNotString(key)| FieldNotString(key)
 	version = optional_manifest_text(fields, "version") ? |FieldNotString(key)| FieldNotString(key)
 	publisher = optional_manifest_text(fields, "publisher") ? |FieldNotString(key)| FieldNotString(key)
 	icon = optional_manifest_text(fields, "icon") ? |FieldNotString(key)| FieldNotString(key)
-	Ok({ installer: { id: id ?? "", version: version ?? "", publisher: publisher ?? "" }, icon, display_name })
+	Ok({ installer: { id: id ?? "", version: version ?? "", publisher: publisher ?? "" }, icon, display_name, aumid })
 }
 
 optional_manifest_text : Dict(Str, Str), Str -> Try(Try(Str, [Missing]), [FieldNotString(Str)])
@@ -2411,9 +2699,9 @@ manifest_value_end = |bytes, start| {
 }
 
 # windows.json says what the package is. What the app uses and may reach is
-# stated in Roc, in the app's `native` features, and checked by the host.
+# stated in Roc, in the app's `grants` export, and checked by the host.
 moved_capabilities : Str
-moved_capabilities = "capabilities no longer belong here; grant HTTP origins in the app's native export instead, as in native = Win.Features.use([Win.Features.http({ origins: [\"https://api.example.com\"] })]) (see \"Select native features\" in docs/apps.adoc)"
+moved_capabilities = "capabilities no longer belong here; grant HTTP origins in the app's grants export instead, as in grants = Grants.use([Grants.http({ origins: [\"https://api.example.com\"] })]) (see \"Select capability grants\" in docs/apps.adoc)"
 
 valid_display_name : Str -> Bool
 valid_display_name = |name|
@@ -2483,14 +2771,18 @@ download! = |url, limit| {
 	response.read_to_end!(MaxBytes(limit)).map_err(|problem| DownloadFailed(url, Str.inspect(problem)))
 }
 
-write_package! = |built, format, metadata, display_name, stage, file| {
+write_package! = |built, format, metadata, display_name, aumid, stage, file| {
 	if format == Msi {
 		helper = msi_helper!(stage)?
 		id = if (metadata.id.is_empty()) "org.roc-lang.local.${built.name}" else metadata.id
 		common = [built.target, built.name, id, metadata.version, metadata.publisher, built.dir, file.display()]
-		args = match display_name {
+		with_name = match display_name {
 			Ok(title) => common.append(title)
 			Err(Missing) => common
+		}
+		args = match aumid {
+			Ok(aid) => with_name.append("--aumid").append(aid)
+			Err(Missing) => with_name
 		}
 		outcome = Cmd.new(OsStr.from_str(helper)).args(args.map(OsStr.from_str)).inherit_stdio().run!()?
 		check_exit(outcome.status, "MSI packaging")
@@ -2698,23 +2990,24 @@ app_name = |root| {
 
 simple_counter : Str -> Str
 simple_counter = |source_ref|
-	\\app [main, native] { pf: platform "${source_ref}" }
+	\\app [main, grants] { pf: platform "${source_ref}" }
 	\\
 	\\import pf.Engine exposing [Elem, In, Root, State]
-	\\import pf.Win
+	\\import pf.Grants
+	\\import pf.Ui
 	\\
 	\\main : Engine.Program(_)
 	\\main = Engine.program(|| Engine.state(0.I64, view))
 	\\
-	\\native = Win.Features.use([])
+	\\grants = Grants.none
 	\\
 	\\view : State(In(Root, I64), I64) -> Elem(In(Root, I64))
 	\\view = |count|
-	\\	Win.Ui.vstack(
+	\\	Ui.vstack(
 	\\		{ padding: 16 },
 	\\		[
-	\\			Win.Ui.text(count.signal().map(|n| n.to_str())),
-	\\			Win.Ui.button("+", { on_press: count.update(increment) }),
+	\\			Ui.text(count.signal().map(|n| n.to_str())),
+	\\			Ui.button("+", { on_press: count.update(increment) }),
 	\\		],
 	\\	)
 	\\
@@ -2953,7 +3246,7 @@ expect {
 }
 expect parse_text(["package"]) == Ok(Package({ config: "", target: "", optimization: Speed, format: Msi, id: "", version: "", publisher: "" }))
 expect parse_text(["package", "--format", "zip", "--profile=size", "--target=arm64mingw"]) == Ok(Package({ config: "", target: "arm64mingw", optimization: Size, format: Zip, id: "", version: "", publisher: "" }))
-expect parse_metadata("{\"id\":\"com.example.app\",\"version\":\"1.2.3\"}") == Ok({ installer: { id: "com.example.app", version: "1.2.3", publisher: "" }, icon: Err(Missing), display_name: Err(Missing) })
+expect parse_metadata("{\"id\":\"com.example.app\",\"version\":\"1.2.3\"}") == Ok({ installer: { id: "com.example.app", version: "1.2.3", publisher: "" }, icon: Err(Missing), display_name: Err(Missing), aumid: Err(Missing) })
 expect parse_metadata("{\"capabilities\":{\"version\":1,\"http\":{\"origins\":[\"https://example.com\"]}}}") == Err(MovedCapabilities)
 expect parse_metadata("{\"id\":\"com.example.app\",\"capabilities\":{}}") == Err(MovedCapabilities)
 expect format_metadata_error(MovedCapabilities) == moved_capabilities
@@ -3470,6 +3763,9 @@ expect {
 
 expect parse_metadata("{\"display_name\":\"Reading List\"}").map_ok(|settings| settings.display_name) == Ok(Ok("Reading List"))
 expect parse_metadata("{\"display_name\":\"bad/name\"}").is_err()
+expect parse_metadata("{\"aumid\":\"Acme.TodoApp\"}").map_ok(|settings| settings.aumid) == Ok(Ok("Acme.TodoApp"))
+expect parse_metadata("{\"aumid\":\"Single\"}").is_err()
+expect parse_metadata("{\"aumid\":\"1Bad.App\"}").is_err()
 expect ["", "Árbol", "A|B", "Reserved [X]", "CON", "Ends in space "].all(|name| !valid_display_name(name))
 
 expect {
@@ -3484,6 +3780,23 @@ expect {
 expect merge_resources([display_name_resource("One")], [display_name_resource("Two")]).is_err()
 
 expect spec_parse("test.scm", "(test \"a\" (steps (fill (within (window \"Main\") (within (dialog \"Notes\") (text-area \"Notes\"))) \"draft\") (dismiss (dialog \"Notes\")) (screenshot (window \"Main\") \"frame\") (close-window (window \"Main\")) (expect-exit)))").is_ok()
+
+## `resize-window` accepts positive DIP client dimensions in 1..=16384 and rejects invalid sizes.
+expect {
+	valid = spec_parse("responsive.scm", "(test \"a\" (steps (resize-window 800 700) (resize-window 520 700)))")
+	invalid = [
+		"(test \"a\" (steps (resize-window 0 700)))",
+		"(test \"a\" (steps (resize-window 800 0)))",
+		"(test \"a\" (steps (resize-window 16385 700)))",
+		"(test \"a\" (steps (resize-window 800)))",
+		"(test \"a\" (steps (resize-window \"800\" \"700\")))",
+	]
+	match valid {
+		Ok(scenario) => scenario.steps.map(|step| (step.op, step.fields)) == [("resize-window", ["800", "700"]), ("resize-window", ["520", "700"])]
+		Err(_) => Bool.False
+	}
+		and invalid.all(|source| spec_parse("responsive.scm", source).is_err())
+}
 
 expect {
 	invalid = [
@@ -3574,6 +3887,35 @@ expect {
 	invalid.keep_if(|source| spec_parse("bad-chart.scm", source).is_ok()) == []
 }
 
+## Virtual scroll and in-scene drag-drop spec steps lower to the expected operations and reject invalid placements or negative indices.
+expect {
+	source =
+		\\(test "virtual-dnd"
+		\\  (steps
+		\\    (scroll-to-index (test-id "grid") 50000)
+		\\    (expect-window (test-id "grid") 49994 22 100000)
+		\\    (drag-drop (test-id "row-1") (test-id "row-2") before)
+		\\    (drag-drop (test-id "col-a") (test-id "col-b") after)
+		\\    (drag-drop (test-id "node-1") (test-id "folder-2") inside)))
+	actual = match spec_parse("virtual-dnd.scm", source) {
+		Ok(scenario) => scenario.steps.map(|step| (step.op, step.fields))
+		Err(issue) => [("error", [issue.message])]
+	}
+	expected = [
+		("scroll-to-index", ["1", "test-id", "grid", "50000"]),
+		("expect-window", ["1", "test-id", "grid", "49994", "22", "100000"]),
+		("drag-drop", ["1", "test-id", "row-1", "1", "test-id", "row-2", "before"]),
+		("drag-drop", ["1", "test-id", "col-a", "1", "test-id", "col-b", "after"]),
+		("drag-drop", ["1", "test-id", "node-1", "1", "test-id", "folder-2", "inside"]),
+	]
+	invalid = [
+		"(test \"a\" (steps (scroll-to-index (test-id \"g\") -1)))",
+		"(test \"a\" (steps (expect-window (test-id \"g\") 0 10)))",
+		"(test \"a\" (steps (drag-drop (test-id \"a\") (test-id \"b\") onto)))",
+	]
+	actual == expected and invalid.keep_if(|bad| spec_parse("bad-vdnd.scm", bad).is_ok()) == []
+}
+
 ## Bare and located files/folder steps lower to the expected operations and locator fields.
 expect {
 	source =
@@ -3648,4 +3990,77 @@ expect {
 		"(test \"a\" (setup (env \"APP_FLAG\" \"1\") (env \"app_flag\" \"2\")) (steps (expect-visible (window \"Main\"))))",
 	]
 	invalid.keep_if(|source| spec_parse("bad-env.scm", source).is_ok()) == []
+}
+
+## RGEO v1 header validation checks magic, version, coord_kind, lod_count, flags/index consistency, reserved word, and minimum size.
+expect {
+	# Build a valid 60-byte RGEO v1 header: magic "RGEO", version=1, coord_kind=0, lod_count=1, flags=0, index_len=0, reserved=0.
+	mk_header = |ver, coord, lods, flags, idx_len, res|
+		"RGEO".to_utf8()
+			.concat([ver, coord, lods, flags])
+			.concat(List.repeat(0.U8, 44))
+			.concat([idx_len, 0, 0, 0, res, 0, 0, 0])
+	valid_no_idx = mk_header(1, 0, 1, 0, 0, 0)
+	valid_with_idx = mk_header(1, 1, 4, 1, 16, 0)
+	bad_ver = mk_header(2, 0, 1, 0, 0, 0)
+	bad_coord = mk_header(1, 2, 1, 0, 0, 0)
+	bad_lods_0 = mk_header(1, 0, 0, 0, 0, 0)
+	bad_lods_9 = mk_header(1, 0, 9, 0, 0, 0)
+	bad_flags = mk_header(1, 0, 1, 2, 0, 0)
+	bad_idx_mismatch = mk_header(1, 0, 1, 1, 0, 0)
+	bad_reserved = mk_header(1, 0, 1, 0, 0, 1)
+	rgeo_header_valid(72, valid_no_idx)
+		and rgeo_header_valid(128, valid_with_idx)
+		and !rgeo_header_valid(71, valid_no_idx)
+		and !rgeo_header_valid(72, bad_ver)
+		and !rgeo_header_valid(72, bad_coord)
+		and !rgeo_header_valid(72, bad_lods_0)
+		and !rgeo_header_valid(72, bad_lods_9)
+		and !rgeo_header_valid(72, bad_flags)
+		and !rgeo_header_valid(72, bad_idx_mismatch)
+		and !rgeo_header_valid(72, bad_reserved)
+		and asset_header("rgeo", 72, valid_no_idx)
+}
+
+## Spatial spec verbs (`shift-drag`, `alt-lasso`, `click-mark`, `expect-mark-count`, `expect-a11y-label`) parse cleanly.
+expect {
+	source =
+		\\(test "spatial"
+		\\  (steps
+		\\    (shift-drag (test-id "map") 100 200 800 900 4)
+		\\    (alt-lasso (test-id "map") 100 100 600 100 600 600)
+		\\    (click-mark (test-id "map") "regions" 42)
+		\\    (expect-mark-count (test-id "map") "regions" 12)
+		\\    (expect-a11y-label (test-id "map") "regions" 42 "Tasmania")))
+	actual = match spec_parse("spatial.scm", source) {
+		Ok(scenario) => scenario.steps.map(|step| (step.op, step.fields))
+		Err(issue) => [("error", [issue.message])]
+	}
+	actual == [
+		("shift-drag", ["1", "test-id", "map", "100", "200", "800", "900", "4"]),
+		("alt-lasso", ["1", "test-id", "map", "100", "100", "600", "100", "600", "600"]),
+		("click-mark", ["1", "test-id", "map", "regions", "42"]),
+		("expect-mark-count", ["1", "test-id", "map", "regions", "12"]),
+		("expect-a11y-label", ["1", "test-id", "map", "regions", "42", "Tasmania"]),
+	]
+}
+
+## Desktop integration spec verbs parse and validate arguments cleanly.
+expect {
+	valid = spec_parse(
+		"desktop.scm",
+		"(test \"desktop\" (setup (launch-url \"myapp://doc/1\") (launch-file \"sample.txt\")) (steps (move-window -120 40) (set-window-mode maximized) (expect-toast \"t1\" \"Due\") (expect-toast-count 1) (activate-toast \"t1\" \"open\") (dismiss-toast \"t2\" timed-out) (set-notification-status disabled-for-app) (stub-print ok 2 \"1-2\") (expect-printed \"Report\" 2 2) (expect-print-pixel 1 10 10 \"#FF0000\") (save-file-at \"out/chart.png\") (cancel-save-file) (second-instance \"myapp://doc/2\") (tray-click) (tray-restart-explorer) (expect-tray-tooltip \"Ready\") (set-clipboard-text \"hello\") (set-clipboard-image \"sample.png\")))",
+	)
+	invalid = [
+		"(test \"a\" (setup (launch-url \"\")) (steps (await-work)))",
+		"(test \"a\" (steps (set-window-mode invalid)))",
+		"(test \"a\" (steps (set-notification-status bogus)))",
+		"(test \"a\" (steps (stub-print ok 0)))",
+		"(test \"a\" (steps (expect-print-pixel 0 1 1 \"#FFFFFF\")))",
+		"(test \"a\" (steps (expect-print-pixel 1 1 1 \"red\")))",
+		"(test \"a\" (steps (save-file-at \"\")))",
+		"(test \"a\" (steps (cancel-save-file \"extra\")))",
+		"(test \"a\" (steps (set-clipboard-image \"\")))",
+	]
+	valid.is_ok() and invalid.all(|source| spec_parse("desktop.scm", source).is_err())
 }

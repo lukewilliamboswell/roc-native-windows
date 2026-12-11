@@ -64,13 +64,15 @@ pub(super) const CHILDREN_ERROR: u16 = 52;
 /// `CHILDREN_ERROR` answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ListError {
-    /// Windows could not read the folder, or the files feature is absent.
+    /// Windows could not read the folder.
     Unavailable = 1,
     /// The listing outlived `TIMEOUT_MS`.
     TimedOut = 2,
     /// The host could not run the listing: its work queue was full or the
     /// listing ended without an answer.
     Refused = 3,
+    /// `Grants.files` was not registered.
+    NotGranted = 253,
 }
 
 pub(super) fn list_error(tag: u16, error: ListError) -> Vec<u8> {
@@ -87,6 +89,8 @@ pub(super) enum OpenError {
     /// The host could not run the open: its work queue was full or the
     /// open ended without an answer.
     Refused = 5,
+    /// `Grants.files` was not registered.
+    NotGranted = 253,
 }
 
 impl OpenError {

@@ -22,12 +22,11 @@ use crate::Result;
 use crate::wire::{Changes, Key as WireKey, Kind as WireKind, Tree as WireTree};
 
 use super::choice::{ChoiceKind, ChoiceTarget};
-use super::collections::{CollectionKind, CollectionTarget};
 use super::split_pane::SplitTarget;
 use super::{
-    SCENE_HOSTS, SceneHost, SceneWireEvent, apply_text_shortcuts, client_area_animation,
-    default_attr_value, find_theme_carrier_child, has_non_empty, is_semantic_attr, notify_root,
-    overlay, resolve_attr_value, system_facts,
+    SCENE_HOSTS, SceneHost, SceneWireEvent, apply_text_shortcuts, default_attr_value,
+    find_theme_carrier_child, has_non_empty, is_semantic_attr, is_token_metric_attr, notify_root,
+    overlay, parse_density_attr, resolve_attr_value, system_facts,
 };
 
 /// Convert top-down premultiplied BGRA8 (`crate::raster::Pixels.bgra`) into
@@ -73,6 +72,30 @@ pub(crate) fn find_host_containing_node(node: NodeId) -> Option<Rc<RefCell<Scene
     })
 }
 
+/// Dispatch a queued `ServiceCommand(122)` (`scene_scroll`) to whichever live
+/// `SceneHost` owns `cmd.target()`. Returns `true` if a matching target was found.
+pub(crate) fn dispatch_scroll_command(cmd: &super::SceneScrollCommand) -> bool {
+    let target = cmd.target();
+    let host = SCENE_HOSTS.with(|map| {
+        for weak in map.borrow().values() {
+            if let Some(rc) = weak.upgrade()
+                && rc.try_borrow().is_ok_and(|h| h.has_scroll_target(target))
+            {
+                return Some(rc);
+            }
+        }
+        None
+    });
+    let Some(host) = host else {
+        return false;
+    };
+    if let Ok(mut h) = host.try_borrow_mut() {
+        h.execute_scroll_command(cmd)
+    } else {
+        false
+    }
+}
+
 impl SceneHost {
     /// Bind the owning HWND onto the internal `Compositor` so offscreen
     /// `capture_bgra` calls can resolve baked window shader backdrops even
@@ -104,24 +127,6 @@ impl SceneHost {
     pub(crate) fn invalidate_backdrop_and_present(&mut self) -> Result<()> {
         self.compositor.invalidate_backdrop();
         self.present_with_inset()
-    }
-
-    /// Measure natural scene height in DIPs for a given width (used to size
-    /// modal `ui-dialog` surfaces before positioning and showing them).
-    pub(crate) fn measure_height_dip(&mut self, width_dip: f32) -> f32 {
-        let scale = self.scale();
-        self.layout_scene_with_splits(width_dip.max(1.0), 2000.0, scale);
-        self.scene
-            .root()
-            .and_then(|id| self.scene.node(id))
-            .map_or(0.0, |node| {
-                let own = node.abs_rect.height() as f32;
-                if node.kind == NodeKind::Scroll {
-                    node.content_h.max(own)
-                } else {
-                    own
-                }
-            })
     }
 
     /// Lay out the scene to match the HWND's client rect minus any reserved
@@ -203,7 +208,6 @@ impl SceneHost {
                         return false;
                     }
                     if self.choices.contains_key(&parent_id)
-                        || self.collections.contains_key(&parent_id)
                         || self.split_panes.contains_key(&parent_id)
                     {
                         return false;
@@ -227,10 +231,8 @@ impl SceneHost {
                     }
                     let spec_kind = node.attr("spec-kind");
                     if self.choices.contains_key(&id)
-                        || self.collections.contains_key(&id)
                         || self.split_panes.contains_key(&id)
                         || ChoiceKind::from_spec_kind(spec_kind).is_some()
-                        || CollectionKind::from_spec_kind(spec_kind).is_some()
                         || matches!(
                             spec_kind,
                             Some(
@@ -273,10 +275,7 @@ impl SceneHost {
                 return true;
             }
             let id = NodeId(k as u64);
-            if self.choices.contains_key(&id)
-                || self.collections.contains_key(&id)
-                || self.split_panes.contains_key(&id)
-            {
+            if self.choices.contains_key(&id) || self.split_panes.contains_key(&id) {
                 return true;
             }
             if k == root_key {
@@ -295,7 +294,8 @@ impl SceneHost {
         self.measure_cache = None;
         let now_ms = self.now_ms();
         self.scene.set_now_ms(now_ms);
-        self.scene.set_reduced_motion(!client_area_animation());
+        self.scene
+            .set_reduced_motion(!crate::display_preferences::client_area_animation());
         self.scene.set_forced_colors(
             system_facts::ContrastPalette::read_live().map(|p| p.forced_colors()),
         );
@@ -333,6 +333,17 @@ impl SceneHost {
                             "@stroke.focus.outer;@stroke.focus.inner".to_owned(),
                         );
                     }
+                    let inherited_density = self
+                        .scene
+                        .node(id)
+                        .and_then(|n| n.parent)
+                        .and_then(|p| self.node_density.get(&p).copied())
+                        .unwrap_or(self.tokens.density);
+                    let own_density =
+                        parse_density_attr(effective_attrs.get("density").map(String::as_str))
+                            .unwrap_or(inherited_density);
+                    let prev_density = self.node_density.insert(id, own_density);
+                    let density_changed = prev_density != Some(own_density);
                     let mut next_attrs = BTreeMap::new();
                     let mut shortcuts_dirty = false;
                     let mut has_semantic = false;
@@ -355,7 +366,9 @@ impl SceneHost {
                             self.ensure_fonts_for_text(v);
                         }
                         if k == "text-style" || k == "text-tone" {
-                            if prev_attrs.get(k) != Some(v) {
+                            if prev_attrs.get(k) != Some(v)
+                                || (k == "text-style" && density_changed)
+                            {
                                 shortcuts_dirty = true;
                             }
                             next_attrs.insert(k.clone(), v.clone());
@@ -372,8 +385,9 @@ impl SceneHost {
                                 .node(id)
                                 .and_then(|n| n.text_edit.as_ref())
                                 .is_some_and(|e| e.committed_text() != *v);
-                        if prev_attrs.get(k) != Some(v) || controlled_drift {
-                            let resolved = resolve_attr_value(&self.tokens, k, v);
+                        let metric_re_resolve = density_changed && is_token_metric_attr(k, v);
+                        if prev_attrs.get(k) != Some(v) || controlled_drift || metric_re_resolve {
+                            let resolved = resolve_attr_value(&self.tokens, own_density, k, v);
                             self.scene.set_attr(id, k, &resolved);
                             if matches!(
                                 k.as_str(),
@@ -425,7 +439,13 @@ impl SceneHost {
                         }
                     }
                     if shortcuts_dirty {
-                        apply_text_shortcuts(&mut self.scene, &self.tokens, id, &next_attrs);
+                        apply_text_shortcuts(
+                            &mut self.scene,
+                            &self.tokens,
+                            own_density,
+                            id,
+                            &next_attrs,
+                        );
                     }
                     if has_semantic {
                         self.tokenized_nodes.insert(id);
@@ -433,6 +453,18 @@ impl SceneHost {
                         self.tokenized_nodes.remove(&id);
                     }
                     self.synced_attrs.insert(id, next_attrs);
+                    self.update_scroll_target_index(id);
+                    self.check_a11y_find_result(id);
+                    if density_changed {
+                        let children: Vec<NodeId> = self
+                            .scene
+                            .node(id)
+                            .map(|n| n.children.clone())
+                            .unwrap_or_default();
+                        for child in children {
+                            self.recompute_subtree_density(child, own_density, true);
+                        }
+                    }
                     if kind == NodeKind::Text && updated_texts.insert(key) {
                         let text = tree.caption(key);
                         self.ensure_fonts_for_text(&text);
@@ -447,7 +479,9 @@ impl SceneHost {
         self.collect_scene_events();
         self.sync_animation_timer();
         self.layout_to_client_with_inset();
-        Ok(self.a11y.sync(&mut self.scene, &self.title))
+        let a11y = self.a11y.sync(&mut self.scene, &self.title);
+        self.flush_realize_completions();
+        Ok(a11y)
     }
 
     #[cfg(test)]
@@ -632,13 +666,18 @@ impl SceneHost {
                 self.scene.set_attr(id, "fill", accent_tint);
             }
         } else {
+            let eff_density = self
+                .node_density
+                .get(&id)
+                .copied()
+                .unwrap_or(self.tokens.density);
             let prev = self.synced_attrs.get(&id);
             for attr in ["border-color", "border-width", "fill"] {
                 let val = prev
                     .and_then(|attrs| attrs.get(attr))
                     .map(String::as_str)
                     .unwrap_or_else(|| default_attr_value(attr));
-                let resolved = resolve_attr_value(&self.tokens, attr, val);
+                let resolved = resolve_attr_value(&self.tokens, eff_density, attr, val);
                 self.scene.set_attr(id, attr, &resolved);
             }
         }
@@ -653,7 +692,7 @@ impl SceneHost {
         self.a11y.sync(&mut self.scene, &self.title)
     }
 
-    /// Map a scene node (including synthetic choice/collection/split-pane nodes)
+    /// Map a scene node (including synthetic choice/split-pane nodes)
     /// back to its owning wire `NodeId`.
     fn resolve_owner_node(&self, id: NodeId) -> NodeId {
         if let Some(target) = self.resolve_choice_target(id) {
@@ -661,20 +700,6 @@ impl SceneHost {
                 ChoiceTarget::ComboHeader { owner }
                 | ChoiceTarget::ListScroll { owner }
                 | ChoiceTarget::ListRow { owner, .. } => owner,
-            };
-        }
-        if let Some(target) = self.resolve_collection_target(id) {
-            return match target {
-                CollectionTarget::ListScroll { owner }
-                | CollectionTarget::ListHeader { owner, .. }
-                | CollectionTarget::ListRow { owner, .. }
-                | CollectionTarget::TreeScroll { owner }
-                | CollectionTarget::TreeRow { owner, .. }
-                | CollectionTarget::TreeChevron { owner, .. }
-                | CollectionTarget::GridScroll { owner }
-                | CollectionTarget::GridHeader { owner, .. }
-                | CollectionTarget::GridCell { owner, .. }
-                | CollectionTarget::GridEditor { owner } => owner,
             };
         }
         if let Some(target) = self.resolve_split_target(id) {
@@ -732,11 +757,6 @@ impl SceneHost {
             .choices
             .get(&target)
             .map(|w| w.control_node_id())
-            .or_else(|| {
-                self.collections
-                    .get(&target)
-                    .map(super::CollectionWidget::focus_node_id)
-            })
             .or_else(|| self.split_panes.get(&target).map(|w| w.bar_node_id()))
             .or_else(|| self.first_focusable_in(target))
             .ok_or("control is not focusable")?;

@@ -1,4 +1,4 @@
-//! The grant table: which native features the app's `native` registrations
+//! The grant table: which native capabilities the app's `grants` registrations
 //! link, and what they may reach.
 //!
 //! The startup pass opens a [`Startup`] table; each registration adds one
@@ -8,6 +8,8 @@
 //! so list order never decides a grant.
 
 use crate::http::{self, Policy};
+use crate::notifications;
+use crate::single_instance;
 use crate::tcp;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -25,13 +27,17 @@ pub const BAD_GRANT: u8 = 2;
 pub enum Grant {
     /// The feature reaches nothing outside the app on its own.
     None,
-    /// The encoded origins of `Win.Features.http({ origins })`.
+    /// The encoded origins of `Grants.http({ origins })`.
     Http(Vec<u8>),
-    /// The encoded endpoints of `Win.Features.tcp({ endpoints })`.
+    /// The encoded endpoints of `Grants.tcp({ endpoints })`.
     Tcp(Vec<u8>),
+    /// The encoded AUMID of `Grants.notifications({ app_id })`.
+    Notifications(Vec<u8>),
+    /// The encoded app identity of `Grants.single_instance({ app_id })`.
+    SingleInstance(Vec<u8>),
 }
 
-/// A native feature an app can register through `Win.Features`. The
+/// A native capability an app can register through `Grants`. The
 /// numbers are stable (`docs/allocations.adoc`).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[repr(u8)]
@@ -39,51 +45,69 @@ pub enum Feature {
     Clipboard = 1,
     Direct3d = 2,
     Files = 3,
-    Grid = 4,
+    // 4 (`Grid`) retired in 0.4.0 when DataGrid moved to pure Roc.
     Http = 5,
     ImageCodecs = 6,
     Taskbar = 7,
     Workers = 8,
     Tcp = 16,
-    /// Run other programs (`Win.Cmd`). It carries no grant: with it the app,
+    /// Run other programs (`Cmd`). It carries no grant: with it the app,
     /// and every dependency it has, may run any program (D16).
     Cmd = 24,
+    /// System tray (notification area) icon and Fluent tray menu.
+    Tray = 44,
+    /// Native Windows 11 toast notifications under a validated AUMID.
+    Notifications = 45,
+    /// User-confirmed native Windows printing via `PrintDlgExW`.
+    Print = 46,
+    /// Single-instance per-session coordination and activation forwarding.
+    SingleInstance = 47,
+    /// Opt-in clipboard watching and reading (`Clipboard.watch_changes`, `read_text`, `read_image`).
+    ClipboardRead = 55,
 }
 
 impl Feature {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 14] = [
         Self::Clipboard,
         Self::Direct3d,
         Self::Files,
-        Self::Grid,
         Self::Http,
         Self::ImageCodecs,
         Self::Taskbar,
         Self::Workers,
         Self::Tcp,
         Self::Cmd,
+        Self::Tray,
+        Self::Notifications,
+        Self::Print,
+        Self::SingleInstance,
+        Self::ClipboardRead,
     ];
 
-    /// The name after `Win.Features.` in the app's `native` list.
+    /// The name after `Grants.` in the app's `grants` list.
     pub const fn name(self) -> &'static str {
         match self {
             Self::Clipboard => "clipboard",
             Self::Direct3d => "direct3d",
             Self::Files => "files",
-            Self::Grid => "grid",
             Self::Http => "http",
             Self::ImageCodecs => "image_codecs",
             Self::Taskbar => "taskbar",
             Self::Workers => "workers",
             Self::Tcp => "tcp",
             Self::Cmd => "cmd",
+            Self::Tray => "tray",
+            Self::Notifications => "notifications",
+            Self::Print => "print",
+            Self::SingleInstance => "single_instance",
+            Self::ClipboardRead => "clipboard_read",
         }
     }
 }
 
 impl fmt::Display for Feature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Win.Features.{}", self.name())
+        write!(f, "Grants.{}", self.name())
     }
 }
 
@@ -123,6 +147,8 @@ pub struct Startup {
     features: BTreeSet<Feature>,
     http: Policy,
     tcp: tcp::Policy,
+    notifications: notifications::Policy,
+    single_instance: single_instance::Policy,
 }
 
 impl Startup {
@@ -147,9 +173,24 @@ impl Startup {
                 self.tcp = tcp::Policy::from_grant(&bytes)
                     .map_err(|error: tcp::GrantError| Refusal::BadGrant(error.to_string()))?;
             }
-            (Feature::Http | Feature::Tcp, Grant::None)
+            (Feature::Notifications, Grant::Notifications(bytes)) => {
+                self.notifications = notifications::Policy::from_grant(&bytes).map_err(
+                    |error: notifications::GrantError| Refusal::BadGrant(error.to_string()),
+                )?;
+            }
+            (Feature::SingleInstance, Grant::SingleInstance(bytes)) => {
+                self.single_instance = single_instance::Policy::from_grant(&bytes).map_err(
+                    |error: single_instance::GrantError| Refusal::BadGrant(error.to_string()),
+                )?;
+            }
+            (
+                Feature::Http | Feature::Tcp | Feature::Notifications | Feature::SingleInstance,
+                Grant::None,
+            )
             | (_, Grant::Http(_))
-            | (_, Grant::Tcp(_)) => {
+            | (_, Grant::Tcp(_))
+            | (_, Grant::Notifications(_))
+            | (_, Grant::SingleInstance(_)) => {
                 return Err(Refusal::BadGrant(
                     "the platform sent the wrong kind of grant".into(),
                 ));
@@ -190,6 +231,8 @@ impl Startup {
             features: self.features,
             http: self.http,
             tcp: self.tcp,
+            notifications: self.notifications,
+            single_instance: self.single_instance,
         })
     }
 }
@@ -197,7 +240,7 @@ impl Startup {
 /// Why the startup pass stopped the app.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StartupError {
-    /// The registration at `entry` (1-based) of `native` was refused.
+    /// The registration at `entry` (1-based) of `grants` was refused.
     Refused {
         entry: usize,
         feature: Feature,
@@ -217,21 +260,21 @@ impl fmt::Display for StartupError {
                 refusal,
             } => write!(
                 f,
-                "native entry {entry}, {feature}, cannot be registered: {refusal}"
+                "grants entry {entry}, {feature}, cannot be registered: {refusal}"
             ),
             Self::Mismatch {
                 entry,
                 reported: Some(code),
             } => write!(
                 f,
-                "native entry {entry} reported code {code} for a registration the host did not refuse"
+                "grants entry {entry} reported code {code} for a registration the host did not refuse"
             ),
             Self::Mismatch {
                 entry,
                 reported: None,
             } => write!(
                 f,
-                "native entry {entry} reached the host but the platform reported no result for it"
+                "grants entry {entry} reached the host but the platform reported no result for it"
             ),
         }
     }
@@ -244,6 +287,8 @@ pub struct Grants {
     features: BTreeSet<Feature>,
     http: Policy,
     tcp: tcp::Policy,
+    notifications: notifications::Policy,
+    single_instance: single_instance::Policy,
 }
 
 impl Grants {
@@ -252,14 +297,24 @@ impl Grants {
         self.features.contains(&feature)
     }
 
-    /// The HTTP origins the app granted; none without `Win.Features.http`.
+    /// The HTTP origins the app granted; none without `Grants.http`.
     pub fn http(&self) -> &Policy {
         &self.http
     }
 
-    /// The TCP endpoints the app granted; none without `Win.Features.tcp`.
+    /// The TCP endpoints the app granted; none without `Grants.tcp`.
     pub fn tcp(&self) -> &tcp::Policy {
         &self.tcp
+    }
+
+    /// The notifications AUMID policy the app granted; none without `Grants.notifications`.
+    pub fn notifications(&self) -> &notifications::Policy {
+        &self.notifications
+    }
+
+    /// The single-instance identity policy the app granted; none without `Grants.single_instance`.
+    pub fn single_instance(&self) -> &single_instance::Policy {
+        &self.single_instance
     }
 }
 
@@ -317,13 +372,13 @@ mod tests {
         );
         assert_eq!(
             error.to_string(),
-            "native entry 3, Win.Features.files, cannot be registered: it is listed more than once; list each feature once"
+            "grants entry 3, Grants.files, cannot be registered: it is listed more than once; list each feature once"
         );
     }
 
     #[test]
     fn the_platform_and_host_must_agree_on_every_entry() {
-        let (startup, _) = pass(&[Feature::Grid]);
+        let (startup, _) = pass(&[Feature::Taskbar]);
         assert!(matches!(
             startup.seal(&[REPEATED]),
             Err(StartupError::Mismatch {
@@ -331,7 +386,7 @@ mod tests {
                 reported: Some(REPEATED)
             })
         ));
-        let (startup, _) = pass(&[Feature::Grid]);
+        let (startup, _) = pass(&[Feature::Taskbar]);
         assert!(matches!(
             startup.seal(&[]),
             Err(StartupError::Mismatch {
@@ -339,7 +394,7 @@ mod tests {
                 reported: None
             })
         ));
-        let (startup, _) = pass(&[Feature::Grid]);
+        let (startup, _) = pass(&[Feature::Taskbar]);
         assert!(matches!(
             startup.seal(&[REGISTERED, REGISTERED]),
             Err(StartupError::Mismatch {
@@ -381,7 +436,7 @@ mod tests {
         let error = startup.seal(&[REGISTERED, BAD_GRANT]).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "native entry 2, Win.Features.http, cannot be registered: \"https://a.test/path\" is not an exact origin; write a scheme, an ASCII DNS name or IPv4 address, and an optional port, such as \"https://api.example.com\""
+            "grants entry 2, Grants.http, cannot be registered: \"https://a.test/path\" is not an exact origin; write a scheme, an ASCII DNS name or IPv4 address, and an optional port, such as \"https://api.example.com\""
         );
 
         // A second http entry is refused even when its origins differ, so
@@ -407,7 +462,7 @@ mod tests {
         assert!(startup.register(Feature::Http, Grant::None).is_err());
         assert!(
             startup
-                .register(Feature::Grid, Grant::Http(Vec::new()))
+                .register(Feature::Taskbar, Grant::Http(Vec::new()))
                 .is_err()
         );
     }
@@ -435,7 +490,7 @@ mod tests {
         assert_eq!(refusal.code(), BAD_GRANT);
         assert_eq!(
             startup.seal(&[BAD_GRANT]).unwrap_err().to_string(),
-            "native entry 1, Win.Features.tcp, cannot be registered: AnyHostOn(0) needs a port from 1 through 65535"
+            "grants entry 1, Grants.tcp, cannot be registered: AnyHostOn(0) needs a port from 1 through 65535"
         );
         let mut startup = Startup::default();
         assert!(startup.register(Feature::Tcp, Grant::None).is_err());
@@ -447,13 +502,105 @@ mod tests {
     }
 
     #[test]
+    fn desktop_feature_grants_are_validated_and_sealed() {
+        let encode = |text: &str| {
+            let mut bytes = (text.len() as u32).to_le_bytes().to_vec();
+            bytes.extend_from_slice(text.as_bytes());
+            bytes
+        };
+
+        let mut startup = Startup::default();
+        assert_eq!(startup.register(Feature::Tray, Grant::None), Ok(()));
+        assert_eq!(startup.register(Feature::Print, Grant::None), Ok(()));
+        assert_eq!(
+            startup.register(
+                Feature::Notifications,
+                Grant::Notifications(encode("Acme.Notebook"))
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            startup.register(
+                Feature::SingleInstance,
+                Grant::SingleInstance(encode("Acme.Notebook"))
+            ),
+            Ok(())
+        );
+        let grants = startup
+            .seal(&[REGISTERED, REGISTERED, REGISTERED, REGISTERED])
+            .unwrap();
+        assert!(grants.has(Feature::Tray));
+        assert!(grants.has(Feature::Print));
+        assert!(grants.has(Feature::Notifications));
+        assert!(grants.has(Feature::SingleInstance));
+        assert_eq!(grants.notifications().app_id(), Some("Acme.Notebook"));
+        assert_eq!(grants.single_instance().app_id(), Some("Acme.Notebook"));
+
+        // Bad AUMID stops startup naming `Grants.notifications`.
+        let mut startup = Startup::default();
+        let refusal = startup
+            .register(Feature::Notifications, Grant::Notifications(encode("bad")))
+            .unwrap_err();
+        assert_eq!(refusal.code(), BAD_GRANT);
+        let msg = startup.seal(&[BAD_GRANT]).unwrap_err().to_string();
+        assert!(msg.starts_with("grants entry 1, Grants.notifications, cannot be registered:"));
+
+        // Bad app_id stops startup naming `Grants.single_instance`.
+        let mut startup = Startup::default();
+        let refusal = startup
+            .register(
+                Feature::SingleInstance,
+                Grant::SingleInstance(encode("1invalid.id")),
+            )
+            .unwrap_err();
+        assert_eq!(refusal.code(), BAD_GRANT);
+        let msg = startup.seal(&[BAD_GRANT]).unwrap_err().to_string();
+        assert!(msg.starts_with("grants entry 1, Grants.single_instance, cannot be registered:"));
+
+        // Wrong grant kind is refused.
+        let mut startup = Startup::default();
+        assert!(
+            startup
+                .register(Feature::Notifications, Grant::None)
+                .is_err()
+        );
+        assert!(
+            startup
+                .register(Feature::SingleInstance, Grant::None)
+                .is_err()
+        );
+        assert!(
+            startup
+                .register(Feature::Tray, Grant::Notifications(encode("Acme.App")))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn feature_numbers_and_names_are_stable() {
         let numbers: Vec<u8> = Feature::ALL.iter().map(|feature| *feature as u8).collect();
-        assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 16, 24]);
-        assert_eq!(Feature::Cmd.to_string(), "Win.Features.cmd");
+        assert_eq!(numbers, [1, 2, 3, 5, 6, 7, 8, 16, 24, 44, 45, 46, 47, 55]);
+        assert_eq!(Feature::Cmd.to_string(), "Grants.cmd");
+        assert_eq!(Feature::ImageCodecs.to_string(), "Grants.image_codecs");
+        assert_eq!(Feature::Tray.to_string(), "Grants.tray");
+        assert_eq!(Feature::Notifications.to_string(), "Grants.notifications");
+        assert_eq!(Feature::Print.to_string(), "Grants.print");
         assert_eq!(
-            Feature::ImageCodecs.to_string(),
-            "Win.Features.image_codecs"
+            Feature::SingleInstance.to_string(),
+            "Grants.single_instance"
         );
+        assert_eq!(Feature::ClipboardRead.to_string(), "Grants.clipboard_read");
+    }
+
+    #[test]
+    fn clipboard_read_grant_seals_without_payload() {
+        let mut startup = Startup::default();
+        assert_eq!(
+            startup.register(Feature::ClipboardRead, Grant::None),
+            Ok(())
+        );
+        let grants = startup.seal(&[REGISTERED]).unwrap();
+        assert!(grants.has(Feature::ClipboardRead));
+        assert!(!grants.has(Feature::Clipboard));
     }
 }

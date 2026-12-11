@@ -1,11 +1,12 @@
 import Engine exposing [Attr, Elem, Handler, HandlerOf, Signal]
 import FluentControls
+import FluentLayout
+import FluentOverlays
 import FluentTokens
 import Primitive
 import SystemFacts
 
-## Pure-Roc Fluent 2 date and time pickers (`docs/design/fluent/date-picker.md`,
-## `docs/design/fluent/time-picker.md`) composed from `Primitive` and
+## Pure-Roc Fluent 2 date and time pickers composed from `Primitive` and
 ## `FluentTokens`, plus the pure Gregorian civil-date and clock-time domain
 ## they validate against. Decoupled from `Ui` to avoid circular imports.
 FluentPickers := [].{
@@ -65,33 +66,56 @@ FluentPickers := [].{
 	## Why a date is outside the selectable bounds.
 	DateBoundsError : [BeforeMin, AfterMax]
 
-	## Why committed date text was rejected.
-	DateError : [Empty, BadFormat, YearOutOfRange, InvalidCalendarDate, BeforeMin, AfterMax]
+	## Zoom level of the calendar flyout (`DayGrid` → `MonthGrid` → `YearGrid`).
+	CalendarZoom : [DayGrid, MonthGrid, YearGrid]
 
-	## A local clock reading with minute precision.
-	CivilTime := { hour : U8, minute : U8 }.{
+	## Display and editing precision of a time picker.
+	TimePrecision : [Minutes, Seconds]
+
+	## Why committed date text was rejected.
+	DateError : [Empty, BadFormat, YearOutOfRange, InvalidCalendarDate, BeforeMin, AfterMax, DateDisabled]
+
+	## Input parts for constructing a [CivilTime] (`second` defaults to `0`).
+	CivilTimeParts := { hour : U8, minute : U8, second : U8 ?? 0 }
+
+	## A local clock reading with optional second precision (`second` defaults to `0`).
+	CivilTime := { hour : U8, minute : U8, second : U8 ?? 0 }.{
 
 		## Construct a 24-hour clock time.
-		from_parts : { hour : U8, minute : U8 } -> Try(CivilTime, [HourOutOfRange, MinuteOutOfRange])
+		from_parts : CivilTimeParts -> Try(CivilTime, [HourOutOfRange, MinuteOutOfRange, SecondOutOfRange])
 		from_parts = |fields|
 			if fields.hour > 23 {
 				Err(HourOutOfRange)
 			} else if fields.minute > 59 {
 				Err(MinuteOutOfRange)
+			} else if fields.second > 59 {
+				Err(SecondOutOfRange)
 			} else {
-				Ok(CivilTime.{ hour: fields.hour, minute: fields.minute })
+				Ok(CivilTime.{ hour: fields.hour, minute: fields.minute, second: fields.second })
 			}
 
 		## The original 24-hour components.
-		parts : CivilTime -> { hour : U8, minute : U8 }
-		parts = |time| { hour: time.hour, minute: time.minute }
+		parts : CivilTime -> { hour : U8, minute : U8, second : U8 }
+		parts = |time| { hour: time.hour, minute: time.minute, second: time.second }
 
-		## 24-hour `HH:MM` text for interchange and app-defined summaries.
+		## 24-hour `HH:MM` text when `second == 0`, or `HH:MM:SS` when `second > 0`.
 		to_iso : CivilTime -> Str
-		to_iso = |time| "${pad_number(time.hour.to_u64(), 2)}:${pad_number(time.minute.to_u64(), 2)}"
+		to_iso = |time|
+			if time.second == 0 {
+				"${pad_number(time.hour.to_u64(), 2)}:${pad_number(time.minute.to_u64(), 2)}"
+			} else {
+				"${pad_number(time.hour.to_u64(), 2)}:${pad_number(time.minute.to_u64(), 2)}:${pad_number(time.second.to_u64(), 2)}"
+			}
+
+		## Explicit 24-hour ISO text at `Minutes` (`HH:MM`) or `Seconds` (`HH:MM:SS`) precision.
+		to_iso_with : CivilTime, TimePrecision -> Str
+		to_iso_with = |time, precision| match precision {
+			Minutes => "${pad_number(time.hour.to_u64(), 2)}:${pad_number(time.minute.to_u64(), 2)}"
+			Seconds => "${pad_number(time.hour.to_u64(), 2)}:${pad_number(time.minute.to_u64(), 2)}:${pad_number(time.second.to_u64(), 2)}"
+		}
 
 		is_eq : CivilTime, CivilTime -> Bool
-		is_eq = |a, b| a.hour == b.hour and a.minute == b.minute
+		is_eq = |a, b| a.hour == b.hour and a.minute == b.minute and a.second == b.second
 	}
 
 	## An optional time of day without a timezone or offset.
@@ -107,7 +131,7 @@ FluentPickers := [].{
 	TwelveHourTime : { hour : U8, minute : U8, period : Period }
 
 	## One looping-selector column of the time flyout.
-	TimeColumn : [HourColumn, MinuteColumn, PeriodColumn]
+	TimeColumn : [HourColumn, MinuteColumn, SecondColumn, PeriodColumn]
 
 	## Visible items of one looping-selector column (empty where the column does not loop).
 	ColumnItems : { previous : Str, current : Str, next : Str }
@@ -130,15 +154,16 @@ FluentPickers := [].{
 		name : Str,
 		overflow : DayOverflow,
 		selectable : Bool,
+		blacked_out : Bool,
 		selected : Bool,
 		today : Bool,
 		cursor : Bool,
 	}
 
-	## Day-cell colors (`date-picker.md` §2 "Day cell", §4 high contrast).
+	## Calendar day-cell colors across Light, Dark, and High Contrast themes.
 	DayTokens : FluentTokens.PickerDayTokens
 
-	## Looping-selector item colors (`date-picker.md` §2 "DatePicker spinner", `time-picker.md` §2).
+	## Looping-selector item colors for date and time spinners.
 	ItemTokens : FluentTokens.PickerItemTokens
 
 	## Flat surface colors (fill, border, and the text drawn on it).
@@ -180,6 +205,11 @@ FluentPickers := [].{
 		min : Signal(ctx, DateLimit) ?? Engine.const(NoLimit),
 		max : Signal(ctx, DateLimit) ?? Engine.const(NoLimit),
 		today : Signal(ctx, DateSelection) ?? Engine.const(NoDate),
+		is_date_disabled : (CivilDate -> Bool) ?? |_| Bool.False,
+		first_day_of_week : Weekday ?? Sunday,
+		show_today : Bool ?? Bool.True,
+		show_clear : Bool ?? Bool.True,
+		feedback : Signal(ctx, FluentControls.Feedback) ?? Engine.const(Clear),
 		placeholder : Str ?? "YYYY-MM-DD",
 		reference : Str ?? "",
 		extra_attrs : List(Attr(ctx)) ?? [],
@@ -187,14 +217,16 @@ FluentPickers := [].{
 	}
 
 	## Props for `FluentPickers.time_picker` and `FluentPickers.hosted_time_picker`.
-	## `minute_increment` follows `time-picker.md` (0 means 60; values above 59 fall
-	## back to 1). `on_change` re-delivers the current selection for events that
-	## commit nothing, as for the date picker.
+	## `minute_increment` maps 0 to 60 (only `:00`), keeps 1–59, and falls back
+	## to 1 for values above 59. `on_change` re-delivers the current selection
+	## for events that commit nothing, as for the date picker.
 	TimePickerProps(ctx) := {
 		label : Signal(ctx, Str),
 		on_change : HandlerOf(ctx, TimeSelection),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		minute_increment : U8 ?? 1,
+		second_increment : U8 ?? 1,
+		precision : TimePrecision ?? Minutes,
 		use_24_hour : Bool ?? Bool.True,
 		placeholder : Str ?? "HH:MM",
 		reference : Str ?? "",
@@ -202,7 +234,7 @@ FluentPickers := [].{
 		on_system_facts : [NoHandler, Handle(Handler(ctx))] ?? NoHandler,
 	}
 
-	## Pure-Roc Fluent 2 date picker (`date-picker.md`): an editable 32 DIP field for
+	## Pure-Roc Fluent 2 date picker: an editable 32 DIP field for
 	## ISO `YYYY-MM-DD` entry (Enter or leaving the field commits, Escape reverts,
 	## invalid text keeps the draft and shows `system.critical` feedback) with a
 	## trailing calendar toggle (U+E787) that expands a keyboard-navigable 6×7 month
@@ -223,7 +255,7 @@ FluentPickers := [].{
 		hosted_date_picker_view(value, props),
 	)
 
-	## Pure-Roc Fluent 2 time picker (`time-picker.md`): an editable 32 DIP field for
+	## Pure-Roc Fluent 2 time picker: an editable 32 DIP field for
 	## `HH:MM` (or `h:MM AM`) entry with the same commit / revert / invalid rules as
 	## the date picker, and a trailing clock toggle (U+E823) that expands the
 	## looping hour / minute / period selector with Accept (U+E8FB) and Dismiss
@@ -395,11 +427,99 @@ FluentPickers := [].{
 		}
 	}
 
-	## The cell for `index` (`0..=41`) of the 6×7 Sunday-first grid of a month.
-	grid_cell : MonthView, U64 -> DayCell
-	grid_cell = |view, index| {
+	## Convert Windows `LOCALE_IFIRSTDAYOFWEEK` (`0` = Monday .. `6` = Sunday) to [Weekday].
+	weekday_from_windows : U8 -> Weekday
+	weekday_from_windows = |win_day| match win_day {
+		0 => Monday
+		1 => Tuesday
+		2 => Wednesday
+		3 => Thursday
+		4 => Friday
+		5 => Saturday
+		_ => Sunday
+	}
+
+	## Seven weekdays ordered starting from `first_day_of_week`.
+	weekdays_from : Weekday -> List(Weekday)
+	weekdays_from = |start| {
+		base = weekday_index(start)
+		var $out = List.with_capacity(7)
+		var $i = 0.U64
+		while $i < 7 {
+			$out = $out.append(weekday_from_index(((base + $i) % 7).to_i64_wrap()))
+			$i = $i + 1
+		}
+		$out
+	}
+
+	## Three-letter English month abbreviation (`"Jan"`..`"Dec"`).
+	month_short_name : U8 -> Str
+	month_short_name = |month| match month {
+		1 => "Jan"
+		2 => "Feb"
+		3 => "Mar"
+		4 => "Apr"
+		5 => "May"
+		6 => "Jun"
+		7 => "Jul"
+		8 => "Aug"
+		9 => "Sep"
+		10 => "Oct"
+		11 => "Nov"
+		12 => "Dec"
+		_ => ""
+	}
+
+	## Zoom out one calendar level (`DayGrid -> MonthGrid -> YearGrid`).
+	zoom_out : CalendarZoom -> CalendarZoom
+	zoom_out = |zoom| match zoom {
+		DayGrid => MonthGrid
+		MonthGrid | YearGrid => YearGrid
+	}
+
+	## Zoom in one calendar level (`YearGrid -> MonthGrid -> DayGrid`).
+	zoom_in : CalendarZoom -> CalendarZoom
+	zoom_in = |zoom| match zoom {
+		YearGrid => MonthGrid
+		MonthGrid | DayGrid => DayGrid
+	}
+
+	## Start year of the decade containing `year` (e.g. `2026 -> 2020`).
+	decade_start : U16 -> U16
+	decade_start = |year| (year // 10) * 10
+
+	## Twelve year cells for the 4×3 decade grid starting at `decade_start(year)`.
+	year_grid_years : U16 -> List(U16)
+	year_grid_years = |year| {
+		start = decade_start(year).to_u32()
+		var $out = List.with_capacity(12)
+		var $i = 0.U32
+		while $i < 12 {
+			$out = $out.append((start + $i).min(9999).to_u16_wrap())
+			$i = $i + 1
+		}
+		$out
+	}
+
+	## Header button label for the active `CalendarZoom` level.
+	calendar_header_title : MonthView, CalendarZoom -> Str
+	calendar_header_title = |view, zoom| match zoom {
+		DayGrid => "${month_name(view.month)} ${view.year.to_str()}"
+		MonthGrid => view.year.to_str()
+		YearGrid => {
+			start = decade_start(view.year)
+			end = (start.to_u32() + 9).min(9999)
+			"${start.to_str()} – ${end.to_str()}"
+		}
+	}
+
+	## The cell for `index` (`0..=41`) of the 6×7 calendar grid starting on `first_day_of_week`.
+	grid_cell_with_start : MonthView, Weekday, U64 -> DayCell
+	grid_cell_with_start = |view, first_day_of_week, index| {
 		first = days_from_parts(view.year.to_i64(), view.month.to_i64(), 1)
-		leading = floor_mod(first + 4, 7)
+		first_wd = floor_mod(first + 4, 7)
+		start_wd = weekday_index(first_day_of_week).to_i64_wrap()
+		leading = floor_mod(first_wd - start_wd, 7)
 		offset = index.to_i64_wrap() - leading
 		length = month_length(view.year, view.month).to_i64()
 		if offset < 0 {
@@ -413,19 +533,27 @@ FluentPickers := [].{
 		}
 	}
 
-	## All 42 cells (6 weeks × 7 days, Sunday first) of a month's calendar grid,
-	## with leading and trailing overflow days from the adjacent months.
-	calendar_month_grid : U16, U8 -> List(DayCell)
-	calendar_month_grid = |year, month| {
+	## All 42 cells (6 weeks × 7 days) of a month's calendar grid starting on `first_day_of_week`.
+	calendar_month_grid_with_start : U16, U8, Weekday -> List(DayCell)
+	calendar_month_grid_with_start = |year, month, first_day_of_week| {
 		view = { year, month }
 		var $cells = List.with_capacity(grid_cell_count)
 		var $index = 0.U64
 		while $index < grid_cell_count {
-			$cells = $cells.append(grid_cell(view, $index))
+			$cells = $cells.append(grid_cell_with_start(view, first_day_of_week, $index))
 			$index = $index + 1
 		}
 		$cells
 	}
+
+	## The cell for `index` (`0..=41`) of the 6×7 Sunday-first grid of a month.
+	grid_cell : MonthView, U64 -> DayCell
+	grid_cell = |view, index| grid_cell_with_start(view, Sunday, index)
+
+	## All 42 cells (6 weeks × 7 days, Sunday first) of a month's calendar grid,
+	## with leading and trailing overflow days from the adjacent months.
+	calendar_month_grid : U16, U8 -> List(DayCell)
+	calendar_month_grid = |year, month| calendar_month_grid_with_start(year, month, Sunday)
 
 	## Resolve optional limits into inclusive bounds inside the supported range.
 	## A `max` earlier than `min` collapses to `min`.
@@ -506,10 +634,9 @@ FluentPickers := [].{
 		Date(date) => date.to_iso()
 	}
 
-	## Validate committed field text: empty text clears the date, otherwise it must
-	## parse and lie inside the bounds.
-	commit_date_text : Str, DateBounds -> Try(DateSelection, DateError)
-	commit_date_text = |text, bounds|
+	## Validate committed field text against bounds and a blackout predicate.
+	commit_date_text_with : Str, DateBounds, (CivilDate -> Bool) -> Try(DateSelection, DateError)
+	commit_date_text_with = |text, bounds, is_disabled|
 		match parse_date(text) {
 			Err(Empty) => Ok(NoDate)
 			Err(BadFormat) => Err(BadFormat)
@@ -517,22 +644,31 @@ FluentPickers := [].{
 			Err(InvalidCalendarDate) => Err(InvalidCalendarDate)
 			Ok(date) =>
 				match check_bounds(date, bounds) {
-					Ok(valid) => Ok(Date(valid))
 					Err(BeforeMin) => Err(BeforeMin)
 					Err(AfterMax) => Err(AfterMax)
+					Ok(valid) => if (is_disabled(valid)) Err(DateDisabled) else Ok(Date(valid))
 				}
 		}
 
-	## Resolve an editable date draft: `Unchanged` when nothing was typed.
-	resolve_date_draft : [Clean, Dirty(Str)], DateBounds -> DraftOutcome(DateSelection, DateError)
-	resolve_date_draft = |draft, bounds| match draft {
+	## Validate committed field text: empty text clears the date, otherwise it must
+	## parse and lie inside the bounds.
+	commit_date_text : Str, DateBounds -> Try(DateSelection, DateError)
+	commit_date_text = |text, bounds| commit_date_text_with(text, bounds, |_| Bool.False)
+
+	## Resolve an editable date draft with bounds and a blackout predicate.
+	resolve_date_draft_with : [Clean, Dirty(Str)], DateBounds, (CivilDate -> Bool) -> DraftOutcome(DateSelection, DateError)
+	resolve_date_draft_with = |draft, bounds, is_disabled| match draft {
 		Clean => Unchanged
 		Dirty(text) =>
-			match commit_date_text(text, bounds) {
+			match commit_date_text_with(text, bounds, is_disabled) {
 				Ok(selection) => Commit(selection)
 				Err(err) => Reject(err)
 			}
 	}
+
+	## Resolve an editable date draft: `Unchanged` when nothing was typed.
+	resolve_date_draft : [Clean, Dirty(Str)], DateBounds -> DraftOutcome(DateSelection, DateError)
+	resolve_date_draft = |draft, bounds| resolve_date_draft_with(draft, bounds, |_| Bool.False)
 
 	## Inline validation message for a rejected date.
 	date_error_message : DateError, DateBounds -> Str
@@ -543,6 +679,7 @@ FluentPickers := [].{
 		InvalidCalendarDate => "That date is not on the calendar."
 		BeforeMin => "Choose a date on or after ${bounds.min.to_iso()}."
 		AfterMax => "Choose a date on or before ${bounds.max.to_iso()}."
+		DateDisabled => "That date is unavailable."
 	}
 
 	## Where the calendar opens: a valid draft, else the selected date, else today,
@@ -556,32 +693,65 @@ FluentPickers := [].{
 		clamp_date(drafted, bounds)
 	}
 
-	## Everything one calendar cell renders for the displayed month.
-	day_cell_model : { view : MonthView, index : U64, value : DateSelection, today : DateSelection, cursor : CivilDate, bounds : DateBounds } -> DayCellModel
-	day_cell_model = |input| {
-		cell = grid_cell(input.view, input.index)
+	## Everything one calendar cell renders for the displayed month with custom weekday start and blackout predicate.
+	day_cell_model_with : {
+		view : MonthView,
+		first_day_of_week : Weekday,
+		index : U64,
+		value : DateSelection,
+		today : DateSelection,
+		cursor : CivilDate,
+		bounds : DateBounds,
+		is_date_disabled : CivilDate -> Bool,
+	} -> DayCellModel
+	day_cell_model_with = |input| {
+		cell = grid_cell_with_start(input.view, input.first_day_of_week, input.index)
 		label = cell.day.to_str()
+		check_disabled = input.is_date_disabled
 		match CivilDate.from_parts({ year: cell.year, month: cell.month, day: cell.day }) {
-			Err(_) => { label, name: "", overflow: cell.overflow, selectable: Bool.False, selected: Bool.False, today: Bool.False, cursor: Bool.False }
+			Err(_) => { label, name: "", overflow: cell.overflow, selectable: Bool.False, blacked_out: Bool.False, selected: Bool.False, today: Bool.False, cursor: Bool.False }
 			Ok(date) => {
-				label,
-				name: date_long_name(date),
-				overflow: cell.overflow,
-				selectable: check_bounds(date, input.bounds).is_ok(),
-				selected: input.value == Date(date),
-				today: input.today == Date(date),
-				cursor: date == input.cursor,
+				in_bounds = check_bounds(date, input.bounds).is_ok()
+				blacked_out = in_bounds and check_disabled(date)
+				{
+					label,
+					name: date_long_name(date),
+					overflow: cell.overflow,
+					selectable: in_bounds and !blacked_out,
+					blacked_out,
+					selected: input.value == Date(date),
+					today: input.today == Date(date),
+					cursor: date == input.cursor,
+				}
 			}
 		}
 	}
 
+	## Everything one calendar cell renders for the displayed month.
+	day_cell_model : { view : MonthView, index : U64, value : DateSelection, today : DateSelection, cursor : CivilDate, bounds : DateBounds } -> DayCellModel
+	day_cell_model = |input| day_cell_model_with({
+		view: input.view,
+		first_day_of_week: Sunday,
+		index: input.index,
+		value: input.value,
+		today: input.today,
+		cursor: input.cursor,
+		bounds: input.bounds,
+		is_date_disabled: |_| Bool.False,
+	})
+
+	## The selectable date in grid cell `index` with custom weekday start and blackout predicate.
+	grid_cell_date_with : MonthView, Weekday, U64, DateBounds, (CivilDate -> Bool) -> Try(CivilDate, [NotSelectable])
+	grid_cell_date_with = |view, first_day_of_week, index, bounds, is_disabled| {
+		cell = grid_cell_with_start(view, first_day_of_week, index)
+		date = CivilDate.from_parts({ year: cell.year, month: cell.month, day: cell.day }) ? |_| NotSelectable
+		valid = check_bounds(date, bounds) ? |_| NotSelectable
+		if (is_disabled(valid)) Err(NotSelectable) else Ok(valid)
+	}
+
 	## The selectable date in grid cell `index`, if any.
 	grid_cell_date : MonthView, U64, DateBounds -> Try(CivilDate, [NotSelectable])
-	grid_cell_date = |view, index, bounds| {
-		cell = grid_cell(view, index)
-		date = CivilDate.from_parts({ year: cell.year, month: cell.month, day: cell.day }) ? |_| NotSelectable
-		check_bounds(date, bounds).map_err(|_| NotSelectable)
-	}
+	grid_cell_date = |view, index, bounds| grid_cell_date_with(view, Sunday, index, bounds, |_| Bool.False)
 
 	## Classify a key press in the editable picker field (Enter commits, Escape
 	## reverts, Alt+Down / Alt+Up opens the picker).
@@ -665,23 +835,35 @@ FluentPickers := [].{
 		} else if second > 59 {
 			Err(SecondOutOfRange)
 		} else {
-			Ok(CivilTime.{ hour: hour24, minute })
+			Ok(CivilTime.{ hour: hour24, minute, second })
 		}
 	}
 
-	## Format an optional time as 24-hour `HH:MM` (`""` for no time).
+	## Format an optional time as 24-hour `HH:MM` (or `HH:MM:SS` when seconds are non-zero).
 	format_time_selection : TimeSelection -> Str
 	format_time_selection = |selection| match selection {
 		NoTime => ""
 		Time(time) => time.to_iso()
 	}
 
+	## Format a time on the 12-hour dial at explicit precision, e.g. "9:05 AM" or "9:05:30 AM".
+	format_time_12_with : CivilTime, TimePrecision -> Str
+	format_time_12_with = |time, precision| {
+		twelve = to_12_hour(time)
+		match precision {
+			Minutes => "${twelve.hour.to_str()}:${pad_number(time.minute.to_u64(), 2)} ${period_word(twelve.period)}"
+			Seconds => "${twelve.hour.to_str()}:${pad_number(time.minute.to_u64(), 2)}:${pad_number(time.second.to_u64(), 2)} ${period_word(twelve.period)}"
+		}
+	}
+
 	## Format a time on the 12-hour dial, e.g. "9:05 AM", "12:00 PM".
 	format_time_12 : CivilTime -> Str
-	format_time_12 = |time| {
-		twelve = to_12_hour(time)
-		"${twelve.hour.to_str()}:${pad_number(time.minute.to_u64(), 2)} ${period_word(twelve.period)}"
-	}
+	format_time_12 = |time| format_time_12_with(time, if (time.second == 0) Minutes else Seconds)
+
+	## Field text for a time on the chosen clock and precision.
+	format_time_display_with : CivilTime, Bool, TimePrecision -> Str
+	format_time_display_with = |time, use_24_hour, precision|
+		if (use_24_hour) time.to_iso_with(precision) else format_time_12_with(time, precision)
 
 	## Field text for a time on the chosen clock.
 	format_time_display : CivilTime, Bool -> Str
@@ -701,10 +883,14 @@ FluentPickers := [].{
 		if twelve.hour < 1 or twelve.hour > 12 {
 			Err(HourOutOfRange)
 		} else {
-			CivilTime.from_parts({ hour: hour_from_twelve(twelve.hour, twelve.period), minute: twelve.minute })
+			match CivilTime.from_parts({ hour: hour_from_twelve(twelve.hour, twelve.period), minute: twelve.minute }) {
+				Ok(t) => Ok(t)
+				Err(HourOutOfRange) => Err(HourOutOfRange)
+				Err(MinuteOutOfRange) | Err(SecondOutOfRange) => Err(MinuteOutOfRange)
+			}
 		}
 
-	## Normalize `MinuteIncrement` (`time-picker.md` §1): 0 means 60 (only ":00"),
+	## Normalize `MinuteIncrement`: 0 means 60 (only ":00"),
 	## 1–59 are kept, anything else falls back to the default 1.
 	normalize_increment : U8 -> U8
 	normalize_increment = |increment|
@@ -771,26 +957,63 @@ FluentPickers := [].{
 		_ => toggle_period(time)
 	}
 
-	## Validate committed field text: empty text clears the time, otherwise it must
-	## parse; the result is floored to the minute increment.
-	commit_time_text : Str, U8 -> Try(TimeSelection, TimeError)
-	commit_time_text = |text, increment|
+	## Floor a time's seconds to the (normalized) second increment.
+	floor_to_second_increment : CivilTime, U8 -> CivilTime
+	floor_to_second_increment = |time, second_increment| {
+		n = normalize_increment(second_increment)
+		{ ..time, second: time.second - time.second % n }
+	}
+
+	## The second column values `0, n, 2n, … < 60`.
+	second_values : U8 -> List(U8)
+	second_values = |second_increment| minute_values(second_increment)
+
+	## Step the second column over `second_increment`'s values (loops without carrying into minute).
+	step_second : CivilTime, I64, U8 -> CivilTime
+	step_second = |time, steps, second_increment| {
+		values = second_values(second_increment)
+		floored = floor_to_second_increment(time, second_increment)
+		count = values.len().to_i64_wrap()
+		position = floored.second.to_i64() // normalize_increment(second_increment).to_i64()
+		next = values.get(floor_mod(position + steps, count).to_u64_wrap()) ?? floored.second
+		{ ..time, second: next }
+	}
+
+	## Validate committed field text with explicit precision and minute/second increments.
+	commit_time_text_with : Str, U8, U8, TimePrecision -> Try(TimeSelection, TimeError)
+	commit_time_text_with = |text, minute_increment, second_increment, precision|
 		match parse_time(text) {
 			Err(Empty) => Ok(NoTime)
 			Err(err) => Err(err)
-			Ok(time) => Ok(Time(floor_to_increment(time, increment)))
+			Ok(time) => {
+				floored_min = floor_to_increment(time, minute_increment)
+				final_time = match precision {
+					Minutes => { ..floored_min, second: 0 }
+					Seconds => floor_to_second_increment(floored_min, second_increment)
+				}
+				Ok(Time(final_time))
+			}
 		}
 
-	## Resolve an editable time draft: `Unchanged` when nothing was typed.
-	resolve_time_draft : [Clean, Dirty(Str)], U8 -> DraftOutcome(TimeSelection, TimeError)
-	resolve_time_draft = |draft, increment| match draft {
+	## Validate committed field text: empty text clears the time, otherwise it must
+	## parse; the result is floored to the minute increment (with seconds floored to 0).
+	commit_time_text : Str, U8 -> Try(TimeSelection, TimeError)
+	commit_time_text = |text, increment| commit_time_text_with(text, increment, 1, Minutes)
+
+	## Resolve an editable time draft with explicit precision and increments.
+	resolve_time_draft_with : [Clean, Dirty(Str)], U8, U8, TimePrecision -> DraftOutcome(TimeSelection, TimeError)
+	resolve_time_draft_with = |draft, minute_increment, second_increment, precision| match draft {
 		Clean => Unchanged
 		Dirty(text) =>
-			match commit_time_text(text, increment) {
+			match commit_time_text_with(text, minute_increment, second_increment, precision) {
 				Ok(selection) => Commit(selection)
 				Err(err) => Reject(err)
 			}
 	}
+
+	## Resolve an editable time draft: `Unchanged` when nothing was typed.
+	resolve_time_draft : [Clean, Dirty(Str)], U8 -> DraftOutcome(TimeSelection, TimeError)
+	resolve_time_draft = |draft, increment| resolve_time_draft_with(draft, increment, 1, Minutes)
 
 	## Inline validation message for a rejected time.
 	time_error_message : TimeError -> Str
@@ -802,9 +1025,9 @@ FluentPickers := [].{
 		SecondOutOfRange => "Enter seconds from 00 through 59."
 	}
 
-	## The previous, current, and next items of a looping-selector column.
-	column_items : CivilTime, TimeColumn, U8, Bool -> ColumnItems
-	column_items = |time, column, increment, use_24_hour| match column {
+	## The previous, current, and next items of a looping-selector column (including `SecondColumn`).
+	column_items_with : CivilTime, TimeColumn, U8, U8, Bool -> ColumnItems
+	column_items_with = |time, column, increment, second_increment, use_24_hour| match column {
 		HourColumn => {
 			previous: hour_label(step_hour(time, -1, use_24_hour), use_24_hour),
 			current: hour_label(time, use_24_hour),
@@ -818,6 +1041,14 @@ FluentPickers := [].{
 				next: if (loops) pad_number(step_minute(time, 1, increment).minute.to_u64(), 2) else "",
 			}
 		}
+		SecondColumn => {
+			loops = normalize_increment(second_increment) < 60
+			{
+				previous: if (loops) pad_number(step_second(time, -1, second_increment).second.to_u64(), 2) else "",
+				current: pad_number(floor_to_second_increment(time, second_increment).second.to_u64(), 2),
+				next: if (loops) pad_number(step_second(time, 1, second_increment).second.to_u64(), 2) else "",
+			}
+		}
 		PeriodColumn =>
 			if time.hour < 12 {
 				{ previous: "", current: "AM", next: "PM" }
@@ -825,6 +1056,10 @@ FluentPickers := [].{
 				{ previous: "AM", current: "PM", next: "" }
 			}
 	}
+
+	## The previous, current, and next items of a looping-selector column.
+	column_items : CivilTime, TimeColumn, U8, Bool -> ColumnItems
+	column_items = |time, column, increment, use_24_hour| column_items_with(time, column, increment, 1, use_24_hour)
 
 	## Classify a key press in a time-flyout column.
 	column_key_action : Primitive.KeyEvent -> ColumnKeyAction
@@ -847,20 +1082,27 @@ FluentPickers := [].{
 			}
 		}
 
-	## Apply a column step / jump to a pending flyout time.
-	apply_column_action : CivilTime, TimeColumn, ColumnKeyAction, U8, Bool -> CivilTime
-	apply_column_action = |time, column, action, increment, use_24_hour| match (column, action) {
+	## Apply a column step / jump to a pending flyout time (including `SecondColumn`).
+	apply_column_action_with : CivilTime, TimeColumn, ColumnKeyAction, U8, U8, Bool -> CivilTime
+	apply_column_action_with = |time, column, action, increment, second_increment, use_24_hour| match (column, action) {
 		(HourColumn, Step(steps)) => step_hour(time, steps, use_24_hour)
 		(MinuteColumn, Step(steps)) => step_minute(time, steps, increment)
+		(SecondColumn, Step(steps)) => step_second(time, steps, second_increment)
 		(PeriodColumn, Step(steps)) => if (steps < 0) set_period(time, Am) else if (steps > 0) set_period(time, Pm) else time
 		(HourColumn, First) => if (use_24_hour) { ..time, hour: 0 } else { ..time, hour: if (time.hour < 12) 0 else 12 }
 		(HourColumn, Last) => if (use_24_hour) { ..time, hour: 23 } else { ..time, hour: if (time.hour < 12) 11 else 23 }
 		(MinuteColumn, First) => { ..time, minute: 0 }
 		(MinuteColumn, Last) => { ..time, minute: minute_values(increment).last() ?? 0 }
+		(SecondColumn, First) => { ..time, second: 0 }
+		(SecondColumn, Last) => { ..time, second: second_values(second_increment).last() ?? 0 }
 		(PeriodColumn, First) => set_period(time, Am)
 		(PeriodColumn, Last) => set_period(time, Pm)
 		_ => time
 	}
+
+	## Apply a column step / jump to a pending flyout time.
+	apply_column_action : CivilTime, TimeColumn, ColumnKeyAction, U8, Bool -> CivilTime
+	apply_column_action = |time, column, action, increment, use_24_hour| apply_column_action_with(time, column, action, increment, 1, use_24_hour)
 
 	# --- Tokens ---
 
@@ -1128,6 +1370,7 @@ glyph_button_view : {
 	focusable : Bool,
 	expanded : Signal(ctx, [Unset, Expanded(Bool)]),
 	on_press : HandlerOf(ctx, Engine.Click),
+	on_a11y_action : [NoHandler, Handle(HandlerOf(ctx, Try(Primitive.A11yActionEvent, Primitive.A11yActionDecodeError)))],
 	variant : Signal(ctx, FluentTokens.ButtonVariantTokens),
 	reduced_motion : Signal(ctx, Bool),
 	layout : Primitive.Layout,
@@ -1137,6 +1380,10 @@ glyph_button_view = |cfg| Engine.state(
 	{ hovered: Bool.False, pressed: Bool.False },
 	|local| {
 		enabled = cfg.enabled.lift()
+		on_a11y_l = match cfg.on_a11y_action {
+			NoHandler => NoHandler
+			Handle(handler) => Handle(handler.lift())
+		}
 		on_hover = local.set_value(|s, hovered| { ..s, hovered, pressed: if (hovered) s.pressed else Bool.False })
 		on_down = local.set_value(
 			|s, ev| match ev {
@@ -1182,6 +1429,7 @@ glyph_button_view = |cfg| Engine.state(
 					on_hover_change: Handle(on_hover),
 					on_pointer_down: Handle(on_down),
 					on_pointer_up: Handle(on_up),
+					on_a11y_action: on_a11y_l,
 				},
 			},
 			[Primitive.text(Engine.const(cfg.glyph), { style: look.map(|st| glyph_paint(cfg.glyph_size, st.text)) })],
@@ -1207,8 +1455,8 @@ label_view = |label, enabled, picker| Engine.when(
 )
 
 ## Inline validation feedback below a picker field.
-error_view : Signal(ctx, Bool), Signal(ctx, Str), Signal(ctx, Str), Signal(ctx, FluentPickers.PickerTokens) -> Elem(ctx)
-error_view = |invalid, message, label, picker| Engine.when(
+error_view : Signal(ctx, Bool), Signal(ctx, Str), Signal(ctx, Str), Signal(ctx, FluentLayout.AnnouncementEvent), Signal(ctx, FluentPickers.PickerTokens) -> Elem(ctx)
+error_view = |invalid, message, label, announce, picker| Engine.when(
 	invalid,
 	|| Primitive.text(
 		message,
@@ -1219,9 +1467,10 @@ error_view = |invalid, message, label, picker| Engine.when(
 				|text| Primitive.A11y.{
 					id: FluentControls.text_field_a11y_id(text, "feedback"),
 					role: Role(Status),
-					live: Polite,
+					live: Assertive,
 				},
 			),
+			extra_attrs: [FluentLayout.announce_attr(announce)],
 		},
 	),
 	|| empty_box({}),
@@ -1243,6 +1492,7 @@ picker_field_view : {
 	on_focus : HandlerOf(ctx, Bool),
 	on_hover : HandlerOf(ctx, Bool),
 	on_toggle : HandlerOf(ctx, Engine.Click),
+	on_toggle_a11y : HandlerOf(ctx, Try(Primitive.A11yActionEvent, Primitive.A11yActionDecodeError)),
 	glyph : Str,
 	toggle_name : Str,
 	reference : Str,
@@ -1296,6 +1546,7 @@ picker_field_view = |cfg| {
 		focusable: Bool.True,
 		expanded: cfg.open.map(|open| Expanded(open)),
 		on_press: cfg.on_toggle,
+		on_a11y_action: Handle(cfg.on_toggle_a11y),
 		variant: cfg.picker.map(|p| p.toggle),
 		reduced_motion: cfg.picker.map(|p| p.reduced_motion),
 		layout: Primitive.Layout.{ dir: Stack, align: Center, justify: Center, w: Px(32.0), h: Pct(100.0), shrink: 0.0 },
@@ -1344,9 +1595,11 @@ DateLocal : {
 	draft : [Clean, Dirty(Str)],
 	draft_base : FluentPickers.DateSelection,
 	error : [Valid, Invalid(FluentPickers.DateError)],
+	error_seq : U64,
 	hovered : Bool,
 	focused : Bool,
 	open : Bool,
+	zoom : FluentPickers.CalendarZoom,
 	view : FluentPickers.MonthView,
 	cursor : FluentPickers.CivilDate,
 	grid_focused : Bool,
@@ -1365,9 +1618,11 @@ initial_date_local = {
 	draft: Clean,
 	draft_base: NoDate,
 	error: Valid,
+	error_seq: 0,
 	hovered: Bool.False,
 	focused: Bool.False,
 	open: Bool.False,
+	zoom: DayGrid,
 	view: { year: 2000, month: 1 },
 	cursor: FluentPickers.CivilDate.{ year: 2000, month: 1, day: 1 },
 	grid_focused: Bool.False,
@@ -1398,7 +1653,7 @@ date_key_state = |s, reading, event| match event {
 	Err(_) => s
 	Ok(key) =>
 		match FluentPickers.field_key_action(key) {
-			Commit => commit_date_state(s, reading)
+			Commit => commit_date_state(s, reading, Bool.True)
 			Revert => { ..s, draft: Clean, error: Valid, open: Bool.False }
 			OpenPicker => if (reading.enabled) open_calendar(s, reading) else s
 			Ignored => s
@@ -1414,7 +1669,7 @@ date_focus_state = |s, reading, focused|
 	if focused {
 		{ ..s, focused }
 	} else {
-		committed = commit_date_state(s, reading)
+		committed = commit_date_state(s, reading, Bool.False)
 		{ ..committed, focused }
 	}
 
@@ -1424,17 +1679,34 @@ committed_date = |reading| match FluentPickers.resolve_date_draft(active_date_dr
 	Unchanged | Reject(_) => reading.value
 }
 
-commit_date_state : DateLocal, DateReading -> DateLocal
-commit_date_state = |s, reading| match FluentPickers.resolve_date_draft(active_date_draft(s, reading.value), reading.bounds) {
+commit_date_state : DateLocal, DateReading, Bool -> DateLocal
+commit_date_state = |s, reading, force_reannounce| match FluentPickers.resolve_date_draft(active_date_draft(s, reading.value), reading.bounds) {
 	Unchanged => { ..s, draft: Clean, error: Valid }
 	Commit(_) => { ..s, draft: Clean, error: Valid }
-	Reject(err) => { ..s, error: Invalid(err) }
+	Reject(err) => {
+		next_seq = if (force_reannounce or active_date_error(s, reading.value) != Invalid(err)) s.error_seq + 1 else s.error_seq
+		{ ..s, error: Invalid(err), error_seq: next_seq }
+	}
 }
+
+date_error_announce : DateLocal, FluentPickers.DateSelection, Str, Str -> FluentLayout.AnnouncementEvent
+date_error_announce = |s, current, label, msg|
+	if active_date_error(s, current) == Valid or s.error_seq == 0 {
+		FluentLayout.AnnouncementEvent.{ seq: s.error_seq, text: "" }
+	} else {
+		FluentLayout.AnnouncementEvent.{
+			seq: s.error_seq,
+			text: msg,
+			politeness: Assertive,
+			kind: ActionAborted,
+			activity: FluentControls.validation_activity_id(label),
+		}
+	}
 
 open_calendar : DateLocal, DateReading -> DateLocal
 open_calendar = |s, reading| {
 	cursor = FluentPickers.calendar_anchor(active_date_draft(s, reading.value), reading.value, reading.today, reading.bounds)
-	{ ..s, open: Bool.True, cursor, view: FluentPickers.month_of(cursor) }
+	{ ..s, open: Bool.True, zoom: DayGrid, cursor, view: FluentPickers.month_of(cursor) }
 }
 
 toggle_calendar_state : DateLocal, DateReading -> DateLocal
@@ -1445,6 +1717,20 @@ toggle_calendar_state = |s, reading|
 		open_calendar(s, reading)
 	} else {
 		s
+	}
+
+## Apply a UIA `a11y-action` (`Expand`, `Collapse`, `Click`) to the date picker popup trigger.
+date_toggle_a11y_state : DateLocal, DateReading, Try(Primitive.A11yActionEvent, Primitive.A11yActionDecodeError) -> DateLocal
+date_toggle_a11y_state = |s, reading, ev|
+	if !reading.enabled {
+		s
+	} else {
+		match ev {
+			Ok(Expand) => if (s.open) s else open_calendar(s, reading)
+			Ok(Collapse) => if (s.open) { ..s, open: Bool.False } else s
+			Ok(Click) => toggle_calendar_state(s, reading)
+			_ => s
+		}
 	}
 
 grid_key_selection : DateReading, Try(Primitive.KeyEvent, Primitive.KeyDecodeError) -> FluentPickers.DateSelection
@@ -1522,12 +1808,16 @@ date_picker_view = |value, props, tokens| Engine.state(
 				Invalid(err) => FluentPickers.date_error_message(err, b)
 			},
 		)
+		error_announce = { state, value: value_l, label: label_l, message }.Engine.Signal.map(
+			|{ state: s, value: current, label, message: msg }| date_error_announce(s, current, label, msg),
+		)
 
 		on_input = local.set_value_by(value_l, |s, current, text| { ..s, draft: Dirty(text), draft_base: current, error: Valid })
 		on_hover = local.set_value(|s, hovered| { ..s, hovered })
 		on_key = on_change_l.from_payload_by(reading, date_key_selection).also(local.set_value_by(reading, date_key_state))
 		on_focus = on_change_l.from_payload_by(reading, date_focus_selection).also(local.set_value_by(reading, date_focus_state))
 		on_toggle = local.set_value_by(reading, |s, r, _| toggle_calendar_state(s, r))
+		on_toggle_a11y = local.set_value_by(reading, date_toggle_a11y_state)
 		on_grid_key = on_change_l.from_payload_by(reading, grid_key_selection).also(local.set_value_by(bounds, grid_key_state))
 		on_grid_focus = local.set_value(|s, grid_focused| { ..s, grid_focused })
 		on_prev = local.set_value_by(bounds, |s, b, _| nav_state(s, b, -1))
@@ -1573,11 +1863,12 @@ date_picker_view = |value, props, tokens| Engine.state(
 					on_focus,
 					on_hover,
 					on_toggle,
+					on_toggle_a11y,
 					glyph: "\u(E787)",
 					toggle_name: "Choose date",
 					reference: props.reference,
 				}),
-				error_view(invalid, message, label_l, picker),
+				error_view(invalid, message, label_l, error_announce, picker),
 				Engine.when(
 					open,
 					|| calendar_view({
@@ -1601,7 +1892,7 @@ date_picker_view = |value, props, tokens| Engine.state(
 	},
 )
 
-## The month calendar (`date-picker.md` §1 "Flyout (CalendarView)"): header with
+## The month calendar flyout: header with
 ## Previous / Next, weekday row, and a single-tab-stop 6×7 day grid.
 calendar_view : {
 	state : Signal(ctx, DateLocal),
@@ -1660,6 +1951,7 @@ calendar_view = |cfg| {
 				focusable: Bool.True,
 				expanded: Engine.const(Unset),
 				on_press: cfg.on_prev,
+				on_a11y_action: NoHandler,
 				variant: nav_variant,
 				reduced_motion: reduced,
 				layout: nav_layout(Primitive.Edges.{ top: 6.0, right: 3.0, bottom: 7.0, left: 3.0 }),
@@ -1673,6 +1965,7 @@ calendar_view = |cfg| {
 				focusable: Bool.True,
 				expanded: Engine.const(Unset),
 				on_press: cfg.on_next,
+				on_a11y_action: NoHandler,
 				variant: nav_variant,
 				reduced_motion: reduced,
 				layout: nav_layout(Primitive.Edges.{ top: 6.0, right: 7.0, bottom: 7.0, left: 3.0 }),
@@ -1792,7 +2085,7 @@ DayLook : {
 	text : FluentTokens.Rgba,
 }
 
-## Day-cell state matrix (`date-picker.md` §2): disabled > today > selected > rest,
+## Day-cell state precedence: disabled > today > selected > rest,
 ## each with its hover / pressed variants.
 day_look : FluentPickers.PickerTokens, FluentPickers.DayCellModel, { hovered : Bool, pressed : Bool } -> DayLook
 day_look = |picker, model, pointer| {
@@ -1949,6 +2242,7 @@ TimeLocal : {
 	draft : [Clean, Dirty(Str)],
 	draft_base : FluentPickers.TimeSelection,
 	error : [Valid, Invalid(FluentPickers.TimeError)],
+	error_seq : U64,
 	hovered : Bool,
 	focused : Bool,
 	open : Bool,
@@ -1962,13 +2256,14 @@ TimeReading : {
 }
 
 ## Static clock configuration of one time picker.
-ClockConfig : { increment : U8, use_24_hour : Bool }
+ClockConfig : { increment : U8, second_increment : U8, precision : FluentPickers.TimePrecision, use_24_hour : Bool }
 
 initial_time_local : TimeLocal
 initial_time_local = {
 	draft: Clean,
 	draft_base: NoTime,
 	error: Valid,
+	error_seq: 0,
 	hovered: Bool.False,
 	focused: Bool.False,
 	open: Bool.False,
@@ -2011,12 +2306,29 @@ committed_time = |reading, increment| match FluentPickers.resolve_time_draft(act
 	Unchanged | Reject(_) => reading.value
 }
 
-commit_time_state : TimeLocal, TimeReading, U8 -> TimeLocal
-commit_time_state = |s, reading, increment| match FluentPickers.resolve_time_draft(active_time_draft(s, reading.value), increment) {
+commit_time_state : TimeLocal, TimeReading, U8, Bool -> TimeLocal
+commit_time_state = |s, reading, increment, force_reannounce| match FluentPickers.resolve_time_draft(active_time_draft(s, reading.value), increment) {
 	Unchanged => { ..s, draft: Clean, error: Valid }
 	Commit(_) => { ..s, draft: Clean, error: Valid }
-	Reject(err) => { ..s, error: Invalid(err) }
+	Reject(err) => {
+		next_seq = if (force_reannounce or active_time_error(s, reading.value) != Invalid(err)) s.error_seq + 1 else s.error_seq
+		{ ..s, error: Invalid(err), error_seq: next_seq }
+	}
 }
+
+time_error_announce : TimeLocal, FluentPickers.TimeSelection, Str, Str -> FluentLayout.AnnouncementEvent
+time_error_announce = |s, current, label, msg|
+	if active_time_error(s, current) == Valid or s.error_seq == 0 {
+		FluentLayout.AnnouncementEvent.{ seq: s.error_seq, text: "" }
+	} else {
+		FluentLayout.AnnouncementEvent.{
+			seq: s.error_seq,
+			text: msg,
+			politeness: Assertive,
+			kind: ActionAborted,
+			activity: FluentControls.validation_activity_id(label),
+		}
+	}
 
 open_time_panel : TimeLocal, TimeReading, U8 -> TimeLocal
 open_time_panel = |s, reading, increment| { ..s, open: Bool.True, pending: time_anchor(active_time_draft(s, reading.value), reading.value, increment) }
@@ -2032,7 +2344,7 @@ time_key_state = |s, reading, event, increment| match event {
 	Err(_) => s
 	Ok(key) =>
 		match FluentPickers.field_key_action(key) {
-			Commit => commit_time_state(s, reading, increment)
+			Commit => commit_time_state(s, reading, increment, Bool.True)
 			Revert => { ..s, draft: Clean, error: Valid, open: Bool.False }
 			OpenPicker => if (reading.enabled) open_time_panel(s, reading, increment) else s
 			Ignored => s
@@ -2047,7 +2359,7 @@ time_focus_state = |s, reading, focused, increment|
 	if focused {
 		{ ..s, focused }
 	} else {
-		committed = commit_time_state(s, reading, increment)
+		committed = commit_time_state(s, reading, increment, Bool.False)
 		{ ..committed, focused }
 	}
 
@@ -2059,6 +2371,20 @@ toggle_time_state = |s, reading, increment|
 		open_time_panel(s, reading, increment)
 	} else {
 		s
+	}
+
+## Apply a UIA `a11y-action` (`Expand`, `Collapse`, `Click`) to the time picker popup trigger.
+time_toggle_a11y_state : TimeLocal, TimeReading, Try(Primitive.A11yActionEvent, Primitive.A11yActionDecodeError), U8 -> TimeLocal
+time_toggle_a11y_state = |s, reading, ev, increment|
+	if !reading.enabled {
+		s
+	} else {
+		match ev {
+			Ok(Expand) => if (s.open) s else open_time_panel(s, reading, increment)
+			Ok(Collapse) => if (s.open) { ..s, open: Bool.False } else s
+			Ok(Click) => toggle_time_state(s, reading, increment)
+			_ => s
+		}
 	}
 
 column_key_selection : TimeReading, Try(Primitive.KeyEvent, Primitive.KeyDecodeError) -> FluentPickers.TimeSelection
@@ -2079,7 +2405,7 @@ when_action = |s, column, action, clock| match action {
 	Accept => { ..s, open: Bool.False, draft: Clean, error: Valid }
 	Dismiss => { ..s, open: Bool.False }
 	Ignored => s
-	Step(_) | First | Last => { ..s, pending: FluentPickers.apply_column_action(s.pending, column, action, clock.increment, clock.use_24_hour) }
+	Step(_) | First | Last => { ..s, pending: FluentPickers.apply_column_action_with(s.pending, column, action, clock.increment, clock.second_increment, clock.use_24_hour) }
 }
 
 time_picker_view : Signal(ctx, FluentPickers.TimeSelection), FluentPickers.TimePickerProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
@@ -2087,7 +2413,7 @@ time_picker_view = |value, props, tokens| Engine.state(
 	initial_time_local,
 	|local| {
 		increment = props.minute_increment
-		clock = { increment, use_24_hour: props.use_24_hour }
+		clock = { increment, second_increment: props.second_increment, precision: props.precision, use_24_hour: props.use_24_hour }
 		value_l = value.lift()
 		label_l = props.label.lift()
 		enabled_l = props.enabled.lift()
@@ -2111,6 +2437,9 @@ time_picker_view = |value, props, tokens| Engine.state(
 				Invalid(err) => FluentPickers.time_error_message(err)
 			},
 		)
+		error_announce = { state, value: value_l, label: label_l, message }.Engine.Signal.map(
+			|{ state: s, value: current, label, message: msg }| time_error_announce(s, current, label, msg),
+		)
 
 		on_input = local.set_value_by(value_l, |s, current, text| { ..s, draft: Dirty(text), draft_base: current, error: Valid })
 		on_hover = local.set_value(|s, hovered| { ..s, hovered })
@@ -2123,6 +2452,7 @@ time_picker_view = |value, props, tokens| Engine.state(
 				.from_payload_by(reading, |r, focused| time_focus_selection(r, focused, increment))
 				.also(local.set_value_by(reading, |s, r, focused| time_focus_state(s, r, focused, increment)))
 		on_toggle = local.set_value_by(reading, |s, r, _| toggle_time_state(s, r, increment))
+		on_toggle_a11y = local.set_value_by(reading, |s, r, ev| time_toggle_a11y_state(s, r, ev, increment))
 		on_step = |column, steps| local.set_value(|s, _| when_action(s, column, Step(steps), clock))
 		on_column_key = |column|
 			on_change_l
@@ -2170,11 +2500,12 @@ time_picker_view = |value, props, tokens| Engine.state(
 					on_focus,
 					on_hover,
 					on_toggle,
+					on_toggle_a11y,
 					glyph: "\u(E823)",
 					toggle_name: "Choose time",
 					reference: props.reference,
 				}),
-				error_view(invalid, message, label_l, picker),
+				error_view(invalid, message, label_l, error_announce, picker),
 				Engine.when(
 					open,
 					|| time_panel_view({
@@ -2199,6 +2530,7 @@ time_column_name : FluentPickers.TimeColumn -> Str
 time_column_name = |column| match column {
 	HourColumn => "Hour"
 	MinuteColumn => "Minute"
+	SecondColumn => "Second"
 	PeriodColumn => "Period"
 }
 
@@ -2206,10 +2538,11 @@ time_column_ref : FluentPickers.TimeColumn -> Str
 time_column_ref = |column| match column {
 	HourColumn => "hour"
 	MinuteColumn => "minute"
+	SecondColumn => "second"
 	PeriodColumn => "period"
 }
 
-## The looping-selector flyout (`time-picker.md` §1 "Flyout"): equal-width hour /
+## The looping-selector time flyout: equal-width hour /
 ## minute (/ period) columns, then the Accept / Dismiss row.
 time_panel_view : {
 	pending : Signal(ctx, FluentPickers.CivilTime),
@@ -2264,6 +2597,7 @@ time_panel_view = |cfg| {
 				focusable: Bool.True,
 				expanded: Engine.const(Unset),
 				on_press: cfg.on_accept,
+				on_a11y_action: NoHandler,
 				variant: command_variant,
 				reduced_motion: reduced,
 				layout: command_layout(Primitive.Edges.{ top: 4.0, right: 2.0, bottom: 4.0, left: 4.0 }),
@@ -2277,6 +2611,7 @@ time_panel_view = |cfg| {
 				focusable: Bool.True,
 				expanded: Engine.const(Unset),
 				on_press: cfg.on_dismiss,
+				on_a11y_action: NoHandler,
 				variant: command_variant,
 				reduced_motion: reduced,
 				layout: command_layout(Primitive.Edges.{ top: 4.0, right: 4.0, bottom: 4.0, left: 2.0 }),
@@ -2346,6 +2681,7 @@ time_column_view = |cfg| Engine.state(
 					focusable: Bool.False,
 					expanded: Engine.const(Unset),
 					on_press: handler,
+					on_a11y_action: NoHandler,
 					variant: picker.map(|p| p.spinner_arrow),
 					reduced_motion: picker.map(|p| p.reduced_motion),
 					layout: Primitive.Layout.{ dir: Stack, align: Center, justify: Center, h: Px(34.0) },
@@ -2491,6 +2827,7 @@ hosted_glyph_button_view : {
 	focusable : Bool,
 	expanded : Signal(ctx, [Unset, Expanded(Bool)]),
 	on_press : HandlerOf(ctx, Engine.Click),
+	on_a11y_action : [NoHandler, Handle(HandlerOf(ctx, Try(Primitive.A11yActionEvent, Primitive.A11yActionDecodeError)))],
 	layout : Primitive.Layout,
 	radius : F32,
 } -> Elem(ctx)
@@ -2513,6 +2850,7 @@ hosted_glyph_button_view = |cfg| Primitive.static_box(
 			focusable: if (cfg.focusable) FocusableS(cfg.enabled) else NotFocusable,
 			capture_pointer: CaptureOnPress,
 			on_click: OnClick(cfg.on_press),
+			on_a11y_action: cfg.on_a11y_action,
 		},
 		extra_attrs: [
 			Engine.attr_presence("cursor", cfg.enabled.map(|en| if (en) Present("pointer") else Absent)),
@@ -2572,8 +2910,8 @@ hosted_label_view = |label, enabled| Engine.when(
 	|| empty_box({}),
 )
 
-hosted_error_view : Signal(ctx, Bool), Signal(ctx, Str), Signal(ctx, Str) -> Elem(ctx)
-hosted_error_view = |invalid, message, label| Engine.when(
+hosted_error_view : Signal(ctx, Bool), Signal(ctx, Str), Signal(ctx, Str), Signal(ctx, FluentLayout.AnnouncementEvent) -> Elem(ctx)
+hosted_error_view = |invalid, message, label, announce| Engine.when(
 	invalid,
 	|| Primitive.static_text(
 		message,
@@ -2585,10 +2923,11 @@ hosted_error_view = |invalid, message, label| Engine.when(
 			},
 			a11y: Primitive.A11y.{
 				role: Role(Status),
-				live: Polite,
+				live: Assertive,
 			},
 			extra_attrs: [
 				Engine.attr_presence("a11y-id", label.map(|text| if (text.is_empty()) Absent else Present(FluentControls.text_field_a11y_id(text, "feedback")))),
+				FluentLayout.announce_attr(announce),
 			],
 		},
 	),
@@ -2607,6 +2946,7 @@ hosted_picker_field_view : {
 	on_key : HandlerOf(ctx, Try(Primitive.KeyEvent, Primitive.KeyDecodeError)),
 	on_focus : HandlerOf(ctx, Bool),
 	on_toggle : HandlerOf(ctx, Engine.Click),
+	on_toggle_a11y : HandlerOf(ctx, Try(Primitive.A11yActionEvent, Primitive.A11yActionDecodeError)),
 	glyph : Str,
 	toggle_name : Str,
 	reference : Str,
@@ -2624,6 +2964,7 @@ hosted_picker_field_view = |cfg| {
 		focusable: Bool.True,
 		expanded: cfg.open.map(|open| Expanded(open)),
 		on_press: cfg.on_toggle,
+		on_a11y_action: Handle(cfg.on_toggle_a11y),
 		layout: Primitive.Layout.{ dir: Stack, align: Center, justify: Center, w: Px(32.0), h: Pct(100.0), shrink: 0.0 },
 		radius: 4.0,
 	})
@@ -2746,12 +3087,17 @@ hosted_date_picker_view = |value, props| Engine.state(
 		label_l = props.label.lift()
 		enabled_l = props.enabled.lift()
 		today_l = props.today.lift()
+		feedback_l = props.feedback.lift()
 		on_change_l = props.on_change.lift()
 		state = local.signal()
 		bounds = { min: props.min.lift(), max: props.max.lift() }.Engine.Signal.map(|{ min, max }| FluentPickers.date_bounds(min, max))
 		reading = { state, value: value_l, today: today_l, bounds, enabled: enabled_l }.Engine.Signal
+		is_disabled = props.is_date_disabled
+		first_wd = props.first_day_of_week
 
-		invalid = { state, value: value_l }.Engine.Signal.map(|{ state: s, value: current }| active_date_error(s, current) != Valid)
+		draft_invalid = { state, value: value_l }.Engine.Signal.map(|{ state: s, value: current }| active_date_error(s, current) != Valid)
+		ext_invalid = feedback_l.map(|fb| FluentControls.is_feedback_invalid(fb))
+		invalid = { draft_invalid, ext_invalid }.Engine.Signal.map(|{ draft_invalid: d, ext_invalid: e }| d or e)
 		open = { state, enabled: enabled_l }.Engine.Signal.map(|{ state: s, enabled }| s.open and enabled)
 		display = { state, value: value_l }.Engine.Signal.map(
 			|{ state: s, value: current }| match active_date_draft(s, current) {
@@ -2759,25 +3105,166 @@ hosted_date_picker_view = |value, props| Engine.state(
 				Clean => FluentPickers.format_date_selection(current)
 			},
 		)
-		message = { state, value: value_l, bounds }.Engine.Signal.map(
-			|{ state: s, value: current, bounds: b }| match active_date_error(s, current) {
-				Valid => ""
+		message = { state, value: value_l, bounds, feedback: feedback_l }.Engine.Signal.map(
+			|{ state: s, value: current, bounds: b, feedback }| match active_date_error(s, current) {
 				Invalid(err) => FluentPickers.date_error_message(err, b)
+				Valid => FluentControls.feedback_message(feedback)
 			},
 		)
+		has_msg = { invalid, feedback: feedback_l }.Engine.Signal.map(|{ invalid: bad, feedback }| bad or FluentControls.has_feedback(feedback))
+		error_announce = { state, value: value_l, label: label_l, message }.Engine.Signal.map(
+			|{ state: s, value: current, label, message: msg }| date_error_announce(s, current, label, msg),
+		)
+
+		commit_with = |r| match FluentPickers.resolve_date_draft_with(active_date_draft(r.state, r.value), r.bounds, is_disabled) {
+			Commit(selection) => selection
+			Unchanged | Reject(_) => r.value
+		}
+		commit_state_with = |s, r, force| match FluentPickers.resolve_date_draft_with(active_date_draft(s, r.value), r.bounds, is_disabled) {
+			Unchanged | Commit(_) => { ..s, draft: Clean, error: Valid }
+			Reject(err) => {
+				next_seq = if (force or active_date_error(s, r.value) != Invalid(err)) s.error_seq + 1 else s.error_seq
+				{ ..s, error: Invalid(err), error_seq: next_seq }
+			}
+		}
 
 		on_input = local.set_value_by(value_l, |s, current, text| { ..s, draft: Dirty(text), draft_base: current, error: Valid })
-		on_key = on_change_l.from_payload_by(reading, date_key_selection).also(local.set_value_by(reading, date_key_state))
-		on_focus = on_change_l.from_payload_by(reading, date_focus_selection).also(local.set_value_by(reading, date_focus_state))
+		on_key =
+			on_change_l
+				.from_payload_by(
+					reading,
+					|r, ev| match ev {
+						Ok(key) if FluentPickers.field_key_action(key) == Commit => commit_with(r)
+						_ => r.value
+					},
+				)
+				.also(
+					local.set_value_by(
+						reading,
+						|s, r, ev| match ev {
+							Err(_) => s
+							Ok(key) =>
+								match FluentPickers.field_key_action(key) {
+									Commit => commit_state_with(s, r, Bool.True)
+									Revert => { ..s, draft: Clean, error: Valid, open: Bool.False, zoom: DayGrid }
+									OpenPicker => if (r.enabled) open_calendar(s, r) else s
+									Ignored => s
+								}
+						},
+					),
+				)
+		on_focus =
+			on_change_l
+				.from_payload_by(reading, |r, focused| if (focused) r.value else commit_with(r))
+				.also(
+					local.set_value_by(
+						reading,
+						|s, r, focused|
+							if focused {
+								{ ..s, focused }
+							} else {
+								committed = commit_state_with(s, r, Bool.False)
+								{ ..committed, focused }
+							},
+					),
+				)
 		on_toggle = local.set_value_by(reading, |s, r, _| toggle_calendar_state(s, r))
-		on_grid_key = on_change_l.from_payload_by(reading, grid_key_selection).also(local.set_value_by(bounds, grid_key_state))
+		on_toggle_a11y = local.set_value_by(reading, date_toggle_a11y_state)
+		on_dismiss = local.update(|s| { ..s, open: Bool.False, zoom: DayGrid })
+		on_zoom_header = local.update(|s| { ..s, zoom: FluentPickers.zoom_out(s.zoom) })
+		on_pick_month = |month| local.set_value_by(
+			bounds,
+			|s, b, _| {
+				target = FluentPickers.CivilDate.{ year: s.view.year, month, day: s.cursor.day.min(month_length(s.view.year, month)) }
+				clamped = FluentPickers.clamp_date(target, b)
+				{ ..s, zoom: DayGrid, view: { year: clamped.year, month: clamped.month }, cursor: clamped }
+			},
+		)
+		on_pick_year = |offset| local.set_value_by(
+			bounds,
+			|s, b, _| {
+				year = (FluentPickers.decade_start(s.view.year).to_u32() + offset).min(9999).to_u16_wrap()
+				clamped_year = year.max(b.min.year).min(b.max.year)
+				target = FluentPickers.CivilDate.{ year: clamped_year, month: s.view.month, day: s.cursor.day.min(month_length(clamped_year, s.view.month)) }
+				clamped = FluentPickers.clamp_date(target, b)
+				{ ..s, zoom: MonthGrid, view: { year: clamped.year, month: clamped.month }, cursor: clamped }
+			},
+		)
+		on_grid_key =
+			on_change_l
+				.from_payload_by(
+					reading,
+					|r, ev| match ev {
+						Ok(key) if r.state.zoom == DayGrid =>
+							match FluentPickers.calendar_key_action(r.state.cursor, key, r.bounds) {
+								Choose(date) if !is_disabled(date) => Date(date)
+								_ => r.value
+							}
+						_ => r.value
+					},
+				)
+				.also(
+					local.set_value_by(
+						bounds,
+						|s, b, ev| match ev {
+							Err(_) => s
+							Ok(key) =>
+								if key.mods.ctrl and key.key == "ArrowUp" {
+									{ ..s, zoom: FluentPickers.zoom_out(s.zoom) }
+								} else if key.mods.ctrl and key.key == "ArrowDown" {
+									{ ..s, zoom: FluentPickers.zoom_in(s.zoom) }
+								} else if key.key == "Escape" and s.zoom != DayGrid {
+									{ ..s, zoom: DayGrid }
+								} else {
+									grid_key_state(s, b, ev)
+								}
+						},
+					),
+				)
 		on_grid_focus = local.set_value(|s, grid_focused| { ..s, grid_focused })
-		on_prev = local.set_value_by(bounds, |s, b, _| nav_state(s, b, -1))
-		on_next = local.set_value_by(bounds, |s, b, _| nav_state(s, b, 1))
+		on_prev = local.set_value_by(bounds, |s, b, _| nav_zoom_state(s, b, -1))
+		on_next = local.set_value_by(bounds, |s, b, _| nav_zoom_state(s, b, 1))
 		on_pick = |index|
 			on_change_l
-				.from_payload_by(reading, |r, _| pick_selection(r, index))
-				.also(local.set_value_by(bounds, |s, b, _| pick_state(s, b, index)))
+				.from_payload_by(
+					reading,
+					|r, _| match FluentPickers.grid_cell_date_with(r.state.view, first_wd, index, r.bounds, is_disabled) {
+						Ok(date) => Date(date)
+						Err(_) => r.value
+					},
+				)
+				.also(
+					local.set_value_by(
+						bounds,
+						|s, b, _| match FluentPickers.grid_cell_date_with(s.view, first_wd, index, b, is_disabled) {
+							Ok(date) => { ..s, open: Bool.False, zoom: DayGrid, draft: Clean, error: Valid, cursor: date }
+							Err(_) => s
+						},
+					),
+				)
+		on_today =
+			on_change_l
+				.from_payload_by(
+					reading,
+					|r, _| match r.today {
+						Date(t) if FluentPickers.check_bounds(t, r.bounds).is_ok() and !is_disabled(t) => Date(t)
+						_ => r.value
+					},
+				)
+				.also(
+					local.set_value_by(
+						reading,
+						|s, r, _| match r.today {
+							Date(t) if FluentPickers.check_bounds(t, r.bounds).is_ok() and !is_disabled(t) =>
+								{ ..s, open: Bool.False, zoom: DayGrid, draft: Clean, error: Valid, view: FluentPickers.month_of(t), cursor: t }
+							_ => s
+						},
+					),
+				)
+		on_clear =
+			on_change_l
+				.from_payload_by(Engine.const({}), |_, _| NoDate)
+				.also(local.update(|s| { ..s, open: Bool.False, zoom: DayGrid, draft: Clean, error: Valid }))
 
 		Primitive.static_box(
 			{
@@ -2806,26 +3293,40 @@ hosted_date_picker_view = |value, props| Engine.state(
 					on_key,
 					on_focus,
 					on_toggle,
+					on_toggle_a11y,
 					glyph: "\u(E787)",
 					toggle_name: "Choose date",
 					reference: props.reference,
 				}),
-				hosted_error_view(invalid, message, label_l),
-				Engine.when(
-					open,
-					|| hosted_calendar_view({
+				hosted_error_view(has_msg, message, label_l, error_announce),
+				FluentOverlays.hosted_flyout(
+					{
+						open,
+						on_dismiss,
+						label: Engine.const("Calendar"),
+						placement: BottomStart,
+					},
+					hosted_calendar_view({
 						state,
 						value: value_l,
 						today: today_l,
 						bounds,
+						first_day_of_week: first_wd,
+						is_date_disabled: is_disabled,
+						show_today: props.show_today,
+						show_clear: props.show_clear,
+						on_zoom_header,
+						on_pick_month,
+						on_pick_year,
 						on_prev,
 						on_next,
 						on_grid_key,
 						on_grid_focus,
 						on_pick,
+						on_today,
+						on_clear,
 						reference: props.reference,
 					}),
-					|| empty_box({}),
 				),
 				focus_site(open, props.reference, "calendar"),
 			],
@@ -2833,25 +3334,66 @@ hosted_date_picker_view = |value, props| Engine.state(
 	},
 )
 
+nav_zoom_state : DateLocal, FluentPickers.DateBounds, I64 -> DateLocal
+nav_zoom_state = |s, bounds, delta| match s.zoom {
+	DayGrid => nav_state(s, bounds, delta)
+	MonthGrid => nav_state(s, bounds, delta * 12)
+	YearGrid => nav_state(s, bounds, delta * 120)
+}
+
 hosted_calendar_view : {
 	state : Signal(ctx, DateLocal),
 	value : Signal(ctx, FluentPickers.DateSelection),
 	today : Signal(ctx, FluentPickers.DateSelection),
 	bounds : Signal(ctx, FluentPickers.DateBounds),
+	first_day_of_week : FluentPickers.Weekday,
+	is_date_disabled : FluentPickers.CivilDate -> Bool,
+	show_today : Bool,
+	show_clear : Bool,
+	on_zoom_header : HandlerOf(ctx, Engine.Click),
+	on_pick_month : U8 -> HandlerOf(ctx, Engine.Click),
+	on_pick_year : U32 -> HandlerOf(ctx, Engine.Click),
 	on_prev : HandlerOf(ctx, Engine.Click),
 	on_next : HandlerOf(ctx, Engine.Click),
 	on_grid_key : HandlerOf(ctx, Try(Primitive.KeyEvent, Primitive.KeyDecodeError)),
 	on_grid_focus : HandlerOf(ctx, Bool),
 	on_pick : U64 -> HandlerOf(ctx, Engine.Click),
+	on_today : HandlerOf(ctx, Engine.Click),
+	on_clear : HandlerOf(ctx, Engine.Click),
 	reference : Str,
 } -> Elem(ctx)
 hosted_calendar_view = |cfg| {
 	view = cfg.state.map(|s| s.view)
-	title = view.map(|v| "${FluentPickers.month_name(v.month)} ${v.year.to_str()}")
-	nav = { view, bounds: cfg.bounds }.Engine.Signal.map(
-		|{ view: v, bounds: b }| {
-			previous: FluentPickers.compare_months(v, FluentPickers.month_of(b.min)) == Gt,
-			next: FluentPickers.compare_months(v, FluentPickers.month_of(b.max)) == Lt,
+	zoom = cfg.state.map(|s| s.zoom)
+	title = cfg.state.map(|s| FluentPickers.calendar_header_title(s.view, s.zoom))
+	header_a11y_name = cfg.state.map(
+		|s| {
+			t = FluentPickers.calendar_header_title(s.view, s.zoom)
+			match s.zoom {
+				DayGrid => "${t}, switch to month view"
+				MonthGrid => "${t}, switch to year view"
+				YearGrid => t
+			}
+		},
+	)
+	can_zoom_out = zoom.map(|z| z != YearGrid)
+	nav = { state: cfg.state, bounds: cfg.bounds }.Engine.Signal.map(
+		|{ state: s, bounds: b }| match s.zoom {
+			DayGrid => {
+				previous: FluentPickers.compare_months(s.view, FluentPickers.month_of(b.min)) == Gt,
+				next: FluentPickers.compare_months(s.view, FluentPickers.month_of(b.max)) == Lt,
+			}
+			MonthGrid => {
+				previous: s.view.year > b.min.year,
+				next: s.view.year < b.max.year,
+			}
+			YearGrid => {
+				dec = FluentPickers.decade_start(s.view.year)
+				{
+					previous: dec > FluentPickers.decade_start(b.min.year),
+					next: dec + 10 <= b.max.year,
+				}
+			}
 		},
 	)
 	nav_layout = |margin| Primitive.Layout.{
@@ -2865,18 +3407,41 @@ hosted_calendar_view = |cfg| {
 	header = Primitive.static_box(
 		{ layout: Primitive.Layout.{ dir: Row, align: Center } },
 		[
-			Primitive.static_text(
-				title,
+			Primitive.static_box(
 				{
 					layout: Primitive.Layout.{
+						dir: Row,
+						align: Center,
 						grow: 1.0,
 						layout_margin: Primitive.Edges.{ top: 6.0, right: 3.0, bottom: 7.0, left: 7.0 },
 						pad: Primitive.Edges.{ top: 7.0, right: 8.0, bottom: 8.0, left: 8.0 },
 					},
-					style: Primitive.TextPaint.{ text_style: "body-strong", text_tone: "primary", wrap: NoWrap },
-					a11y: Primitive.A11y.{ role: Role(Heading), live: Polite },
-					extra_attrs: [Engine.attr_s("a11y-name", title)],
+					paint: Primitive.Paint.{
+						fill_token: "@subtle.transparent",
+						hover_fill: "@subtle.secondary",
+						pressed_fill: "@subtle.tertiary",
+						radius: 4.0,
+					},
+					a11y: Primitive.A11y.{ role: Role(Button), live: Polite },
+					input: Primitive.StaticInput.{
+						focusable: FocusableS(can_zoom_out),
+						capture_pointer: CaptureOnPress,
+						on_click: OnClick(cfg.on_zoom_header),
+					},
+					extra_attrs: [
+						Engine.attr_s("a11y-name", header_a11y_name),
+						Engine.attr_presence("a11y-disabled", can_zoom_out.map(|ok| if (ok) Absent else Present("true"))),
+						Engine.attr_presence("cursor", can_zoom_out.map(|ok| if (ok) Present("pointer") else Absent)),
+					],
 				},
+				[
+					Primitive.static_text(
+						title,
+						{
+							style: Primitive.TextPaint.{ text_style: "body-strong", text_tone: "primary", wrap: NoWrap },
+						},
+					),
+				],
 			),
 			hosted_glyph_button_view({
 				glyph: "\u(EDDB)",
@@ -2884,11 +3449,12 @@ hosted_calendar_view = |cfg| {
 				glyph_color: "@text.tertiary",
 				glyph_hover_color: "@text.primary",
 				glyph_pressed_color: "@text.secondary",
-				name: "Previous month",
+				name: "Previous",
 				enabled: nav.map(|n| n.previous),
 				focusable: Bool.True,
 				expanded: Engine.const(Unset),
 				on_press: cfg.on_prev,
+				on_a11y_action: NoHandler,
 				layout: nav_layout(Primitive.Edges.{ top: 6.0, right: 3.0, bottom: 7.0, left: 3.0 }),
 				radius: 4.0,
 			}),
@@ -2898,11 +3464,12 @@ hosted_calendar_view = |cfg| {
 				glyph_color: "@text.tertiary",
 				glyph_hover_color: "@text.primary",
 				glyph_pressed_color: "@text.secondary",
-				name: "Next month",
+				name: "Next",
 				enabled: nav.map(|n| n.next),
 				focusable: Bool.True,
 				expanded: Engine.const(Unset),
 				on_press: cfg.on_next,
+				on_a11y_action: NoHandler,
 				layout: nav_layout(Primitive.Edges.{ top: 6.0, right: 7.0, bottom: 7.0, left: 3.0 }),
 				radius: 4.0,
 			}),
@@ -2915,13 +3482,14 @@ hosted_calendar_view = |cfg| {
 		},
 		[],
 	)
+	ordered_weekdays = FluentPickers.weekdays_from(cfg.first_day_of_week)
 	weekdays = Primitive.static_box(
 		{
 			layout: Primitive.Layout.{ dir: Row, layout_margin: Primitive.Edges.{ top: 2.0, right: 2.0, left: 2.0 } },
 			a11y: Primitive.A11y.{ role: Role(Group), name: "Days of the week" },
 		},
 		fresh_map_elems(
-			[Sunday, Monday, Tuesday, Wednesday, Thursday, Friday, Saturday],
+			ordered_weekdays,
 			|weekday| Primitive.static_text_literal(
 				FluentPickers.weekday_short(weekday),
 				{
@@ -2940,16 +3508,20 @@ hosted_calendar_view = |cfg| {
 	)
 	grid_focused = cfg.state.map(|s| s.grid_focused)
 	pick = cfg.on_pick
+	is_disabled = cfg.is_date_disabled
+	first_wd = cfg.first_day_of_week
 	cell_reading = { state: cfg.state, value: cfg.value, today: cfg.today, bounds: cfg.bounds }.Engine.Signal
 	cell = |index| hosted_day_cell_view(
 		cell_reading.map(
-			|r| FluentPickers.day_cell_model({
+			|r| FluentPickers.day_cell_model_with({
 				view: r.state.view,
+				first_day_of_week: first_wd,
 				index,
 				value: r.value,
 				today: r.today,
 				cursor: r.state.cursor,
 				bounds: r.bounds,
+				is_date_disabled: is_disabled,
 			}),
 		),
 		pick(index),
@@ -2959,29 +3531,224 @@ hosted_calendar_view = |cfg| {
 		{ layout: Primitive.Layout.{ dir: Row } },
 		fresh_map_elems([0, 1, 2, 3, 4, 5, 6], |column| cell(row * 7 + column)),
 	)
-	grid = Primitive.static_box(
-		{
-			layout: Primitive.Layout.{ dir: Column, layout_margin: Primitive.edges_all(2.0) },
-			a11y: Primitive.A11y.{ role: Role(ListBox), actions: [Focus] },
-			input: Primitive.StaticInput.{
-				focusable: Focusable,
-				on_key_down: Handle(cfg.on_grid_key),
-				on_focus_change: Handle(cfg.on_grid_focus),
+	day_grid_body = Primitive.static_box(
+		{ layout: Primitive.Layout.{ dir: Column } },
+		[
+			weekdays,
+			Primitive.static_box(
+				{
+					layout: Primitive.Layout.{ dir: Column, layout_margin: Primitive.edges_all(2.0) },
+					a11y: Primitive.A11y.{ role: Role(ListBox), actions: [Focus] },
+					input: Primitive.StaticInput.{
+						focusable: Focusable,
+						on_key_down: Handle(cfg.on_grid_key),
+						on_focus_change: Handle(cfg.on_grid_focus),
+					},
+					reference: prefixed_ref(cfg.reference, "calendar"),
+					extra_attrs: [
+						Engine.attr_s("a11y-name", title),
+						Engine.attr_s("a11y-description", cfg.state.map(|s| FluentPickers.date_long_name(s.cursor))),
+					],
+				},
+				fresh_map_elems([0, 1, 2, 3, 4, 5], week),
+			),
+		],
+	)
+
+	pick_month = cfg.on_pick_month
+	month_cell = |m| {
+		is_active = view.map(|v| v.month == m)
+		Primitive.static_box(
+			{
+				layout: Primitive.Layout.{
+					dir: Stack,
+					align: Center,
+					justify: Center,
+					w: Px(68.0),
+					h: Px(52.0),
+					layout_margin: Primitive.edges_all(2.0),
+					shrink: 0.0,
+				},
+				paint: Primitive.Paint.{
+					fill_token: "@subtle.transparent",
+					hover_fill: "@subtle.secondary",
+					pressed_fill: "@subtle.tertiary",
+					radius: 4.0,
+					cursor: Pointer,
+				},
+				a11y: Primitive.A11y.{ role: Role(Button), name: FluentPickers.month_name(m) },
+				input: Primitive.StaticInput.{
+					focusable: Focusable,
+					capture_pointer: CaptureOnPress,
+					on_click: OnClick(pick_month(m)),
+				},
+				extra_attrs: [
+					Engine.attr_presence("border-color", is_active.map(|a| if (a) Present("@accent.default") else Absent)),
+					Engine.attr_presence("border-width", is_active.map(|a| if (a) Present("1") else Absent)),
+				],
 			},
-			reference: prefixed_ref(cfg.reference, "calendar"),
+			[
+				Primitive.static_text_literal(
+					FluentPickers.month_short_name(m),
+					{ style: Primitive.TextPaint.{ text_style: "body", text_tone: "primary", align: Center, wrap: NoWrap } },
+				),
+			],
+		)
+	}
+	month_grid_body = Primitive.static_box(
+		{
+			layout: Primitive.Layout.{ dir: Column, pad: Primitive.edges_all(6.0) },
+			a11y: Primitive.A11y.{ role: Role(Group), name: "Months" },
+		},
+		fresh_map_elems(
+			[[1.U8, 2, 3, 4], [5.U8, 6, 7, 8], [9.U8, 10, 11, 12]],
+			|row| Primitive.static_box(
+				{ layout: Primitive.Layout.{ dir: Row } },
+				fresh_map_elems(row, month_cell),
+			),
+		),
+	)
+
+	pick_year = cfg.on_pick_year
+	year_cell = |offset| {
+		cell_year = view.map(|v| (FluentPickers.decade_start(v.year).to_u32() + offset).min(9999).to_u16_wrap())
+		year_label = cell_year.map(|y| y.to_str())
+		is_active = { view, cell_year }.Engine.Signal.map(|{ view: v, cell_year: cy }| v.year == cy)
+		Primitive.static_box(
+			{
+				layout: Primitive.Layout.{
+					dir: Stack,
+					align: Center,
+					justify: Center,
+					w: Px(68.0),
+					h: Px(52.0),
+					layout_margin: Primitive.edges_all(2.0),
+					shrink: 0.0,
+				},
+				paint: Primitive.Paint.{
+					fill_token: "@subtle.transparent",
+					hover_fill: "@subtle.secondary",
+					pressed_fill: "@subtle.tertiary",
+					radius: 4.0,
+					cursor: Pointer,
+				},
+				a11y: Primitive.A11y.{ role: Role(Button) },
+				input: Primitive.StaticInput.{
+					focusable: Focusable,
+					capture_pointer: CaptureOnPress,
+					on_click: OnClick(pick_year(offset)),
+				},
+				extra_attrs: [
+					Engine.attr_s("a11y-name", year_label),
+					Engine.attr_presence("border-color", is_active.map(|a| if (a) Present("@accent.default") else Absent)),
+					Engine.attr_presence("border-width", is_active.map(|a| if (a) Present("1") else Absent)),
+				],
+			},
+			[
+				Primitive.static_text(
+					year_label,
+					{ style: Primitive.TextPaint.{ text_style: "body", text_tone: "primary", align: Center, wrap: NoWrap, numerals: Tabular } },
+				),
+			],
+		)
+	}
+	year_grid_body = Primitive.static_box(
+		{
+			layout: Primitive.Layout.{ dir: Column, pad: Primitive.edges_all(6.0) },
+			a11y: Primitive.A11y.{ role: Role(Group), name: "Years" },
+		},
+		fresh_map_elems(
+			[[0.U32, 1, 2, 3], [4.U32, 5, 6, 7], [8.U32, 9, 10, 11]],
+			|row| Primitive.static_box(
+				{ layout: Primitive.Layout.{ dir: Row } },
+				fresh_map_elems(row, year_cell),
+			),
+		),
+	)
+
+	zoom_body = Engine.when(
+		zoom.map(|z| z == DayGrid),
+		|| day_grid_body,
+		|| Engine.when(
+			zoom.map(|z| z == MonthGrid),
+			|| month_grid_body,
+			|| year_grid_body,
+		),
+	)
+
+	today_enabled = { today: cfg.today, bounds: cfg.bounds }.Engine.Signal.map(
+		|{ today, bounds }| match today {
+			NoDate => Bool.False
+			Date(t) => FluentPickers.check_bounds(t, bounds).is_ok() and !is_disabled(t)
+		},
+	)
+	clear_enabled = cfg.value.map(|v| v != NoDate)
+	footer_btn = |text, enabled_sig, on_press| Primitive.static_box(
+		{
+			layout: Primitive.Layout.{
+				dir: Stack,
+				align: Center,
+				justify: Center,
+				pad: Primitive.Edges.{ top: 4.0, right: 10.0, bottom: 4.0, left: 10.0 },
+				h: Px(28.0),
+			},
+			paint: Primitive.Paint.{
+				fill_token: "@subtle.transparent",
+				hover_fill: "@subtle.secondary",
+				pressed_fill: "@subtle.tertiary",
+				radius: 4.0,
+			},
+			a11y: Primitive.A11y.{ role: Role(Button), name: text },
+			input: Primitive.StaticInput.{
+				focusable: FocusableS(enabled_sig),
+				capture_pointer: CaptureOnPress,
+				on_click: OnClick(on_press),
+			},
 			extra_attrs: [
-				Engine.attr_s("a11y-name", title),
-				Engine.attr_s("a11y-description", cfg.state.map(|s| FluentPickers.date_long_name(s.cursor))),
+				Engine.attr_presence("a11y-disabled", enabled_sig.map(|en| if (en) Absent else Present("true"))),
+				Engine.attr_presence("cursor", enabled_sig.map(|en| if (en) Present("pointer") else Absent)),
 			],
 		},
-		fresh_map_elems([0, 1, 2, 3, 4, 5], week),
+		[
+			Primitive.static_text_literal(
+				text,
+				{
+					style: Primitive.TextPaint.{ text_style: "caption", text_tone: "primary", disabled_color: "@text.disabled", wrap: NoWrap },
+				},
+			),
+		],
 	)
+	footer_row = if cfg.show_today or cfg.show_clear {
+		Primitive.static_box(
+			{ layout: Primitive.Layout.{ dir: Column } },
+			[
+				divider,
+				Primitive.static_box(
+					{
+						layout: Primitive.Layout.{
+							dir: Row,
+							justify: Between,
+							align: Center,
+							h: Px(36.0),
+							pad: Primitive.Edges.{ top: 4.0, right: 8.0, bottom: 4.0, left: 8.0 },
+						},
+					},
+					[
+						if (cfg.show_today) footer_btn("Today", today_enabled, cfg.on_today) else empty_box({}),
+						if (cfg.show_clear) footer_btn("Clear", clear_enabled, cfg.on_clear) else empty_box({}),
+					],
+				),
+			],
+		)
+	} else {
+		empty_box({})
+	}
+
 	Primitive.static_box(
 		{
 			layout: Primitive.Layout.{
 				dir: Column,
 				w: Px(300.0),
-				layout_margin: Primitive.Edges.{ top: 4.0 },
 			},
 			paint: Primitive.Paint.{
 				fill_token: "@menu.fill",
@@ -2992,7 +3759,7 @@ hosted_calendar_view = |cfg| {
 			},
 			a11y: Primitive.A11y.{ role: Role(Group), name: "Calendar" },
 		},
-		[header, divider, weekdays, grid],
+		[header, divider, zoom_body, footer_row],
 	)
 }
 
@@ -3071,6 +3838,7 @@ hosted_day_cell_view = |model, on_pick, grid_focused| {
 				Engine.attr_presence("border-width", model.map(|m| if (m.selectable and (!m.today or m.selected)) Present("1") else Absent)),
 				Engine.attr_presence("cursor", model.map(|m| if (m.selectable) Present("pointer") else Absent)),
 				Engine.attr_presence("a11y-name", model.map(|m| if (m.name.is_empty()) Absent else Present(m.name))),
+				Engine.attr_presence("a11y-description", model.map(|m| if (m.blacked_out) Present("Unavailable") else Absent)),
 				Engine.attr_s("a11y-selected", model.map(|m| bool_word(m.selected))),
 				Engine.attr_presence("a11y-disabled", model.map(|m| if (m.selectable) Absent else Present("true"))),
 				Engine.attr_presence("a11y-actions", model.map(|m| if (m.selectable) Present("click") else Absent)),
@@ -3126,6 +3894,20 @@ hosted_day_cell_view = |model, on_pick, grid_focused| {
 					],
 				},
 			),
+			Engine.when(
+				model.map(|m| m.blacked_out),
+				|| Primitive.static_shape({
+					layout: Primitive.Layout.{ w: Px(18.0), h: Px(18.0) },
+					shape: Primitive.ShapePaint.{
+						kind: Path("M 2 16 L 16 2"),
+						stroke_token: "@control.strong.default",
+						stroke_width: 1.0,
+					},
+					a11y: Primitive.A11y.{ hidden: Bool.True },
+					input: Primitive.StaticInput.{ pick: Pick(NotPickable) },
+				}),
+				|| empty_box({}),
+			),
 			ring_box(-3.0, "2", 23.0, "@stroke.focus.outer"),
 			ring_box(-1.0, "1", 21.0, "@stroke.focus.inner"),
 		],
@@ -3137,7 +3919,9 @@ hosted_time_picker_view = |value, props| Engine.state(
 	initial_time_local,
 	|local| {
 		increment = props.minute_increment
-		clock = { increment, use_24_hour: props.use_24_hour }
+		sec_inc = props.second_increment
+		prec = props.precision
+		clock = { increment, second_increment: sec_inc, precision: prec, use_24_hour: props.use_24_hour }
 		value_l = value.lift()
 		label_l = props.label.lift()
 		enabled_l = props.enabled.lift()
@@ -3151,7 +3935,7 @@ hosted_time_picker_view = |value, props| Engine.state(
 			|{ state: s, value: current }| match (active_time_draft(s, current), current) {
 				(Dirty(text), _) => text
 				(Clean, NoTime) => ""
-				(Clean, Time(time)) => FluentPickers.format_time_display(time, props.use_24_hour)
+				(Clean, Time(time)) => FluentPickers.format_time_display_with(time, props.use_24_hour, prec)
 			},
 		)
 		message = { state, value: value_l }.Engine.Signal.map(
@@ -3160,17 +3944,64 @@ hosted_time_picker_view = |value, props| Engine.state(
 				Invalid(err) => FluentPickers.time_error_message(err)
 			},
 		)
+		error_announce = { state, value: value_l, label: label_l, message }.Engine.Signal.map(
+			|{ state: s, value: current, label, message: msg }| time_error_announce(s, current, label, msg),
+		)
+
+		commit_sel = |r| match FluentPickers.resolve_time_draft_with(active_time_draft(r.state, r.value), increment, sec_inc, prec) {
+			Commit(selection) => selection
+			Unchanged | Reject(_) => r.value
+		}
+		commit_st = |s, r, force| match FluentPickers.resolve_time_draft_with(active_time_draft(s, r.value), increment, sec_inc, prec) {
+			Unchanged | Commit(_) => { ..s, draft: Clean, error: Valid }
+			Reject(err) => {
+				next_seq = if (force or active_time_error(s, r.value) != Invalid(err)) s.error_seq + 1 else s.error_seq
+				{ ..s, error: Invalid(err), error_seq: next_seq }
+			}
+		}
 
 		on_input = local.set_value_by(value_l, |s, current, text| { ..s, draft: Dirty(text), draft_base: current, error: Valid })
 		on_key =
 			on_change_l
-				.from_payload_by(reading, |r, ev| time_key_selection(r, ev, increment))
-				.also(local.set_value_by(reading, |s, r, ev| time_key_state(s, r, ev, increment)))
+				.from_payload_by(
+					reading,
+					|r, ev| match ev {
+						Ok(key) if FluentPickers.field_key_action(key) == Commit => commit_sel(r)
+						_ => r.value
+					},
+				)
+				.also(
+					local.set_value_by(
+						reading,
+						|s, r, ev| match ev {
+							Err(_) => s
+							Ok(key) =>
+								match FluentPickers.field_key_action(key) {
+									Commit => commit_st(s, r, Bool.True)
+									Revert => { ..s, draft: Clean, error: Valid, open: Bool.False }
+									OpenPicker => if (r.enabled) open_time_panel(s, r, increment) else s
+									Ignored => s
+								}
+						},
+					),
+				)
 		on_focus =
 			on_change_l
-				.from_payload_by(reading, |r, focused| time_focus_selection(r, focused, increment))
-				.also(local.set_value_by(reading, |s, r, focused| time_focus_state(s, r, focused, increment)))
+				.from_payload_by(reading, |r, focused| if (focused) r.value else commit_sel(r))
+				.also(
+					local.set_value_by(
+						reading,
+						|s, r, focused|
+							if focused {
+								{ ..s, focused }
+							} else {
+								committed = commit_st(s, r, Bool.False)
+								{ ..committed, focused }
+							},
+					),
+				)
 		on_toggle = local.set_value_by(reading, |s, r, _| toggle_time_state(s, r, increment))
+		on_toggle_a11y = local.set_value_by(reading, |s, r, ev| time_toggle_a11y_state(s, r, ev, increment))
 		on_step = |column, steps| local.set_value(|s, _| when_action(s, column, Step(steps), clock))
 		on_column_key = |column|
 			on_change_l
@@ -3180,7 +4011,8 @@ hosted_time_picker_view = |value, props| Engine.state(
 			on_change_l
 				.from_payload_by(state, |s, _| Time(s.pending))
 				.also(local.update(|s| { ..s, open: Bool.False, draft: Clean, error: Valid }))
-		on_dismiss = local.update(|s| { ..s, open: Bool.False })
+		on_dismiss_click = local.update(|s| { ..s, open: Bool.False })
+		on_dismiss_flyout = local.update(|s| { ..s, open: Bool.False })
 
 		Primitive.static_box(
 			{
@@ -3209,23 +4041,28 @@ hosted_time_picker_view = |value, props| Engine.state(
 					on_key,
 					on_focus,
 					on_toggle,
+					on_toggle_a11y,
 					glyph: "\u(E823)",
 					toggle_name: "Choose time",
 					reference: props.reference,
 				}),
-				hosted_error_view(invalid, message, label_l),
-				Engine.when(
-					open,
-					|| hosted_time_panel_view({
+				hosted_error_view(invalid, message, label_l, error_announce),
+				FluentOverlays.hosted_flyout(
+					{
+						open,
+						on_dismiss: on_dismiss_flyout,
+						label: Engine.const("Time"),
+						placement: BottomStart,
+					},
+					hosted_time_panel_view({
 						pending: state.map(|s| s.pending),
 						clock,
 						on_step,
 						on_column_key,
 						on_accept,
-						on_dismiss,
+						on_dismiss: on_dismiss_click,
 						reference: props.reference,
 					}),
-					|| empty_box({}),
 				),
 				focus_site(open, props.reference, "hour"),
 			],
@@ -3243,7 +4080,12 @@ hosted_time_panel_view : {
 	reference : Str,
 } -> Elem(ctx)
 hosted_time_panel_view = |cfg| {
-	columns = if (cfg.clock.use_24_hour) [HourColumn, MinuteColumn] else [HourColumn, MinuteColumn, PeriodColumn]
+	columns = match (cfg.clock.precision, cfg.clock.use_24_hour) {
+		(Minutes, Bool.True) => [HourColumn, MinuteColumn]
+		(Minutes, Bool.False) => [HourColumn, MinuteColumn, PeriodColumn]
+		(Seconds, Bool.True) => [HourColumn, MinuteColumn, SecondColumn]
+		(Seconds, Bool.False) => [HourColumn, MinuteColumn, SecondColumn, PeriodColumn]
+	}
 	step = cfg.on_step
 	column_key = cfg.on_column_key
 	vertical_divider = |{}| Primitive.static_box(
@@ -3257,7 +4099,7 @@ hosted_time_panel_view = |cfg| {
 		columns,
 		|column| hosted_time_column_view({
 			column,
-			items: cfg.pending.map(|time| FluentPickers.column_items(time, column, cfg.clock.increment, cfg.clock.use_24_hour)),
+			items: cfg.pending.map(|time| FluentPickers.column_items_with(time, column, cfg.clock.increment, cfg.clock.second_increment, cfg.clock.use_24_hour)),
 			on_previous: step(column, -1),
 			on_next: step(column, 1),
 			on_key: column_key(column),
@@ -3291,6 +4133,7 @@ hosted_time_panel_view = |cfg| {
 				focusable: Bool.True,
 				expanded: Engine.const(Unset),
 				on_press: cfg.on_accept,
+				on_a11y_action: NoHandler,
 				layout: command_layout(Primitive.Edges.{ top: 4.0, right: 2.0, bottom: 4.0, left: 4.0 }),
 				radius: 4.0,
 			}),
@@ -3305,6 +4148,7 @@ hosted_time_panel_view = |cfg| {
 				focusable: Bool.True,
 				expanded: Engine.const(Unset),
 				on_press: cfg.on_dismiss,
+				on_a11y_action: NoHandler,
 				layout: command_layout(Primitive.Edges.{ top: 4.0, right: 4.0, bottom: 4.0, left: 2.0 }),
 				radius: 4.0,
 			}),
@@ -3370,6 +4214,7 @@ hosted_time_column_view = |cfg| Engine.state(
 					focusable: Bool.False,
 					expanded: Engine.const(Unset),
 					on_press: handler,
+					on_a11y_action: NoHandler,
 					layout: Primitive.Layout.{ dir: Stack, align: Center, justify: Center, h: Px(34.0) },
 					radius: 0.0,
 				}),
@@ -3726,7 +4571,8 @@ expect {
 	iso("00:00") == Ok("00:00")
 		and iso("23:59") == Ok("23:59")
 		and iso("9:15") == Ok("09:15")
-		and iso("12:30:59") == Ok("12:30")
+		and iso("12:30:59") == Ok("12:30:59")
+		and iso("12:30:00") == Ok("12:30")
 		and iso("24:00") == Err(HourOutOfRange)
 		and iso("24:01") == Err(HourOutOfRange)
 		and iso("25:00") == Err(HourOutOfRange)
@@ -3901,6 +4747,7 @@ expect {
 		name: "Wednesday, December 9, 2026",
 		overflow: InMonth,
 		selectable: Bool.True,
+		blacked_out: Bool.False,
 		selected: Bool.False,
 		today: Bool.False,
 		cursor: Bool.False,
@@ -4012,7 +4859,7 @@ expect {
 	time = |h, m| FluentPickers.CivilTime.{ hour: h, minute: m }
 	key = |k| Ok(Primitive.KeyEvent.{ key: k, mods: Primitive.KeyMods.{} })
 	reading = |state, value| { state, value, enabled: Bool.True }
-	clock = { increment: 15, use_24_hour: Bool.False }
+	clock = { increment: 15, second_increment: 1, precision: Minutes, use_24_hour: Bool.False }
 	typed = { ..initial_time_local, draft: Dirty("23:15"), draft_base: NoTime }
 	bad = { ..initial_time_local, draft: Dirty("24:01"), draft_base: Time(time(23, 15)) }
 	bad_state = time_key_state(bad, reading(bad, Time(time(23, 15))), key("Enter"), 1)
@@ -4091,6 +4938,81 @@ expect {
 	bytes > 0
 }
 
+## UIA `Expand`, `Collapse`, and `Click` actions control date and time picker popups while
+## respecting `enabled`, and validation rejections emit monotonic assertive `a11y-announce`
+## payloads on entry and repeated invalid submits.
+expect {
+	date = |y, m, d| FluentPickers.CivilDate.{ year: y, month: m, day: d }
+	time = |h, m| FluentPickers.CivilTime.{ hour: h, minute: m }
+	key = |k| Ok(Primitive.KeyEvent.{ key: k, mods: Primitive.KeyMods.{} })
+	bounds = FluentPickers.date_bounds(NoLimit, NoLimit)
+	date_reading = |state, enabled| { state, value: Date(date(2026, 12, 9)), today: NoDate, bounds, enabled }
+	time_reading = |state, enabled| { state, value: Time(time(9, 20)), enabled }
+
+	d_expanded = date_toggle_a11y_state(initial_date_local, date_reading(initial_date_local, Bool.True), Ok(Expand))
+	d_reexpanded = date_toggle_a11y_state(d_expanded, date_reading(d_expanded, Bool.True), Ok(Expand))
+	d_collapsed = date_toggle_a11y_state(d_expanded, date_reading(d_expanded, Bool.True), Ok(Collapse))
+	d_toggled_on = date_toggle_a11y_state(initial_date_local, date_reading(initial_date_local, Bool.True), Ok(Click))
+	d_toggled_off = date_toggle_a11y_state(d_toggled_on, date_reading(d_toggled_on, Bool.True), Ok(Click))
+	d_disabled = date_toggle_a11y_state(initial_date_local, date_reading(initial_date_local, Bool.False), Ok(Expand))
+
+	t_expanded = time_toggle_a11y_state(initial_time_local, time_reading(initial_time_local, Bool.True), Ok(Expand), 15)
+	t_collapsed = time_toggle_a11y_state(t_expanded, time_reading(t_expanded, Bool.True), Ok(Collapse), 15)
+	t_toggled_on = time_toggle_a11y_state(initial_time_local, time_reading(initial_time_local, Bool.True), Ok(Click), 15)
+	t_toggled_off = time_toggle_a11y_state(t_toggled_on, time_reading(t_toggled_on, Bool.True), Ok(Click), 15)
+	t_disabled = time_toggle_a11y_state(initial_time_local, time_reading(initial_time_local, Bool.False), Ok(Expand), 15)
+
+	d_bad_draft = { ..initial_date_local, draft: Dirty("1900-02-29"), draft_base: NoDate }
+	d_err1 = date_key_state(d_bad_draft, { state: d_bad_draft, value: NoDate, today: NoDate, bounds, enabled: Bool.True }, key("Enter"))
+	d_err2 = date_key_state(d_err1, { state: d_err1, value: NoDate, today: NoDate, bounds, enabled: Bool.True }, key("Enter"))
+	d_blur_same = date_focus_state(d_err2, { state: d_err2, value: NoDate, today: NoDate, bounds, enabled: Bool.True }, Bool.False)
+	d_reverted = date_key_state(d_err2, { state: d_err2, value: NoDate, today: NoDate, bounds, enabled: Bool.True }, key("Escape"))
+	d_bad_draft2 = { ..d_reverted, draft: Dirty("nope"), draft_base: NoDate }
+	d_err3 = date_focus_state(d_bad_draft2, { state: d_bad_draft2, value: NoDate, today: NoDate, bounds, enabled: Bool.True }, Bool.False)
+
+	t_bad_draft = { ..initial_time_local, draft: Dirty("24:01"), draft_base: NoTime }
+	t_err1 = time_key_state(t_bad_draft, { state: t_bad_draft, value: NoTime, enabled: Bool.True }, key("Enter"), 1)
+	t_err2 = time_key_state(t_err1, { state: t_err1, value: NoTime, enabled: Bool.True }, key("Enter"), 1)
+	t_reverted = time_key_state(t_err2, { state: t_err2, value: NoTime, enabled: Bool.True }, key("Escape"), 1)
+
+	d_msg1 = FluentPickers.date_error_message(InvalidCalendarDate, bounds)
+	d_msg3 = FluentPickers.date_error_message(BadFormat, bounds)
+	t_msg1 = FluentPickers.time_error_message(HourOutOfRange)
+
+	d_expanded.open
+		and d_reexpanded == d_expanded
+		and !d_collapsed.open
+		and d_toggled_on.open
+		and !d_toggled_off.open
+		and !d_disabled.open
+		and t_expanded.open
+		and t_expanded.pending == time(9, 15)
+		and !t_collapsed.open
+		and t_toggled_on.open
+		and !t_toggled_off.open
+		and !t_disabled.open
+		and d_err1.error_seq == 1
+		and FluentLayout.encode_a11y_announce(date_error_announce(d_err1, NoDate, "New due date", d_msg1))
+			== "1|assertive|action-aborted|roc.validation.new-due-date|That date is not on the calendar."
+		and d_err2.error_seq == 2
+		and FluentLayout.encode_a11y_announce(date_error_announce(d_err2, NoDate, "New due date", d_msg1))
+			== "2|assertive|action-aborted|roc.validation.new-due-date|That date is not on the calendar."
+		and d_blur_same.error_seq == 2
+		and d_reverted.error_seq == 2
+		and FluentLayout.encode_a11y_announce(date_error_announce(d_reverted, NoDate, "New due date", "")) == ""
+		and d_err3.error_seq == 3
+		and FluentLayout.encode_a11y_announce(date_error_announce(d_err3, NoDate, "New due date", d_msg3))
+			== "3|assertive|action-aborted|roc.validation.new-due-date|Enter a date as YYYY-MM-DD."
+		and t_err1.error_seq == 1
+		and FluentLayout.encode_a11y_announce(time_error_announce(t_err1, NoTime, "New due time", t_msg1))
+			== "1|assertive|action-aborted|roc.validation.new-due-time|Enter an hour from 0 through 23, or 1 through 12 with AM or PM."
+		and t_err2.error_seq == 2
+		and FluentLayout.encode_a11y_announce(time_error_announce(t_err2, NoTime, "New due time", t_msg1))
+			== "2|assertive|action-aborted|roc.validation.new-due-time|Enter an hour from 0 through 23, or 1 through 12 with AM or PM."
+		and t_reverted.error_seq == 2
+		and FluentLayout.encode_a11y_announce(time_error_announce(t_reverted, NoTime, "New due time", "")) == ""
+}
+
 ## The calendar and the 12-hour time flyout mount with every cell and column.
 expect {
 	date = |y, m, d| FluentPickers.CivilDate.{ year: y, month: m, day: d }
@@ -4119,7 +5041,7 @@ expect {
 							}),
 							time_panel_view({
 								pending: Engine.const(FluentPickers.CivilTime.{ hour: 21, minute: 45 }),
-								clock: { increment: 15, use_24_hour: Bool.False },
+								clock: { increment: 15, second_increment: 1, precision: Minutes, use_24_hour: Bool.False },
 								picker,
 								on_step: |_, _| local.set_value(|s, _| s),
 								on_column_key: |_| local.set_value(|s, _| s),
@@ -4132,16 +5054,25 @@ expect {
 								value: Engine.const(Date(date(2026, 12, 9))),
 								today: Engine.const(Date(date(2026, 12, 10))),
 								bounds: Engine.const(FluentPickers.date_bounds(Limit(date(2026, 12, 3)), NoLimit)),
+								first_day_of_week: Sunday,
+								is_date_disabled: |_| Bool.False,
+								show_today: Bool.True,
+								show_clear: Bool.True,
+								on_zoom_header: same,
+								on_pick_month: |_| same,
+								on_pick_year: |_| same,
 								on_prev: same,
 								on_next: same,
 								on_grid_key: local.set_value(|s, _| s),
 								on_grid_focus: local.set_value(|s, _| s),
 								on_pick: |_| local.set_value(|s, _| s),
+								on_today: same,
+								on_clear: same,
 								reference: "hosted-due-date",
 							}),
 							hosted_time_panel_view({
 								pending: Engine.const(FluentPickers.CivilTime.{ hour: 21, minute: 45 }),
-								clock: { increment: 15, use_24_hour: Bool.False },
+								clock: { increment: 15, second_increment: 1, precision: Minutes, use_24_hour: Bool.False },
 								on_step: |_, _| local.set_value(|s, _| s),
 								on_column_key: |_| local.set_value(|s, _| s),
 								on_accept: same,
@@ -4155,4 +5086,192 @@ expect {
 		),
 	)
 	bytes > 0
+}
+
+## UIA `Expand`, `Collapse`, and `Click` actions control date and time picker popups while
+## respecting `enabled`, and validation rejections emit monotonic assertive `a11y-announce`
+## payloads on entry and repeated invalid submits.
+expect {
+	date = |y, m, d| FluentPickers.CivilDate.{ year: y, month: m, day: d }
+	time = |h, m| FluentPickers.CivilTime.{ hour: h, minute: m }
+	key = |k| Ok(Primitive.KeyEvent.{ key: k, mods: Primitive.KeyMods.{} })
+	bounds = FluentPickers.date_bounds(NoLimit, NoLimit)
+	date_reading = |state, enabled| { state, value: Date(date(2026, 12, 9)), today: NoDate, bounds, enabled }
+	time_reading = |state, enabled| { state, value: Time(time(9, 20)), enabled }
+
+	d_expanded = date_toggle_a11y_state(initial_date_local, date_reading(initial_date_local, Bool.True), Ok(Expand))
+	d_reexpanded = date_toggle_a11y_state(d_expanded, date_reading(d_expanded, Bool.True), Ok(Expand))
+	d_collapsed = date_toggle_a11y_state(d_expanded, date_reading(d_expanded, Bool.True), Ok(Collapse))
+	d_toggled_on = date_toggle_a11y_state(initial_date_local, date_reading(initial_date_local, Bool.True), Ok(Click))
+	d_toggled_off = date_toggle_a11y_state(d_toggled_on, date_reading(d_toggled_on, Bool.True), Ok(Click))
+	d_disabled = date_toggle_a11y_state(initial_date_local, date_reading(initial_date_local, Bool.False), Ok(Expand))
+
+	t_expanded = time_toggle_a11y_state(initial_time_local, time_reading(initial_time_local, Bool.True), Ok(Expand), 15)
+	t_collapsed = time_toggle_a11y_state(t_expanded, time_reading(t_expanded, Bool.True), Ok(Collapse), 15)
+	t_toggled_on = time_toggle_a11y_state(initial_time_local, time_reading(initial_time_local, Bool.True), Ok(Click), 15)
+	t_toggled_off = time_toggle_a11y_state(t_toggled_on, time_reading(t_toggled_on, Bool.True), Ok(Click), 15)
+	t_disabled = time_toggle_a11y_state(initial_time_local, time_reading(initial_time_local, Bool.False), Ok(Expand), 15)
+
+	d_bad_draft = { ..initial_date_local, draft: Dirty("1900-02-29"), draft_base: NoDate }
+	d_err1 = date_key_state(d_bad_draft, { state: d_bad_draft, value: NoDate, today: NoDate, bounds, enabled: Bool.True }, key("Enter"))
+	d_err2 = date_key_state(d_err1, { state: d_err1, value: NoDate, today: NoDate, bounds, enabled: Bool.True }, key("Enter"))
+	d_blur_same = date_focus_state(d_err2, { state: d_err2, value: NoDate, today: NoDate, bounds, enabled: Bool.True }, Bool.False)
+	d_reverted = date_key_state(d_err2, { state: d_err2, value: NoDate, today: NoDate, bounds, enabled: Bool.True }, key("Escape"))
+	d_bad_draft2 = { ..d_reverted, draft: Dirty("nope"), draft_base: NoDate }
+	d_err3 = date_focus_state(d_bad_draft2, { state: d_bad_draft2, value: NoDate, today: NoDate, bounds, enabled: Bool.True }, Bool.False)
+
+	t_bad_draft = { ..initial_time_local, draft: Dirty("24:01"), draft_base: NoTime }
+	t_err1 = time_key_state(t_bad_draft, { state: t_bad_draft, value: NoTime, enabled: Bool.True }, key("Enter"), 1)
+	t_err2 = time_key_state(t_err1, { state: t_err1, value: NoTime, enabled: Bool.True }, key("Enter"), 1)
+	t_reverted = time_key_state(t_err2, { state: t_err2, value: NoTime, enabled: Bool.True }, key("Escape"), 1)
+
+	d_msg1 = FluentPickers.date_error_message(InvalidCalendarDate, bounds)
+	d_msg3 = FluentPickers.date_error_message(BadFormat, bounds)
+	t_msg1 = FluentPickers.time_error_message(HourOutOfRange)
+
+	d_expanded.open
+		and d_reexpanded == d_expanded
+		and !d_collapsed.open
+		and d_toggled_on.open
+		and !d_toggled_off.open
+		and !d_disabled.open
+		and t_expanded.open
+		and t_expanded.pending == time(9, 15)
+		and !t_collapsed.open
+		and t_toggled_on.open
+		and !t_toggled_off.open
+		and !t_disabled.open
+		and d_err1.error_seq == 1
+		and FluentLayout.encode_a11y_announce(date_error_announce(d_err1, NoDate, "New due date", d_msg1))
+			== "1|assertive|action-aborted|roc.validation.new-due-date|That date is not on the calendar."
+		and d_err2.error_seq == 2
+		and FluentLayout.encode_a11y_announce(date_error_announce(d_err2, NoDate, "New due date", d_msg1))
+			== "2|assertive|action-aborted|roc.validation.new-due-date|That date is not on the calendar."
+		and d_blur_same.error_seq == 2
+		and d_reverted.error_seq == 2
+		and FluentLayout.encode_a11y_announce(date_error_announce(d_reverted, NoDate, "New due date", "")) == ""
+		and d_err3.error_seq == 3
+		and FluentLayout.encode_a11y_announce(date_error_announce(d_err3, NoDate, "New due date", d_msg3))
+			== "3|assertive|action-aborted|roc.validation.new-due-date|Enter a date as YYYY-MM-DD."
+		and t_err1.error_seq == 1
+		and FluentLayout.encode_a11y_announce(time_error_announce(t_err1, NoTime, "New due time", t_msg1))
+			== "1|assertive|action-aborted|roc.validation.new-due-time|Enter an hour from 0 through 23, or 1 through 12 with AM or PM."
+		and t_err2.error_seq == 2
+		and FluentLayout.encode_a11y_announce(time_error_announce(t_err2, NoTime, "New due time", t_msg1))
+			== "2|assertive|action-aborted|roc.validation.new-due-time|Enter an hour from 0 through 23, or 1 through 12 with AM or PM."
+		and t_reverted.error_seq == 2
+		and FluentLayout.encode_a11y_announce(time_error_announce(t_reverted, NoTime, "New due time", "")) == ""
+}
+
+## `CalendarZoom` transitions, decade grids, `first_day_of_week`, and blackout dates work end-to-end.
+expect {
+	d = |y, m, day| FluentPickers.CivilDate.{ year: y, month: m, day }
+	bounds = FluentPickers.date_bounds(NoLimit, NoLimit)
+	is_weekend = |dt| FluentPickers.day_of_week(dt) == Saturday or FluentPickers.day_of_week(dt) == Sunday
+	sat = d(2026, 12, 12)
+	mon = d(2026, 12, 14)
+
+	mon_grid = FluentPickers.calendar_month_grid_with_start(2026, 12, Monday)
+	cell_sat = FluentPickers.day_cell_model_with({
+		view: { year: 2026, month: 12 },
+		first_day_of_week: Monday,
+		index: 12,
+		value: NoDate,
+		today: NoDate,
+		cursor: mon,
+		bounds,
+		is_date_disabled: is_weekend,
+	})
+	picked_sat = FluentPickers.grid_cell_date_with({ year: 2026, month: 12 }, Monday, 12, bounds, is_weekend)
+	typed_sat = FluentPickers.commit_date_text_with("2026-12-12", bounds, is_weekend)
+	typed_mon = FluentPickers.commit_date_text_with("2026-12-14", bounds, is_weekend)
+
+	FluentPickers.zoom_out(DayGrid) == MonthGrid
+		and FluentPickers.zoom_out(MonthGrid) == YearGrid
+		and FluentPickers.zoom_out(YearGrid) == YearGrid
+		and FluentPickers.zoom_in(YearGrid) == MonthGrid
+		and FluentPickers.zoom_in(MonthGrid) == DayGrid
+		and FluentPickers.decade_start(1975) == 1970
+		and FluentPickers.year_grid_years(1975).len() == 12
+		and FluentPickers.year_grid_years(1975).first() == Ok(1970)
+		and FluentPickers.calendar_header_title({ year: 2026, month: 12 }, DayGrid) == "December 2026"
+		and FluentPickers.calendar_header_title({ year: 2026, month: 12 }, MonthGrid) == "2026"
+		and FluentPickers.calendar_header_title({ year: 1975, month: 6 }, YearGrid) == "1970 – 1979"
+		and FluentPickers.weekday_from_windows(0) == Monday
+		and FluentPickers.weekday_from_windows(6) == Sunday
+		and FluentPickers.weekdays_from(Monday).first() == Ok(Monday)
+		and FluentPickers.weekdays_from(Monday).last() == Ok(Sunday)
+		and mon_grid.len() == 42
+		and mon_grid.first().map_ok(|c| c.day) == Ok(30)
+		and cell_sat.blacked_out
+		and !cell_sat.selectable
+		and picked_sat == Err(NotSelectable)
+		and typed_sat == Err(DateDisabled)
+		and typed_mon == Ok(Date(mon))
+		and is_weekend(sat)
+}
+
+## `CivilTime` seconds, `SecondColumn`, and `hosted_date_picker` / `hosted_time_picker` flyouts work cleanly.
+expect {
+	t_min = FluentPickers.CivilTime.from_parts({ hour: 14, minute: 30 })
+	t_sec = FluentPickers.CivilTime.from_parts({ hour: 14, minute: 30, second: 45 })
+	t_bad = FluentPickers.CivilTime.from_parts({ hour: 14, minute: 30, second: 60 })
+	stepped = match t_sec {
+		Ok(t) => FluentPickers.step_second(t, 1, 15)
+		Err(_) => FluentPickers.CivilTime.{ hour: 0, minute: 0 }
+	}
+	col_items = match t_sec {
+		Ok(t) => FluentPickers.column_items_with(t, SecondColumn, 1, 15, Bool.True)
+		Err(_) => { previous: "", current: "", next: "" }
+	}
+	committed_sec = FluentPickers.commit_time_text_with("09:15:37", 1, 15, Seconds)
+	mounted = Engine.mounts(
+		Engine.program(
+			|| Engine.state(
+				{ d: NoDate, t: NoTime },
+				|local| Primitive.static_box(
+					{ layout: { dir: Column, gap: 8.0 } },
+					[
+						FluentPickers.hosted_date_picker(
+							local.signal().map(|s| s.d),
+							{
+								label: Engine.const("Start date"),
+								first_day_of_week: Monday,
+								is_date_disabled: |dt| FluentPickers.day_of_week(dt) == Sunday,
+								show_today: Bool.True,
+								show_clear: Bool.True,
+								feedback: Engine.const(Info("Weekdays preferred")),
+								on_change: local.set_value(|s, d| { ..s, d }),
+							},
+						),
+						FluentPickers.hosted_time_picker(
+							local.signal().map(|s| s.t),
+							{
+								label: Engine.const("Cut-off time"),
+								precision: Seconds,
+								second_increment: 15,
+								use_24_hour: Bool.True,
+								on_change: local.set_value(|s, t| { ..s, t }),
+							},
+						),
+					],
+				),
+			),
+		),
+	)
+
+	t_min.map_ok(|t| t.to_iso()) == Ok("14:30")
+		and t_min.map_ok(|t| t.to_iso_with(Seconds)) == Ok("14:30:00")
+		and t_sec.map_ok(|t| t.to_iso()) == Ok("14:30:45")
+		and t_sec.map_ok(|t| t.to_iso_with(Minutes)) == Ok("14:30")
+		and t_bad == Err(SecondOutOfRange)
+		and stepped.second == 0
+		and col_items == { previous: "30", current: "45", next: "00" }
+		and committed_sec.map_ok(
+			|sel| match sel {
+				Time(tm) => tm.to_iso()
+				NoTime => ""
+			},
+		) == Ok("09:15:30")
+		and mounted > 0
 }

@@ -1,13 +1,19 @@
+import engine.Engine
 import engine.EngineHost
 import engine.WireCodec
 import HandleWire
 import ServiceWire
 import TcpHost
 
-## TCP connections, plain or TLS, from worker tasks.
+## Endpoint-granted TCP and TLS connections from background worker tasks.
 ##
-## An app lists the endpoints it may reach with `Win.Features.tcp`; a
-## connect to anything else answers `NotPermitted` before any name is
+## **When to use:** Speak custom TCP or verified TLS protocols to declared hosts
+## from a worker task when HTTP (`Engine.http`) is not enough.
+## **Where to start:** Add `Grants.tcp({ endpoints: [...] })` and `Grants.workers`
+## to `grants`, then dial with `Tcp.connect_tls!` (or `Tcp.connect!`).
+##
+## An app lists the endpoints it may reach with `Grants.tcp`; a
+## connect to anything else answers `NotGranted` before any name is
 ## looked up or socket made. Lead with `connect_tls!`: it is encrypted and
 ## verified from the first byte, against the Windows certificate store and
 ## any `extra_roots`, with no way to turn verification off.
@@ -35,13 +41,13 @@ Tcp := [].{
 	## Where to connect. `extra_roots` adds trusted roots (PEM
 	## certificates) for TLS on this connection, now or at a later
 	## `start_tls!`. It adds trust; it never removes a check.
-	ConnectProps := { host : Str, port : U16, connect_timeout : [Ms(U32)] ?? Ms(5_000), io_timeout : [Ms(U32), Unlimited] ?? Ms(30_000), extra_roots : [None, Pem(List(U8))] ?? None }
+	ConnectProps := { host : Str, port : U16, connect_timeout : [Ms(Engine.Milliseconds)] ?? Ms(5_000), io_timeout : [Ms(Engine.Milliseconds), Unlimited] ?? Ms(30_000), extra_roots : [None, Pem(List(U8))] ?? None }
 
-	## Why a connect failed. `NotPermitted`: the app's grant does not list
+	## Why a connect failed. `NotGranted`: the app's grant does not list
 	## the endpoint as written. `TimedOut`: `connect_timeout` passed.
 	## `TooManyConnections`: the job, or the app, holds as many as it may.
 	## `Unavailable`: another Windows error, by its code.
-	ConnectError : [NotPermitted, NameNotFound, Refused, Unreachable, TimedOut, TooManyConnections({ limit : U64 }), Unavailable(U32), WrongContext]
+	ConnectError : [NotGranted, NameNotFound, Refused, Unreachable, TimedOut, TooManyConnections({ limit : U64 }), Unavailable(U32), WrongContext]
 
 	## Why a TLS handshake failed: the certificate chain reaches no trusted
 	## root, a certificate is outside its validity period, it does not
@@ -50,7 +56,7 @@ Tcp := [].{
 	TlsError : [UnknownIssuer, Expired, NameMismatch, HandshakeFailed(U32)]
 
 	## A connect that also failed its handshake.
-	ConnectTlsError : [Tls(TlsError), NotPermitted, NameNotFound, Refused, Unreachable, TimedOut, TooManyConnections({ limit : U64 }), Unavailable(U32), WrongContext]
+	ConnectTlsError : [Tls(TlsError), NotGranted, NameNotFound, Refused, Unreachable, TimedOut, TooManyConnections({ limit : U64 }), Unavailable(U32), WrongContext]
 
 	## Why a read or write failed. `Closed`: the peer ended cleanly, or the
 	## connection was closed or moved away. `Truncated`: a TLS peer ended
@@ -147,19 +153,21 @@ Tcp := [].{
 		is_eq = |a, b| a.handle.is_eq(b.handle)
 	}
 
-	## Open a connection that is encrypted and verified from the first byte.
+	## Open a TLS connection that is encrypted and verified from the first byte.
+	## Requires `Grants.tcp` and `Grants.workers`; call from a worker task.
 	connect_tls! : ConnectProps => Try(Connection, ConnectTlsError)
 	connect_tls! = |props| {
 		token = opened(TcpHost.connect!(request(True, props)))?
 		Ok(adopt!(token))
 	}
 
-	## Open a plain connection to an endpoint the app was granted.
+	## Open a plain TCP connection to an endpoint listed in `Grants.tcp`.
+	## Requires `Grants.tcp` and `Grants.workers`; call from a worker task.
 	connect! : ConnectProps => Try(Connection, ConnectError)
 	connect! = |props| match opened(TcpHost.connect!(request(False, props))) {
 		Ok(token) => Ok(adopt!(token))
 		Err(Tls(_)) => crash "contract: a plain connect answered a TLS failure"
-		Err(NotPermitted) => Err(NotPermitted)
+		Err(NotGranted) => Err(NotGranted)
 		Err(NameNotFound) => Err(NameNotFound)
 		Err(Refused) => Err(Refused)
 		Err(Unreachable) => Err(Unreachable)
@@ -188,11 +196,11 @@ request = |tls, props| {
 	{ host, port, connect_timeout, io_timeout, extra_roots } = props
 	Ms(connect_ms) = connect_timeout
 	(io_kind, io_ms) = match io_timeout {
-		Ms(ms) => (0, ms)
+		Ms(ms) => (0, ms.to_u32())
 		Unlimited => (1, 0)
 	}
 	head = [if (tls) 1 else 0, port.to_u8_wrap(), port.shr_zf_wrap(8).to_u8_wrap()]
-	timeouts = ServiceWire.put_u32(ServiceWire.put_u32(head, connect_ms).append(io_kind), io_ms)
+	timeouts = ServiceWire.put_u32(ServiceWire.put_u32(head, connect_ms.to_u32()).append(io_kind), io_ms)
 	named = ServiceWire.put_str(timeouts, host)
 	match extra_roots {
 		None => named.append(0)
@@ -240,7 +248,7 @@ adopt! = |token| Tcp.Connection.({ handle: EngineHost.handle_from_box(TcpHost.bo
 opened : List(U8) -> Try(U64, Tcp.ConnectTlsError)
 opened = |answer| match answer {
 	[0, .. as rest] if rest.len() == 8 => Ok(ServiceWire.get_u64(rest, 0) ?? crash "contract: malformed connection token")
-	[253] => Err(NotPermitted)
+	[253] => Err(NotGranted)
 	[254] => Err(WrongContext)
 	[64] => Err(NameNotFound)
 	[65] => Err(Refused)
@@ -334,7 +342,7 @@ expect {
 ## Failed connects decode without touching a handle.
 expect {
 	opened([0, 1, 0, 0, 0, 0, 0, 0, 0]) == Ok(1)
-		and opened([253]) == Err(NotPermitted)
+		and opened([253]) == Err(NotGranted)
 		and opened([80]) == Err(Tls(UnknownIssuer))
 		and opened([68, 0, 1, 0, 0, 0, 0, 0, 0]) == Err(TooManyConnections({ limit: 256 }))
 		and opened([160]) == Err(Unavailable(160))

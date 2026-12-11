@@ -41,8 +41,44 @@ Primitive := [].{
 	## Positioning mode (`layout-pos`).
 	Position : [Relative, Absolute]
 
-	## CSS Grid column track specification (`layout-grid-columns`).
-	GridColumns : [NoGrid, FixedColumns(U32), AutoFill(F32)]
+	## Minimum track sizing function inside `MinMax`.
+	GridTrackMin : [MinPx(F32), MinPct(F32), MinAuto, MinContent, MaxContent]
+
+	## Maximum track sizing function inside `MinMax`.
+	GridTrackMax : [MaxPx(F32), MaxPct(F32), MaxFr(F32), MaxAuto, MinContent, MaxContent]
+
+	## Track sizing function valid inside `repeat(...)`.
+	GridTrackSimple : [SimplePx(F32), SimplePct(F32), SimpleFr(F32), SimpleAuto, SimpleMinMax(GridTrackMin, GridTrackMax)]
+
+	## One track sizing function in a CSS Grid template (`layout-grid-tracks` / `layout-grid-row-tracks`).
+	GridTrack : [
+		Px(F32),
+		Pct(F32),
+		Fr(F32),
+		Auto,
+		MinContent,
+		MaxContent,
+		MinMax(GridTrackMin, GridTrackMax),
+		RepeatFixed(U16, GridTrackSimple),
+		RepeatAutoFill(GridTrackSimple),
+		RepeatAutoFit(GridTrackSimple),
+	]
+
+	## Optional 1-based explicit grid line placement (`layout-grid-col-start` / `layout-grid-row-start`).
+	GridLine : [AutoPlace, Line(U16)]
+
+	## Sticky pinning edges within the nearest enclosing `prim-scroll` (`layout-sticky`).
+	StickyEdge : [
+		NotSticky,
+		StickyTop,
+		StickyBottom,
+		StickyLeft,
+		StickyRight,
+		StickyTopLeft,
+		StickyTopRight,
+		StickyBottomLeft,
+		StickyBottomRight,
+	]
 
 	## Layout properties shared by all `prim-*` elements.
 	Layout := {
@@ -66,9 +102,30 @@ Primitive := [].{
 		inset : Insets ?? Insets.{ top: Auto, right: Auto, bottom: Auto, left: Auto },
 		wrap : Bool ?? Bool.False,
 		stack_below : F32 ?? 0.0,
-		grid_columns : GridColumns ?? NoGrid,
+		grid_tracks : List(GridTrack) ?? [],
+		grid_row_tracks : List(GridTrack) ?? [],
+		grid_col_start : GridLine ?? AutoPlace,
+		grid_col_span : U16 ?? 1,
+		grid_row_start : GridLine ?? AutoPlace,
+		grid_row_span : U16 ?? 1,
+		sticky : StickyEdge ?? NotSticky,
 		row_gap : F32 ?? 0.0,
 		col_gap : F32 ?? 0.0,
+
+		## Density metric `@token` override for `layout-gap` (e.g. `"@space.gap"`).
+		gap_token : Str ?? "",
+
+		## Density metric `@token` override for `layout-pad` (e.g. `"@space.pad-y,@space.pad-x"` or `"@space.card-pad"`).
+		pad_token : Str ?? "",
+
+		## Density metric `@token` override for `layout-min-h` when `min_h == Auto` (e.g. `"@size.control-h"`).
+		min_h_token : Str ?? "",
+
+		## Density metric `@token` override for `layout-h` when `h == Auto` (e.g. `"@size.control-h"`).
+		h_token : Str ?? "",
+
+		## Density metric `@token` override for `layout-w` when `w == Auto` (e.g. `"@size.icon"`).
+		w_token : Str ?? "",
 	}.{
 		is_eq : _
 	}
@@ -149,7 +206,17 @@ Primitive := [].{
 	}
 
 	## One colour stop of a [Gradient]; `offset` runs from `0` to `1`.
-	GradientStop : { color : Rgba, offset : F32 }
+	## `color` may be a literal `Color(Rgba)` or a host-resolved `Token(Str)`
+	## (such as `Token("@viz.1*0.35")`).
+	GradientStop : { color : MarkColor, offset : F32 }
+
+	## Construct a literal RGBA [GradientStop].
+	color_stop : Rgba, F32 -> GradientStop
+	color_stop = |color, offset| { color: Color(color), offset }
+
+	## Construct a host-resolved token [GradientStop] (e.g. `"@viz.1*0.35"`).
+	token_stop : Str, F32 -> GradientStop
+	token_stop = |token, offset| { color: Token(token), offset }
 
 	## A gradient fill. Positions are fractions of the painted bounds (a
 	## box's border box, or each mark's bounds on a layer): `0,0` is the
@@ -169,6 +236,12 @@ Primitive := [].{
 	## Line wrapping and truncation policy (`text-wrap`).
 	TextWrap : [Wrap, NoWrap, Ellipsis]
 
+	## Font slant (`text-italic`).
+	FontSlant : [Normal, Italic]
+
+	## Digit width alignment (`text-tabular`).
+	Numerals : [Proportional, Tabular]
+
 	## Text rendering properties for `prim-text`.
 	TextPaint := {
 		font_family : Str ?? "Segoe UI Variable Text",
@@ -178,8 +251,8 @@ Primitive := [].{
 		align : TextAlign ?? Start,
 		wrap : TextWrap ?? Wrap,
 		line_height : F32 ?? 0.0,
-		italic : Bool ?? Bool.False,
-		tabular : Bool ?? Bool.False,
+		slant : FontSlant ?? Normal,
+		numerals : Numerals ?? Proportional,
 
 		## Host-resolved semantic typography preset (`text-style`, e.g. `"body"`,
 		## `"caption"`, `"heading"`, `"title"`, `"monospace"`, `"body-strong"`,
@@ -301,9 +374,12 @@ Primitive := [].{
 		Toolbar,
 		Table,
 		Grid,
+		TreeGrid,
+		Header,
 		Row,
 		Cell,
 		ColumnHeader,
+		RowHeader,
 		Tree,
 		TreeItem,
 		Menu,
@@ -317,6 +393,12 @@ Primitive := [].{
 		Figure,
 		List,
 		ListItem,
+		RowGroup,
+		MenuBar,
+		Navigation,
+		TabPanel,
+		Alert,
+		SpinButton,
 	]
 
 	## Live-region announcement politeness (`a11y-live`).
@@ -326,7 +408,18 @@ Primitive := [].{
 	CheckedState : [Unchecked, Checked, Mixed]
 
 	## Supported UIA/a11y actions (`a11y-actions`).
-	A11yActionKind : [Click, Focus, SetValue, Increment, Decrement]
+	A11yActionKind : [
+		Click,
+		Focus,
+		SetValue,
+		Increment,
+		Decrement,
+		Expand,
+		Collapse,
+		Select,
+		AddToSelection,
+		RemoveFromSelection,
+	]
 
 	## Accessibility attributes shared by all `prim-*` elements.
 	A11y := {
@@ -355,12 +448,62 @@ Primitive := [].{
 
 		## Localized role name announced instead of the default.
 		role_description : Str ?? "",
+
+		## 1-based position within a set (`a11y-pos-in-set`).
+		pos_in_set : [Unset, Pos(U64)] ?? Unset,
+
+		## Total number of items in the set (`a11y-set-size`).
+		set_size : [Unset, Size(U64)] ?? Unset,
+
+		## Marks a major desktop landmark region for `F6` / `Shift+F6` cycling (`a11y-landmark`).
+		landmark : Bool ?? Bool.False,
+
+		## Marks a required form input (`a11y-required`).
+		required : Bool ?? Bool.False,
+
+		## Space-separated or single `a11y-id` of the currently active descendant (`a11y-active-descendant`).
+		active_descendant : Str ?? "",
+
+		## Space-separated `a11y-id` references of elements controlled by this element (`a11y-controls`).
+		controls : Str ?? "",
 	}.{
 		is_eq : _
 	}
 
 	## Pointer capture policy (`capture-pointer`).
 	CapturePointer : [NoCapture, CaptureOnPress]
+
+	## Wheel routing policy (`wheel-policy`).
+	WheelPolicy : [Default, CaptureWhenFocused]
+
+	## Unicode scalar maximum length cap for `prim-text-edit` (`max-length`).
+	MaxLength : [Unlimited, MaxChars(U32)]
+
+	## Unicode scalar `(anchor, focus)` selection range inside `prim-text-edit`
+	## (`selection-range` attr and `selection-change` event payload `<anchor>,<focus>`).
+	SelectionRange := {
+		anchor : U64,
+		focus : U64,
+	}.{
+		is_eq : _
+	}
+
+	## Controlled selection range for `Primitive.static_text_edit` without an
+	## unconditional signal hole.
+	StaticSelectionRange(ctx) : [
+		Uncontrolled,
+		SelectionRange(SelectionRange),
+		SelectionRangeS(Signal(ctx, [Unset, Range(SelectionRange)])),
+	]
+
+	## Decoded `wheel` event payload (`<dx>,<dy>,<mods>`).
+	WheelEvent := {
+		dx : F64,
+		dy : F64,
+		mods : KeyMods,
+	}.{
+		is_eq : _
+	}
 
 	## Decoded `pointer-down` / `pointer-move` / `pointer-up` payload (`x_frac,y_frac,x_dip,y_dip,button`).
 	PointerEvent := {
@@ -392,7 +535,8 @@ Primitive := [].{
 	}
 
 	## Decoded `a11y-action` payload (`click` | `increment` | `decrement` |
-	## `expand` | `collapse` | `set-value:<f64>`, or on a canvas
+	## `expand` | `collapse` | `select` | `add-to-selection` |
+	## `remove-from-selection` | `set-value:<f64>`, or on a canvas
 	## `mark:<layer>:<mark_id>:click` | `mark:<layer>:<mark_id>:focus`).
 	A11yActionEvent : [
 		Click,
@@ -401,6 +545,9 @@ Primitive := [].{
 		SetValue(F64),
 		Expand,
 		Collapse,
+		Select,
+		AddToSelection,
+		RemoveFromSelection,
 		MarkClick({ layer : Str, mark_id : U32 }),
 		MarkFocus({ layer : Str, mark_id : U32 }),
 	]
@@ -438,6 +585,105 @@ Primitive := [].{
 	## Decoding error for `scroll` payloads.
 	ScrollDecodeError : [WrongFieldCount(U64), InvalidField(ScrollField, FloatError)]
 
+	## Decoding error for `selection-change` payloads (`<anchor>,<focus>`).
+	SelectionDecodeError : [WrongFieldCount(U64), InvalidAnchor(Str), InvalidFocus(Str)]
+
+	## Delta field within a [WheelEvent] wire payload.
+	WheelField : [Dx, Dy]
+
+	## Decoding error for `wheel` payloads (`<dx>,<dy>,<mods>`).
+	WheelDecodeError : [WrongFieldCount(U64), InvalidDelta(WheelField, FloatError), InvalidMods([UnknownModifier(Str)])]
+
+	## Visual policy for built-in Fluent 2 scrollbars on `prim-scroll` (`scrollbar-mode`).
+	ScrollbarMode : [Overlay, Gutter, Hidden]
+
+	## Vertical alignment when jumping to a row index via `scene_scroll` (`ServiceCommand(122)`).
+	ScrollAlign : [Nearest, Start, Center, End]
+
+	## Motion policy for programmatic scroll commands.
+	ScrollBehavior : [Instant, Smooth]
+
+	## Discrete window update emitted by a virtual `prim-scroll` (`viewport-window`).
+	ViewportWindowEvent := {
+		start : U64,
+		count : U64,
+		total : U64,
+		scroll_y : F64,
+		view_height : F64,
+	}.{
+		is_eq : _
+	}
+
+	## Field within a `viewport-window` wire payload that failed to decode.
+	ViewportWindowField : [Start, Count, Total, ScrollY, ViewHeight]
+
+	## Structured decode error for `viewport-window` wire payloads.
+	ViewportWindowError : [
+		WrongFieldCount(U64),
+		InvalidUnsigned(ViewportWindowField, Str),
+		InvalidFloat(ViewportWindowField, FloatError),
+	]
+
+	## Movement constraint for the floating drag ghost (`drag-axis`).
+	DragAxis : [BothAxes, HorizontalOnly, VerticalOnly]
+
+	## Visual representation drawn by `host-scene` while dragging (`drag-ghost`).
+	DragGhost : [CloneNode, CompactPill(Str), NoGhost]
+
+	## Discrete drop slot relative to the hovered `drop-zone`.
+	DropPlacement : [Before, After, Inside]
+
+	## Allowed drop placements on a `drop-zone` (`drop-modes`).
+	DropModes : [BeforeAfter, InsideOnly, BeforeAfterInside]
+
+	## Axis used to split a `drop-zone` into `Before` / `Inside` / `After` (`drop-axis`).
+	DropAxis : [AutoAxis, VerticalSplit, HorizontalSplit]
+
+	## Payload emitted on `drag-start`.
+	DragStartEvent := { source_key : Str, channel : Str }.{
+		is_eq : _
+	}
+
+	## Payload emitted on `drag-over` (discrete — only when target or placement changes).
+	DragOverEvent := {
+		source_key : Str,
+		target_key : Str,
+		channel : Str,
+		placement : DropPlacement,
+	}.{
+		is_eq : _
+	}
+
+	## Payload emitted on `drop`.
+	DropEvent := {
+		source_key : Str,
+		target_key : Str,
+		channel : Str,
+		placement : DropPlacement,
+	}.{
+		is_eq : _
+	}
+
+	## Payload emitted on `drag-end`.
+	DragEndEvent := {
+		source_key : Str,
+		channel : Str,
+		outcome : [Accepted, Cancelled],
+	}.{
+		is_eq : _
+	}
+
+	## Field within a drag-and-drop payload that was unexpectedly empty.
+	DragDropField : [SourceKey, TargetKey, Channel]
+
+	## Structured decode error for NUL-delimited drag-and-drop wire payloads.
+	DragDropError : [
+		WrongFieldCount(U64),
+		EmptyField(DragDropField),
+		UnknownPlacement(Str),
+		UnknownOutcome(Str),
+	]
+
 	## Input attributes and event listeners shared by interactive primitives.
 	Input(ctx) := {
 		focusable : Signal(ctx, Bool) ?? Engine.const(Bool.False),
@@ -445,6 +691,7 @@ Primitive := [].{
 
 		## `Auto` hits painted geometry for shape paths and the layout box otherwise.
 		pick : [Auto, Pick(PickMode)] ?? Auto,
+		wheel_policy : WheelPolicy ?? Default,
 		on_click : [NoHandler, OnClick(HandlerOf(ctx, Engine.Click)), OnClickRaw(Handler(ctx))] ?? NoHandler,
 		on_pointer_down : [NoHandler, Handle(HandlerOf(ctx, Try(PointerEvent, PointerDecodeError)))] ?? NoHandler,
 		on_pointer_move : [NoHandler, Handle(HandlerOf(ctx, Try(PointerEvent, PointerDecodeError)))] ?? NoHandler,
@@ -453,6 +700,7 @@ Primitive := [].{
 		on_focus_change : [NoHandler, Handle(HandlerOf(ctx, Bool))] ?? NoHandler,
 		on_key_down : [NoHandler, Handle(HandlerOf(ctx, Try(KeyEvent, KeyDecodeError)))] ?? NoHandler,
 		on_key_up : [NoHandler, Handle(HandlerOf(ctx, Try(KeyEvent, KeyDecodeError)))] ?? NoHandler,
+		on_wheel : [NoHandler, Handle(HandlerOf(ctx, Try(WheelEvent, WheelDecodeError)))] ?? NoHandler,
 		on_a11y_action : [NoHandler, Handle(HandlerOf(ctx, Try(A11yActionEvent, A11yActionDecodeError)))] ?? NoHandler,
 	}
 
@@ -466,6 +714,7 @@ Primitive := [].{
 
 		## `Auto` hits painted geometry for shape paths and the layout box otherwise.
 		pick : [Auto, Pick(PickMode)] ?? Auto,
+		wheel_policy : WheelPolicy ?? Default,
 		on_click : [NoHandler, OnClick(HandlerOf(ctx, Engine.Click)), OnClickRaw(Handler(ctx))] ?? NoHandler,
 		on_pointer_down : [NoHandler, Handle(HandlerOf(ctx, Try(PointerEvent, PointerDecodeError)))] ?? NoHandler,
 		on_pointer_move : [NoHandler, Handle(HandlerOf(ctx, Try(PointerEvent, PointerDecodeError)))] ?? NoHandler,
@@ -474,6 +723,7 @@ Primitive := [].{
 		on_focus_change : [NoHandler, Handle(HandlerOf(ctx, Bool))] ?? NoHandler,
 		on_key_down : [NoHandler, Handle(HandlerOf(ctx, Try(KeyEvent, KeyDecodeError)))] ?? NoHandler,
 		on_key_up : [NoHandler, Handle(HandlerOf(ctx, Try(KeyEvent, KeyDecodeError)))] ?? NoHandler,
+		on_wheel : [NoHandler, Handle(HandlerOf(ctx, Try(WheelEvent, WheelDecodeError)))] ?? NoHandler,
 		on_a11y_action : [NoHandler, Handle(HandlerOf(ctx, Try(A11yActionEvent, A11yActionDecodeError)))] ?? NoHandler,
 	}
 
@@ -727,6 +977,8 @@ Primitive := [].{
 		placeholder_color : Rgba ?? SystemFacts.rgb(0x66, 0x66, 0x66),
 		selection_color : Rgba ?? SystemFacts.rgba(0x00, 0x67, 0xC0, 96),
 		caret_color : Rgba ?? SystemFacts.rgb(0x1A, 0x1A, 0x1A),
+		text_align : TextAlign ?? Start,
+		numerals : Numerals ?? Proportional,
 
 		## Semantic token overrides (`@token.name`), used instead of the RGBA
 		## fields when non-empty.
@@ -745,6 +997,9 @@ Primitive := [].{
 		input_mode : TextEditMode ?? Plain,
 		multiline : Bool ?? Bool.False,
 		read_only : Bool ?? Bool.False,
+		max_length : MaxLength ?? Unlimited,
+		selection_range : Signal(ctx, [Unset, Range(SelectionRange)]) ?? Engine.const(Unset),
+		wheel_policy : WheelPolicy ?? Default,
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		layout : Signal(ctx, Layout) ?? Engine.const({}),
 		style : Signal(ctx, TextEditStyle) ?? Engine.const({}),
@@ -752,6 +1007,8 @@ Primitive := [].{
 		on_input : Handler(ctx),
 		on_focus_change : [NoHandler, Handle(HandlerOf(ctx, Bool))] ?? NoHandler,
 		on_key_down : [NoHandler, Handle(HandlerOf(ctx, Try(KeyEvent, KeyDecodeError)))] ?? NoHandler,
+		on_selection_change : [NoHandler, Handle(HandlerOf(ctx, Try(SelectionRange, SelectionDecodeError)))] ?? NoHandler,
+		on_wheel : [NoHandler, Handle(HandlerOf(ctx, Try(WheelEvent, WheelDecodeError)))] ?? NoHandler,
 		reference : Str ?? "",
 		extra_attrs : List(Attr(ctx)) ?? [],
 	}
@@ -766,6 +1023,14 @@ Primitive := [].{
 		}
 		ref_count = if (props.reference.is_empty()) 0 else 1
 		ro_count = if (props.read_only) 1 else 0
+		max_len_count = match props.max_length {
+			Unlimited => 0
+			MaxChars(_) => 1
+		}
+		wheel_policy_count = match props.wheel_policy {
+			Default => 0
+			CaptureWhenFocused => 1
+		}
 		focus_count = match props.on_focus_change {
 			NoHandler => 0
 			Handle(_) => 1
@@ -774,7 +1039,15 @@ Primitive := [].{
 			NoHandler => 0
 			Handle(_) => 1
 		}
-		cap = ref_count + ro_count + 12 + focus_count + key_count + 21 + 21 + props.extra_attrs.len()
+		sel_event_count = match props.on_selection_change {
+			NoHandler => 0
+			Handle(_) => 1
+		}
+		wheel_event_count = match props.on_wheel {
+			NoHandler => 0
+			Handle(_) => 1
+		}
+		cap = ref_count + ro_count + max_len_count + wheel_policy_count + 15 + focus_count + key_count + sel_event_count + wheel_event_count + 21 + 21 + props.extra_attrs.len()
 		var $attrs = List.with_capacity(cap)
 		if !props.reference.is_empty() {
 			$attrs = $attrs.append(Engine.ref(props.reference))
@@ -786,9 +1059,34 @@ Primitive := [].{
 		$attrs = $attrs.append(Engine.attr("placeholder", props.placeholder))
 		$attrs = $attrs.append(Engine.attr("input-mode", encode_text_edit_mode(props.input_mode)))
 		$attrs = $attrs.append(Engine.attr("multiline", bool_word(props.multiline)))
+		match props.max_length {
+			Unlimited => {}
+			MaxChars(limit) => {
+				$attrs = $attrs.append(Engine.attr("max-length", limit.to_str()))
+			}
+		}
+		$attrs = $attrs.append(
+			Engine.attr_presence(
+				"selection-range",
+				props.selection_range.map(
+					|sel| match sel {
+						Unset => Absent
+						Range(r) => Present(Primitive.encode_selection_range(r))
+					},
+				),
+			),
+		)
+		match props.wheel_policy {
+			Default => {}
+			CaptureWhenFocused => {
+				$attrs = $attrs.append(Engine.attr("wheel-policy", Primitive.encode_wheel_policy(CaptureWhenFocused)))
+			}
+		}
 		$attrs = $attrs.append(Engine.attr_s("enabled", props.enabled.map(bool_word)))
 		$attrs = $attrs.append(Engine.attr_s("font-family", props.style.map(|s| s.font_family)))
 		$attrs = $attrs.append(Engine.attr_s("font-size", props.style.map(|s| s.font_size.to_str())))
+		$attrs = $attrs.append(Engine.attr_s("text-align", props.style.map(|s| Primitive.encode_text_align(s.text_align))))
+		$attrs = $attrs.append(Engine.attr_presence("text-tabular", props.style.map(|s| if (s.numerals == Tabular) Present("true") else Absent)))
 		$attrs = $attrs.append(Engine.attr_s("color", props.style.map(|s| if (!s.color_token.is_empty()) s.color_token else SystemFacts.format_rgba(s.color))))
 		$attrs = $attrs.append(
 			Engine.attr_s(
@@ -821,6 +1119,18 @@ Primitive := [].{
 				$attrs = $attrs.append(Engine.on("key-down", handler.from_payload_by(Engine.const({}), |_, payload| Primitive.decode_key(payload))))
 			}
 		}
+		match props.on_selection_change {
+			NoHandler => {}
+			Handle(handler) => {
+				$attrs = $attrs.append(Engine.on("selection-change", handler.from_payload_by(Engine.const({}), |_, payload| Primitive.decode_selection_change(payload))))
+			}
+		}
+		match props.on_wheel {
+			NoHandler => {}
+			Handle(handler) => {
+				$attrs = $attrs.append(Engine.on("wheel", handler.from_payload_by(Engine.const({}), |_, payload| Primitive.decode_wheel(payload))))
+			}
+		}
 		$attrs = append_layout_attrs($attrs, props.layout)
 		$attrs = append_a11y_attrs($attrs, effective_a11y)
 		$attrs = append_all($attrs, props.extra_attrs)
@@ -834,6 +1144,9 @@ Primitive := [].{
 		input_mode : TextEditMode ?? Plain,
 		multiline : Bool ?? Bool.False,
 		read_only : Bool ?? Bool.False,
+		max_length : MaxLength ?? Unlimited,
+		selection_range : StaticSelectionRange(ctx) ?? Uncontrolled,
+		wheel_policy : WheelPolicy ?? Default,
 		enabled : StaticEnabled(ctx) ?? Enabled,
 		layout : Layout ?? {},
 		style : TextEditStyle ?? {},
@@ -841,11 +1154,13 @@ Primitive := [].{
 		on_input : Handler(ctx),
 		on_focus_change : [NoHandler, Handle(HandlerOf(ctx, Bool))] ?? NoHandler,
 		on_key_down : [NoHandler, Handle(HandlerOf(ctx, Try(KeyEvent, KeyDecodeError)))] ?? NoHandler,
+		on_selection_change : [NoHandler, Handle(HandlerOf(ctx, Try(SelectionRange, SelectionDecodeError)))] ?? NoHandler,
+		on_wheel : [NoHandler, Handle(HandlerOf(ctx, Try(WheelEvent, WheelDecodeError)))] ?? NoHandler,
 		reference : Str ?? "",
 		extra_attrs : List(Attr(ctx)) ?? [],
 	}
 
-	## Emit a `prim-text-edit` with static non-default attributes (only `value` and optional `enabled` are signal holes).
+	## Emit a `prim-text-edit` with static non-default attributes (only `value` and optional `enabled`/`selection_range` are signal holes).
 	static_text_edit : StaticTextEditProps(ctx) -> Elem(ctx)
 	static_text_edit = |props| {
 		effective_a11y = if props.read_only {
@@ -855,7 +1170,7 @@ Primitive := [].{
 		}
 		layout_cap = if (props.layout == default_layout) 0 else 4
 		a11y_cap = if (effective_a11y == default_a11y) 0 else 4
-		cap = 10 + layout_cap + a11y_cap + props.extra_attrs.len()
+		cap = 15 + layout_cap + a11y_cap + props.extra_attrs.len()
 		var $attrs = List.with_capacity(cap)
 		if !props.reference.is_empty() {
 			$attrs = $attrs.append(Engine.ref(props.reference))
@@ -872,6 +1187,37 @@ Primitive := [].{
 		}
 		if props.multiline {
 			$attrs = $attrs.append(Engine.attr("multiline", "true"))
+		}
+		match props.max_length {
+			Unlimited => {}
+			MaxChars(limit) => {
+				$attrs = $attrs.append(Engine.attr("max-length", limit.to_str()))
+			}
+		}
+		match props.selection_range {
+			Uncontrolled => {}
+			SelectionRange(r) => {
+				$attrs = $attrs.append(Engine.attr("selection-range", Primitive.encode_selection_range(r)))
+			}
+			SelectionRangeS(sig) => {
+				$attrs = $attrs.append(
+					Engine.attr_presence(
+						"selection-range",
+						sig.map(
+							|sel| match sel {
+								Unset => Absent
+								Range(r) => Present(Primitive.encode_selection_range(r))
+							},
+						),
+					),
+				)
+			}
+		}
+		match props.wheel_policy {
+			Default => {}
+			CaptureWhenFocused => {
+				$attrs = $attrs.append(Engine.attr("wheel-policy", Primitive.encode_wheel_policy(CaptureWhenFocused)))
+			}
 		}
 		match props.enabled {
 			Enabled => {}
@@ -894,6 +1240,18 @@ Primitive := [].{
 			NoHandler => {}
 			Handle(handler) => {
 				$attrs = $attrs.append(Engine.on("key-down", handler.from_payload_by(Engine.const({}), |_, payload| Primitive.decode_key(payload))))
+			}
+		}
+		match props.on_selection_change {
+			NoHandler => {}
+			Handle(handler) => {
+				$attrs = $attrs.append(Engine.on("selection-change", handler.from_payload_by(Engine.const({}), |_, payload| Primitive.decode_selection_change(payload))))
+			}
+		}
+		match props.on_wheel {
+			NoHandler => {}
+			Handle(handler) => {
+				$attrs = $attrs.append(Engine.on("wheel", handler.from_payload_by(Engine.const({}), |_, payload| Primitive.decode_wheel(payload))))
 			}
 		}
 		$attrs = append_static_layout_attrs($attrs, props.layout)
@@ -971,6 +1329,18 @@ Primitive := [].{
 
 	# --- Zero-hole static attribute encoders ---
 
+	## Encode a subtree `density` attribute (`"compact"`, `"standard"`, `"comfortable"`, `"inherit"`).
+	density_attr : [Compact, Standard, Comfortable, Inherit] -> Attr(ctx)
+	density_attr = |density| {
+		word = match density {
+			Compact => "compact"
+			Standard => "standard"
+			Comfortable => "comfortable"
+			Inherit => "inherit"
+		}
+		Engine.attr("density", word)
+	}
+
 	## Encode only non-default [Layout] fields as static `Engine.attr` values (0 signal holes).
 	static_layout_attrs : Layout -> List(Attr(ctx))
 	static_layout_attrs = |layout| {
@@ -1002,6 +1372,10 @@ Primitive := [].{
 		append_static_a11y_attrs(List.with_capacity(4), a11y)
 	}
 
+	## Encode reactive [A11y] signal attributes.
+	a11y_attrs : Signal(ctx, A11y) -> List(Attr(ctx))
+	a11y_attrs = |sig| append_a11y_attrs([], sig)
+
 	## Encode only non-default [ShapePaint] fields and non-empty token/state fields as static `Engine.attr` values (0 signal holes).
 	static_shape_paint_attrs : ShapePaint -> List(Attr(ctx))
 	static_shape_paint_attrs = |shape_paint| append_static_shape_paint_attrs(List.with_capacity(6), shape_paint)
@@ -1023,19 +1397,53 @@ Primitive := [].{
 	# --- Vector canvas (`prim-canvas`, `prim-layer`) ---
 
 	## How `canvas-world` maps into the content box (`canvas-fit`).
-	CanvasFit : [Contain, Cover, Fill, NoFit]
+	CanvasFit : Geometry.CanvasFit
 
 	## Direction of world +Y (`canvas-y`); `YUp` suits charts and maps.
-	CanvasYAxis : [YDown, YUp]
+	CanvasYAxis : Geometry.CanvasYAxis
 
 	## Committed viewport relative to the fitted rest view (`canvas-viewport`).
-	Viewport := { tx : F32 ?? 0.0, ty : F32 ?? 0.0, scale : F32 ?? 1.0 }.{
-		is_eq : _
+	Viewport : Geometry.Viewport
 
-		## The fitted rest view (`0,0,1`).
-		rest : Viewport
-		rest = Viewport.{ tx: 0.0, ty: 0.0, scale: 1.0 }
+	## Axis constraint for canvas pan or zoom (`pan-axis:*`, `zoom-axis:*`).
+	AxisLock : [Both, X, Y]
+
+	## Axis mode for rectangular brush selection (`brush-x`, `brush-y`, `brush-xy`).
+	BrushAxis : [BrushX, BrushY, BrushXY]
+
+	## Primary-button pointer drag mode (`drag:*`).
+	DragMode : [DragPan, DragBrush(BrushAxis), DragLasso]
+
+	## Alt+drag freehand polygon lasso mode (`alt-lasso:none|poly`).
+	AltLassoMode : [NoAltLasso, AltLassoPoly]
+
+	## Optional clip rectangle for a canvas layer (`layer-clip`), in the
+	## layer's own space (`WorldSpace` or `ScreenSpace`).
+	LayerClip : [NoClip, ClipRect(Geometry.WorldRect)]
+
+	## Distance units for the host-painted zero-turn scale bar (`canvas-scale-bar`).
+	ScaleBarUnits : [Metric, Imperial, Dual]
+
+	## Corner anchor for the host-painted zero-turn scale bar.
+	ScaleBarAnchor : [BottomRight, BottomLeft]
+
+	## Nominal settings for a host-rendered zero-turn scale bar.
+	ScaleBarSpec := {
+		meters_per_world_unit : F64,
+		units : ScaleBarUnits ?? Metric,
+		anchor : ScaleBarAnchor ?? BottomRight,
+		margin_x : F32 ?? 12.0,
+		margin_y : F32 ?? 12.0,
+		max_width_dip : F32 ?? 140.0,
+	}.{
+		is_eq : _
 	}
+
+	## Zero-turn host-rendered scale bar configuration (`canvas-scale-bar`).
+	ScaleBarConfig : [NoScaleBar, ScaleBar(ScaleBarSpec)]
+
+	## Colours for the host brush / lasso preview overlay (`canvas-brush-style`).
+	BrushStyle : [HostBrushStyle, BrushStyle({ fill : MarkColor, stroke : MarkColor })]
 
 	## Where pointer-drag pan may take the view (`bounds:*`).
 	PanBounds : [Unbounded, ClampToWorld]
@@ -1043,14 +1451,22 @@ Primitive := [].{
 	## What the mouse wheel does over a canvas (`wheel:*`).
 	WheelMode : [WheelScrollsPage, WheelZooms, CtrlWheelZooms]
 
-	## Gestures that move the live viewport (`canvas-interaction`). With
-	## neither `pan` nor `zoom` the canvas ignores gestures. `zoom` bounds
-	## `scale` (`0 < min <= max`); `inertia` lets pans coast after release.
+	## Gestures that move the live viewport or select regions (`canvas-interaction`).
+	## `zoom` bounds `scale_x` (and `scale_y` unless `zoom_y` overrides it);
+	## `inertia` lets pans coast after release; `drag`, `shift_brush`, and
+	## `alt_lasso` configure world-space rectangular brush and polygon lasso.
 	Interaction := {
 		pan : [NoPan, Pan(PanBounds)] ?? NoPan,
+		pan_axis : AxisLock ?? Both,
 		zoom : [NoZoom, Zoom({ min : F32, max : F32 })] ?? NoZoom,
+		zoom_y : [SameAsX, ZoomY({ min : F32, max : F32 })] ?? SameAsX,
+		zoom_axis : AxisLock ?? Both,
 		wheel : WheelMode ?? CtrlWheelZooms,
 		inertia : Bool ?? Bool.False,
+		drag : DragMode ?? DragPan,
+		shift_brush : [NoShiftBrush, ShiftBrush(BrushAxis)] ?? NoShiftBrush,
+		alt_lasso : AltLassoMode ?? NoAltLasso,
+		lasso_step_dip : F32 ?? 4.0,
 	}.{
 		is_eq : _
 	}
@@ -1074,8 +1490,8 @@ Primitive := [].{
 	ViewportSource : [Pointer, Wheel, Touchpad, Touch, Keyboard, App]
 
 	## Decoded `viewport-change` payload
-	## (`phase,tx,ty,scale,source,momentum`): the host's live preview. The
-	## app commits it by setting `canvas-viewport`.
+	## (`phase,tx,ty,scale_x,scale_y,source,momentum`): the host's live preview.
+	## The app commits it by setting `canvas-viewport`.
 	ViewportChange := {
 		phase : ViewportPhase,
 		viewport : Viewport,
@@ -1092,6 +1508,50 @@ Primitive := [].{
 		InvalidNumber(FloatError),
 		InvalidSource(Str),
 		InvalidMomentum(Str),
+	]
+
+	## Decoded `brush-change` payload
+	## (`phase|axis|x0|y0|x1|y1|dip_x0|dip_y0|dip_x1|dip_y1|mods`).
+	BrushEvent := {
+		phase : ViewportPhase,
+		axis : BrushAxis,
+		world : Geometry.WorldRect,
+		dip : Geometry.WorldRect,
+		mods : KeyMods,
+	}.{
+		is_eq : _
+	}
+
+	## Decoding error for `brush-change` payloads.
+	BrushDecodeError : [
+		WrongFieldCount(U64),
+		InvalidPhase(Str),
+		InvalidAxis(Str),
+		InvalidCoord(FloatError),
+		InvalidMods(KeyDecodeError),
+	]
+
+	## One 2D point in a decoded lasso polygon.
+	LassoPoint := { x : F64, y : F64 }.{
+		is_eq : _
+	}
+
+	## Decoded `lasso-change` payload (`phase|world_points|dip_points|mods`).
+	LassoEvent := {
+		phase : ViewportPhase,
+		world_points : List(LassoPoint),
+		dip_points : List(LassoPoint),
+		mods : KeyMods,
+	}.{
+		is_eq : _
+	}
+
+	## Decoding error for `lasso-change` payloads.
+	LassoDecodeError : [
+		WrongFieldCount(U64),
+		InvalidPhase(Str),
+		InvalidPoint(Str),
+		InvalidMods(KeyDecodeError),
 	]
 
 	## Pointer device behind a mark event.
@@ -1139,8 +1599,10 @@ Primitive := [].{
 	## Decoding error for `buffer-error` payloads.
 	BufferErrorDecodeError : [InvalidFormat(Str), InvalidSlot(Str), UnknownError(Str)]
 
-	## Colour of one mark; `NoColor` paints nothing (`#00000000`).
-	MarkColor : [NoColor, Color(Rgba)]
+	## Colour of one mark: `NoColor` paints nothing (`#00000000`), `Color`
+	## paints a literal straight-alpha RGBA colour, and `Token` resolves a
+	## host theme token (e.g. `"@viz.1"`, `"@viz.5*0.35"`).
+	MarkColor : [NoColor, Color(Rgba), Token(Str)]
 
 	## A layer column that is constant across marks or given per mark.
 	##
@@ -1148,7 +1610,7 @@ Primitive := [].{
 	## 256 entries and encodes to at most 16 KiB, and otherwise as a binary
 	## buffer slot. A one-entry float or colour list always uses its slot,
 	## because the host reads a lone value without a separator as a constant.
-	Channel(ctx, a) : [Same(Signal(ctx, a)), PerMark(Signal(ctx, List(a)))]
+	Channel(ctx, a) : [Default, Same(Signal(ctx, a)), PerMark(Signal(ctx, List(a)))]
 
 	## Geometry for a `Shapes` layer or the symbol of a `Symbols` layer,
 	## always sent through buffer slot 0. `AssetGeometry` names a packaged
@@ -1170,28 +1632,62 @@ Primitive := [].{
 	## The marks a layer draws and their geometric columns. `Rects` draws one
 	## rectangle per `x` entry; `Lines` draws one polyline per `runs` entry
 	## (cumulative end vertex offsets into `x` and `y`); `Symbols` stamps one
-	## symbol per `x` entry; `Labels` places one text per `x` entry.
+	## symbol per `x` entry; `Labels` places one text per `x` entry; `Images`
+	## places up to 128 raster quads positioned by `(x, y, w, h)`.
 	LayerKind(ctx) : [
 		Shapes(Signal(ctx, GeometrySource)),
 		Rects({ x : Signal(ctx, List(F32)), y : Channel(ctx, F32), w : Channel(ctx, F32), h : Channel(ctx, F32) }),
 		Lines({ x : Signal(ctx, List(F32)), y : Signal(ctx, List(F32)), runs : Signal(ctx, List(U32)) }),
 		Symbols(SymbolMarks(ctx)),
 		Labels(LabelMarks(ctx)),
+		Images(ImageMarks(ctx)),
 	]
+
+	## Sampling filter for a `LayerKind.Images` raster quad layer (`layer-image-sampling`).
+	ImageSampling : [Nearest, Linear]
+
+	## Source of one raster image attached to a `LayerKind.Images` layer.
+	LayerImageSource : [
+		NoImage,
+		PackagedImage(Str),
+		RawRgba({ width : U32, height : U32, rgba : List(U8) }),
+		FileRaster(Engine.File),
+	]
+
+	## One keyed raster image entry bound to a `LayerKind.Images` layer.
+	LayerImageEntry := { id : U32, source : LayerImageSource }.{
+		is_eq : _
+	}
+
+	## Optional raster image list for an `Images` layer.
+	LayerImages(ctx) : [NoImages, ImageEntries(Signal(ctx, List(LayerImageEntry)))]
+
+	## An `Images` layer: up to 128 textured quads positioned by `(x, y, w, h)`
+	## (in world or screen space), selecting rasters by `image_ids` from `images`.
+	ImageMarks(ctx) := {
+		x : Signal(ctx, List(F32)),
+		y : Channel(ctx, F32),
+		w : Channel(ctx, F32),
+		h : Channel(ctx, F32),
+		image_ids : Signal(ctx, List(U32)),
+		images : LayerImages(ctx) ?? NoImages,
+		sampling : ImageSampling ?? Linear,
+	}
 
 	## Units of a symbol's `size` (`layer-size-space`): DIPs on screen, or
 	## world units that grow with zoom.
 	SizeSpace : [Screen, World]
 
-	## A `Symbols` layer: the single-feature `symbol` geometry, centred on
-	## each (`x`, `y`), scaled so its unit box spans `size` and rotated by
-	## `rotation` radians.
+	## A `Symbols` layer: stamps features from `symbol` (selecting per mark via
+	## `symbol_index`, slot 17), centred on each (`x`, `y`), scaled so its unit
+	## box spans `size` and rotated by `rotation` radians.
 	SymbolMarks(ctx) := {
 		symbol : Signal(ctx, GeometrySource),
 		x : Signal(ctx, List(F32)),
 		y : Signal(ctx, List(F32)),
 		size : Channel(ctx, F32),
-		rotation : Channel(ctx, F32) ?? Same(Engine.const(0.0)),
+		rotation : Channel(ctx, F32) ?? Default,
+		symbol_index : Channel(ctx, U32) ?? Default,
 		size_space : SizeSpace ?? Screen,
 	}
 
@@ -1204,6 +1700,9 @@ Primitive := [].{
 	## values keep the earlier mark.
 	LabelPriority(ctx) : [NaturalPriority, Priority(Signal(ctx, List(F32)))]
 
+	## Label collision policy (`layer-label-collide`).
+	LabelCollide : [GreedyCollide, NoCollide]
+
 	## A `Labels` layer: one `text` per (`x`, `y`) world point, laid out in
 	## DIPs, moved by (`offset_x`, `offset_y`) DIPs and coloured by the
 	## layer's `fill`. Its text doubles as the marks' accessible labels.
@@ -1211,17 +1710,22 @@ Primitive := [].{
 		x : Signal(ctx, List(F32)),
 		y : Signal(ctx, List(F32)),
 		text : Signal(ctx, List(Str)),
-		font_size : Channel(ctx, F32) ?? Same(Engine.const(12.0)),
+		font_size : Channel(ctx, F32) ?? Default,
+		font_weight : U16 ?? 400,
+		numerals : Numerals ?? Proportional,
+		rotation : Channel(ctx, F32) ?? Default,
 		priority : LabelPriority(ctx) ?? NaturalPriority,
 		anchor : LabelAnchor ?? Center,
 		offset_x : F32 ?? 0.0,
 		offset_y : F32 ?? 0.0,
+		padding : F32 ?? 2.0,
+		collide : LabelCollide ?? GreedyCollide,
 	}
 
 	## Host-side hover preview colours (`layer-hover-fill`, `layer-hover-stroke`).
 	HoverStyle := {
-		fill : [Keep, Color(Rgba)] ?? Keep,
-		stroke : [Keep, Color(Rgba)] ?? Keep,
+		fill : [Keep, Color(Rgba), Token(Str)] ?? Keep,
+		stroke : [Keep, Color(Rgba), Token(Str)] ?? Keep,
 	}.{
 		is_eq : _
 	}
@@ -1244,30 +1748,55 @@ Primitive := [].{
 	## `graphics-object` whose marks carry one label each.
 	LayerA11y(ctx) : [Unlabelled, Labelled({ name : Str, role_description : Str, labels : Signal(ctx, List(Str)) })]
 
+	## Optional gradient fill for a layer.
+	LayerGradient(ctx) : [NoFillGradient, FillGradient(Signal(ctx, [NoGradient, Gradient(Gradient)]))]
+
+	## Optional clip rectangle signal for a layer.
+	LayerClipSignal(ctx) : [Unclipped, Clip(Signal(ctx, LayerClip))]
+
+	## Optional hover preview style signal for a layer.
+	LayerHover(ctx) : [DefaultHover, Hover(Signal(ctx, HoverStyle))]
+
+	## Optional mark visibility signal for a layer.
+	LayerVisibility(ctx) : [AllMarksVisible, Visible(Signal(ctx, Visibility))]
+
+	## Optional draw order signal for a layer.
+	LayerOrder(ctx) : [DefaultOrder, Order(Signal(ctx, MarkOrder))]
+
 	## Props for `Primitive.layer` (`prim-layer`).
 	LayerProps(ctx) := {
 		key : Str,
 		kind : LayerKind(ctx),
-		fill : Channel(ctx, MarkColor) ?? Same(Engine.const(NoColor)),
+		fill : Channel(ctx, MarkColor) ?? Default,
 
 		## A gradient replaces `fill` for every mark while it is set.
-		fill_gradient : Signal(ctx, [NoGradient, Gradient(Gradient)]) ?? Engine.const(NoGradient),
-		stroke : Channel(ctx, MarkColor) ?? Same(Engine.const(NoColor)),
-		opacity : Channel(ctx, F32) ?? Same(Engine.const(1.0)),
-		stroke_width : F32 ?? 1.0,
+		fill_gradient : LayerGradient(ctx) ?? NoFillGradient,
+		stroke : Channel(ctx, MarkColor) ?? Default,
+		opacity : Channel(ctx, F32) ?? Default,
+
+		## Constant or per-mark stroke width (slot 15 when > 256 marks).
+		stroke_width : Channel(ctx, F32) ?? Default,
 		stroke_scaling : StrokeScaling ?? Screen,
 		join : StrokeJoin ?? Miter,
 		cap : StrokeCap ?? Butt,
 		dash : List(F32) ?? [],
 		dash_offset : F32 ?? 0.0,
+
+		## Optional per-layer dash palette (`layer-stroke-dash-palette`) indexed
+		## per mark by `dash_index` (slot 16). Empty entry = solid.
+		dash_palette : List(List(F32)) ?? [],
+		dash_index : Channel(ctx, U32) ?? Default,
 		fill_rule : FillRule ?? NonZero,
 
 		## Corner radius of `Rects` marks, in DIPs.
 		rect_radius : F32 ?? 0.0,
-		hover : Signal(ctx, HoverStyle) ?? Engine.const(HoverStyle.{}),
+
+		## Optional clip rectangle (`layer-clip`) in the layer's coordinate space.
+		clip : LayerClipSignal(ctx) ?? Unclipped,
+		hover : LayerHover(ctx) ?? DefaultHover,
 		pick : PickMode ?? NotPickable,
-		visible : Signal(ctx, Visibility) ?? Engine.const(AllVisible),
-		order : Signal(ctx, MarkOrder) ?? Engine.const(NaturalOrder),
+		visible : LayerVisibility(ctx) ?? AllMarksVisible,
+		order : LayerOrder(ctx) ?? DefaultOrder,
 		ids : MarkIds(ctx) ?? DefaultIds,
 		a11y : LayerA11y(ctx) ?? Unlabelled,
 		space : LayerSpace ?? WorldSpace,
@@ -1291,6 +1820,18 @@ Primitive := [].{
 		interaction : Interaction ?? Interaction.{},
 		cache : CanvasCache ?? AutoCache,
 
+		## Optional world-space clamping rectangle for brush / lasso gestures (`canvas-brush-bounds`).
+		brush_bounds : Signal(ctx, LayerClip) ?? Engine.const(NoClip),
+
+		## Optional override colours for the brush / lasso overlay (`canvas-brush-style`).
+		brush_style : Signal(ctx, BrushStyle) ?? Engine.const(HostBrushStyle),
+
+		## Optional host-rendered zero-turn scale bar (`canvas-scale-bar`).
+		scale_bar : Signal(ctx, ScaleBarConfig) ?? Engine.const(NoScaleBar),
+
+		## Optional element reference name (for `Canvas.export_png` / `Clipboard.copy_canvas`).
+		reference : Str ?? "",
+
 		## Most marks of a labelled layer exposed to assistive technology at
 		## once (`canvas-a11y-threshold`, at most 2000).
 		a11y_threshold : U32 ?? 500,
@@ -1306,6 +1847,12 @@ Primitive := [].{
 
 		## Receives `viewport-change`.
 		on_viewport : [NoHandler, Handle(HandlerOf(ctx, Try(ViewportChange, ViewportDecodeError)))] ?? NoHandler,
+
+		## Receives `brush-change`.
+		on_brush : [NoHandler, Handle(HandlerOf(ctx, Try(BrushEvent, BrushDecodeError)))] ?? NoHandler,
+
+		## Receives `lasso-change`.
+		on_lasso : [NoHandler, Handle(HandlerOf(ctx, Try(LassoEvent, LassoDecodeError)))] ?? NoHandler,
 		extra_attrs : List(Attr(ctx)) ?? [],
 	}
 
@@ -1322,15 +1869,31 @@ Primitive := [].{
 			NoHandler => 0
 			Handle(_) => 1
 		}
+		brush_count = match props.on_brush {
+			NoHandler => 0
+			Handle(_) => 1
+		}
+		lasso_count = match props.on_lasso {
+			NoHandler => 0
+			Handle(_) => 1
+		}
+		ref_count = if (props.reference.is_empty()) 0 else 2
 		paint = match props.viewport_motion {
 			Instant => props.paint
 			Animate({ duration_ms, ease }) => props.paint.map(|p| { ..p, transitions: p.transitions.append(Transition.{ prop: "viewport", duration_ms, ease }) })
 		}
-		cap = 8 + 21 + 10 + 21 + input_attr_count(props.input) + mark_count + viewport_count + props.extra_attrs.len()
+		cap = 11 + ref_count + 21 + 10 + 21 + input_attr_count(props.input) + mark_count + viewport_count + brush_count + lasso_count + props.extra_attrs.len()
 		var $attrs = List.with_capacity(cap)
+		if !props.reference.is_empty() {
+			$attrs = $attrs.append(Engine.ref(props.reference))
+			$attrs = $attrs.append(Engine.attr("canvas-ref", props.reference))
+		}
 		$attrs = $attrs.append(Engine.attr_presence("canvas-world", props.world.map(|w| if (w == default_world) Absent else Present(Primitive.encode_world_rect(w)))))
 		$attrs = $attrs.append(Engine.attr_presence("canvas-viewport", props.viewport.map(|v| if (v == Viewport.rest) Absent else Present(Primitive.encode_viewport(v)))))
 		$attrs = $attrs.append(Engine.attr_presence("canvas-focus-ring", props.focus_ring.map(Primitive.encode_focus_ring)))
+		$attrs = $attrs.append(Engine.attr_presence("canvas-brush-bounds", props.brush_bounds.map(Primitive.encode_layer_clip)))
+		$attrs = $attrs.append(Engine.attr_presence("canvas-brush-style", props.brush_style.map(Primitive.encode_brush_style)))
+		$attrs = $attrs.append(Engine.attr_presence("canvas-scale-bar", props.scale_bar.map(Primitive.encode_scale_bar)))
 		if props.fit != Contain {
 			$attrs = $attrs.append(Engine.attr("canvas-fit", Primitive.encode_canvas_fit(props.fit)))
 		}
@@ -1367,6 +1930,18 @@ Primitive := [].{
 				$attrs = $attrs.append(Engine.on("viewport-change", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_viewport_change(p))))
 			}
 		}
+		match props.on_brush {
+			NoHandler => {}
+			Handle(handler) => {
+				$attrs = $attrs.append(Engine.on("brush-change", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_brush_change(p))))
+			}
+		}
+		match props.on_lasso {
+			NoHandler => {}
+			Handle(handler) => {
+				$attrs = $attrs.append(Engine.on("lasso-change", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_lasso_change(p))))
+			}
+		}
 		$attrs = append_all($attrs, props.extra_attrs)
 		Engine.element("prim-canvas", $attrs, layers)
 	}
@@ -1377,6 +1952,8 @@ Primitive := [].{
 		wires : List(ColumnWire(ctx)),
 		statics : List((Engine.AttrName, Str)),
 		hover : Signal(ctx, HoverStyle),
+		clip : Signal(ctx, LayerClip),
+		images : [NoImages, Images(Signal(ctx, List(LayerImageEntry)))],
 		a11y : A11y,
 		on_buffer_error : [NoHandler, Handle(HandlerOf(ctx, Try(BufferErrorEvent, BufferErrorDecodeError)))],
 	}
@@ -1396,10 +1973,27 @@ Primitive := [].{
 			Unlabelled => A11y.{}
 			Labelled({ name, role_description, .. }) => A11y.{ role: Role(GraphicsObject), name, role_description }
 		}
+		images = match props.kind {
+			Images(marks) => match marks.images {
+				NoImages => NoImages
+				ImageEntries(entries) => Images(entries)
+			}
+			_ => NoImages
+		}
+		hover = match props.hover {
+			DefaultHover => Engine.const(HoverStyle.{})
+			Hover(sig) => sig
+		}
+		clip = match props.clip {
+			Unclipped => Engine.const(NoClip)
+			Clip(sig) => sig
+		}
 		{
 			wires: layer_columns(props),
 			statics: layer_static_pairs(props),
-			hover: props.hover,
+			hover,
+			clip,
+			images,
 			a11y,
 			on_buffer_error: props.on_buffer_error,
 		}
@@ -1412,6 +2006,11 @@ Primitive := [].{
 		wires: spec.wires.map(lift_wire),
 		statics: spec.statics,
 		hover: spec.hover.lift(),
+		clip: spec.clip.lift(),
+		images: match spec.images {
+			NoImages => NoImages
+			Images(entries) => Images(entries.lift())
+		},
 		a11y: spec.a11y,
 		on_buffer_error: match spec.on_buffer_error {
 			NoHandler => NoHandler
@@ -1428,38 +2027,112 @@ Primitive := [].{
 		a11y = spec.a11y
 		wires = spec.wires
 		hover = spec.hover
+		clip = spec.clip
+		images = spec.images
 		on_buffer_error = spec.on_buffer_error
-		Primitive.with_buffer_binding(
-			|bind, binding| {
-				parts = wires.map(|wire| column_parts(binding, lift_wire(wire)))
-				hover_l = hover.lift()
-				err_count = match on_buffer_error {
-					NoHandler => 0
-					Handle(_) => 1
-				}
-				a11y_cap = if (a11y == default_a11y) 0 else 4
-				var $attrs = List.with_capacity(3 + statics.len() + a11y_cap + parts.len() + err_count)
-				$attrs = $attrs.append(bind)
-				$attrs = $attrs.append(Engine.attr_presence("layer-hover-fill", hover_l.map(|h| optional_color(h.fill))))
-				$attrs = $attrs.append(Engine.attr_presence("layer-hover-stroke", hover_l.map(|h| optional_color(h.stroke))))
-				for (name, value) in statics {
-					$attrs = $attrs.append(Engine.attr(name, value))
-				}
-				$attrs = append_static_a11y_attrs($attrs, a11y)
-				var $slots = List.with_capacity(parts.len() * 2)
-				for part in parts {
-					$attrs = append_all($attrs, part.attrs)
-					$slots = append_all($slots, part.slots)
-				}
-				match on_buffer_error {
-					NoHandler => {}
-					Handle(handler) => {
-						$attrs = $attrs.append(Engine.on("buffer-error", handler.lift().from_payload_by(Engine.const({}), |_, p| Primitive.decode_buffer_error(p))))
-					}
-				}
-				Engine.element("prim-layer", $attrs, $slots)
-			},
-		)
+		match images {
+			NoImages =>
+				Primitive.with_buffer_binding(
+					|bind, binding| {
+						on_err_1 = match on_buffer_error {
+							NoHandler => NoHandler
+							Handle(handler) => Handle(handler.lift())
+						}
+						mount_layer_inner(
+							bind,
+							binding,
+							statics,
+							a11y,
+							wires.map(lift_wire),
+							hover.lift(),
+							clip.lift(),
+							on_err_1,
+							[],
+						)
+					},
+				)
+			Images(entries) =>
+				Engine.state(
+					Dict.empty(),
+					|img_bindings| {
+						entries_1 = entries.lift()
+						wires_1 = wires.map(lift_wire)
+						hover_1 = hover.lift()
+						clip_1 = clip.lift()
+						on_err_1 = match on_buffer_error {
+							NoHandler => NoHandler
+							Handle(handler) => Handle(handler.lift())
+						}
+						Primitive.with_buffer_binding(
+							|bind, binding| {
+								entries_2 = entries_1.lift()
+								img_bindings_l = img_bindings.lift()
+								attachment = Engine.watch(
+									{ bindings: img_bindings_l.signal(), entries: entries_2 }.Engine.Signal,
+									|{ bindings: map, entries: list }| list.fold(
+										[],
+										|cmds, entry| match entry.source {
+											PackagedImage(_) => cmds
+											_ => match map.get(entry.id) {
+												Ok(key) if key != 0 => cmds.append(Engine.command(bind_layer_image_command(key, entry.source)))
+												_ => cmds
+											}
+										},
+									),
+									Engine.ignore({}),
+								)
+								img_rows = Engine.each(
+									entries_2.map(|items| Engine.Rows.distinct(items, |entry| entry.id.to_str())),
+									|row| {
+										item = row.item()
+										img_bind = Engine.on(
+											"roc-raster-bind",
+											img_bindings_l.lift_row().set_value_by(
+												item.map(|e| e.id),
+												|map, id, token| map.insert(id, U64.from_str(token) ?? 0),
+											),
+										)
+										asset_attr = Engine.attr_presence(
+											"asset",
+											item.map(
+												|e| match e.source {
+													PackagedImage(name) => Present(name)
+													_ => Absent
+												},
+											),
+										)
+										Engine.element(
+											"prim-image",
+											[
+												Engine.attr("spec-kind", "image"),
+												Engine.attr_s("image-id", item.map(|e| e.id.to_str())),
+												asset_attr,
+												img_bind,
+											],
+											[],
+										)
+									},
+								)
+								on_err_2 = match on_err_1 {
+									NoHandler => NoHandler
+									Handle(handler) => Handle(handler.lift())
+								}
+								mount_layer_inner(
+									bind,
+									binding,
+									statics,
+									a11y,
+									wires_1.map(lift_wire),
+									hover_1.lift(),
+									clip_1.lift(),
+									on_err_2,
+									[img_rows, attachment],
+								)
+							},
+						)
+					},
+				)
+		}
 	}
 
 	## Emit a `prim-layer` drawing N marks of one kind from columnar data.
@@ -1524,6 +2197,96 @@ Primitive := [].{
 		}
 	}
 
+	## Nominal props for `ServiceCommand(122)` mode 0 (`ToIndex`).
+	ScrollToIndexProps := {
+		target : Str,
+		index : U64,
+		align : ScrollAlign ?? Nearest,
+		behavior : ScrollBehavior ?? Instant,
+	}
+
+	## Nominal props for `ServiceCommand(122)` mode 1 (`ToOffset`).
+	ScrollToOffsetProps := {
+		target : Str,
+		x : [KeepOffset, Offset(F64)] ?? KeepOffset,
+		y : [KeepOffset, Offset(F64)] ?? KeepOffset,
+		behavior : ScrollBehavior ?? Instant,
+	}
+
+	## Nominal props for `ServiceCommand(122)` mode 2 (`ByDelta`).
+	ScrollByDeltaProps := {
+		target : Str,
+		dx : F64 ?? 0.0,
+		dy : F64 ?? 0.0,
+		behavior : ScrollBehavior ?? Instant,
+	}
+
+	## Encode `ServiceCommand(122)` (`scene_scroll`) mode 0 (`ToIndex`) binary payload.
+	scene_scroll_to_index_payload : ScrollToIndexProps -> List(U8)
+	scene_scroll_to_index_payload = |props| {
+		align_byte = match props.align {
+			Nearest => 0
+			Start => 1
+			Center => 2
+			End => 3
+		}
+		behavior_byte = encode_scroll_behavior_byte(props.behavior)
+		ServiceWire.put_u64(ServiceWire.put_str([0], props.target), props.index)
+			.append(align_byte)
+			.append(behavior_byte)
+	}
+
+	## Encode `ServiceCommand(122)` (`scene_scroll`) mode 1 (`ToOffset`) binary payload.
+	scene_scroll_to_offset_payload : ScrollToOffsetProps -> List(U8)
+	scene_scroll_to_offset_payload = |props| {
+		(x_bit, x_val) = match props.x {
+			KeepOffset => (0.U8, 0.0.F64)
+			Offset(v) => (1.U8, v)
+		}
+		(y_bit, y_val) = match props.y {
+			KeepOffset => (0.U8, 0.0.F64)
+			Offset(v) => (2.U8, v)
+		}
+		mask = x_bit + y_bit
+		base = ServiceWire.put_str([1], props.target).append(mask)
+		with_x = ServiceWire.put_u64(base, x_val.to_bits())
+		with_y = ServiceWire.put_u64(with_x, y_val.to_bits())
+		with_y.append(encode_scroll_behavior_byte(props.behavior))
+	}
+
+	## Encode `ServiceCommand(122)` (`scene_scroll`) mode 2 (`ByDelta`) binary payload.
+	scene_scroll_by_delta_payload : ScrollByDeltaProps -> List(U8)
+	scene_scroll_by_delta_payload = |props| {
+		base = ServiceWire.put_str([2], props.target)
+		with_dx = ServiceWire.put_u64(base, props.dx.to_bits())
+		with_dy = ServiceWire.put_u64(with_dx, props.dy.to_bits())
+		with_dy.append(encode_scroll_behavior_byte(props.behavior))
+	}
+
+	## Service kind `122` command scrolling a virtual `prim-scroll` to row `index`.
+	scroll_to_index_command : ScrollToIndexProps -> Engine.Command
+	scroll_to_index_command = |props| EngineHost.service_command({
+		kind: scene_scroll_kind,
+		payload: Primitive.scene_scroll_to_index_payload(props),
+		handles: [],
+	})
+
+	## Service kind `122` command scrolling a `prim-scroll` to exact `F64` DIP offsets.
+	scroll_to_offset_command : ScrollToOffsetProps -> Engine.Command
+	scroll_to_offset_command = |props| EngineHost.service_command({
+		kind: scene_scroll_kind,
+		payload: Primitive.scene_scroll_to_offset_payload(props),
+		handles: [],
+	})
+
+	## Service kind `122` command scrolling a `prim-scroll` by `(dx, dy)` DIPs.
+	scroll_by_delta_command : ScrollByDeltaProps -> Engine.Command
+	scroll_by_delta_command = |props| EngineHost.service_command({
+		kind: scene_scroll_kind,
+		payload: Primitive.scene_scroll_by_delta_payload(props),
+		handles: [],
+	})
+
 	## Attribute when a per-mark column has at most 256 entries and encodes to
 	## at most 16 KiB, otherwise the binary slot.
 	column_transport : U64, U64 -> Transport
@@ -1534,8 +2297,25 @@ Primitive := [].{
 	f32_column_plan = |values| plan_column(values.len(), values.len() != 1, || Primitive.encode_f32_list(values), || Primitive.f32_bytes(values))
 
 	## Plan a per-mark colour column (`#RRGGBBAA;...` or `[u32 0xRRGGBBAA]` LE).
+	## Any list containing a host-resolved `Token(_)` always travels as the
+	## attribute so the host resolves tokens across theme changes with 0 turns.
 	color_column_plan : List(MarkColor) -> ColumnPlan
-	color_column_plan = |colors| plan_column(colors.len(), colors.len() != 1, || Primitive.encode_color_list(colors), || Primitive.color_bytes(colors))
+	color_column_plan = |colors| {
+		if colors.is_empty() {
+			return { attr: Absent, slot: ClearSlot }
+		}
+		has_token = colors.any(
+			|c| match c {
+				Token(_) => Bool.True
+				_ => Bool.False
+			},
+		)
+		if has_token {
+			{ attr: Present(Primitive.encode_color_list(colors)), slot: ClearSlot }
+		} else {
+			plan_column(colors.len(), colors.len() != 1, || Primitive.encode_color_list(colors), || Primitive.color_bytes(colors))
+		}
+	}
 
 	## Plan a `u32` list column (`runs`, `ids`): `a,b,c` or `[u32]` LE.
 	u32_column_plan : List(U32) -> ColumnPlan
@@ -1637,12 +2417,66 @@ Primitive := [].{
 		Absolute => "absolute"
 	}
 
-	## `fixed:<N>` or `auto-fill:<min_w>`, or absent when not a grid.
-	encode_grid_columns : GridColumns -> [Absent, Present(Str)]
-	encode_grid_columns = |cols| match cols {
-		NoGrid => Absent
-		FixedColumns(count) => if (count > 0) Present("fixed:${count.to_str()}") else Absent
-		AutoFill(min_w) => if (min_w > 0.0) Present("auto-fill:${min_w.to_str()}") else Absent
+	## Encode a list of typed CSS Grid tracks into the `layout-grid-tracks` grammar.
+	encode_grid_tracks : List(GridTrack) -> Str
+	encode_grid_tracks = |tracks| Str.join_with(tracks.map(encode_one_grid_track), " ")
+
+	## Encode a list of CSS Grid tracks as an optional attribute presence.
+	encode_grid_tracks_presence : List(GridTrack) -> [Absent, Present(Str)]
+	encode_grid_tracks_presence = |tracks| if (tracks.is_empty()) Absent else Present(Primitive.encode_grid_tracks(tracks))
+
+	## Encode `StickyEdge` to its `layout-sticky` wire word (or `Absent` when `NotSticky`).
+	encode_sticky_edge : StickyEdge -> [Absent, Present(Str)]
+	encode_sticky_edge = |edge| match edge {
+		NotSticky => Absent
+		StickyTop => Present("top")
+		StickyBottom => Present("bottom")
+		StickyLeft => Present("left")
+		StickyRight => Present("right")
+		StickyTopLeft => Present("top-left")
+		StickyTopRight => Present("top-right")
+		StickyBottomLeft => Present("bottom-left")
+		StickyBottomRight => Present("bottom-right")
+	}
+
+	## Encode `ScrollbarMode` to its `scrollbar-mode` wire word.
+	encode_scrollbar_mode : ScrollbarMode -> Str
+	encode_scrollbar_mode = |mode| match mode {
+		Overlay => "overlay"
+		Gutter => "gutter"
+		Hidden => "hidden"
+	}
+
+	## Encode `DragAxis` to its `drag-axis` wire word.
+	encode_drag_axis : DragAxis -> Str
+	encode_drag_axis = |axis| match axis {
+		BothAxes => "both"
+		HorizontalOnly => "x"
+		VerticalOnly => "y"
+	}
+
+	## Encode `DragGhost` to its `drag-ghost` wire word.
+	encode_drag_ghost : DragGhost -> Str
+	encode_drag_ghost = |ghost| match ghost {
+		CloneNode => "clone"
+		CompactPill(label) => "pill:${label}"
+		NoGhost => "none"
+	}
+
+	## Encode `DropModes` to its `drop-modes` wire word.
+	encode_drop_modes : DropModes -> Str
+	encode_drop_modes = |modes| match modes {
+		BeforeAfter => "before,after"
+		InsideOnly => "inside"
+		BeforeAfterInside => "before,after,inside"
+	}
+
+	## Encode `DropAxis` to its `drop-axis` wire word.
+	encode_drop_axis : DropAxis -> Str
+	encode_drop_axis = |axis| match axis {
+		AutoAxis => "auto"
+		VerticalSplit => "y"
+		HorizontalSplit => "x"
 	}
 
 	encode_border_width : BorderWidth -> Str
@@ -1767,6 +2601,15 @@ Primitive := [].{
 		Password => "password"
 	}
 
+	encode_wheel_policy : WheelPolicy -> Str
+	encode_wheel_policy = |policy| match policy {
+		Default => "default"
+		CaptureWhenFocused => "capture-when-focused"
+	}
+
+	encode_selection_range : SelectionRange -> Str
+	encode_selection_range = |range| "${range.anchor.to_str()},${range.focus.to_str()}"
+
 	encode_role : Role -> Str
 	encode_role = |role| match role {
 		Status => "status"
@@ -1792,9 +2635,12 @@ Primitive := [].{
 		Toolbar => "toolbar"
 		Table => "table"
 		Grid => "grid"
+		TreeGrid => "tree-grid"
+		Header => "header"
 		Row => "row"
 		Cell => "cell"
 		ColumnHeader => "column-header"
+		RowHeader => "row-header"
 		Tree => "tree"
 		TreeItem => "tree-item"
 		Menu => "menu"
@@ -1808,6 +2654,12 @@ Primitive := [].{
 		Figure => "figure"
 		List => "list"
 		ListItem => "list-item"
+		RowGroup => "row-group"
+		MenuBar => "menu-bar"
+		Navigation => "navigation"
+		TabPanel => "tab-panel"
+		Alert => "alert"
+		SpinButton => "spin-button"
 	}
 
 	encode_live : Live -> Str
@@ -1833,6 +2685,11 @@ Primitive := [].{
 				SetValue => "set-value"
 				Increment => "increment"
 				Decrement => "decrement"
+				Expand => "expand"
+				Collapse => "collapse"
+				Select => "select"
+				AddToSelection => "add-to-selection"
+				RemoveFromSelection => "remove-from-selection"
 			},
 		),
 		",",
@@ -1863,9 +2720,9 @@ Primitive := [].{
 	encode_world_rect : Geometry.WorldRect -> Str
 	encode_world_rect = |r| "${r.x.to_str()},${r.y.to_str()},${r.w.to_str()},${r.h.to_str()}"
 
-	## `tx,ty,scale`.
+	## `tx,ty,scale_x,scale_y` (canonical 4-float wire format).
 	encode_viewport : Viewport -> Str
-	encode_viewport = |v| "${v.tx.to_str()},${v.ty.to_str()},${v.scale.to_str()}"
+	encode_viewport = |v| "${v.tx.to_str()},${v.ty.to_str()},${v.scale_x.to_str()},${v.scale_y.to_str()}"
 
 	encode_layer_space : LayerSpace -> Str
 	encode_layer_space = |space| match space {
@@ -1873,8 +2730,86 @@ Primitive := [].{
 		ScreenSpace => "screen"
 	}
 
-	## `none`, or `;`-separated `pan`, `bounds:clamp|unbounded`,
-	## `zoom:<min>..<max>`, `wheel:scroll|zoom|ctrl-zoom` and `inertia`.
+	encode_axis_lock : AxisLock -> Str
+	encode_axis_lock = |axis| match axis {
+		Both => "both"
+		X => "x"
+		Y => "y"
+	}
+
+	encode_brush_axis : BrushAxis -> Str
+	encode_brush_axis = |axis| match axis {
+		BrushX => "x"
+		BrushY => "y"
+		BrushXY => "xy"
+	}
+
+	encode_drag_mode : DragMode -> Str
+	encode_drag_mode = |mode| match mode {
+		DragPan => "pan"
+		DragBrush(BrushX) => "brush-x"
+		DragBrush(BrushY) => "brush-y"
+		DragBrush(BrushXY) => "brush-xy"
+		DragLasso => "lasso"
+	}
+
+	encode_layer_clip : LayerClip -> [Absent, Present(Str)]
+	encode_layer_clip = |clip| match clip {
+		NoClip => Absent
+		ClipRect(rect) => Present(Primitive.encode_world_rect(rect))
+	}
+
+	encode_brush_style : BrushStyle -> [Absent, Present(Str)]
+	encode_brush_style = |style| match style {
+		HostBrushStyle => Absent
+		BrushStyle({ fill, stroke }) => Present("${Primitive.encode_mark_color(fill)};${Primitive.encode_mark_color(stroke)}")
+	}
+
+	encode_scale_bar : ScaleBarConfig -> [Absent, Present(Str)]
+	encode_scale_bar = |config| match config {
+		NoScaleBar => Absent
+		ScaleBar(sb) =>
+			if sb.meters_per_world_unit <= 0.0 {
+				Absent
+			} else {
+				units_w = match sb.units {
+					Metric => "metric"
+					Imperial => "imperial"
+					Dual => "dual"
+				}
+				anchor_w = match sb.anchor {
+					BottomRight => "bottom-right"
+					BottomLeft => "bottom-left"
+				}
+				var $parts = ["units:${units_w}", "meters:${sb.meters_per_world_unit.to_str()}"]
+				if sb.anchor != BottomRight {
+					$parts = $parts.append("anchor:${anchor_w}")
+				}
+				if sb.margin_x != 12.0 or sb.margin_y != 12.0 {
+					$parts = $parts.append("margin:${sb.margin_x.to_str()},${sb.margin_y.to_str()}")
+				}
+				if sb.max_width_dip != 140.0 {
+					$parts = $parts.append("max-width:${sb.max_width_dip.to_str()}")
+				}
+				Present(Str.join_with($parts, ";"))
+			}
+	}
+
+	encode_image_sampling : ImageSampling -> Str
+	encode_image_sampling = |sampling| match sampling {
+		Nearest => "nearest"
+		Linear => "linear"
+	}
+
+	encode_dash_palette : List(List(F32)) -> Str
+	encode_dash_palette = |palette| Str.join_with(
+		palette.map(|pattern| if (pattern.is_empty()) "solid" else Primitive.encode_dash(pattern, 0.0)),
+		"|",
+	)
+
+	## `none`, or `;`-separated interaction tokens (`pan`, `bounds:*`,
+	## `pan-axis:*`, `zoom:*`, `zoom-y:*`, `zoom-axis:*`, `wheel:*`, `inertia`,
+	## `drag:*`, `shift-brush:*`, `alt-lasso:*`, `lasso-step:*`).
 	encode_interaction : Interaction -> Str
 	encode_interaction = |policy| {
 		pan = match policy.pan {
@@ -1882,11 +2817,27 @@ Primitive := [].{
 			Pan(ClampToWorld) => ["pan", "bounds:clamp"]
 			Pan(Unbounded) => ["pan", "bounds:unbounded"]
 		}
+		pan_axis = if (policy.pan != NoPan and policy.pan_axis != Both) ["pan-axis:${Primitive.encode_axis_lock(policy.pan_axis)}"] else []
 		zoom = match policy.zoom {
 			NoZoom => []
 			Zoom({ min, max }) => ["zoom:${min.to_str()}..${max.to_str()}"]
 		}
-		if pan.is_empty() and zoom.is_empty() {
+		zoom_y = match policy.zoom_y {
+			SameAsX => []
+			ZoomY({ min, max }) => ["zoom-y:${min.to_str()}..${max.to_str()}"]
+		}
+		zoom_axis = if (policy.zoom != NoZoom and policy.zoom_axis != Both) ["zoom-axis:${Primitive.encode_axis_lock(policy.zoom_axis)}"] else []
+		drag = if (policy.drag != DragPan) ["drag:${Primitive.encode_drag_mode(policy.drag)}"] else []
+		shift_brush = match policy.shift_brush {
+			NoShiftBrush => []
+			ShiftBrush(axis) => ["shift-brush:${Primitive.encode_brush_axis(axis)}"]
+		}
+		alt_lasso = match policy.alt_lasso {
+			NoAltLasso => []
+			AltLassoPoly => ["alt-lasso:poly"]
+		}
+		lasso_step = if ((policy.drag == DragLasso or policy.alt_lasso == AltLassoPoly) and policy.lasso_step_dip != 4.0) ["lasso-step:${policy.lasso_step_dip.to_str()}"] else []
+		if pan.is_empty() and zoom.is_empty() and drag.is_empty() and shift_brush.is_empty() and alt_lasso.is_empty() {
 			return "none"
 		}
 		wheel = match policy.wheel {
@@ -1895,7 +2846,20 @@ Primitive := [].{
 			CtrlWheelZooms => "wheel:ctrl-zoom"
 		}
 		inertia = if (policy.inertia) ["inertia"] else []
-		Str.join_with(pan.concat(zoom).append(wheel).concat(inertia), ";")
+		Str.join_with(
+			pan
+				.concat(pan_axis)
+				.concat(zoom)
+				.concat(zoom_y)
+				.concat(zoom_axis)
+				.append(wheel)
+				.concat(inertia)
+				.concat(drag)
+				.concat(shift_brush)
+				.concat(alt_lasso)
+				.concat(lasso_step),
+			";",
+		)
 	}
 
 	## `#RRGGBBAA;#RRGGBBAA` (outer then inner), or absent for the host's.
@@ -1905,12 +2869,11 @@ Primitive := [].{
 		FocusRing({ outer, inner }) => Present("${SystemFacts.format_rgba(outer)};${SystemFacts.format_rgba(inner)}")
 	}
 
-	## `linear(<angle_deg>,<#RRGGBBAA>@<offset>,...)` or
-	## `radial(<cx>,<cy>,<r>,<#RRGGBBAA>@<offset>,...)`, offsets clamped to
-	## `0..1`.
+	## `linear(<angle_deg>,<color>@<offset>,...)` or
+	## `radial(<cx>,<cy>,<r>,<color>@<offset>,...)`, offsets clamped to `0..1`.
 	encode_gradient : Gradient -> Str
 	encode_gradient = |gradient| {
-		stops = |list| list.map(|stop| "${SystemFacts.format_rgba(stop.color)}@${clamp_unit(stop.offset).to_str()}")
+		stops = |list| list.map(|stop| "${Primitive.encode_mark_color(stop.color)}@${clamp_unit(stop.offset).to_str()}")
 		match gradient {
 			Linear({ angle_deg, stops: list }) => "linear(${Str.join_with([angle_deg.to_str()].concat(stops(list)), ",")})"
 			Radial({ cx, cy, r, stops: list }) => "radial(${Str.join_with([cx.to_str(), cy.to_str(), r.to_str()].concat(stops(list)), ",")})"
@@ -1940,14 +2903,15 @@ Primitive := [].{
 	pack_rgba : Rgba -> U32
 	pack_rgba = |c| c.r.to_u32().shl_wrap(24).bitwise_or(c.g.to_u32().shl_wrap(16)).bitwise_or(c.b.to_u32().shl_wrap(8)).bitwise_or(c.a.to_u32())
 
-	## `#RRGGBBAA`; `NoColor` is `#00000000`.
+	## `#RRGGBBAA` or `@token`; `NoColor` is `#00000000`.
 	encode_mark_color : MarkColor -> Str
 	encode_mark_color = |color| match color {
 		NoColor => "#00000000"
 		Color(c) => SystemFacts.format_rgba(c)
+		Token(tok) => tok
 	}
 
-	## `;`-separated `#RRGGBBAA` per mark.
+	## `;`-separated `#RRGGBBAA` or `@token` per mark.
 	encode_color_list : List(MarkColor) -> Str
 	encode_color_list = |colors| Str.join_with(colors.map(Primitive.encode_mark_color), ";")
 
@@ -1970,6 +2934,7 @@ Primitive := [].{
 		|bytes, color| match color {
 			NoColor => ServiceWire.put_u32(bytes, 0)
 			Color(c) => ServiceWire.put_u32(bytes, Primitive.pack_rgba(c))
+			Token(_) => ServiceWire.put_u32(bytes, 0)
 		},
 	)
 
@@ -2052,6 +3017,7 @@ Primitive := [].{
 	}
 
 	## Decode `click` | `increment` | `decrement` | `expand` | `collapse` |
+	## `select` | `add-to-selection` | `remove-from-selection` |
 	## `set-value:<f64>` | `mark:<layer>:<mark_id>:<click|focus>` into an
 	## [A11yActionEvent]. A layer key may itself contain `:`.
 	decode_a11y_action : Str -> Try(A11yActionEvent, A11yActionDecodeError)
@@ -2066,6 +3032,12 @@ Primitive := [].{
 			Ok(Expand)
 		} else if payload == "collapse" {
 			Ok(Collapse)
+		} else if payload == "select" {
+			Ok(Select)
+		} else if payload == "add-to-selection" {
+			Ok(AddToSelection)
+		} else if payload == "remove-from-selection" {
+			Ok(RemoveFromSelection)
 		} else if payload.starts_with("set-value:") {
 			raw = payload.drop_prefix("set-value:")
 			val = parse_finite_f64(raw) ? |err| InvalidSetValue(err)
@@ -2089,6 +3061,138 @@ Primitive := [].{
 				content_w = parse_finite_f64(cw_s) ? |err| InvalidField(ContentW, err)
 				content_h = parse_finite_f64(ch_s) ? |err| InvalidField(ContentH, err)
 				Ok(ScrollEvent.{ x, y, view_w, view_h, content_w, content_h })
+			}
+			_ => Err(WrongFieldCount(parts.len()))
+		}
+	}
+
+	## Decode `<anchor>,<focus>` into a [SelectionRange] (Unicode scalar indices).
+	decode_selection_change : Str -> Try(SelectionRange, SelectionDecodeError)
+	decode_selection_change = |payload| {
+		parts = payload.split_on(",")
+		match parts {
+			[anchor_s, focus_s] => {
+				anchor = U64.from_str(anchor_s.trim()) ? |_| InvalidAnchor(anchor_s)
+				focus = U64.from_str(focus_s.trim()) ? |_| InvalidFocus(focus_s)
+				Ok(SelectionRange.{ anchor, focus })
+			}
+			_ => Err(WrongFieldCount(parts.len()))
+		}
+	}
+
+	## Decode `<dx>,<dy>,<mods>` into a [WheelEvent].
+	decode_wheel : Str -> Try(WheelEvent, WheelDecodeError)
+	decode_wheel = |payload| {
+		parts = payload.split_on(",")
+		match parts {
+			[dx_s, dy_s, .. as mod_parts] if !mod_parts.is_empty() => {
+				dx = parse_finite_f64(dx_s) ? |err| InvalidDelta(Dx, err)
+				dy = parse_finite_f64(dy_s) ? |err| InvalidDelta(Dy, err)
+				mods_raw = Str.join_with(mod_parts, ",")
+				mods = parse_key_mods(mods_raw) ? |UnknownModifier(token)| InvalidMods(UnknownModifier(token))
+				Ok(WheelEvent.{ dx, dy, mods })
+			}
+			_ => Err(WrongFieldCount(parts.len()))
+		}
+	}
+
+	## Decode `start,count,total,scroll_y,view_height` into a [ViewportWindowEvent].
+	decode_viewport_window : Str -> Try(ViewportWindowEvent, ViewportWindowError)
+	decode_viewport_window = |payload| {
+		parts = payload.split_on(",")
+		match parts {
+			[start_s, count_s, total_s, sy_s, vh_s] => {
+				start = U64.from_str(start_s) ? |_| InvalidUnsigned(Start, start_s)
+				count = U64.from_str(count_s) ? |_| InvalidUnsigned(Count, count_s)
+				total = U64.from_str(total_s) ? |_| InvalidUnsigned(Total, total_s)
+				scroll_y = parse_finite_f64(sy_s) ? |err| InvalidFloat(ScrollY, err)
+				view_height = parse_finite_f64(vh_s) ? |err| InvalidFloat(ViewHeight, err)
+				Ok(ViewportWindowEvent.{ start, count, total, scroll_y, view_height })
+			}
+			_ => Err(WrongFieldCount(parts.len()))
+		}
+	}
+
+	## Decode NUL-delimited `drag-start` payload (`source_key\0channel`).
+	decode_drag_start : Str -> Try(DragStartEvent, DragDropError)
+	decode_drag_start = |payload| {
+		parts = payload.split_on("\u(0000)")
+		match parts {
+			[source_key, channel] => {
+				if source_key.is_empty() {
+					return Err(EmptyField(SourceKey))
+				}
+				if channel.is_empty() {
+					return Err(EmptyField(Channel))
+				}
+				Ok(DragStartEvent.{ source_key, channel })
+			}
+			_ => Err(WrongFieldCount(parts.len()))
+		}
+	}
+
+	## Decode NUL-delimited `drag-over` payload (`source_key\0target_key\0channel\0placement`).
+	decode_drag_over : Str -> Try(DragOverEvent, DragDropError)
+	decode_drag_over = |payload| {
+		parts = payload.split_on("\u(0000)")
+		match parts {
+			[source_key, target_key, channel, place_s] => {
+				if source_key.is_empty() {
+					return Err(EmptyField(SourceKey))
+				}
+				if target_key.is_empty() {
+					return Err(EmptyField(TargetKey))
+				}
+				if channel.is_empty() {
+					return Err(EmptyField(Channel))
+				}
+				placement = decode_drop_placement(place_s)?
+				Ok(DragOverEvent.{ source_key, target_key, channel, placement })
+			}
+			_ => Err(WrongFieldCount(parts.len()))
+		}
+	}
+
+	## Decode NUL-delimited `drop` payload (`source_key\0target_key\0channel\0placement`).
+	decode_drop : Str -> Try(DropEvent, DragDropError)
+	decode_drop = |payload| {
+		parts = payload.split_on("\u(0000)")
+		match parts {
+			[source_key, target_key, channel, place_s] => {
+				if source_key.is_empty() {
+					return Err(EmptyField(SourceKey))
+				}
+				if target_key.is_empty() {
+					return Err(EmptyField(TargetKey))
+				}
+				if channel.is_empty() {
+					return Err(EmptyField(Channel))
+				}
+				placement = decode_drop_placement(place_s)?
+				Ok(DropEvent.{ source_key, target_key, channel, placement })
+			}
+			_ => Err(WrongFieldCount(parts.len()))
+		}
+	}
+
+	## Decode NUL-delimited `drag-end` payload (`source_key\0channel\0accepted|cancelled`).
+	decode_drag_end : Str -> Try(DragEndEvent, DragDropError)
+	decode_drag_end = |payload| {
+		parts = payload.split_on("\u(0000)")
+		match parts {
+			[source_key, channel, outcome_s] => {
+				if source_key.is_empty() {
+					return Err(EmptyField(SourceKey))
+				}
+				if channel.is_empty() {
+					return Err(EmptyField(Channel))
+				}
+				outcome = match outcome_s {
+					"accepted" => Ok(Accepted)
+					"cancelled" => Ok(Cancelled)
+					_ => Err(UnknownOutcome(outcome_s))
+				}?
+				Ok(DragEndEvent.{ source_key, channel, outcome })
 			}
 			_ => Err(WrongFieldCount(parts.len()))
 		}
@@ -2152,26 +3256,17 @@ Primitive := [].{
 	}
 
 	## Decode a `viewport-change` payload
-	## (`<phase>,<tx>,<ty>,<scale>,<source>,<momentum>`).
+	## (`<phase>,<tx>,<ty>,<scale_x>,<scale_y>,<source>,<momentum>`).
 	decode_viewport_change : Str -> Try(ViewportChange, ViewportDecodeError)
 	decode_viewport_change = |payload| {
 		parts = payload.split_on(",")
 		match parts {
-			[phase_s, tx_s, ty_s, scale_s, source_s, momentum_s] => {
-				phase = if phase_s == "begin" {
-					Begin
-				} else if phase_s == "update" {
-					Update
-				} else if phase_s == "end" {
-					End
-				} else if phase_s == "cancel" {
-					Cancel
-				} else {
-					return Err(InvalidPhase(phase_s))
-				}
+			[phase_s, tx_s, ty_s, sx_s, sy_s, source_s, momentum_s] => {
+				phase = parse_viewport_phase(phase_s) ? |p| InvalidPhase(p)
 				tx = parse_f32(tx_s) ? |err| InvalidNumber(err)
 				ty = parse_f32(ty_s) ? |err| InvalidNumber(err)
-				scale = parse_f32(scale_s) ? |err| InvalidNumber(err)
+				scale_x = parse_f32(sx_s) ? |err| InvalidNumber(err)
+				scale_y = parse_f32(sy_s) ? |err| InvalidNumber(err)
 				source = if source_s == "pointer" {
 					Pointer
 				} else if source_s == "wheel" {
@@ -2194,7 +3289,63 @@ Primitive := [].{
 				} else {
 					return Err(InvalidMomentum(momentum_s))
 				}
-				Ok(ViewportChange.{ phase, viewport: Viewport.{ tx, ty, scale }, source, momentum })
+				Ok(ViewportChange.{ phase, viewport: Geometry.Viewport.{ tx, ty, scale_x, scale_y }, source, momentum })
+			}
+			_ => Err(WrongFieldCount(parts.len()))
+		}
+	}
+
+	## Decode a `brush-change` payload
+	## (`phase|axis|x0|y0|x1|y1|dip_x0|dip_y0|dip_x1|dip_y1|mods`).
+	decode_brush_change : Str -> Try(BrushEvent, BrushDecodeError)
+	decode_brush_change = |payload| {
+		parts = payload.split_on("|")
+		match parts {
+			[phase_s, axis_s, x0_s, y0_s, x1_s, y1_s, dx0_s, dy0_s, dx1_s, dy1_s, mods_s] => {
+				phase = parse_viewport_phase(phase_s) ? |p| InvalidPhase(p)
+				axis = if axis_s == "x" {
+					BrushX
+				} else if axis_s == "y" {
+					BrushY
+				} else if axis_s == "xy" {
+					BrushXY
+				} else {
+					return Err(InvalidAxis(axis_s))
+				}
+				x0 = parse_f32(x0_s) ? |err| InvalidCoord(err)
+				y0 = parse_f32(y0_s) ? |err| InvalidCoord(err)
+				x1 = parse_f32(x1_s) ? |err| InvalidCoord(err)
+				y1 = parse_f32(y1_s) ? |err| InvalidCoord(err)
+				dx0 = parse_f32(dx0_s) ? |err| InvalidCoord(err)
+				dy0 = parse_f32(dy0_s) ? |err| InvalidCoord(err)
+				dx1 = parse_f32(dx1_s) ? |err| InvalidCoord(err)
+				dy1 = parse_f32(dy1_s) ? |err| InvalidCoord(err)
+				mods = parse_key_mods(mods_s) ? |UnknownModifier(token)| InvalidMods(UnknownModifier(token))
+				Ok(
+					BrushEvent.{
+						phase,
+						axis,
+						world: Geometry.WorldRect.{ x: x0, y: y0, w: x1 - x0, h: y1 - y0 },
+						dip: Geometry.WorldRect.{ x: dx0, y: dy0, w: dx1 - dx0, h: dy1 - dy0 },
+						mods,
+					},
+				)
+			}
+			_ => Err(WrongFieldCount(parts.len()))
+		}
+	}
+
+	## Decode a `lasso-change` payload (`phase|world_points|dip_points|mods`).
+	decode_lasso_change : Str -> Try(LassoEvent, LassoDecodeError)
+	decode_lasso_change = |payload| {
+		parts = payload.split_on("|")
+		match parts {
+			[phase_s, world_s, dip_s, mods_s] => {
+				phase = parse_viewport_phase(phase_s) ? |p| InvalidPhase(p)
+				world_points = parse_lasso_points(world_s) ? |bad| InvalidPoint(bad)
+				dip_points = parse_lasso_points(dip_s) ? |bad| InvalidPoint(bad)
+				mods = parse_key_mods(mods_s) ? |UnknownModifier(token)| InvalidMods(UnknownModifier(token))
+				Ok(LassoEvent.{ phase, world_points, dip_points, mods })
 			}
 			_ => Err(WrongFieldCount(parts.len()))
 		}
@@ -2355,10 +3506,14 @@ append_static_layout_attrs = |attrs, l| {
 	if l.dir != Column {
 		$out = $out.append(Engine.attr("layout-dir", Primitive.encode_dir(l.dir)))
 	}
-	if l.gap != 0.0 {
+	if !l.gap_token.is_empty() {
+		$out = $out.append(Engine.attr("layout-gap", l.gap_token))
+	} else if l.gap != 0.0 {
 		$out = $out.append(Engine.attr("layout-gap", l.gap.to_str()))
 	}
-	if has_non_zero_edges(l.pad) {
+	if !l.pad_token.is_empty() {
+		$out = $out.append(Engine.attr("layout-pad", l.pad_token))
+	} else if has_non_zero_edges(l.pad) {
 		$out = $out.append(Engine.attr("layout-pad", Primitive.encode_edges(l.pad)))
 	}
 	if has_non_zero_edges(l.layout_margin) {
@@ -2383,13 +3538,17 @@ append_static_layout_attrs = |attrs, l| {
 		$out = $out.append(Engine.attr("layout-shrink", l.shrink.to_str()))
 	}
 	match l.w {
-		Auto => {}
+		Auto => {
+			$out = append_non_empty_attr($out, "layout-w", l.w_token)
+		}
 		dim => {
 			$out = $out.append(Engine.attr("layout-w", Primitive.encode_dim(dim)))
 		}
 	}
 	match l.h {
-		Auto => {}
+		Auto => {
+			$out = append_non_empty_attr($out, "layout-h", l.h_token)
+		}
 		dim => {
 			$out = $out.append(Engine.attr("layout-h", Primitive.encode_dim(dim)))
 		}
@@ -2401,7 +3560,9 @@ append_static_layout_attrs = |attrs, l| {
 		}
 	}
 	match l.min_h {
-		Auto => {}
+		Auto => {
+			$out = append_non_empty_attr($out, "layout-min-h", l.min_h_token)
+		}
 		dim => {
 			$out = $out.append(Engine.attr("layout-min-h", Primitive.encode_dim(dim)))
 		}
@@ -2430,10 +3591,44 @@ append_static_layout_attrs = |attrs, l| {
 	if l.stack_below > 0.0 {
 		$out = $out.append(Engine.attr("layout-stack-below", l.stack_below.to_str()))
 	}
-	match Primitive.encode_grid_columns(l.grid_columns) {
+	match Primitive.encode_grid_tracks_presence(l.grid_tracks) {
 		Absent => {}
-		Present(cols) => {
-			$out = $out.append(Engine.attr("layout-grid-columns", cols))
+		Present(tracks) => {
+			$out = $out.append(Engine.attr("layout-grid-tracks", tracks))
+		}
+	}
+	match Primitive.encode_grid_tracks_presence(l.grid_row_tracks) {
+		Absent => {}
+		Present(tracks) => {
+			$out = $out.append(Engine.attr("layout-grid-row-tracks", tracks))
+		}
+	}
+	match l.grid_col_start {
+		AutoPlace => {}
+		Line(n) => {
+			if n >= 1 {
+				$out = $out.append(Engine.attr("layout-grid-col-start", n.to_str()))
+			}
+		}
+	}
+	if l.grid_col_span > 1 {
+		$out = $out.append(Engine.attr("layout-grid-col-span", l.grid_col_span.to_str()))
+	}
+	match l.grid_row_start {
+		AutoPlace => {}
+		Line(n) => {
+			if n >= 1 {
+				$out = $out.append(Engine.attr("layout-grid-row-start", n.to_str()))
+			}
+		}
+	}
+	if l.grid_row_span > 1 {
+		$out = $out.append(Engine.attr("layout-grid-row-span", l.grid_row_span.to_str()))
+	}
+	match Primitive.encode_sticky_edge(l.sticky) {
+		Absent => {}
+		Present(edge) => {
+			$out = $out.append(Engine.attr("layout-sticky", edge))
 		}
 	}
 	if l.row_gap > 0.0 {
@@ -2541,11 +3736,17 @@ append_static_text_paint_attrs = |attrs, s| {
 	if s.line_height > 0.0 {
 		$out = $out.append(Engine.attr("text-line-height", s.line_height.to_str()))
 	}
-	if s.italic {
-		$out = $out.append(Engine.attr("text-italic", "true"))
+	match s.slant {
+		Normal => {}
+		Italic => {
+			$out = $out.append(Engine.attr("text-italic", "true"))
+		}
 	}
-	if s.tabular {
-		$out = $out.append(Engine.attr("text-tabular", "true"))
+	match s.numerals {
+		Proportional => {}
+		Tabular => {
+			$out = $out.append(Engine.attr("text-tabular", "true"))
+		}
 	}
 	$out = append_non_empty_attr($out, "hover-color", s.hover_color)
 	$out = append_non_empty_attr($out, "pressed-color", s.pressed_color)
@@ -2636,6 +3837,12 @@ append_static_text_edit_style_attrs = |attrs, s| {
 	}
 	if s.font_size != 14.0 {
 		$out = $out.append(Engine.attr("font-size", s.font_size.to_str()))
+	}
+	if s.text_align != Start {
+		$out = $out.append(Engine.attr("text-align", Primitive.encode_text_align(s.text_align)))
+	}
+	if s.numerals == Tabular {
+		$out = $out.append(Engine.attr("text-tabular", "true"))
 	}
 	if !s.color_token.is_empty() {
 		$out = $out.append(Engine.attr("color", s.color_token))
@@ -2739,6 +3946,26 @@ append_static_a11y_attrs = |attrs, a| {
 		$out = $out.append(Engine.attr("a11y-hidden", "true"))
 	}
 	$out = append_non_empty_attr($out, "a11y-role-description", a.role_description)
+	match a.pos_in_set {
+		Unset => {}
+		Pos(n) => {
+			$out = $out.append(Engine.attr("a11y-pos-in-set", n.to_str()))
+		}
+	}
+	match a.set_size {
+		Unset => {}
+		Size(n) => {
+			$out = $out.append(Engine.attr("a11y-set-size", n.to_str()))
+		}
+	}
+	if a.landmark {
+		$out = $out.append(Engine.attr("a11y-landmark", "true"))
+	}
+	if a.required {
+		$out = $out.append(Engine.attr("a11y-required", "true"))
+	}
+	$out = append_non_empty_attr($out, "a11y-active-descendant", a.active_descendant)
+	$out = append_non_empty_attr($out, "a11y-controls", a.controls)
 	$out
 }
 
@@ -2760,6 +3987,12 @@ static_input_attr_count = |input| {
 	match input.pick {
 		Auto => {}
 		Pick(_) => {
+			$n = $n + 1
+		}
+	}
+	match input.wheel_policy {
+		Default => {}
+		CaptureWhenFocused => {
 			$n = $n + 1
 		}
 	}
@@ -2811,6 +4044,12 @@ static_input_attr_count = |input| {
 			$n = $n + 1
 		}
 	}
+	match input.on_wheel {
+		NoHandler => {}
+		Handle(_) => {
+			$n = $n + 1
+		}
+	}
 	match input.on_a11y_action {
 		NoHandler => {}
 		Handle(_) => {
@@ -2842,6 +4081,12 @@ append_static_input_attrs = |attrs, input| {
 		Auto => {}
 		Pick(mode) => {
 			$out = $out.append(Engine.attr("pick", Primitive.encode_pick(mode)))
+		}
+	}
+	match input.wheel_policy {
+		Default => {}
+		CaptureWhenFocused => {
+			$out = $out.append(Engine.attr("wheel-policy", Primitive.encode_wheel_policy(CaptureWhenFocused)))
 		}
 	}
 	match input.on_click {
@@ -2895,6 +4140,12 @@ append_static_input_attrs = |attrs, input| {
 			$out = $out.append(Engine.on("key-up", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_key(p))))
 		}
 	}
+	match input.on_wheel {
+		NoHandler => {}
+		Handle(handler) => {
+			$out = $out.append(Engine.on("wheel", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_wheel(p))))
+		}
+	}
 	match input.on_a11y_action {
 		NoHandler => {}
 		Handle(handler) => {
@@ -2908,8 +4159,8 @@ append_layout_attrs : List(Attr(ctx)), Signal(ctx, Primitive.Layout) -> List(Att
 append_layout_attrs = |attrs, sig| {
 	var $out = attrs
 	$out = $out.append(Engine.attr_s("layout-dir", sig.map(|l| Primitive.encode_dir(l.dir))))
-	$out = $out.append(Engine.attr_presence("layout-gap", sig.map(|l| if (l.gap != 0.0) Present(l.gap.to_str()) else Absent)))
-	$out = $out.append(Engine.attr_presence("layout-pad", sig.map(|l| if (has_non_zero_edges(l.pad)) Present(Primitive.encode_edges(l.pad)) else Absent)))
+	$out = $out.append(Engine.attr_presence("layout-gap", sig.map(|l| if (!l.gap_token.is_empty()) Present(l.gap_token) else if (l.gap != 0.0) Present(l.gap.to_str()) else Absent)))
+	$out = $out.append(Engine.attr_presence("layout-pad", sig.map(|l| if (!l.pad_token.is_empty()) Present(l.pad_token) else if (has_non_zero_edges(l.pad)) Present(Primitive.encode_edges(l.pad)) else Absent)))
 	$out = $out.append(Engine.attr_presence("layout-margin", sig.map(|l| if (has_non_zero_edges(l.layout_margin)) Present(Primitive.encode_edges(l.layout_margin)) else Absent)))
 	$out = $out.append(Engine.attr_s("layout-align", sig.map(|l| Primitive.encode_align(l.align))))
 	$out = $out.append(Engine.attr_presence("layout-align-self", sig.map(|l| if (l.align_self != Auto) Present(Primitive.encode_align_self(l.align_self)) else Absent)))
@@ -2917,17 +4168,73 @@ append_layout_attrs = |attrs, sig| {
 	$out = $out.append(Engine.attr_s("layout-justify", sig.map(|l| Primitive.encode_justify(l.justify))))
 	$out = $out.append(Engine.attr_presence("layout-grow", sig.map(|l| if (l.grow != 0.0) Present(l.grow.to_str()) else Absent)))
 	$out = $out.append(Engine.attr_presence("layout-shrink", sig.map(|l| if (l.shrink != 1.0) Present(l.shrink.to_str()) else Absent)))
-	$out = $out.append(Engine.attr_presence("layout-w", sig.map(|l| optional_dim(l.w))))
-	$out = $out.append(Engine.attr_presence("layout-h", sig.map(|l| optional_dim(l.h))))
+	$out = $out.append(
+		Engine.attr_presence(
+			"layout-w",
+			sig.map(
+				|l| match l.w {
+					Auto => optional_str(l.w_token)
+					dim => Present(Primitive.encode_dim(dim))
+				},
+			),
+		),
+	)
+	$out = $out.append(
+		Engine.attr_presence(
+			"layout-h",
+			sig.map(
+				|l| match l.h {
+					Auto => optional_str(l.h_token)
+					dim => Present(Primitive.encode_dim(dim))
+				},
+			),
+		),
+	)
 	$out = $out.append(Engine.attr_presence("layout-min-w", sig.map(|l| optional_dim(l.min_w))))
-	$out = $out.append(Engine.attr_presence("layout-min-h", sig.map(|l| optional_dim(l.min_h))))
+	$out = $out.append(
+		Engine.attr_presence(
+			"layout-min-h",
+			sig.map(
+				|l| match l.min_h {
+					Auto => optional_str(l.min_h_token)
+					dim => Present(Primitive.encode_dim(dim))
+				},
+			),
+		),
+	)
 	$out = $out.append(Engine.attr_presence("layout-max-w", sig.map(|l| optional_dim(l.max_w))))
 	$out = $out.append(Engine.attr_presence("layout-max-h", sig.map(|l| optional_dim(l.max_h))))
 	$out = $out.append(Engine.attr_presence("layout-pos", sig.map(|l| if (l.pos == Absolute) Present("absolute") else Absent)))
 	$out = $out.append(Engine.attr_presence("layout-inset", sig.map(|l| if (has_any_inset(l.inset)) Present(Primitive.encode_insets(l.inset)) else Absent)))
 	$out = $out.append(Engine.attr_presence("layout-wrap", sig.map(|l| if (l.wrap) Present("wrap") else Absent)))
 	$out = $out.append(Engine.attr_presence("layout-stack-below", sig.map(|l| if (l.stack_below > 0.0) Present(l.stack_below.to_str()) else Absent)))
-	$out = $out.append(Engine.attr_presence("layout-grid-columns", sig.map(|l| Primitive.encode_grid_columns(l.grid_columns))))
+	$out = $out.append(Engine.attr_presence("layout-grid-tracks", sig.map(|l| Primitive.encode_grid_tracks_presence(l.grid_tracks))))
+	$out = $out.append(Engine.attr_presence("layout-grid-row-tracks", sig.map(|l| Primitive.encode_grid_tracks_presence(l.grid_row_tracks))))
+	$out = $out.append(
+		Engine.attr_presence(
+			"layout-grid-col-start",
+			sig.map(
+				|l| match l.grid_col_start {
+					AutoPlace => Absent
+					Line(n) => if (n >= 1) Present(n.to_str()) else Absent
+				},
+			),
+		),
+	)
+	$out = $out.append(Engine.attr_presence("layout-grid-col-span", sig.map(|l| if (l.grid_col_span > 1) Present(l.grid_col_span.to_str()) else Absent)))
+	$out = $out.append(
+		Engine.attr_presence(
+			"layout-grid-row-start",
+			sig.map(
+				|l| match l.grid_row_start {
+					AutoPlace => Absent
+					Line(n) => if (n >= 1) Present(n.to_str()) else Absent
+				},
+			),
+		),
+	)
+	$out = $out.append(Engine.attr_presence("layout-grid-row-span", sig.map(|l| if (l.grid_row_span > 1) Present(l.grid_row_span.to_str()) else Absent)))
+	$out = $out.append(Engine.attr_presence("layout-sticky", sig.map(|l| Primitive.encode_sticky_edge(l.sticky))))
 	$out = $out.append(Engine.attr_presence("layout-row-gap", sig.map(|l| if (l.row_gap > 0.0) Present(l.row_gap.to_str()) else Absent)))
 	$out = $out.append(Engine.attr_presence("layout-col-gap", sig.map(|l| if (l.col_gap > 0.0) Present(l.col_gap.to_str()) else Absent)))
 	$out
@@ -2985,8 +4292,28 @@ append_text_paint_attrs = |attrs, sig| {
 	$out = $out.append(Engine.attr_s("text-align", sig.map(|s| Primitive.encode_text_align(s.align))))
 	$out = $out.append(Engine.attr_s("text-wrap", sig.map(|s| Primitive.encode_text_wrap(s.wrap))))
 	$out = $out.append(Engine.attr_presence("text-line-height", sig.map(|s| if (s.line_height > 0.0) Present(s.line_height.to_str()) else Absent)))
-	$out = $out.append(Engine.attr_presence("text-italic", sig.map(|s| if (s.italic) Present("true") else Absent)))
-	$out = $out.append(Engine.attr_presence("text-tabular", sig.map(|s| if (s.tabular) Present("true") else Absent)))
+	$out = $out.append(
+		Engine.attr_presence(
+			"text-italic",
+			sig.map(
+				|s| match s.slant {
+					Normal => Absent
+					Italic => Present("true")
+				},
+			),
+		),
+	)
+	$out = $out.append(
+		Engine.attr_presence(
+			"text-tabular",
+			sig.map(
+				|s| match s.numerals {
+					Proportional => Absent
+					Tabular => Present("true")
+				},
+			),
+		),
+	)
 	$out
 }
 
@@ -3172,6 +4499,32 @@ append_a11y_attrs = |attrs, sig| {
 	)
 	$out = $out.append(Engine.attr_presence("a11y-hidden", sig.map(|a| if (a.hidden) Present("true") else Absent)))
 	$out = $out.append(Engine.attr_presence("a11y-role-description", sig.map(|a| optional_str(a.role_description))))
+	$out = $out.append(
+		Engine.attr_presence(
+			"a11y-pos-in-set",
+			sig.map(
+				|a| match a.pos_in_set {
+					Unset => Absent
+					Pos(n) => Present(n.to_str())
+				},
+			),
+		),
+	)
+	$out = $out.append(
+		Engine.attr_presence(
+			"a11y-set-size",
+			sig.map(
+				|a| match a.set_size {
+					Unset => Absent
+					Size(n) => Present(n.to_str())
+				},
+			),
+		),
+	)
+	$out = $out.append(Engine.attr_presence("a11y-landmark", sig.map(|a| if (a.landmark) Present("true") else Absent)))
+	$out = $out.append(Engine.attr_presence("a11y-required", sig.map(|a| if (a.required) Present("true") else Absent)))
+	$out = $out.append(Engine.attr_presence("a11y-active-descendant", sig.map(|a| optional_str(a.active_descendant))))
+	$out = $out.append(Engine.attr_presence("a11y-controls", sig.map(|a| optional_str(a.controls))))
 	$out
 }
 
@@ -3187,6 +4540,12 @@ input_attr_count = |input| {
 	match input.pick {
 		Auto => {}
 		Pick(_) => {
+			$n = $n + 1
+		}
+	}
+	match input.wheel_policy {
+		Default => {}
+		CaptureWhenFocused => {
 			$n = $n + 1
 		}
 	}
@@ -3238,6 +4597,12 @@ input_attr_count = |input| {
 			$n = $n + 1
 		}
 	}
+	match input.on_wheel {
+		NoHandler => {}
+		Handle(_) => {
+			$n = $n + 1
+		}
+	}
 	match input.on_a11y_action {
 		NoHandler => {}
 		Handle(_) => {
@@ -3260,6 +4625,12 @@ append_input_attrs = |attrs, input| {
 		Auto => {}
 		Pick(mode) => {
 			$out = $out.append(Engine.attr("pick", Primitive.encode_pick(mode)))
+		}
+	}
+	match input.wheel_policy {
+		Default => {}
+		CaptureWhenFocused => {
+			$out = $out.append(Engine.attr("wheel-policy", Primitive.encode_wheel_policy(CaptureWhenFocused)))
 		}
 	}
 	match input.on_click {
@@ -3313,6 +4684,12 @@ append_input_attrs = |attrs, input| {
 			$out = $out.append(Engine.on("key-up", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_key(p))))
 		}
 	}
+	match input.on_wheel {
+		NoHandler => {}
+		Handle(handler) => {
+			$out = $out.append(Engine.on("wheel", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_wheel(p))))
+		}
+	}
 	match input.on_a11y_action {
 		NoHandler => {}
 		Handle(handler) => {
@@ -3326,17 +4703,169 @@ append_input_attrs = |attrs, input| {
 bind_buffer_kind : U16
 bind_buffer_kind = 121
 
+scene_scroll_kind : U16
+scene_scroll_kind = 122
+
+encode_scroll_behavior_byte : Primitive.ScrollBehavior -> U8
+encode_scroll_behavior_byte = |b| match b {
+	Instant => 0
+	Smooth => 1
+}
+
+encode_grid_track_min : Primitive.GridTrackMin -> Str
+encode_grid_track_min = |t| match t {
+	MinPx(v) => "${v.to_str()}px"
+	MinPct(p) => "${p.to_str()}%"
+	MinAuto => "auto"
+	MinContent => "min-content"
+	MaxContent => "max-content"
+}
+
+encode_grid_track_max : Primitive.GridTrackMax -> Str
+encode_grid_track_max = |t| match t {
+	MaxPx(v) => "${v.to_str()}px"
+	MaxPct(p) => "${p.to_str()}%"
+	MaxFr(v) => "${v.to_str()}fr"
+	MaxAuto => "auto"
+	MinContent => "min-content"
+	MaxContent => "max-content"
+}
+
+encode_grid_track_simple : Primitive.GridTrackSimple -> Str
+encode_grid_track_simple = |t| match t {
+	SimplePx(v) => "${v.to_str()}px"
+	SimplePct(p) => "${p.to_str()}%"
+	SimpleFr(v) => "${v.to_str()}fr"
+	SimpleAuto => "auto"
+	SimpleMinMax(mn, mx) => "minmax(${encode_grid_track_min(mn)},${encode_grid_track_max(mx)})"
+}
+
+encode_one_grid_track : Primitive.GridTrack -> Str
+encode_one_grid_track = |t| match t {
+	Px(v) => "${v.to_str()}px"
+	Pct(p) => "${p.to_str()}%"
+	Fr(v) => "${v.to_str()}fr"
+	Auto => "auto"
+	MinContent => "min-content"
+	MaxContent => "max-content"
+	MinMax(mn, mx) => "minmax(${encode_grid_track_min(mn)},${encode_grid_track_max(mx)})"
+	RepeatFixed(n, inner) => "repeat(${n.max(1).to_str()},${encode_grid_track_simple(inner)})"
+	RepeatAutoFill(inner) => "repeat(auto-fill,${encode_grid_track_simple(inner)})"
+	RepeatAutoFit(inner) => "repeat(auto-fit,${encode_grid_track_simple(inner)})"
+}
+
+decode_drop_placement : Str -> Try(Primitive.DropPlacement, Primitive.DragDropError)
+decode_drop_placement = |word| match word {
+	"before" => Ok(Before)
+	"after" => Ok(After)
+	"inside" => Ok(Inside)
+	_ => Err(UnknownPlacement(word))
+}
+
 ## `canvas-world` when the attribute is absent.
 default_world : Geometry.WorldRect
 default_world = Geometry.WorldRect.{ x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
 
+bind_raster_kind : U16
+bind_raster_kind = 120
+
+parse_viewport_phase : Str -> Try(Primitive.ViewportPhase, Str)
+parse_viewport_phase = |phase_s|
+	if phase_s == "begin" {
+		Ok(Begin)
+	} else if phase_s == "update" {
+		Ok(Update)
+	} else if phase_s == "end" {
+		Ok(End)
+	} else if phase_s == "cancel" {
+		Ok(Cancel)
+	} else {
+		Err(phase_s)
+	}
+
+parse_lasso_points : Str -> Try(List(Primitive.LassoPoint), Str)
+parse_lasso_points = |text| {
+	if text.is_empty() {
+		return Ok([])
+	}
+	pairs = text.split_on(";")
+	var $out = List.with_capacity(pairs.len())
+	for pair in pairs {
+		match pair.split_on(",") {
+			[x_s, y_s] => {
+				x = parse_finite_f64(x_s) ? |_| pair
+				y = parse_finite_f64(y_s) ? |_| pair
+				$out = $out.append(Primitive.LassoPoint.{ x, y })
+			}
+			_ => return Err(pair)
+		}
+	}
+	Ok($out)
+}
+
+bind_layer_image_command : U64, Primitive.LayerImageSource -> Engine.Command
+bind_layer_image_command = |binding, source| match source {
+	NoImage | PackagedImage(_) => EngineHost.service_command({
+		kind: bind_raster_kind,
+		payload: ServiceWire.put_u64([], binding).append(0),
+		handles: [],
+	})
+	RawRgba({ width, height, rgba }) => EngineHost.service_command({
+		kind: bind_raster_kind,
+		payload: ServiceWire.put_u32(ServiceWire.put_u32(ServiceWire.put_u32(ServiceWire.put_u64([], binding).append(1), width), height), rgba.len().to_u32_wrap()).concat(rgba),
+		handles: [],
+	})
+	FileRaster(file) => {
+		{ start, len, .. } = FileInternal.file_ref(file)
+		EngineHost.service_command({
+			kind: bind_raster_kind,
+			payload: ServiceWire.put_u64(ServiceWire.put_u64(ServiceWire.put_u64([], binding).append(2), start), len),
+			handles: [FileInternal.blob_handle(file)],
+		})
+	}
+}
+
+mount_layer_inner :
+	Attr(ctx), Signal(ctx, U64), List((Engine.AttrName, Str)), Primitive.A11y, List(Primitive.ColumnWire(ctx)), Signal(ctx, Primitive.HoverStyle), Signal(ctx, Primitive.LayerClip), [NoHandler, Handle(HandlerOf(ctx, Try(Primitive.BufferErrorEvent, Primitive.BufferErrorDecodeError)))], List(Elem(ctx)) -> Elem(ctx)
+mount_layer_inner = |bind, binding, statics, a11y, wires, hover, clip, on_buffer_error, extra_children| {
+	parts = wires.map(|wire| column_parts(binding, wire))
+	err_count = match on_buffer_error {
+		NoHandler => 0
+		Handle(_) => 1
+	}
+	a11y_cap = if (a11y == default_a11y) 0 else 4
+	var $attrs = List.with_capacity(4 + statics.len() + a11y_cap + parts.len() + err_count)
+	$attrs = $attrs.append(bind)
+	$attrs = $attrs.append(Engine.attr_presence("layer-hover-fill", hover.map(|h| optional_color(h.fill))))
+	$attrs = $attrs.append(Engine.attr_presence("layer-hover-stroke", hover.map(|h| optional_color(h.stroke))))
+	$attrs = $attrs.append(Engine.attr_presence("layer-clip", clip.map(Primitive.encode_layer_clip)))
+	for (name, value) in statics {
+		$attrs = $attrs.append(Engine.attr(name, value))
+	}
+	$attrs = append_static_a11y_attrs($attrs, a11y)
+	var $slots = List.with_capacity(parts.len() * 2 + extra_children.len())
+	for part in parts {
+		$attrs = append_all($attrs, part.attrs)
+		$slots = append_all($slots, part.slots)
+	}
+	$slots = append_all($slots, extra_children)
+	match on_buffer_error {
+		NoHandler => {}
+		Handle(handler) => {
+			$attrs = $attrs.append(Engine.on("buffer-error", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_buffer_error(p))))
+		}
+	}
+	Engine.element("prim-layer", $attrs, $slots)
+}
+
 put_u16 : List(U8), U16 -> List(U8)
 put_u16 = |bytes, value| bytes.append(value.to_u8_wrap()).append(value.shr_zf_wrap(8).to_u8_wrap())
 
-optional_color : [Keep, Color(Primitive.Rgba)] -> [Absent, Present(Str)]
+optional_color : [Keep, Color(Primitive.Rgba), Token(Str)] -> [Absent, Present(Str)]
 optional_color = |color| match color {
 	Keep => Absent
 	Color(c) => Present(SystemFacts.format_rgba(c))
+	Token(tok) => Present(tok)
 }
 
 ## Choose the attribute or the slot for a per-mark column of `count`
@@ -3374,6 +4903,7 @@ column_parts = |binding, wire| match wire {
 ## A float channel; a constant equal to `omit` is left to the host default.
 f32_channel : Engine.AttrName, U16, Primitive.Channel(ctx, F32), [Always, OmitAt(F32)] -> Primitive.ColumnWire(ctx)
 f32_channel = |name, slot, channel, omit| match channel {
+	Default => AttrOnly(name, Engine.const(Absent))
 	Same(value) =>
 		AttrOnly(
 			name,
@@ -3387,8 +4917,26 @@ f32_channel = |name, slot, channel, omit| match channel {
 	PerMark(values) => AttrOrSlot(name, slot, values.map(Primitive.f32_column_plan))
 }
 
+## A u32 channel; a constant equal to `omit` is left to the host default.
+u32_channel : Engine.AttrName, U16, Primitive.Channel(ctx, U32), [Always, OmitAt(U32)] -> Primitive.ColumnWire(ctx)
+u32_channel = |name, slot, channel, omit| match channel {
+	Default => AttrOnly(name, Engine.const(Absent))
+	Same(value) =>
+		AttrOnly(
+			name,
+			value.map(
+				|v| match omit {
+					OmitAt(default) if v == default => Absent
+					_ => Present(v.to_str())
+				},
+			),
+		)
+	PerMark(values) => AttrOrSlot(name, slot, values.map(Primitive.u32_column_plan))
+}
+
 color_channel : Engine.AttrName, U16, Primitive.Channel(ctx, Primitive.MarkColor) -> Primitive.ColumnWire(ctx)
 color_channel = |name, slot, channel| match channel {
+	Default => AttrOnly(name, Engine.const(Absent))
 	Same(value) => AttrOnly(name, value.map(color_attr))
 	PerMark(values) => AttrOrSlot(name, slot, values.map(Primitive.color_column_plan))
 }
@@ -3397,38 +4945,53 @@ color_attr : Primitive.MarkColor -> [Absent, Present(Str)]
 color_attr = |color| match color {
 	NoColor => Absent
 	Color(rgba) => Present(SystemFacts.format_rgba(rgba))
+	Token(tok) => Present(tok)
 }
 
 ## `layer-fill` / slot 1; a set gradient takes the attribute and clears the slot.
-fill_wire : Primitive.Channel(ctx, Primitive.MarkColor), Signal(ctx, [NoGradient, Gradient(Primitive.Gradient)]) -> Primitive.ColumnWire(ctx)
-fill_wire = |channel, gradient| match channel {
-	Same(value) =>
-		AttrOnly(
-			"layer-fill",
-			{ value, gradient }.Engine.Signal.map(
-				|{ value: color, gradient: current }| match current {
-					Gradient(g) => Present(Primitive.encode_gradient(g))
-					NoGradient => color_attr(color)
-				},
-			),
-		)
-	PerMark(values) =>
-		AttrOrSlot(
-			"layer-fill",
-			1,
-			{ values, gradient }.Engine.Signal.map(
-				|{ values: colors, gradient: current }| match current {
-					Gradient(g) => { attr: Present(Primitive.encode_gradient(g)), slot: ClearSlot }
-					NoGradient => Primitive.color_column_plan(colors)
-				},
-			),
-		)
+fill_wire : Primitive.Channel(ctx, Primitive.MarkColor), Primitive.LayerGradient(ctx) -> Primitive.ColumnWire(ctx)
+fill_wire = |channel, gradient_opt| match gradient_opt {
+	NoFillGradient => color_channel("layer-fill", 1, channel)
+	FillGradient(gradient) => match channel {
+		Default =>
+			AttrOnly(
+				"layer-fill",
+				gradient.map(
+					|current| match current {
+						Gradient(g) => Present(Primitive.encode_gradient(g))
+						NoGradient => Absent
+					},
+				),
+			)
+		Same(value) =>
+			AttrOnly(
+				"layer-fill",
+				{ value, gradient }.Engine.Signal.map(
+					|{ value: color, gradient: current }| match current {
+						Gradient(g) => Present(Primitive.encode_gradient(g))
+						NoGradient => color_attr(color)
+					},
+				),
+			)
+		PerMark(values) =>
+			AttrOrSlot(
+				"layer-fill",
+				1,
+				{ values, gradient }.Engine.Signal.map(
+					|{ values: colors, gradient: current }| match current {
+						Gradient(g) => { attr: Present(Primitive.encode_gradient(g)), slot: ClearSlot }
+						NoGradient => Primitive.color_column_plan(colors)
+					},
+				),
+			)
+	}
 }
 
 ## A per-mark float column that only travels as an attribute (`a` is a
 ## constant, `a,b,...` one value per mark).
 f32_attr_channel : Engine.AttrName, Primitive.Channel(ctx, F32), F32 -> Primitive.ColumnWire(ctx)
 f32_attr_channel = |name, channel, default| match channel {
+	Default => AttrOnly(name, Engine.const(Absent))
 	Same(value) => AttrOnly(name, value.map(|v| if (v == default) Absent else Present(v.to_str())))
 	PerMark(values) => AttrOnly(name, values.map(|list| if (list.is_empty()) Absent else Present(Primitive.encode_f32_list(list))))
 }
@@ -3455,6 +5018,7 @@ layer_columns = |props| {
 			AttrOrSlot("layer-y", 4, marks.y.map(Primitive.f32_column_plan)),
 			f32_channel("layer-size", 8, marks.size, Always),
 			f32_channel("layer-rotation", 9, marks.rotation, OmitAt(0.0)),
+			u32_channel("layer-symbol-index", 17, marks.symbol_index, OmitAt(0)),
 		]
 		Labels(marks) => {
 			priority = match marks.priority {
@@ -3466,8 +5030,16 @@ layer_columns = |props| {
 				AttrOrSlot("layer-y", 4, marks.y.map(Primitive.f32_column_plan)),
 				AttrOrSlot("layer-text", 14, marks.text.map(Primitive.label_column_plan)),
 				f32_attr_channel("layer-font-size", marks.font_size, 12.0),
+				f32_channel("layer-label-rotation", 9, marks.rotation, OmitAt(0.0)),
 			].concat(priority)
 		}
+		Images(marks) => [
+			AttrOrSlot("layer-x", 3, marks.x.map(Primitive.f32_column_plan)),
+			f32_channel("layer-y", 4, marks.y, Always),
+			f32_channel("layer-w", 5, marks.w, Always),
+			f32_channel("layer-h", 6, marks.h, Always),
+			AttrOnly("layer-image-ids", marks.image_ids.map(|list| if (list.is_empty()) Absent else Present(Primitive.encode_u32_list(list)))),
+		]
 	}
 	ids = match props.ids {
 		DefaultIds => []
@@ -3479,14 +5051,24 @@ layer_columns = |props| {
 		(_, Unlabelled) => []
 		(_, Labelled({ labels: values, .. })) => [AttrOrSlot("layer-a11y-labels", 14, values.map(Primitive.label_column_plan))]
 	}
+	visible = match props.visible {
+		AllMarksVisible => []
+		Visible(sig) => [AttrOrSlot("layer-visible", 11, sig.map(Primitive.visibility_plan))]
+	}
+	order = match props.order {
+		DefaultOrder => []
+		Order(sig) => [AttrOrSlot("layer-order", 12, sig.map(Primitive.order_plan))]
+	}
 	geometric
 		.concat([
 			fill_wire(props.fill, props.fill_gradient),
 			color_channel("layer-stroke", 2, props.stroke),
 			f32_channel("layer-opacity", 10, props.opacity, OmitAt(1.0)),
-			AttrOrSlot("layer-visible", 11, props.visible.map(Primitive.visibility_plan)),
-			AttrOrSlot("layer-order", 12, props.order.map(Primitive.order_plan)),
+			f32_channel("layer-stroke-width", 15, props.stroke_width, OmitAt(1.0)),
+			u32_channel("layer-stroke-dash-index", 16, props.dash_index, OmitAt(0)),
 		])
+		.concat(visible)
+		.concat(order)
 		.concat(ids)
 		.concat(labels)
 }
@@ -3508,14 +5090,21 @@ layer_static_pairs = |props| {
 			[("layer-kind", "labels")]
 				.concat(pair_when(marks.anchor != Center, "layer-label-anchor", Primitive.encode_label_anchor(marks.anchor)))
 				.concat(pair_when(marks.offset_x != 0.0 or marks.offset_y != 0.0, "layer-label-offset", "${marks.offset_x.to_str()},${marks.offset_y.to_str()}"))
+				.concat(pair_when(marks.font_weight != 400, "layer-font-weight", marks.font_weight.to_str()))
+				.concat(pair_when(marks.numerals == Tabular, "layer-text-tabular", "true"))
+				.concat(pair_when(marks.padding != 2.0, "layer-label-padding", marks.padding.to_str()))
+				.concat(pair_when(marks.collide == NoCollide, "layer-label-collide", "none"))
+		Images(marks) =>
+			[("layer-kind", "images")]
+				.concat(pair_when(marks.sampling != Linear, "layer-image-sampling", Primitive.encode_image_sampling(marks.sampling)))
 	}
 	[("layer-key", props.key)]
 		.concat(kind_pairs)
-		.concat(pair_when(props.stroke_width != 1.0, "layer-stroke-width", props.stroke_width.to_str()))
 		.concat(pair_when(props.stroke_scaling != Screen, "layer-stroke-scaling", Primitive.encode_stroke_scaling(props.stroke_scaling)))
 		.concat(pair_when(props.join != Miter, "layer-stroke-join", Primitive.encode_stroke_join(props.join)))
 		.concat(pair_when(props.cap != Butt, "layer-stroke-cap", Primitive.encode_stroke_cap(props.cap)))
 		.concat(pair_when(!props.dash.is_empty(), "layer-stroke-dash", Primitive.encode_dash(props.dash, props.dash_offset)))
+		.concat(pair_when(!props.dash_palette.is_empty(), "layer-stroke-dash-palette", Primitive.encode_dash_palette(props.dash_palette)))
 		.concat(pair_when(props.fill_rule != NonZero, "layer-fill-rule", Primitive.encode_fill_rule(props.fill_rule)))
 		.concat(pair_when(props.rect_radius > 0.0, "layer-rect-radius", props.rect_radius.to_str()))
 		.concat(pair_when(props.space != WorldSpace, "layer-space", Primitive.encode_layer_space(props.space)))
@@ -3578,9 +5167,12 @@ expect {
 		Toolbar,
 		Table,
 		Grid,
+		TreeGrid,
+		Header,
 		Row,
 		Cell,
 		ColumnHeader,
+		RowHeader,
 		Tree,
 		TreeItem,
 		Menu,
@@ -3594,8 +5186,25 @@ expect {
 		Figure,
 		List,
 		ListItem,
+		RowGroup,
+		MenuBar,
+		Navigation,
+		TabPanel,
+		Alert,
+		SpinButton,
 	].map(Primitive.encode_role)
-	actions = Primitive.encode_a11y_actions([Click, Focus, SetValue, Increment, Decrement])
+	actions = Primitive.encode_a11y_actions([
+		Click,
+		Focus,
+		SetValue,
+		Increment,
+		Decrement,
+		Expand,
+		Collapse,
+		Select,
+		AddToSelection,
+		RemoveFromSelection,
+	])
 	axes = [Y, X, Both].map(Primitive.encode_scroll_axis)
 	captures = [NoCapture, CaptureOnPress].map(Primitive.encode_capture)
 	borders == ["1", "1,1,2,1"]
@@ -3626,9 +5235,12 @@ expect {
 			"toolbar",
 			"table",
 			"grid",
+			"tree-grid",
+			"header",
 			"row",
 			"cell",
 			"column-header",
+			"row-header",
 			"tree",
 			"tree-item",
 			"menu",
@@ -3642,8 +5254,14 @@ expect {
 			"figure",
 			"list",
 			"list-item",
+			"row-group",
+			"menu-bar",
+			"navigation",
+			"tab-panel",
+			"alert",
+			"spin-button",
 		]
-		and actions == "click,focus,set-value,increment,decrement"
+		and actions == "click,focus,set-value,increment,decrement,expand,collapse,select,add-to-selection,remove-from-selection"
 		and axes == ["y", "x", "both"]
 		and captures == ["none", "on-press"]
 }
@@ -3712,18 +5330,31 @@ expect {
 		Primitive.decode_a11y_action("decrement"),
 		Primitive.decode_a11y_action("expand"),
 		Primitive.decode_a11y_action("collapse"),
+		Primitive.decode_a11y_action("select"),
+		Primitive.decode_a11y_action("add-to-selection"),
+		Primitive.decode_a11y_action("remove-from-selection"),
 		Primitive.decode_a11y_action("set-value:42.5"),
 	]
 	a11y_bad = ["", "focus", "set-value:", "set-value:nan", "unknown"]
 	scroll_ok = Primitive.decode_scroll("0,120.5,800,600,800,2400")
 	scroll_bad = ["", "0,120,800,600,800", "0,abc,800,600,800,2400"]
-	a11y_ok == [Ok(Click), Ok(Increment), Ok(Decrement), Ok(Expand), Ok(Collapse), Ok(SetValue(42.5))]
+	a11y_ok == [
+		Ok(Click),
+		Ok(Increment),
+		Ok(Decrement),
+		Ok(Expand),
+		Ok(Collapse),
+		Ok(Select),
+		Ok(AddToSelection),
+		Ok(RemoveFromSelection),
+		Ok(SetValue(42.5)),
+	]
 		and a11y_bad.all(|p| Primitive.decode_a11y_action(p).is_err())
 		and scroll_ok == Ok(Primitive.ScrollEvent.{ x: 0.0, y: 120.5, view_w: 800.0, view_h: 600.0, content_w: 800.0, content_h: 2400.0 })
 		and scroll_bad.all(|p| Primitive.decode_scroll(p).is_err())
 }
 
-## Layout defaults and Wave 3/4 `wrap` + `stack_below` fields preserve zero defaults and mount cleanly.
+## Layout defaults and responsive `wrap` + `stack_below` fields preserve zero defaults and mount cleanly.
 expect {
 	defaults = Primitive.Layout.{}
 	responsive = Primitive.Layout.{ dir: Row, wrap: Bool.True, stack_below: 640.0 }
@@ -3793,12 +5424,12 @@ expect {
 	fits = [Contain, Cover, Fill, NoFit].map(Primitive.encode_canvas_fit)
 	spaces = [WorldSpace, ScreenSpace].map(Primitive.encode_layer_space)
 	world = Primitive.encode_world_rect(Geometry.WorldRect.{ x: -1.5, y: 0.0, w: 12.0, h: 40.0 })
-	viewport = Primitive.encode_viewport(Primitive.Viewport.{ tx: 4.0, ty: -2.5, scale: 2.0 })
+	viewport = Primitive.encode_viewport(Geometry.Viewport.{ tx: 4.0, ty: -2.5, scale_x: 2.0, scale_y: 3.0 })
 	fits == ["contain", "cover", "fill", "none"]
 		and spaces == ["world", "screen"]
 		and world == "-1.5,0,12,40"
-		and viewport == "4,-2.5,2"
-		and Primitive.Viewport.rest == Primitive.Viewport.{}
+		and viewport == "4,-2.5,2,3"
+		and Primitive.Viewport.rest == Geometry.Viewport.{}
 }
 
 ## Per-mark attribute strings join colours with `;` (no colour is `#00000000`) and numbers and ids with `,`.
@@ -3946,7 +5577,7 @@ expect {
 							world: Engine.const(Geometry.WorldRect.{ x: 0.0, y: 0.0, w: 10.0, h: 10.0 }),
 							fit: Fill,
 							y_axis: YUp,
-							viewport: Engine.const(Primitive.Viewport.{ scale: 2.0 }),
+							viewport: Engine.const(Geometry.Viewport.{ scale_x: 2.0, scale_y: 2.0 }),
 							layout: Engine.const({ h: Px(120.0) }),
 							a11y: Engine.const({ role: Role(GraphicsDocument), name: "Chart" }),
 							on_mark: Handle(on_mark),
@@ -3956,7 +5587,7 @@ expect {
 								key: "regions",
 								kind: Shapes(Engine.const(InlineGeometry(Geometry.unit_square))),
 								fill: Same(Engine.const(Color(SystemFacts.rgb(0, 103, 192)))),
-								hover: Engine.const({ fill: Color(SystemFacts.rgb(0, 0, 0)) }),
+								hover: Hover(Engine.const({ fill: Color(SystemFacts.rgb(0, 0, 0)) })),
 								pick: PickFill,
 								a11y: Labelled({ name: "Regions", role_description: "region", labels: Engine.const(["Square"]) }),
 								on_buffer_error: Handle(on_buffer_error),
@@ -3966,14 +5597,14 @@ expect {
 								kind: Rects({ x: Engine.const([0.0, 1.0, 2.0]), y: Same(Engine.const(0.0)), w: Same(Engine.const(0.8)), h: PerMark(Engine.const([1.0, 3.0, 2.0])) }),
 								fill: PerMark(Engine.const([NoColor, Color(SystemFacts.rgb(1, 2, 3)), NoColor])),
 								rect_radius: 0.1,
-								visible: Engine.const(VisibleMask([Bool.True, Bool.False, Bool.True])),
-								order: Engine.const(DrawOrder([2, 1, 0])),
+								visible: Visible(Engine.const(VisibleMask([Bool.True, Bool.False, Bool.True]))),
+								order: Order(Engine.const(DrawOrder([2, 1, 0]))),
 							}),
 							Primitive.layer({
 								key: "series",
 								kind: Lines({ x: Engine.const([0.0, 5.0, 10.0]), y: Engine.const([0.0, 8.0, 4.0]), runs: Engine.const([3]) }),
 								stroke: Same(Engine.const(Color(SystemFacts.rgb(200, 0, 0)))),
-								stroke_width: 2.0,
+								stroke_width: Same(Engine.const(2.0)),
 								join: Round,
 								cap: Round,
 								dash: [4.0, 2.0],
@@ -4007,34 +5638,36 @@ expect {
 	linear = Primitive.encode_gradient(
 		Linear({
 			angle_deg: 90.0,
-			stops: [{ color: SystemFacts.rgb(255, 0, 0), offset: 0.0 }, { color: SystemFacts.rgba(0, 0, 255, 128), offset: 1.5 }],
+			stops: [Primitive.color_stop(SystemFacts.rgb(255, 0, 0), 0.0), Primitive.color_stop(SystemFacts.rgba(0, 0, 255, 128), 1.5)],
 		}),
 	)
-	radial = Primitive.encode_gradient(Radial({ cx: 0.5, cy: 0.25, r: 0.75, stops: [{ color: SystemFacts.rgb(1, 2, 3), offset: -1.0 }] }))
+	radial = Primitive.encode_gradient(Radial({ cx: 0.5, cy: 0.25, r: 0.75, stops: [Primitive.color_stop(SystemFacts.rgb(1, 2, 3), -1.0)] }))
+	token_grad = Primitive.encode_gradient(Linear({ angle_deg: 180.0, stops: [Primitive.token_stop("@viz.1*0.35", 0.0), Primitive.token_stop("@viz.1*0.0", 1.0)] }))
 	anchors = [Center, Top, Bottom, Left, Right, TopLeft, TopRight, BottomLeft, BottomRight].map(Primitive.encode_label_anchor)
 	Primitive.encode_focus_ring(HostFocusRing) == Absent
 		and ring == Present("#000000FF;#FFFFFFFF")
 		and linear == "linear(90,#FF0000FF@0,#0000FF80@1)"
 		and radial == "radial(0.5,0.25,0.75,#010203FF@0)"
+		and token_grad == "linear(180,@viz.1*0.35@0,@viz.1*0.0@1)"
 		and [Screen, World].map(Primitive.encode_size_space) == ["screen", "world"]
 		and anchors == ["center", "top", "bottom", "left", "right", "top-left", "top-right", "bottom-left", "bottom-right"]
 }
 
-## `viewport-change` decodes every phase and source and reports each malformed field.
+## `viewport-change` decodes canonical 7-field payloads (`scale_x`, `scale_y`) and reports each malformed field.
 expect {
-	begin = Primitive.decode_viewport_change("begin,4,-2.5,2,pointer,false")
-	phases = ["begin", "update", "end", "cancel"].map(|p| Primitive.decode_viewport_change("${p},0,0,1,app,false").map_ok(|c| c.phase))
-	sources = ["pointer", "wheel", "touchpad", "touch", "keyboard", "app"].map(|s| Primitive.decode_viewport_change("update,0,0,1,${s},true").map_ok(|c| c.source))
-	begin == Ok(Primitive.ViewportChange.{ phase: Begin, viewport: Primitive.Viewport.{ tx: 4.0, ty: -2.5, scale: 2.0 }, source: Pointer, momentum: Bool.False })
+	begin = Primitive.decode_viewport_change("begin,4,-2.5,2,3.5,pointer,false")
+	phases = ["begin", "update", "end", "cancel"].map(|p| Primitive.decode_viewport_change("${p},0,0,1,1,app,false").map_ok(|c| c.phase))
+	sources = ["pointer", "wheel", "touchpad", "touch", "keyboard", "app"].map(|s| Primitive.decode_viewport_change("update,0,0,1,1,${s},true").map_ok(|c| c.source))
+	begin == Ok(Primitive.ViewportChange.{ phase: Begin, viewport: Geometry.Viewport.{ tx: 4.0, ty: -2.5, scale_x: 2.0, scale_y: 3.5 }, source: Pointer, momentum: Bool.False })
 		and phases == [Ok(Begin), Ok(Update), Ok(End), Ok(Cancel)]
 		and sources == [Ok(Pointer), Ok(Wheel), Ok(Touchpad), Ok(Touch), Ok(Keyboard), Ok(App)]
-		and Primitive.decode_viewport_change("end,0,0,1,touchpad,true").map_ok(|c| c.momentum) == Ok(Bool.True)
+		and Primitive.decode_viewport_change("end,0,0,1,1,touchpad,true").map_ok(|c| c.momentum) == Ok(Bool.True)
 		and Primitive.decode_viewport_change("a,b") == Err(WrongFieldCount(2))
-		and Primitive.decode_viewport_change("go,0,0,1,app,false") == Err(InvalidPhase("go"))
-		and Primitive.decode_viewport_change("end,x,0,1,app,false") == Err(InvalidNumber(InvalidFloat("x")))
-		and Primitive.decode_viewport_change("end,0,0,1e39,app,false") == Err(InvalidNumber(NonFinite("1e39")))
-		and Primitive.decode_viewport_change("end,0,0,1,pen,false") == Err(InvalidSource("pen"))
-		and Primitive.decode_viewport_change("end,0,0,1,app,yes") == Err(InvalidMomentum("yes"))
+		and Primitive.decode_viewport_change("go,0,0,1,1,app,false") == Err(InvalidPhase("go"))
+		and Primitive.decode_viewport_change("end,x,0,1,1,app,false") == Err(InvalidNumber(InvalidFloat("x")))
+		and Primitive.decode_viewport_change("end,0,0,1e39,1,app,false") == Err(InvalidNumber(NonFinite("1e39")))
+		and Primitive.decode_viewport_change("end,0,0,1,1,pen,false") == Err(InvalidSource("pen"))
+		and Primitive.decode_viewport_change("end,0,0,1,1,app,yes") == Err(InvalidMomentum("yes"))
 }
 
 ## Mark UIA actions decode `mark:<layer>:<id>:click|focus`, keeping `:` inside the layer key, and `mark-focus` decodes as a mark event.
@@ -4086,7 +5719,7 @@ expect {
 							focus_ring: Engine.const(FocusRing({ outer: SystemFacts.rgb(0, 0, 0), inner: SystemFacts.rgb(255, 255, 255) })),
 							a11y: Engine.const({ role: Role(GraphicsDocument), name: "Scatter" }),
 							input: { focusable: Engine.const(Bool.True) },
-							paint: Engine.const({ gradient: Gradient(Linear({ angle_deg: 0.0, stops: [{ color: SystemFacts.rgb(255, 255, 255), offset: 0.0 }, { color: SystemFacts.rgb(0, 0, 0), offset: 1.0 }] })) }),
+							paint: Engine.const({ gradient: Gradient(Linear({ angle_deg: 0.0, stops: [Primitive.color_stop(SystemFacts.rgb(255, 255, 255), 0.0), Primitive.color_stop(SystemFacts.rgb(0, 0, 0), 1.0)] })) }),
 							on_mark: Handle(on_mark),
 							on_viewport: Handle(on_viewport),
 						},
@@ -4100,7 +5733,7 @@ expect {
 									size: PerMark(Engine.const([4.0, 8.0, 12.0])),
 									rotation: Same(Engine.const(0.5)),
 								}),
-								fill_gradient: Engine.const(Gradient(Radial({ cx: 0.5, cy: 0.5, r: 0.5, stops: [{ color: SystemFacts.rgb(0, 114, 178), offset: 1.0 }] }))),
+								fill_gradient: FillGradient(Engine.const(Gradient(Radial({ cx: 0.5, cy: 0.5, r: 0.5, stops: [Primitive.color_stop(SystemFacts.rgb(0, 114, 178), 1.0)] })))),
 								pick: PickFill,
 								preserve_color_in_high_contrast: Bool.True,
 								a11y: Labelled({ name: "Sites", role_description: "site", labels: Engine.const(["A", "B", "C"]) }),
@@ -4128,10 +5761,10 @@ expect {
 	bytes > 0
 }
 
-## `TextPaint` typography fields (`line_height`, `italic`, `tabular`) and `ScrollProps.extra_attrs` preserve defaults and mount cleanly.
+## `TextPaint` typography fields (`line_height`, `slant`, `numerals`) and `ScrollProps.extra_attrs` preserve defaults and mount cleanly.
 expect {
 	defaults = Primitive.TextPaint.{}
-	styled = Primitive.TextPaint.{ line_height: 24.0, italic: Bool.True, tabular: Bool.True }
+	styled = Primitive.TextPaint.{ line_height: 24.0, slant: Italic, numerals: Tabular }
 	bytes = Engine.mounts(
 		Engine.program(
 			|| Primitive.scroll(
@@ -4146,19 +5779,28 @@ expect {
 		),
 	)
 	defaults.line_height == 0.0
-		and defaults.italic == Bool.False
-		and defaults.tabular == Bool.False
+		and defaults.slant == Normal
+		and defaults.numerals == Proportional
 		and styled.line_height == 24.0
-		and styled.italic == Bool.True
-		and styled.tabular == Bool.True
+		and styled.slant == Italic
+		and styled.numerals == Tabular
 		and bytes > 0
 }
 
-## CSS Grid columns and dual-axis gap fields preserve defaults, encode cleanly, and mount.
+## CSS Grid track templates, sticky edges, and dual-axis gap fields preserve defaults, encode cleanly, and mount.
 expect {
 	defaults = Primitive.Layout.{}
-	fixed = Primitive.Layout.{ grid_columns: FixedColumns(3), col_gap: 12.0, row_gap: 8.0 }
-	auto_fill = Primitive.Layout.{ grid_columns: AutoFill(120.0), col_gap: 16.0, row_gap: 10.0 }
+	fixed = Primitive.Layout.{
+		grid_tracks: [RepeatFixed(3, SimpleMinMax(MinPx(0.0), MaxFr(1.0)))],
+		col_gap: 12.0,
+		row_gap: 8.0,
+	}
+	auto_fill = Primitive.Layout.{
+		grid_tracks: [RepeatAutoFill(SimpleMinMax(MinPx(120.0), MaxFr(1.0)))],
+		col_gap: 16.0,
+		row_gap: 10.0,
+		sticky: StickyTopLeft,
+	}
 	bytes = Engine.mounts(
 		Engine.program(
 			|| Primitive.box(
@@ -4167,17 +5809,55 @@ expect {
 			),
 		),
 	)
-	defaults.grid_columns == NoGrid
+	defaults.grid_tracks == []
+		and defaults.sticky == NotSticky
 		and defaults.row_gap == 0.0
 		and defaults.col_gap == 0.0
-		and Primitive.encode_grid_columns(NoGrid) == Absent
-		and Primitive.encode_grid_columns(FixedColumns(3)) == Present("fixed:3")
-		and Primitive.encode_grid_columns(FixedColumns(0)) == Absent
-		and Primitive.encode_grid_columns(AutoFill(120.0)) == Present("auto-fill:120")
-		and Primitive.encode_grid_columns(AutoFill(0.0)) == Absent
+		and Primitive.encode_grid_tracks_presence([]) == Absent
+		and Primitive.encode_grid_tracks([Px(36.0), MinMax(MinPx(120.0), MaxFr(1.0)), Auto, Pct(25.0), MinContent, MaxContent]) == "36px minmax(120px,1fr) auto 25% min-content max-content"
+		and Primitive.encode_grid_tracks([RepeatFixed(3, SimpleFr(1.0)), RepeatAutoFill(SimpleMinMax(MinPx(120.0), MaxFr(1.0))), RepeatAutoFit(SimplePx(80.0))]) == "repeat(3,1fr) repeat(auto-fill,minmax(120px,1fr)) repeat(auto-fit,80px)"
+		and Primitive.encode_sticky_edge(NotSticky) == Absent
+		and Primitive.encode_sticky_edge(StickyTopLeft) == Present("top-left")
 		and fixed.col_gap == 12.0
 		and fixed.row_gap == 8.0
 		and bytes > 0
+}
+
+## Virtual scroll viewport-window, NUL-delimited DnD codecs, and ServiceCommand(122) binary framing round-trip cleanly.
+expect {
+	win_ok = Primitive.decode_viewport_window("49994,22,100000,1600000.5,640")
+	win_bad_count = Primitive.decode_viewport_window("0,10,20")
+	win_bad_u64 = Primitive.decode_viewport_window("-1,10,20,0,640")
+	win_bad_f64 = Primitive.decode_viewport_window("0,10,20,nan,640")
+
+	ds_ok = Primitive.decode_drag_start("row,1\u(0000)dg-row")
+	ds_empty = Primitive.decode_drag_start("\u(0000)dg-row")
+	do_ok = Primitive.decode_drag_over("row-1\u(0000)row-2\u(0000)dg-row\u(0000)before")
+	drop_ok = Primitive.decode_drop("row-1\u(0000)row-2\u(0000)dg-row\u(0000)inside")
+	drop_bad = Primitive.decode_drop("row-1\u(0000)row-2\u(0000)dg-row\u(0000)diagonal")
+	de_acc = Primitive.decode_drag_end("row-1\u(0000)dg-row\u(0000)accepted")
+	de_can = Primitive.decode_drag_end("row-1\u(0000)dg-row\u(0000)cancelled")
+	de_bad = Primitive.decode_drag_end("row-1\u(0000)dg-row\u(0000)maybe")
+
+	idx_payload = Primitive.scene_scroll_to_index_payload({ target: "g", index: 500, align: Center, behavior: Smooth })
+	off_payload = Primitive.scene_scroll_to_offset_payload({ target: "g", x: KeepOffset, y: Offset(128.0), behavior: Instant })
+	delta_payload = Primitive.scene_scroll_by_delta_payload({ target: "g", dx: 0.0, dy: 48.0, behavior: Instant })
+
+	win_ok == Ok(Primitive.ViewportWindowEvent.{ start: 49994, count: 22, total: 100000, scroll_y: 1600000.5, view_height: 640.0 })
+		and win_bad_count == Err(WrongFieldCount(3))
+		and win_bad_u64 == Err(InvalidUnsigned(Start, "-1"))
+		and win_bad_f64.is_err()
+		and ds_ok == Ok(Primitive.DragStartEvent.{ source_key: "row,1", channel: "dg-row" })
+		and ds_empty == Err(EmptyField(SourceKey))
+		and do_ok == Ok(Primitive.DragOverEvent.{ source_key: "row-1", target_key: "row-2", channel: "dg-row", placement: Before })
+		and drop_ok == Ok(Primitive.DropEvent.{ source_key: "row-1", target_key: "row-2", channel: "dg-row", placement: Inside })
+		and drop_bad == Err(UnknownPlacement("diagonal"))
+		and de_acc == Ok(Primitive.DragEndEvent.{ source_key: "row-1", channel: "dg-row", outcome: Accepted })
+		and de_can == Ok(Primitive.DragEndEvent.{ source_key: "row-1", channel: "dg-row", outcome: Cancelled })
+		and de_bad == Err(UnknownOutcome("maybe"))
+		and idx_payload.len() == 16
+		and off_payload.len() == 24
+		and delta_payload.len() == 23
 }
 
 ## `Primitive.image` encodes `image-fit` words and mounts cleanly with layout, paint, a11y, input, reference, and extra attrs.
@@ -4293,7 +5973,7 @@ expect {
 		inset: Primitive.Insets.{ top: Px(4.0), right: Auto, bottom: Px(8.0), left: Pct(10.0) },
 		wrap: Bool.True,
 		stack_below: 640.0,
-		grid_columns: FixedColumns(3),
+		grid_tracks: [RepeatFixed(3, SimpleMinMax(MinPx(0.0), MaxFr(1.0)))],
 		row_gap: 10.0,
 		col_gap: 14.0,
 	}
@@ -4320,7 +6000,7 @@ expect {
 				Engine.attr("layout-inset", "4,,8,10%"),
 				Engine.attr("layout-wrap", "wrap"),
 				Engine.attr("layout-stack-below", "640"),
-				Engine.attr("layout-grid-columns", "fixed:3"),
+				Engine.attr("layout-grid-tracks", "repeat(3,minmax(0px,1fr))"),
 				Engine.attr("layout-row-gap", "10"),
 				Engine.attr("layout-col-gap", "14"),
 			],
@@ -4425,8 +6105,8 @@ expect {
 		align: Center,
 		wrap: Ellipsis,
 		line_height: 28.0,
-		italic: Bool.True,
-		tabular: Bool.True,
+		slant: Italic,
+		numerals: Tabular,
 		hover_color: "@text.primary",
 		pressed_color: "@text.secondary",
 		disabled_color: "@text.disabled",
@@ -4612,4 +6292,261 @@ expect {
 		and default_image == bare_image
 		and icon_shape == expected_shape
 		and composed_bytes > 0
+}
+
+## Static Layout metric token overrides, density_attr, and 0.4.0 A11y fields emit exact wire attributes with zero signal holes.
+expect {
+	actual = mount_wire_bytes(
+		|| Primitive.static_box(
+			{
+				layout: {
+					dir: Row,
+					gap_token: "@space.gap",
+					pad_token: "@space.pad-y,@space.pad-x",
+					w_token: "@size.icon",
+					h_token: "@size.control-h",
+					min_h_token: "@size.control-sm-h",
+				},
+				a11y: {
+					role: Role(Navigation),
+					landmark: Bool.True,
+					required: Bool.True,
+					pos_in_set: Pos(2),
+					set_size: Size(5),
+					active_descendant: "opt-2",
+					controls: "panel-1 panel-2",
+				},
+				extra_attrs: [Primitive.density_attr(Compact)],
+			},
+			[],
+		),
+	)
+	expected = mount_wire_bytes(
+		|| Engine.element(
+			"prim-box",
+			[
+				Engine.attr("layout-dir", "row"),
+				Engine.attr("layout-gap", "@space.gap"),
+				Engine.attr("layout-pad", "@space.pad-y,@space.pad-x"),
+				Engine.attr("layout-w", "@size.icon"),
+				Engine.attr("layout-h", "@size.control-h"),
+				Engine.attr("layout-min-h", "@size.control-sm-h"),
+				Engine.attr("a11y-role", "navigation"),
+				Engine.attr("a11y-pos-in-set", "2"),
+				Engine.attr("a11y-set-size", "5"),
+				Engine.attr("a11y-landmark", "true"),
+				Engine.attr("a11y-required", "true"),
+				Engine.attr("a11y-active-descendant", "opt-2"),
+				Engine.attr("a11y-controls", "panel-1 panel-2"),
+				Engine.attr("density", "compact"),
+			],
+			[],
+		),
+	)
+	actual == expected
+}
+
+## SelectionChange and Wheel decoders parse valid wire payloads and reject malformed ones.
+expect {
+	sel_ok = Primitive.decode_selection_change("2,7")
+	sel_rev = Primitive.decode_selection_change("5,1")
+	sel_bad = ["", "2", "2,3,4", "-1,2", "a,2", "2,b"]
+	wheel_plain = Primitive.decode_wheel("0,-48,")
+	wheel_plus = Primitive.decode_wheel("12.5,-24,ctrl+shift")
+	wheel_comma = Primitive.decode_wheel("-6,18,alt,meta")
+	wheel_bad = ["", "0,-48", "nan,0,", "0,1e301,", "0,-48,hyper"]
+	sel_ok == Ok(Primitive.SelectionRange.{ anchor: 2, focus: 7 })
+		and sel_rev == Ok(Primitive.SelectionRange.{ anchor: 5, focus: 1 })
+		and sel_bad.all(|p| Primitive.decode_selection_change(p).is_err())
+		and wheel_plain == Ok(Primitive.WheelEvent.{ dx: 0.0, dy: -48.0, mods: Primitive.KeyMods.{} })
+		and wheel_plus == Ok(Primitive.WheelEvent.{ dx: 12.5, dy: -24.0, mods: Primitive.KeyMods.{ ctrl: Bool.True, shift: Bool.True } })
+		and wheel_comma == Ok(Primitive.WheelEvent.{ dx: -6.0, dy: 18.0, mods: Primitive.KeyMods.{ alt: Bool.True, meta: Bool.True } })
+		and wheel_bad.all(|p| Primitive.decode_wheel(p).is_err())
+		and Primitive.encode_selection_range(Primitive.SelectionRange.{ anchor: 3, focus: 9 }) == "3,9"
+		and Primitive.encode_wheel_policy(Default) == "default"
+		and Primitive.encode_wheel_policy(CaptureWhenFocused) == "capture-when-focused"
+}
+
+## `static_text_edit` and `static_box` emit `text-align`, `text-tabular`, `max-length`, `selection-range`, `wheel-policy`, `selection-change`, and `wheel` accurately with zero extra holes when defaulted.
+expect {
+	actual_edit = mount_wire_bytes(
+		|| Engine.state(
+			"123.45",
+			|local| Primitive.static_text_edit({
+				value: local.signal(),
+				on_input: local.set_value(|_, next| next),
+				style: { text_align: End, numerals: Tabular },
+				max_length: MaxChars(12),
+				selection_range: SelectionRange(Primitive.SelectionRange.{ anchor: 0, focus: 6 }),
+				wheel_policy: CaptureWhenFocused,
+			}),
+		),
+	)
+	expected_edit = mount_wire_bytes(
+		|| Engine.state(
+			"123.45",
+			|local| Engine.element(
+				"prim-text-edit",
+				[
+					Engine.attr_s("value", local.signal()),
+					Engine.attr("max-length", "12"),
+					Engine.attr("selection-range", "0,6"),
+					Engine.attr("wheel-policy", "capture-when-focused"),
+					Engine.attr("text-align", "end"),
+					Engine.attr("text-tabular", "true"),
+					Engine.attr("color", "#1A1A1AFF"),
+					Engine.attr("placeholder-color", "#666666FF"),
+					Engine.attr("selection-color", "#0067C060"),
+					Engine.attr("caret-color", "#1A1A1AFF"),
+					Engine.on("input", local.set_value(|_, next| next)),
+				],
+				[],
+			),
+		),
+	)
+	actual_box = mount_wire_bytes(
+		|| Primitive.static_box({ input: { focusable: Focusable, wheel_policy: CaptureWhenFocused } }, []),
+	)
+	expected_box = mount_wire_bytes(
+		|| Engine.element(
+			"prim-box",
+			[
+				Engine.attr("focusable", "true"),
+				Engine.attr("wheel-policy", "capture-when-focused"),
+			],
+			[],
+		),
+	)
+	actual_edit == expected_edit
+		and actual_box == expected_box
+		and Primitive.static_input_attrs(Primitive.StaticInput.{}).is_empty()
+}
+
+## Tier 1 canvas encoders and decoders cover axis locks, brush/lasso events, scale bar, token colors, dash palette, and Images layers.
+expect {
+	inter = Primitive.encode_interaction(
+		Primitive.Interaction.{
+			pan: Pan(ClampToWorld),
+			pan_axis: X,
+			zoom: Zoom({ min: 1.0, max: 16.0 }),
+			zoom_y: ZoomY({ min: 0.5, max: 4.0 }),
+			zoom_axis: X,
+			drag: DragBrush(BrushXY),
+			shift_brush: ShiftBrush(BrushX),
+			alt_lasso: AltLassoPoly,
+			lasso_step_dip: 6.0,
+		},
+	)
+	brush_only = Primitive.encode_interaction(Primitive.Interaction.{ drag: DragLasso })
+	scale_bar = Primitive.encode_scale_bar(
+		ScaleBar({
+			meters_per_world_unit: 100.0,
+			units: Dual,
+			anchor: BottomLeft,
+			margin_x: 16.0,
+			margin_y: 8.0,
+			max_width_dip: 160.0,
+		}),
+	)
+	brush_ok = Primitive.decode_brush_change("end|xy|10|20|50|80|100|200|140|260|shift")
+	lasso_ok = Primitive.decode_lasso_change("end|0,0;10,0;10,10|0,0;20,0;20,20|alt")
+	token_plan = Primitive.color_column_plan([Token("@viz.1"), Token("@viz.2*0.5")])
+	dash_pal = Primitive.encode_dash_palette([[], [6.0, 4.0], [2.0, 3.0]])
+	inter == "pan;bounds:clamp;pan-axis:x;zoom:1..16;zoom-y:0.5..4;zoom-axis:x;wheel:ctrl-zoom;drag:brush-xy;shift-brush:x;alt-lasso:poly;lasso-step:6"
+		and brush_only == "wheel:ctrl-zoom;drag:lasso"
+		and scale_bar == Present("units:dual;meters:100;anchor:bottom-left;margin:16,8;max-width:160")
+		and Primitive.encode_scale_bar(NoScaleBar) == Absent
+		and brush_ok
+			== Ok(
+				Primitive.BrushEvent.{
+					phase: End,
+					axis: BrushXY,
+					world: Geometry.WorldRect.{ x: 10.0, y: 20.0, w: 40.0, h: 60.0 },
+					dip: Geometry.WorldRect.{ x: 100.0, y: 200.0, w: 40.0, h: 60.0 },
+					mods: Primitive.KeyMods.{ shift: Bool.True },
+				},
+			)
+		and Primitive.decode_brush_change("bad") == Err(WrongFieldCount(1))
+		and lasso_ok
+			== Ok(
+				Primitive.LassoEvent.{
+					phase: End,
+					world_points: [Primitive.LassoPoint.{ x: 0.0, y: 0.0 }, Primitive.LassoPoint.{ x: 10.0, y: 0.0 }, Primitive.LassoPoint.{ x: 10.0, y: 10.0 }],
+					dip_points: [Primitive.LassoPoint.{ x: 0.0, y: 0.0 }, Primitive.LassoPoint.{ x: 20.0, y: 0.0 }, Primitive.LassoPoint.{ x: 20.0, y: 20.0 }],
+					mods: Primitive.KeyMods.{ alt: Bool.True },
+				},
+			)
+		and Primitive.decode_lasso_change("end|bad||") == Err(InvalidPoint("bad"))
+		and token_plan == { attr: Present("@viz.1;@viz.2*0.5"), slot: ClearSlot }
+		and dash_pal == "solid|6,4|2,3"
+}
+
+## `Images` layer, label typography/rotation/collision, and slots 15..=17 mount cleanly.
+expect {
+	bytes = mount_wire_bytes(
+		|| Primitive.canvas(
+			{
+				world: Engine.const(Geometry.WorldRect.{ x: 0.0, y: 0.0, w: 100.0, h: 100.0 }),
+				reference: "geo-canvas",
+				scale_bar: Engine.const(ScaleBar({ meters_per_world_unit: 1.0 })),
+				brush_bounds: Engine.const(ClipRect(Geometry.WorldRect.{ x: 10.0, y: 10.0, w: 80.0, h: 80.0 })),
+				brush_style: Engine.const(BrushStyle({ fill: Token("@viz.brush.fill"), stroke: Token("@viz.brush.stroke") })),
+			},
+			[
+				Primitive.layer({
+					key: "tiles",
+					kind: Images({
+						x: Engine.const([0.0]),
+						y: Same(Engine.const(0.0)),
+						w: Same(Engine.const(50.0)),
+						h: Same(Engine.const(50.0)),
+						image_ids: Engine.const([1]),
+						images: ImageEntries(Engine.const([{ id: 1, source: PackagedImage("tile.png") }])),
+						sampling: Nearest,
+					}),
+					clip: Clip(Engine.const(ClipRect(Geometry.WorldRect.{ x: 0.0, y: 0.0, w: 100.0, h: 100.0 }))),
+				}),
+				Primitive.layer({
+					key: "ticks",
+					kind: Labels({
+						x: Engine.const([10.0, 50.0]),
+						y: Engine.const([90.0, 90.0]),
+						text: Engine.const(["2025", "2026"]),
+						font_weight: 600,
+						numerals: Tabular,
+						rotation: Same(Engine.const(-0.785)),
+						padding: 4.0,
+						collide: NoCollide,
+					}),
+					fill: Same(Engine.const(Token("@text.secondary"))),
+				}),
+				Primitive.layer({
+					key: "atlas",
+					kind: Symbols({
+						symbol: Engine.const(InlineGeometry(Geometry.unit_square)),
+						x: Engine.const([20.0, 60.0]),
+						y: Engine.const([20.0, 60.0]),
+						size: Same(Engine.const(12.0)),
+						symbol_index: PerMark(Engine.const([0, 1])),
+					}),
+					stroke: Same(Engine.const(Token("@viz.1"))),
+					stroke_width: PerMark(Engine.const([1.0, 3.0])),
+					dash_palette: [[], [4.0, 2.0]],
+					dash_index: PerMark(Engine.const([0, 1])),
+				}),
+			],
+		),
+	)
+	text = Str.from_utf8_lossy(bytes)
+	text.contains("canvas-ref")
+		and text.contains("geo-canvas")
+		and text.contains("canvas-scale-bar")
+		and text.contains("layer-clip")
+		and text.contains("layer-image-sampling")
+		and text.contains("nearest")
+		and text.contains("layer-font-weight")
+		and text.contains("layer-text-tabular")
+		and text.contains("layer-label-collide")
+		and text.contains("layer-stroke-dash-palette")
+		and text.contains("layer-symbol-index")
 }

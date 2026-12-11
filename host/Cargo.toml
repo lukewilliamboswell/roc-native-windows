@@ -31,6 +31,7 @@ crate-type = ["staticlib", "rlib"]
 gif = "=0.14.2"
 host-a11y = { path = "crates/host-a11y" }
 host-cmd = { path = "crates/host-cmd" }
+host-desktop = { path = "crates/host-desktop" }
 host-handles = { path = "crates/host-handles" }
 host-net = { path = "crates/host-net" }
 host-policy = { path = "crates/host-policy" }
@@ -44,8 +45,16 @@ accesskit = { workspace = true }
 accesskit_windows = "=0.35.3"
 windows-core = "=0.62.2"
 windows = { version = "=0.62.2", default-features = false, features = [
+    "Data_Xml_Dom",
     "Foundation",
+    # Native Windows 11 print preview (print_winrt.rs). COM/WinRT interfaces
+    # only; combase/d2d1/d3d11 entrypoints are loaded dynamically via
+    # LoadLibraryW/GetProcAddress behind Grants.print (zero static DLL imports).
+    "Graphics_Printing",
+    "UI_Notifications",
     "UI_ViewManagement",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_DirectComposition",
@@ -55,10 +64,13 @@ windows = { version = "=0.62.2", default-features = false, features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Imaging",
+    "Win32_Graphics_Printing",
+    "Win32_Storage_Xps_Printing",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Ole",
     "Win32_System_Variant",
     "Win32_System_WinRT",
+    "Win32_System_WinRT_Printing",
     "Win32_UI_Accessibility",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
@@ -70,12 +82,14 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Globalization",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Printing",
     "Win32_Networking_WinHttp",
     "Win32_Networking_WinSock",
     "Win32_Security_Authentication_Identity",
     "Win32_Security_Credentials",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
+    "Win32_Storage_Xps",
     "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_DataExchange",
@@ -94,6 +108,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_Time",
     "Win32_UI_Accessibility",
     "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Input_Ime",
@@ -255,3 +270,6 @@ unnecessary_join = "warn"
 unnecessary_safety_doc = "warn"
 verbose_bit_mask = "warn"
 zero_sized_map_values = "warn"
+
+[patch.crates-io]
+accesskit_windows = { path = "third_party/accesskit_windows" }

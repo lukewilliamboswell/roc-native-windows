@@ -1,6 +1,5 @@
 //! Win32 DirectComposition overlay host for the four Fluent 2 overlay
-//! surfaces: Flyout, Menu, Tooltip and Dialog (`docs/design/fluent/`
-//! `flyout.md`, `menu.md`, `tooltip.md`, `dialog.md`).
+//! surfaces: Flyout, Menu, Tooltip, and Dialog.
 //!
 //! The module has two layers:
 //!
@@ -49,13 +48,16 @@ use std::ptr::{null, null_mut};
 use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
 
+use host_scene::{A11yRole, NodeId};
+use windows::Win32::Foundation::HWND as WinRsHwnd;
+use windows::Win32::UI::Accessibility::{IRawElementProviderSimple, UiaHostProviderFromHwnd};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
     DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWCP_ROUNDSMALL, DwmExtendFrameIntoClientArea,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, HDC, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
+    ClientToScreen, GetMonitorInfoW, HDC, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
@@ -68,27 +70,31 @@ use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetActiveWindow, GetFocus, IsWindowEnabled, SetActiveWindow, SetFocus, VK_BACK,
     VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LEFT, VK_LMENU, VK_MENU, VK_NEXT,
-    VK_PRIOR, VK_RIGHT, VK_RMENU, VK_SPACE, VK_UP,
+    VK_PRIOR, VK_RIGHT, VK_RMENU, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CWPSTRUCT, CallNextHookEx, CreateWindowExW, DLGC_WANTALLKEYS, DefWindowProcW,
-    DestroyWindow, GA_ROOT, GA_ROOTOWNER, GetAncestor, GetWindowRect, HC_ACTION, HHOOK,
-    HTTRANSPARENT, HWND_TOP, IDC_ARROW, IsChild, IsWindow, LoadCursorW, MA_NOACTIVATE,
-    MOUSEHOOKSTRUCT, PostMessageW, RegisterClassExW, SPI_GETHIGHCONTRAST, SPI_GETMOUSEHOVERTIME,
-    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowsHookExW,
-    ShowWindow, SystemParametersInfoW, UnhookWindowsHookEx, WA_INACTIVE, WH_CALLWNDPROC,
-    WH_KEYBOARD, WH_MOUSE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE, WM_CLOSE,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_GETDLGCODE, WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
-    WM_NCMBUTTONDOWN, WM_NCRBUTTONDOWN, WM_NCXBUTTONDOWN, WM_PAINT, WM_PRINTCLIENT, WM_RBUTTONDOWN,
-    WM_SYSKEYDOWN, WM_XBUTTONDOWN, WNDCLASSEXW, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    DestroyWindow, GA_ROOT, GA_ROOTOWNER, GetAncestor, GetClientRect, GetForegroundWindow,
+    GetWindowThreadProcessId, HC_ACTION, HHOOK, HTTRANSPARENT, HWND_TOP, IDC_ARROW, IsChild,
+    IsWindow, LoadCursorW, MA_NOACTIVATE, MOUSEHOOKSTRUCT, PostMessageW, RegisterClassExW,
+    SPI_GETHIGHCONTRAST, SPI_GETMOUSEHOVERTIME, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOZORDER, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
+    UnhookWindowsHookEx, WA_INACTIVE, WH_CALLWNDPROC, WH_KEYBOARD, WH_MOUSE, WM_ACTIVATE,
+    WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETDLGCODE,
+    WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE,
+    WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCMBUTTONDOWN, WM_NCRBUTTONDOWN,
+    WM_NCXBUTTONDOWN, WM_PAINT, WM_PRINTCLIENT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_XBUTTONDOWN,
+    WNDCLASSEXW, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_sys::core::{PCWSTR, w};
 
-use super::{
-    SCENE_CHILD_EVENTS, SceneHandle, SceneHost, SceneWireEvent, handle_wm_getobject, lookup_host,
+use crate::win32::SCENE_A11Y_ACTION;
+
+use super::a11y::{
+    A11yShell, handle_wm_getobject_for_hwnd, is_placeholder, root_provider_for_hwnd,
 };
+use super::uia_ext;
+use super::{SCENE_CHILD_EVENTS, SceneHandle, SceneHost, SceneWireEvent, lookup_host};
 
 // =============================================================================
 // Geometry (pure)
@@ -183,20 +189,35 @@ impl From<OverlayRect> for RECT {
     }
 }
 
-/// Where an overlay opens relative to its anchor.
+/// Where an overlay opens relative to its anchor (canonical 12-anchor set).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OverlayPlacement {
-    /// Below the anchor, left edges aligned (`BottomEdgeAlignedLeft`: menu
-    /// buttons, `menu.md`). Flips above when it does not fit below.
-    BottomStart,
-    /// Below the anchor, centred on it. Flips above when it does not fit.
-    Bottom,
+    /// Above the anchor, left edges aligned. Flips below when it does not fit.
+    TopStart,
     /// Above the anchor, centred on it (flyout and tooltip default). Flips
     /// below when it does not fit.
     Top,
-    /// Right of the anchor, top edges aligned (submenus, `menu.md`). Flips to
-    /// the left when it does not fit; bottom-aligns when too low.
+    /// Above the anchor, right edges aligned. Flips below when it does not fit.
+    TopEnd,
+    /// Below the anchor, left edges aligned (`BottomEdgeAlignedLeft`, used by
+    /// menu buttons). Flips above when it does not fit below.
+    BottomStart,
+    /// Below the anchor, centred on it. Flips above when it does not fit.
+    Bottom,
+    /// Below the anchor, right edges aligned. Flips above when it does not fit.
+    BottomEnd,
+    /// Left of the anchor, top edges aligned. Flips to the right when it does
+    /// not fit; bottom-aligns when too low.
+    LeftStart,
+    /// Left of the anchor, vertically centred on it. Flips to the right when it
+    /// does not fit.
+    Left,
+    /// Right of the anchor, top edges aligned (submenus). Flips to the left
+    /// when it does not fit; bottom-aligns when too low.
     RightStart,
+    /// Right of the anchor, vertically centred on it. Flips to the left when it
+    /// does not fit.
+    Right,
     /// Top-left corner at the anchor's top-left point (context menu at the
     /// pointer). Opens leftward / upward when it would overflow.
     Cursor,
@@ -230,7 +251,7 @@ pub(crate) struct PlacementMetrics {
 }
 
 impl PlacementMetrics {
-    /// `flyout.md`: 4 DIP gap to target and window edge, min 96 x 40.
+    /// Flyout placement: 4 DIP gap to target and window edge, min 96 x 40.
     pub(crate) const fn flyout(dpi: u32) -> Self {
         Self {
             dpi,
@@ -240,7 +261,7 @@ impl PlacementMetrics {
         }
     }
 
-    /// `menu.md`: menus share the flyout gap and margin, min 96 x 32.
+    /// Menu placement: 4 DIP gap and margin, min 96 x 32.
     pub(crate) const fn menu(dpi: u32) -> Self {
         Self {
             dpi,
@@ -250,7 +271,7 @@ impl PlacementMetrics {
         }
     }
 
-    /// `menu.md` submenu placement: `x = subItem.right - 4` (4 DIP overlap).
+    /// Submenu placement: `x = subItem.right - 4` (4 DIP overlap).
     pub(crate) const fn submenu(dpi: u32) -> Self {
         Self {
             gap_dip: -4,
@@ -258,7 +279,7 @@ impl PlacementMetrics {
         }
     }
 
-    /// `menu.md` context menu: top-left at the pointer, no gap.
+    /// Context menu placement: top-left at the pointer, no gap.
     pub(crate) const fn context_menu(dpi: u32) -> Self {
         Self {
             gap_dip: 0,
@@ -266,8 +287,8 @@ impl PlacementMetrics {
         }
     }
 
-    /// `tooltip.md`: 20 (mouse) / 12 (keyboard) / 44 (touch) gap, clamped
-    /// 2 DIP (`TOOLTIP_TOLERANCE`) inside the work area, no minimum size.
+    /// Tooltip placement: 20 (mouse) / 12 (keyboard) / 44 (touch) DIP gap,
+    /// clamped 2 DIP (`TOOLTIP_TOLERANCE`) inside the work area, no minimum size.
     pub(crate) const fn tooltip(dpi: u32, trigger: TooltipTrigger) -> Self {
         let gap_dip = match trigger {
             TooltipTrigger::Pointer => 20,
@@ -282,7 +303,7 @@ impl PlacementMetrics {
         }
     }
 
-    /// `dialog.md`: centred, min 320 x 184, 4 DIP from the work-area edge.
+    /// Dialog placement: centered, min 320 x 184, 4 DIP from the work-area edge.
     pub(crate) const fn dialog(dpi: u32) -> Self {
         Self {
             dpi,
@@ -340,10 +361,10 @@ fn clamp_axis(pos: i32, len: i32, lo: i32, hi: i32) -> i32 {
 ///
 /// - Vertical placements open on the preferred side, flip to the opposite
 ///   side when only that fits, and otherwise stay on the preferred side
-///   shrunk to the space there, never below the minimum size (`flyout.md`).
-/// - `RightStart` follows `menu.md` submenu rules: right, else left, else
-///   against the edge with more room; bottom-aligned with the anchor when it
-///   would run off the bottom, then the top of the bounds.
+///   shrunk to the space there, never below the minimum size.
+/// - `RightStart` follows submenu rules: right, else left, else against the
+///   edge with more room; bottom-aligned with the anchor when it would run
+///   off the bottom, then the top of the bounds.
 /// - `Cursor` follows the context-menu rule: shift left / up by its own size
 ///   when it would overflow.
 /// - `CenterInOwner` centres on the anchor.
@@ -387,10 +408,20 @@ pub(crate) fn place_overlay_rect(
     let mut flipped = false;
 
     let (x, y, side) = match placement {
-        OverlayPlacement::BottomStart | OverlayPlacement::Bottom | OverlayPlacement::Top => {
+        OverlayPlacement::TopStart
+        | OverlayPlacement::Top
+        | OverlayPlacement::TopEnd
+        | OverlayPlacement::BottomStart
+        | OverlayPlacement::Bottom
+        | OverlayPlacement::BottomEnd => {
             let below_space = bounds.bottom - anchor.bottom.saturating_add(gap);
             let above_space = anchor.top.saturating_sub(gap) - bounds.top;
-            let prefer_below = placement != OverlayPlacement::Top;
+            let prefer_below = matches!(
+                placement,
+                OverlayPlacement::BottomStart
+                    | OverlayPlacement::Bottom
+                    | OverlayPlacement::BottomEnd
+            );
             let (preferred, opposite) = if prefer_below {
                 (below_space, above_space)
             } else {
@@ -410,10 +441,10 @@ pub(crate) fn place_overlay_rect(
             } else {
                 anchor.top.saturating_sub(gap).saturating_sub(h)
             };
-            let x = if placement == OverlayPlacement::BottomStart {
-                anchor.left
-            } else {
-                anchor.left + (anchor.width() - w) / 2
+            let x = match placement {
+                OverlayPlacement::BottomStart | OverlayPlacement::TopStart => anchor.left,
+                OverlayPlacement::BottomEnd | OverlayPlacement::TopEnd => anchor.right - w,
+                _ => anchor.left + (anchor.width() - w) / 2,
             };
             let side = if below {
                 OverlaySide::Below
@@ -422,27 +453,52 @@ pub(crate) fn place_overlay_rect(
             };
             (x, y, side)
         }
-        OverlayPlacement::RightStart => {
+        OverlayPlacement::LeftStart
+        | OverlayPlacement::Left
+        | OverlayPlacement::RightStart
+        | OverlayPlacement::Right => {
+            let prefer_right = matches!(
+                placement,
+                OverlayPlacement::RightStart | OverlayPlacement::Right
+            );
             let right_x = anchor.right.saturating_add(gap);
             let left_x = anchor.left.saturating_sub(gap).saturating_sub(w);
-            let (x, side) = if right_x.saturating_add(w) <= bounds.right {
-                (right_x, OverlaySide::Right)
+            let (x, side) = if prefer_right {
+                if right_x.saturating_add(w) <= bounds.right {
+                    (right_x, OverlaySide::Right)
+                } else if left_x >= bounds.left {
+                    flipped = true;
+                    (left_x, OverlaySide::Left)
+                } else if bounds.right - anchor.right >= anchor.left - bounds.left {
+                    (bounds.right - w, OverlaySide::Right)
+                } else {
+                    flipped = true;
+                    (bounds.left, OverlaySide::Left)
+                }
             } else if left_x >= bounds.left {
-                flipped = true;
                 (left_x, OverlaySide::Left)
-            } else if bounds.right - anchor.right >= anchor.left - bounds.left {
-                (bounds.right - w, OverlaySide::Right)
+            } else if right_x.saturating_add(w) <= bounds.right {
+                flipped = true;
+                (right_x, OverlaySide::Right)
+            } else if anchor.left - bounds.left >= bounds.right - anchor.right {
+                (bounds.left, OverlaySide::Left)
             } else {
                 flipped = true;
-                (bounds.left, OverlaySide::Left)
+                (bounds.right - w, OverlaySide::Right)
             };
-            let mut y = anchor.top;
-            if y.saturating_add(h) > bounds.bottom {
-                y = anchor.bottom - h;
-            }
-            if y < bounds.top {
-                y = bounds.top;
-            }
+            let y = match placement {
+                OverlayPlacement::LeftStart | OverlayPlacement::RightStart => {
+                    let mut y = anchor.top;
+                    if y.saturating_add(h) > bounds.bottom {
+                        y = anchor.bottom - h;
+                    }
+                    if y < bounds.top {
+                        y = bounds.top;
+                    }
+                    y
+                }
+                _ => anchor.top + (anchor.height() - h) / 2,
+            };
             (x, y, side)
         }
         OverlayPlacement::Cursor => {
@@ -492,7 +548,7 @@ pub(crate) enum TooltipTrigger {
     Touch,
 }
 
-/// Tooltip delays in milliseconds (`tooltip.md` §2 Timing).
+/// Tooltip delays in milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TooltipTiming {
     pub(crate) pointer_initial_ms: u64,
@@ -504,8 +560,8 @@ pub(crate) struct TooltipTiming {
     /// A tooltip opened within this long after another closed (or while one
     /// is visible) uses the re-show delay (`BETWEEN_SHOW_DELAY_MS`).
     pub(crate) reshow_window_ms: u64,
-    /// Grace after the pointer leaves the safe zone before a visible tooltip
-    /// hides. `tooltip.md` closes at once (0); re-entering cancels the hide.
+    /// Grace period after the pointer leaves the safe zone before a visible
+    /// tooltip hides. Defaults to 0 (closes immediately); re-entering cancels.
     pub(crate) hide_delay_ms: u64,
 }
 
@@ -568,8 +624,8 @@ impl Default for TooltipTiming {
     }
 }
 
-/// `tooltip.md` `IsSpecialKey`: these keys leave an open tooltip open; any
-/// other key down (Escape included) closes it.
+/// Keys that leave an open tooltip visible; any other key down (including
+/// Escape) closes it.
 pub(crate) const fn tooltip_key_keeps_open(vk: u16) -> bool {
     matches!(
         vk,
@@ -636,9 +692,9 @@ impl<K> TooltipUpdate<K> {
     }
 }
 
-/// Pure tooltip hover / focus scheduler (`tooltip.md` §2-3). One automatic
-/// tooltip exists at a time. Time is passed in as monotonic milliseconds;
-/// the shell arms a timer for `deadline()` and calls `tick`.
+/// Pure tooltip hover and focus scheduler. One automatic tooltip exists at a
+/// time. Time is passed in as monotonic milliseconds; the shell arms a timer
+/// for `deadline()` and calls `tick`.
 #[derive(Clone, Debug)]
 pub(crate) struct TooltipController<K> {
     timing: TooltipTiming,
@@ -967,21 +1023,25 @@ pub(crate) struct OverlayEntry {
     /// Presses here do not light-dismiss (the overlay's own target button,
     /// so a second click toggles it closed instead of reopening it).
     pub(crate) pass_through: Option<OverlayRect>,
+    /// Whether an outside pointer press dismisses this overlay. Defaults to
+    /// `kind.light_dismiss()`, and can be opted in on `OverlayKind::Dialog` via
+    /// `overlay-dismiss-on-outside="true"`.
+    pub(crate) dismiss_on_outside: bool,
 }
 
 /// The result of a pointer press routed through light dismiss.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PressOutcome {
     pub(crate) events: Vec<OverlayEvent>,
-    /// True when the press must not reach the window under it
-    /// (`flyout.md`: an outside press that light-dismisses is consumed).
+    /// True when the press must not reach the window under it (an outside
+    /// press that triggers light dismiss is consumed).
     pub(crate) consume: bool,
 }
 
 /// Errors from opening or managing overlays.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum OverlayError {
-    /// Only one dialog may be open per owner (`dialog.md` §3).
+    /// Only one dialog may be open per owner.
     DialogAlreadyOpen { open: OverlayId },
     /// The requested parent is not open.
     UnknownParent { parent: OverlayId },
@@ -1135,6 +1195,19 @@ impl OverlayManager {
         rect: OverlayRect,
         pass_through: Option<OverlayRect>,
     ) -> Result<(OverlayId, Vec<OverlayEvent>), OverlayError> {
+        self.open_with_dismiss(kind, parent, rect, pass_through, kind.light_dismiss())
+    }
+
+    /// Open an overlay with explicit `dismiss_on_outside` behavior (e.g.
+    /// opt-in outside-click dismissal on `OverlayKind::Dialog`).
+    pub(crate) fn open_with_dismiss(
+        &mut self,
+        kind: OverlayKind,
+        parent: Option<OverlayId>,
+        rect: OverlayRect,
+        pass_through: Option<OverlayRect>,
+        dismiss_on_outside: bool,
+    ) -> Result<(OverlayId, Vec<OverlayEvent>), OverlayError> {
         if let Some(parent) = parent {
             match self.get(parent) {
                 None => return Err(OverlayError::UnknownParent { parent }),
@@ -1191,6 +1264,7 @@ impl OverlayManager {
             parent,
             rect,
             pass_through,
+            dismiss_on_outside,
         });
         events.push(OverlayEvent::Opened { id, kind });
         Ok((id, events))
@@ -1202,8 +1276,8 @@ impl OverlayManager {
     }
 
     /// Escape: close every tooltip (any key closes a tooltip) and the topmost
-    /// other overlay, one level per press. Dialogs close too (`dialog.md`:
-    /// Escape always dismisses unless the app cancels).
+    /// other overlay, one level per press. Dialogs close too unless the app
+    /// cancels dismissal.
     pub(crate) fn escape(&mut self) -> Vec<OverlayEvent> {
         let mut events = self.dismiss_tooltips(DismissReason::Escape);
         if let Some(top) = self
@@ -1268,6 +1342,19 @@ impl OverlayManager {
         let closed_popup = !dismissed.is_empty();
         let inside_popup = hit.is_some_and(|(_, kind)| kind.light_dismiss());
         events.extend(dismissed);
+        if !closed_popup
+            && hit.is_none()
+            && let Some(dialog_id) = self.modal_dialog()
+            && self
+                .get(dialog_id)
+                .is_some_and(|entry| entry.dismiss_on_outside)
+        {
+            events.extend(self.dismiss(dialog_id, DismissReason::OutsideClick));
+            return PressOutcome {
+                events,
+                consume: true,
+            };
+        }
         PressOutcome {
             events,
             consume: closed_popup && !inside_popup,
@@ -1396,8 +1483,8 @@ impl BackdropEnvironment {
     }
 }
 
-/// Choose the backdrop for `kind` (`flyout.md` *Material*, `tooltip.md` §2,
-/// `dialog.md` §2).
+/// Choose the backdrop for `kind` based on OS backdrop support, High Contrast,
+/// and transparency settings.
 pub(crate) const fn choose_backdrop(
     kind: OverlayKind,
     env: BackdropEnvironment,
@@ -1459,6 +1546,18 @@ impl<W: OwnerWindow> OwnerDisableGuard<W> {
         self.owner.restore_focus();
     }
 
+    /// Re-enable the owner without moving focus yet (used when `FocusBookmark`
+    /// restores focus and re-announces UIA focus after destroying the overlay HWND).
+    fn release_enable_only(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        if self.re_enable {
+            self.owner.set_enabled(true);
+        }
+    }
+
     pub(crate) const fn is_released(&self) -> bool {
         self.released
     }
@@ -1491,6 +1590,190 @@ const OVERLAY_DEACTIVATE: u32 = WM_APP + 121;
 
 fn last_win32_error() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+/// Saved owner focus state captured before opening a focusable overlay
+/// (modal dialog, menu, flyout, or command palette) so dismissal restores
+/// both Win32 HWND focus and exact `SceneHost` `NodeId` focus (or the nearest
+/// surviving focusable control if the opener was unmounted).
+#[derive(Clone, Copy, Debug)]
+struct FocusBookmark {
+    owner_hwnd: HWND,
+    owner_scene_node: Option<NodeId>,
+    owner_focus_index: Option<usize>,
+}
+
+const fn should_restore_owner_focus(reason: DismissReason) -> bool {
+    matches!(
+        reason,
+        DismissReason::Escape | DismissReason::CloseRequest | DismissReason::Programmatic
+    )
+}
+
+fn capture_focus_bookmark(owner_hwnd: HWND) -> Option<FocusBookmark> {
+    if owner_hwnd.is_null() {
+        return None;
+    }
+    let (owner_scene_node, owner_focus_index) = lookup_host(owner_hwnd)
+        .and_then(|host| {
+            let h = host.try_borrow().ok()?;
+            let focused = h.scene().focused();
+            let idx =
+                focused.and_then(|f| h.scene().focusable_order().iter().position(|&id| id == f));
+            Some((focused, idx))
+        })
+        .unwrap_or((None, None));
+    Some(FocusBookmark {
+        owner_hwnd,
+        owner_scene_node,
+        owner_focus_index,
+    })
+}
+
+fn restore_focus_bookmark(bookmark: FocusBookmark) {
+    let owner = bookmark.owner_hwnd;
+    if owner.is_null() {
+        return;
+    }
+    // SAFETY: Check window validity and enabled state before restoring focus.
+    let ok = unsafe { IsWindow(owner) != 0 && IsWindowEnabled(owner) != 0 };
+    if !ok {
+        return;
+    }
+    // SAFETY: Claim Win32 keyboard focus on `owner` outside all borrows.
+    unsafe {
+        SetFocus(owner);
+    }
+    let (a11y_events, announcements) = lookup_host(owner)
+        .and_then(|host| {
+            let mut h = host.try_borrow_mut().ok()?;
+            let restored = bookmark.owner_scene_node.is_some_and(|node| {
+                h.scene().is_live_in_tree(node) && h.scene_mut().set_focus(Some(node))
+            });
+            if !restored {
+                let order = h.scene().focusable_order();
+                if !order.is_empty() {
+                    let idx = bookmark
+                        .owner_focus_index
+                        .map_or(0, |i| i.min(order.len() - 1));
+                    let _ = h.scene_mut().set_focus(Some(order[idx]));
+                }
+            }
+            let _ = h.present_if_dirty();
+            let a11y = h.force_reannounce_focus();
+            let anns = h.take_pending_announcements();
+            Some((a11y, anns))
+        })
+        .unwrap_or((None, Vec::new()));
+    if let Some(events) = a11y_events {
+        events.raise();
+    }
+    A11yShell::raise_pending_announcements(announcements);
+}
+
+fn reannounce_owner_scene_focus(owner: HWND) {
+    if owner.is_null() {
+        return;
+    }
+    let (a11y_events, announcements) = lookup_host(owner)
+        .and_then(|host| {
+            let mut h = host.try_borrow_mut().ok()?;
+            let _ = h.present_if_dirty();
+            let a11y = h.force_reannounce_focus();
+            let anns = h.take_pending_announcements();
+            Some((a11y, anns))
+        })
+        .unwrap_or((None, Vec::new()));
+    if let Some(events) = a11y_events {
+        events.raise();
+    }
+    A11yShell::raise_pending_announcements(announcements);
+}
+
+fn set_controller_for_link(anchor_hwnd: HWND, anchor_node: NodeId, overlay_hwnds: Vec<HWND>) {
+    if anchor_hwnd.is_null() {
+        return;
+    }
+    if let Some(host) = lookup_host(anchor_hwnd)
+        && let Ok(mut h) = host.try_borrow_mut()
+    {
+        h.set_controller_for(anchor_node, overlay_hwnds);
+    }
+}
+
+fn overlay_a11y_provider(hwnd: HWND) -> Option<IRawElementProviderSimple> {
+    if hwnd.is_null() {
+        return None;
+    }
+    // SAFETY: `IsWindow` safely validates any HWND value.
+    if unsafe { IsWindow(hwnd) == 0 } {
+        return None;
+    }
+    root_provider_for_hwnd(hwnd)
+        .or_else(|| {
+            lookup_host(hwnd).and_then(|host| {
+                let mut h = host.try_borrow_mut().ok()?;
+                h.ensure_a11y_root_provider()
+            })
+        })
+        .or_else(|| {
+            // SAFETY: `hwnd` was just validated with `IsWindow` on this UI thread.
+            unsafe { UiaHostProviderFromHwnd(WinRsHwnd(hwnd)).ok() }
+        })
+}
+
+fn raise_overlay_opened_events(
+    hwnd: HWND,
+    kind: OverlayKind,
+    is_menu_role: bool,
+    first_menu_in_stack: bool,
+) {
+    let Some(provider) = overlay_a11y_provider(hwnd) else {
+        return;
+    };
+    match kind {
+        OverlayKind::Tooltip => uia_ext::raise_tooltip_opened(&provider),
+        OverlayKind::Menu => {
+            if first_menu_in_stack {
+                uia_ext::raise_menu_mode_start(&provider);
+            }
+            uia_ext::raise_menu_opened(&provider);
+        }
+        OverlayKind::Flyout if is_menu_role => {
+            if first_menu_in_stack {
+                uia_ext::raise_menu_mode_start(&provider);
+            }
+            uia_ext::raise_menu_opened(&provider);
+        }
+        OverlayKind::Dialog | OverlayKind::Flyout => uia_ext::raise_window_opened(&provider),
+    }
+}
+
+fn raise_overlay_closed_events(
+    hwnd: HWND,
+    kind: OverlayKind,
+    is_menu_role: bool,
+    last_menu_in_stack: bool,
+) {
+    let Some(provider) = overlay_a11y_provider(hwnd) else {
+        return;
+    };
+    match kind {
+        OverlayKind::Tooltip => uia_ext::raise_tooltip_closed(&provider),
+        OverlayKind::Menu => {
+            uia_ext::raise_menu_closed(&provider);
+            if last_menu_in_stack {
+                uia_ext::raise_menu_mode_end(&provider);
+            }
+        }
+        OverlayKind::Flyout if is_menu_role => {
+            uia_ext::raise_menu_closed(&provider);
+            if last_menu_in_stack {
+                uia_ext::raise_menu_mode_end(&provider);
+            }
+        }
+        OverlayKind::Dialog | OverlayKind::Flyout => uia_ext::raise_window_closed(&provider),
+    }
 }
 
 /// The owner window behind `OwnerDisableGuard` for a real dialog.
@@ -1582,6 +1865,13 @@ pub(crate) struct OverlayRequest {
     pub(crate) transient_backdrop: bool,
     /// Disable the owner window while this overlay is open (true for modal dialogs).
     pub(crate) modal: bool,
+    /// Whether an outside pointer press dismisses this overlay (opt-in for dialogs).
+    pub(crate) dismiss_on_outside: bool,
+    /// Owner or parent overlay HWND hosting `anchor_node` for
+    /// `UIA_ControllerForPropertyId` (defaults to the stack's owner HWND when null).
+    pub(crate) anchor_host_hwnd: HWND,
+    /// Scene `NodeId` of the opener/anchor control exposing `UIA_ControllerForPropertyId`.
+    pub(crate) anchor_node: Option<NodeId>,
 }
 
 impl OverlayRequest {
@@ -1606,6 +1896,9 @@ impl OverlayRequest {
             dark: false,
             transient_backdrop: kind != OverlayKind::Dialog,
             modal: kind == OverlayKind::Dialog,
+            dismiss_on_outside: kind.light_dismiss(),
+            anchor_host_hwnd: null_mut(),
+            anchor_node: None,
         }
     }
 
@@ -1641,6 +1934,7 @@ enum OverlayBinding {
 struct OverlayWindowInfo {
     kind: OverlayKind,
     activating: bool,
+    modal: bool,
     owner: HWND,
     binding: OverlayBinding,
 }
@@ -1662,6 +1956,73 @@ fn window_info<R>(hwnd: HWND, f: impl FnOnce(&OverlayWindowInfo) -> R) -> Option
 /// True if `hwnd` is a live overlay window on this thread.
 pub(crate) fn is_overlay_window(hwnd: HWND) -> bool {
     !hwnd.is_null() && window_info(hwnd, |_| ()).is_some()
+}
+
+/// True if `hwnd` is a live activating overlay window (menu, flyout, combo
+/// dropdown, or dialog) owned by `owner`.
+pub(crate) fn is_owned_activating_overlay(owner: HWND, hwnd: HWND) -> bool {
+    if owner.is_null() || hwnd.is_null() {
+        return false;
+    }
+    window_info(hwnd, |info| {
+        info.owner == owner
+            && info.activating
+            && match &info.binding {
+                OverlayBinding::Popup(p) => !p.dismissed,
+                OverlayBinding::Stack(_) => true,
+            }
+    })
+    .unwrap_or(false)
+}
+
+/// True if `owner` currently owns at least one live activating overlay popup
+/// on this thread.
+pub(crate) fn has_owned_activating_overlay(owner: HWND) -> bool {
+    if owner.is_null() {
+        return false;
+    }
+    OVERLAY_WINDOWS.with(|map| {
+        let Ok(map) = map.try_borrow() else {
+            return false;
+        };
+        map.iter().any(|(&raw_hwnd, info)| {
+            if info.owner != owner || !info.activating {
+                return false;
+            }
+            if let OverlayBinding::Popup(p) = &info.binding
+                && p.dismissed
+            {
+                return false;
+            }
+            let hwnd = raw_hwnd as HWND;
+            // SAFETY: `IsWindow` safely validates any HWND value.
+            unsafe { IsWindow(hwnd) != 0 }
+        })
+    })
+}
+
+/// Return the live standalone `ScenePopup` HWND currently owned by `owner`, if any.
+pub(crate) fn active_popup_hwnd_for_owner(owner: HWND) -> Option<HWND> {
+    if owner.is_null() {
+        return None;
+    }
+    OVERLAY_WINDOWS.with(|map| {
+        let map = map.try_borrow().ok()?;
+        map.iter().find_map(|(&raw_hwnd, info)| {
+            if info.owner != owner {
+                return None;
+            }
+            let OverlayBinding::Popup(popup) = &info.binding else {
+                return None;
+            };
+            if popup.dismissed {
+                return None;
+            }
+            let hwnd = raw_hwnd as HWND;
+            // SAFETY: `IsWindow` safely validates any HWND value.
+            (unsafe { IsWindow(hwnd) != 0 }).then_some(hwnd)
+        })
+    })
 }
 
 fn is_popup_overlay(hwnd: HWND) -> bool {
@@ -1720,6 +2081,7 @@ fn trigger_popup_dismiss(hwnd: HWND, reason: DismissReason, restore_owner_focus:
     });
 
     if let Some((owner, callback)) = taken {
+        raise_overlay_closed_events(hwnd, OverlayKind::Menu, true, true);
         // SAFETY: Hide the popup window before restoring focus / notifying the owner.
         unsafe {
             if IsWindow(hwnd) != 0 {
@@ -1728,6 +2090,9 @@ fn trigger_popup_dismiss(hwnd: HWND, reason: DismissReason, restore_owner_focus:
             if restore_owner_focus && !owner.is_null() && IsWindow(owner) != 0 {
                 SetFocus(owner);
             }
+        }
+        if restore_owner_focus {
+            reannounce_owner_scene_focus(owner);
         }
         if let Some(mut cb) = callback {
             cb(reason);
@@ -1908,26 +2273,79 @@ pub(crate) fn monitor_work_area(anchor: OverlayRect) -> Result<OverlayRect, Over
     Ok(OverlayRect::from(info.rcWork))
 }
 
-/// The bounds an overlay is placed in: the work area of the monitor nearest
-/// the anchor, further constrained to the owner window for flyouts
-/// (`flyout.md` *Windowing*: `ShouldConstrainToRootBounds`).
+/// Return the owner window's client rectangle in physical screen pixels, if live
+/// and non-empty.
+pub(crate) fn owner_client_screen_rect(owner: HWND) -> Option<OverlayRect> {
+    if owner.is_null() {
+        return None;
+    }
+    let mut client = RECT::default();
+    // SAFETY: `GetClientRect` validates `owner` and writes to our local `RECT`.
+    if unsafe { GetClientRect(owner, &mut client) } == 0 {
+        return None;
+    }
+    let w = client.right - client.left;
+    let h = client.bottom - client.top;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let mut origin = POINT { x: 0, y: 0 };
+    // SAFETY: `ClientToScreen` converts the live client origin to screen pixels.
+    if unsafe { ClientToScreen(owner, &mut origin) } == 0 {
+        return None;
+    }
+    Some(OverlayRect::from_origin_size(origin.x, origin.y, w, h))
+}
+
+/// Bounds an overlay is placed in: the work area of the monitor nearest the
+/// anchor for flyouts, menus, and tooltips (matching WinUI 3
+/// `ShouldConstrainToRootBounds = false` so pickers are never clipped by small
+/// owner windows), and inset by `12 * scale` inside the owner's client area for
+/// dialogs.
 fn placement_bounds(
     kind: OverlayKind,
     owner: HWND,
     anchor: OverlayRect,
-) -> Result<OverlayRect, OverlayError> {
+    metrics: PlacementMetrics,
+) -> Result<(OverlayRect, PlacementMetrics), OverlayError> {
     let work = monitor_work_area(anchor)?;
-    if kind != OverlayKind::Flyout || owner.is_null() {
-        return Ok(work);
+    match kind {
+        OverlayKind::Dialog if !owner.is_null() => {
+            let work_inset = work.inset(metrics.px(metrics.margin_dip).max(0));
+            let effective_work = if work_inset.is_empty() {
+                work
+            } else {
+                work_inset
+            };
+            if let Some(client) = owner_client_screen_rect(owner) {
+                let pad = dip_to_px(12.0, metrics.dpi).max(0);
+                let client_inset = client.inset(pad);
+                if !client_inset.is_empty()
+                    && let Some(clamped) = client_inset.intersect(effective_work)
+                {
+                    let mut adjusted = metrics;
+                    adjusted.margin_dip = 0;
+                    return Ok((clamped, adjusted));
+                }
+            }
+            Ok((work, metrics))
+        }
+        _ => Ok((work, metrics)),
     }
-    let mut owner_rect = RECT::default();
-    // SAFETY: `owner` is a window on this thread; `owner_rect` is writable.
-    if unsafe { GetWindowRect(owner, &mut owner_rect) } == 0 {
-        return Ok(work);
-    }
-    Ok(OverlayRect::from(owner_rect)
-        .intersect(work)
-        .unwrap_or(work))
+}
+
+/// Whether showing an overlay activates it. A light-dismiss menu, flyout or
+/// popup activates only while this thread owns the foreground: a UIA
+/// `Expand()` from an inspector or automation client in front (or on a
+/// desktop with no foreground at all) would otherwise bounce activation
+/// straight back to the owner, and that light-dismisses the overlay it just
+/// opened. Dialogs always take activation.
+pub(crate) const fn activates_on_show(
+    activating: bool,
+    light_dismiss: bool,
+    thread_is_foreground: bool,
+) -> bool {
+    activating && (!light_dismiss || thread_is_foreground)
 }
 
 /// A borderless top-level overlay window backed by `SceneHost`.
@@ -1944,6 +2362,7 @@ pub(crate) struct OverlaySurface {
     placed: Option<PlacedOverlay>,
     scene: Option<SceneHandle>,
     owner_guard: Option<OwnerDisableGuard<Win32Owner>>,
+    controller_link: Option<(HWND, NodeId)>,
 }
 
 impl OverlaySurface {
@@ -1991,6 +2410,7 @@ impl OverlaySurface {
                 OverlayWindowInfo {
                     kind,
                     activating,
+                    modal,
                     owner,
                     binding,
                 },
@@ -2016,6 +2436,7 @@ impl OverlaySurface {
             placed: None,
             scene: Some(scene),
             owner_guard: None,
+            controller_link: None,
         })
     }
 
@@ -2088,6 +2509,23 @@ impl OverlaySurface {
         self.scene.as_ref()
     }
 
+    fn is_menu_role(&self) -> bool {
+        if self.kind == OverlayKind::Menu {
+            return true;
+        }
+        if self.kind != OverlayKind::Flyout {
+            return false;
+        }
+        self.scene
+            .as_ref()
+            .and_then(|s| s.inner().try_borrow().ok())
+            .and_then(|h| {
+                let root = h.scene().root()?;
+                Some(h.scene().node(root)?.a11y.role == Some(A11yRole::Menu))
+            })
+            .unwrap_or(false)
+    }
+
     fn with_host<R>(&self, f: impl FnOnce(&mut SceneHost) -> R) -> Option<R> {
         let scene = self.scene.as_ref()?;
         let mut host = scene.inner().try_borrow_mut().ok()?;
@@ -2141,8 +2579,8 @@ impl OverlaySurface {
             dip_to_px(f64::from(size_dip.0.max(1.0)).ceil(), metrics.dpi),
             dip_to_px(f64::from(size_dip.1.max(1.0)).ceil(), metrics.dpi),
         );
-        let bounds = placement_bounds(self.kind, self.owner, anchor)?;
-        let placed = place_overlay_rect(anchor, size, placement, bounds, metrics);
+        let (bounds, effective_metrics) = placement_bounds(self.kind, self.owner, anchor, metrics)?;
+        let placed = place_overlay_rect(anchor, size, placement, bounds, effective_metrics);
         self.place_rect(placed.rect)?;
         self.placed = Some(placed);
         Ok(placed)
@@ -2164,19 +2602,27 @@ impl OverlaySurface {
         // SAFETY: `self.hwnd` is a live window of this thread; no borrow on
         // the stack or the scene host is held across these calls.
         unsafe {
+            let fg = GetForegroundWindow();
+            let thread_is_foreground =
+                !fg.is_null() && GetWindowThreadProcessId(fg, null_mut()) == GetCurrentThreadId();
+            let activate = activates_on_show(
+                self.activating,
+                self.kind.light_dismiss() || is_popup_overlay(self.hwnd),
+                thread_is_foreground,
+            );
             ShowWindow(
                 self.hwnd,
-                if self.activating {
-                    SW_SHOW
-                } else {
-                    SW_SHOWNOACTIVATE
-                },
+                if activate { SW_SHOW } else { SW_SHOWNOACTIVATE },
             );
-            if self.activating {
+            if activate {
                 SetFocus(self.hwnd);
             }
         }
-        self.present()
+        let result = self.present();
+        if result.is_ok() && is_popup_overlay(self.hwnd) {
+            raise_overlay_opened_events(self.hwnd, OverlayKind::Menu, true, true);
+        }
+        result
     }
 
     /// Show the window (disabling a modal overlay's owner first) and present.
@@ -2210,6 +2656,7 @@ impl OverlaySurface {
             }
         });
         if !already_dismissed {
+            raise_overlay_closed_events(self.hwnd, OverlayKind::Menu, true, true);
             // SAFETY: Hide the popup before restoring focus so the owner activates cleanly.
             unsafe {
                 if IsWindow(self.hwnd) != 0 {
@@ -2219,16 +2666,22 @@ impl OverlaySurface {
                     SetFocus(self.owner);
                 }
             }
+            if restore_owner_focus {
+                reannounce_owner_scene_focus(self.owner);
+            }
         }
     }
 
     /// Hide and destroy the window. A dialog's owner is re-enabled first;
     /// if this window is active, activation moves to `successor` (the
     /// next overlay down, or the owner).
-    fn close(&mut self, successor: HWND) {
+    fn close(&mut self, successor: HWND, defer_focus_restore: bool) {
         let hwnd = std::mem::replace(&mut self.hwnd, null_mut());
         if hwnd.is_null() {
             return;
+        }
+        if let Some((anchor_hwnd, anchor_node)) = self.controller_link.take() {
+            set_controller_for_link(anchor_hwnd, anchor_node, Vec::new());
         }
         OVERLAY_WINDOWS.with(|map| {
             if let Ok(mut map) = map.try_borrow_mut() {
@@ -2236,7 +2689,11 @@ impl OverlaySurface {
             }
         });
         if let Some(mut guard) = self.owner_guard.take() {
-            guard.release();
+            if defer_focus_restore {
+                guard.release_enable_only();
+            } else {
+                guard.release();
+            }
         }
         // SAFETY: Window validity is checked first; every call runs on the UI
         // thread that owns `hwnd`, outside any stack or scene borrow.
@@ -2263,7 +2720,7 @@ impl OverlaySurface {
 
 impl Drop for OverlaySurface {
     fn drop(&mut self) {
-        self.close(null_mut());
+        self.close(null_mut(), false);
     }
 }
 
@@ -2272,16 +2729,19 @@ struct StackInner {
     manager: OverlayManager,
     surfaces: HashMap<OverlayId, OverlaySurface>,
     events: Vec<OverlayEvent>,
+    focus_bookmark: Option<FocusBookmark>,
 }
 
 impl StackInner {
     /// Queue `events` and take the surfaces they dismissed, topmost first.
-    fn take_dismissed(&mut self, events: &[OverlayEvent]) -> Vec<OverlaySurface> {
+    fn take_dismissed(&mut self, events: &[OverlayEvent]) -> Vec<(OverlaySurface, DismissReason)> {
         self.events.extend_from_slice(events);
         events
             .iter()
             .filter_map(|event| match *event {
-                OverlayEvent::Dismissed { id, .. } => self.surfaces.remove(&id),
+                OverlayEvent::Dismissed { id, reason, .. } => {
+                    self.surfaces.remove(&id).map(|surface| (surface, reason))
+                }
                 OverlayEvent::Opened { .. } => None,
             })
             .collect()
@@ -2297,23 +2757,99 @@ impl StackInner {
             .find(|surface| surface.activating && !surface.hwnd.is_null())
             .map_or(self.owner, |surface| surface.hwnd)
     }
+
+    fn has_activating_surface(&self) -> bool {
+        self.surfaces
+            .values()
+            .any(|surface| surface.activating && !surface.hwnd.is_null())
+    }
+
+    fn menu_surface_count(&self) -> usize {
+        self.surfaces
+            .values()
+            .filter(|surface| !surface.hwnd.is_null() && surface.is_menu_role())
+            .count()
+    }
 }
 
-/// Run a manager mutation, then close the dismissed windows and notify the
+/// Run a manager mutation, then close the dismissed windows, raise UIA
+/// lifecycle events, restore owner focus when appropriate, and notify the
 /// owner outside every borrow. `None` if the stack is already borrowed.
 fn stack_op<R>(
     stack: &Rc<RefCell<StackInner>>,
     op: impl FnOnce(&mut OverlayManager) -> (Vec<OverlayEvent>, R),
 ) -> Option<(Vec<OverlayEvent>, R)> {
-    let (events, result, closing, successor, owner) = {
+    stack_op_with_focus_policy(stack, true, op)
+}
+
+fn stack_op_with_focus_policy<R>(
+    stack: &Rc<RefCell<StackInner>>,
+    allow_focus_restore: bool,
+    op: impl FnOnce(&mut OverlayManager) -> (Vec<OverlayEvent>, R),
+) -> Option<(Vec<OverlayEvent>, R)> {
+    let (
+        events,
+        result,
+        closing,
+        successor,
+        owner,
+        remaining_menus,
+        restore_bookmark,
+        defer_modal_guard_focus,
+    ) = {
         let mut inner = stack.try_borrow_mut().ok()?;
         let (events, result) = op(&mut inner.manager);
         let closing = inner.take_dismissed(&events);
         let successor = inner.successor();
-        (events, result, closing, successor, inner.owner)
+        let remaining_menus = inner.menu_surface_count();
+        let has_opened = events
+            .iter()
+            .any(|e| matches!(e, OverlayEvent::Opened { .. }));
+        let had_activating_closing = closing.iter().any(|(s, _)| s.activating);
+        let wants_restore = closing.iter().any(|(s, reason)| {
+            s.activating
+                && (should_restore_owner_focus(*reason)
+                    || (s.modal && *reason == DismissReason::OutsideClick))
+        });
+        let restore_bookmark =
+            if !has_opened && had_activating_closing && !inner.has_activating_surface() {
+                let bm = inner.focus_bookmark.take();
+                if allow_focus_restore && wants_restore {
+                    bm
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        let defer_modal_guard_focus =
+            restore_bookmark.is_some() && lookup_host(inner.owner).is_some();
+        (
+            events,
+            result,
+            closing,
+            successor,
+            inner.owner,
+            remaining_menus,
+            restore_bookmark,
+            defer_modal_guard_focus,
+        )
     };
-    for mut surface in closing {
-        surface.close(successor);
+    let last_menu_closing_idx = closing
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, (s, _))| s.is_menu_role())
+        .map(|(idx, _)| idx);
+    for (idx, (mut surface, _reason)) in closing.into_iter().enumerate() {
+        let is_menu = surface.is_menu_role();
+        let last_menu_in_stack =
+            is_menu && remaining_menus == 0 && last_menu_closing_idx == Some(idx);
+        raise_overlay_closed_events(surface.hwnd, surface.kind, is_menu, last_menu_in_stack);
+        surface.close(successor, defer_modal_guard_focus);
+    }
+    if let Some(bookmark) = restore_bookmark {
+        restore_focus_bookmark(bookmark);
     }
     if !events.is_empty() {
         notify_owner(owner);
@@ -2347,6 +2883,7 @@ impl OverlayStack {
             manager: OverlayManager::new(),
             surfaces: HashMap::new(),
             events: Vec::new(),
+            focus_bookmark: None,
         }));
         STACKS.with(|stacks| stacks.borrow_mut().push(Rc::downgrade(&inner)));
         Self { inner }
@@ -2381,27 +2918,53 @@ impl OverlayStack {
             String,
         >,
     ) -> Result<OverlayId, OverlayError> {
-        let owner = self
-            .inner
-            .try_borrow()
-            .map_err(|_| OverlayError::StackBusy)?
-            .owner;
+        let (owner, needs_bookmark) = {
+            let inner = self
+                .inner
+                .try_borrow()
+                .map_err(|_| OverlayError::StackBusy)?;
+            (
+                inner.owner,
+                request.activating() && inner.focus_bookmark.is_none(),
+            )
+        };
+        if needs_bookmark
+            && let Some(bookmark) = capture_focus_bookmark(owner)
+            && let Ok(mut inner) = self.inner.try_borrow_mut()
+            && inner.focus_bookmark.is_none()
+        {
+            inner.focus_bookmark = Some(bookmark);
+        }
         let mut surface = OverlaySurface::create(request, owner, Rc::downgrade(&self.inner))?;
         let built = surface
-            .with_host(build_and_measure)
+            .with_host(|host| {
+                let res = build_and_measure(host);
+                if res.is_ok() && request.activating() && host.scene().focused().is_none() {
+                    let _ = host.focus_first_eligible();
+                }
+                let post_a11y = if res.is_ok() { host.sync_a11y() } else { None };
+                let announcements = host.take_pending_announcements();
+                (res, post_a11y, announcements)
+            })
             .ok_or(OverlayError::StackBusy)?;
-        let (size_dip, a11y_events) = built.map_err(|detail| OverlayError::Present { detail })?;
+        let (res, post_a11y, announcements) = built;
+        let (size_dip, a11y_events) = res.map_err(|detail| OverlayError::Present { detail })?;
         if let Some(events) = a11y_events {
             events.raise();
         }
+        if let Some(events) = post_a11y {
+            events.raise();
+        }
+        A11yShell::raise_pending_announcements(announcements);
         let placed = surface.place(request.anchor, size_dip, request.placement, request.metrics)?;
 
         let (id, _) = stack_op(&self.inner, |manager| {
-            match manager.open(
+            match manager.open_with_dismiss(
                 request.kind,
                 request.parent,
                 placed.rect,
                 request.pass_through,
+                request.dismiss_on_outside,
             ) {
                 Ok((id, events)) => (events, Ok(id)),
                 Err(error) => (Vec::new(), Err(error)),
@@ -2409,6 +2972,11 @@ impl OverlayStack {
         })
         .ok_or(OverlayError::StackBusy)
         .and_then(|(events, id)| id.map(|id| (id, events)))?;
+
+        let prior_menu_count = self
+            .inner
+            .try_borrow()
+            .map_or(0, |inner| inner.menu_surface_count());
 
         if let Err(error) = surface.show() {
             drop(surface);
@@ -2418,19 +2986,41 @@ impl OverlayStack {
             return Err(error);
         }
 
-        let leftover = {
+        let overlay_hwnd = surface.hwnd();
+        let is_menu_role = surface.is_menu_role();
+        if let Some(anchor_node) = request.anchor_node {
+            let anchor_hwnd = if !request.anchor_host_hwnd.is_null() {
+                request.anchor_host_hwnd
+            } else {
+                owner
+            };
+            if !anchor_hwnd.is_null() && !overlay_hwnd.is_null() {
+                set_controller_for_link(anchor_hwnd, anchor_node, vec![overlay_hwnd]);
+                surface.controller_link = Some((anchor_hwnd, anchor_node));
+            }
+        }
+
+        let (leftover, installed) = {
             let mut inner = self
                 .inner
                 .try_borrow_mut()
                 .map_err(|_| OverlayError::StackBusy)?;
             if inner.manager.contains(id) {
                 inner.surfaces.insert(id, surface);
-                None
+                (None, true)
             } else {
-                Some(surface)
+                (Some(surface), false)
             }
         };
         drop(leftover);
+        if installed {
+            raise_overlay_opened_events(
+                overlay_hwnd,
+                request.kind,
+                is_menu_role,
+                prior_menu_count == 0,
+            );
+        }
         sync_hooks();
         Ok(id)
     }
@@ -2595,7 +3185,7 @@ impl OverlayStack {
 
 impl Drop for OverlayStack {
     fn drop(&mut self) {
-        let _ = stack_op(&self.inner, |manager| {
+        let _ = stack_op_with_focus_policy(&self.inner, false, |manager| {
             (manager.dismiss_all(DismissReason::Programmatic), ())
         });
         let leftovers: Vec<OverlaySurface> = self
@@ -2836,7 +3426,7 @@ unsafe extern "system" fn overlay_proc(
 ) -> LRESULT {
     match message {
         WM_GETOBJECT => {
-            if let Some(deferred) = handle_wm_getobject(hwnd, wparam, lparam) {
+            if let Some(deferred) = handle_wm_getobject_for_hwnd(hwnd, wparam, lparam) {
                 return deferred.into_lresult();
             }
             // SAFETY: Default handling for unclaimed object IDs.
@@ -2852,11 +3442,27 @@ unsafe extern "system" fn overlay_proc(
         }
         WM_GETDLGCODE => return DLGC_WANTALLKEYS as LRESULT,
         WM_PAINT => {
-            if let Some(host) = lookup_host(hwnd)
-                && let Ok(mut host) = host.try_borrow_mut()
-            {
-                let _ = host.handle_wm_paint();
-                return 0;
+            if let Some(host) = lookup_host(hwnd) {
+                let (painted, a11y_events, announcements) = match host.try_borrow_mut() {
+                    Ok(mut host) => {
+                        let _ = host.handle_wm_paint();
+                        if is_placeholder(hwnd) {
+                            let a11y = host.sync_a11y();
+                            let anns = host.take_pending_announcements();
+                            (true, a11y, anns)
+                        } else {
+                            (true, None, Vec::new())
+                        }
+                    }
+                    Err(_) => (false, None, Vec::new()),
+                };
+                if let Some(events) = a11y_events {
+                    events.raise();
+                }
+                A11yShell::raise_pending_announcements(announcements);
+                if painted {
+                    return 0;
+                }
             }
         }
         WM_PRINTCLIENT => {
@@ -2879,15 +3485,47 @@ unsafe extern "system" fn overlay_proc(
                 return 0;
             }
         }
+        WM_KEYDOWN
+            if wparam as u16 == VK_TAB && window_info(hwnd, |info| info.modal) == Some(true) =>
+        {
+            // Trap Tab / Shift+Tab strictly inside modal dialogs so focus never
+            // escapes to the owner window or Win32 default dialog navigation.
+            if let Some(host) = lookup_host(hwnd) {
+                let (a11y_events, announcements) = match host.try_borrow_mut() {
+                    Ok(mut host) => {
+                        let (_, a11y) = host.handle_message(message, wparam, lparam);
+                        let anns = host.take_pending_announcements();
+                        (a11y, anns)
+                    }
+                    Err(_) => (None, Vec::new()),
+                };
+                if let Some(events) = a11y_events {
+                    events.raise();
+                }
+                A11yShell::raise_pending_announcements(announcements);
+            }
+            return 0;
+        }
         WM_ACTIVATE if (wparam & 0xFFFF) as u32 == WA_INACTIVE => {
+            let other = lparam as HWND;
             if is_popup_overlay(hwnd) {
-                trigger_popup_dismiss(hwnd, DismissReason::Deactivated, false);
+                let owner = window_info(hwnd, |info| info.owner).unwrap_or(null_mut());
+                // Dismiss when activation leaves the owner+popup pair (another
+                // app or sibling window). Returning activation to `owner`
+                // itself is handled by `SceneHost` clicks / `WM_ENTERSIZEMOVE`
+                // and must NOT preempt UIA `ExpandCollapse.Collapse()`, which
+                // may reactivate `owner` before invoking `Collapse()`.
+                if other != owner {
+                    // SAFETY: Posting to our own live window.
+                    unsafe {
+                        PostMessageW(hwnd, OVERLAY_DEACTIVATE, 0, 0);
+                    }
+                }
                 return 0;
             }
             // Activation left the overlay chain (another app, or the owner
             // activated programmatically): light-dismiss after this sent
             // message returns.
-            let other = lparam as HWND;
             if !is_overlay_window(other) && is_overlay_window(hwnd) {
                 // SAFETY: Posting to our own live window.
                 unsafe {
@@ -2897,10 +3535,14 @@ unsafe extern "system" fn overlay_proc(
         }
         WM_KILLFOCUS => {
             if is_popup_overlay(hwnd) {
-                trigger_popup_dismiss(hwnd, DismissReason::Deactivated, false);
-                // SAFETY: Stop processing if the dismiss callback destroyed `hwnd`.
-                if unsafe { IsWindow(hwnd) } == 0 {
-                    return 0;
+                let next_focus = wparam as HWND;
+                let owner = window_info(hwnd, |info| info.owner).unwrap_or(null_mut());
+                if !next_focus.is_null() && next_focus != owner {
+                    // SAFETY: Posting to our own live window; defers dismissal
+                    // out of the sent `WM_KILLFOCUS`.
+                    unsafe {
+                        PostMessageW(hwnd, OVERLAY_DEACTIVATE, 0, 0);
+                    }
                 }
             }
         }
@@ -2950,6 +3592,8 @@ unsafe extern "system" fn overlay_proc(
                     DismissReason::Deactivated
                 };
                 let _ = stack_deactivate(&stack, reason);
+            } else if is_popup_overlay(hwnd) {
+                trigger_popup_dismiss(hwnd, DismissReason::Deactivated, false);
             }
             return 0;
         }
@@ -2986,20 +3630,30 @@ unsafe extern "system" fn overlay_proc(
 
     if let Some(host) = lookup_host(hwnd) {
         let is_popup = is_popup_overlay(hwnd);
-        let (handled, a11y_events, has_wire_events, popup_wire_events, needs_focus) =
+        let (handled, a11y_events, announcements, has_wire_events, popup_wire_events, needs_focus) =
             match host.try_borrow_mut() {
                 Ok(mut host) => {
                     let (handled, a11y) = host.handle_message(message, wparam, lparam);
+                    let anns = host.take_pending_announcements();
                     let focus = host.take_pending_hwnd_focus();
                     if is_popup {
                         let events = host.drain_wire_events();
-                        (handled, a11y, false, events, focus)
+                        (handled, a11y, anns, false, events, focus)
                     } else {
                         let has_events = !host.pending_wire_events.is_empty();
-                        (handled, a11y, has_events, Vec::new(), focus)
+                        (handled, a11y, anns, has_events, Vec::new(), focus)
                     }
                 }
-                Err(_) => (false, None, false, Vec::new(), false),
+                Err(_) => {
+                    if message == SCENE_A11Y_ACTION {
+                        // SAFETY: Re-post so queued UIA actions are never dropped while busy.
+                        unsafe {
+                            PostMessageW(hwnd, SCENE_A11Y_ACTION, 0, 0);
+                        }
+                        return 0;
+                    }
+                    (false, None, Vec::new(), false, Vec::new(), false)
+                }
             };
         if needs_focus && window_info(hwnd, |info| info.activating) == Some(true) {
             // SAFETY: Claim keyboard focus for this overlay outside borrows.
@@ -3010,6 +3664,7 @@ unsafe extern "system" fn overlay_proc(
         if let Some(events) = a11y_events {
             events.raise();
         }
+        A11yShell::raise_pending_announcements(announcements);
         if is_popup {
             if !popup_wire_events.is_empty() {
                 // Temporarily take the event callback out of `OVERLAY_WINDOWS` so

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       accessibility:
-        description: Run the external Windows UI Automation probe
+        description: Run the interactive Tier 2 Windows UI Automation probe
         type: boolean
         default: false
       windows_arm:
@@ -37,15 +37,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@ca31a848926b19ec2aed867c481ef691b55aaeb8
+      - uses: ./.github/actions/setup-blueprint
         with:
           cache: 'true'
           cache-workload: windows-platform
-      - uses: roc-lang/setup-roc@dd81390553b0a1236aedb61cdd4c0ed7cf7eaec4
-        with:
-          version: nightly
-          nightly-tag: nightly-2026-11-26-890d6c8
-          cache: 'false'
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.1
@@ -69,15 +64,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@ca31a848926b19ec2aed867c481ef691b55aaeb8
+      - uses: ./.github/actions/setup-blueprint
         with:
           cache: 'true'
           cache-workload: windows-platform
-      - uses: roc-lang/setup-roc@dd81390553b0a1236aedb61cdd4c0ed7cf7eaec4
-        with:
-          version: nightly
-          nightly-tag: nightly-2026-11-26-890d6c8
-          cache: 'false'
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.1
@@ -95,15 +85,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@ca31a848926b19ec2aed867c481ef691b55aaeb8
+      - uses: ./.github/actions/setup-blueprint
         with:
           cache: 'true'
           cache-workload: windows-platform
-      - uses: roc-lang/setup-roc@dd81390553b0a1236aedb61cdd4c0ed7cf7eaec4
-        with:
-          version: nightly
-          nightly-tag: nightly-2026-11-26-890d6c8
-          cache: 'false'
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.1
@@ -121,40 +106,15 @@ jobs:
     name: Windows x64 behavior
     needs: platform
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@ca31a848926b19ec2aed867c481ef691b55aaeb8
+      - uses: ./.github/actions/setup-blueprint
         with:
           cache: 'true'
           cache-workload: windows-platform
-      - name: Ensure unzip is available for setup-roc
-        shell: bash
-        run: |
-          if ! command -v unzip >/dev/null 2>&1; then
-            mkdir -p "$RUNNER_TEMP/bin"
-            cat <<'EOF' > "$RUNNER_TEMP/bin/unzip"
-          #!/usr/bin/env bash
-          set -euo pipefail
-          archive=""
-          for arg in "$@"; do
-            case "$arg" in
-              -*) ;;
-              *) archive="$arg"; break ;;
-            esac
-          done
-          exec /c/Windows/System32/tar.exe -xf "$archive"
-          EOF
-            chmod +x "$RUNNER_TEMP/bin/unzip"
-            cygpath -w "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-          fi
-      - uses: roc-lang/setup-roc@dd81390553b0a1236aedb61cdd4c0ed7cf7eaec4
-        with:
-          version: nightly
-          nightly-tag: nightly-2026-11-26-890d6c8
-          cache: 'false'
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.1
@@ -164,10 +124,8 @@ jobs:
         with:
           name: platform-bundle
           path: dist/platform
-      - name: Run Windows host unit tests
-        run: cargo test --locked --manifest-path host/Cargo.toml --workspace
-      - name: Run Windows installer tests
-        run: cargo test --locked --manifest-path packaging/Cargo.toml
+      - name: Run the source checks on Windows
+        run: blueprint run check
       - name: Run native Windows scenarios
         if: ${{ !cancelled() }}
         shell: pwsh
@@ -180,18 +138,26 @@ jobs:
         run: |
           tests/serve-bundle.ps1 -Directory dist/platform
           blueprint run test-native-verify -- --target x64mingw
-      - name: Probe Windows UI Automation
+      - name: Probe Windows UI Automation (Tier 1 Headless)
+        if: ${{ !cancelled() && !inputs.accessibility }}
+        shell: pwsh
+        run: |
+          tests/serve-bundle.ps1 -Directory dist/platform
+          blueprint run test-accessibility -- -Target x64mingw -Mode Headless -BuildProfile dev
+      - name: Probe Windows UI Automation (Tier 2 Full)
         if: ${{ !cancelled() && inputs.accessibility }}
         shell: pwsh
         run: |
           tests/serve-bundle.ps1 -Directory dist/platform
-          blueprint run test-accessibility -- -FreshStarter -BuildProfile dev
+          blueprint run test-accessibility -- -Target x64mingw -Mode Full -FreshStarter -BuildProfile dev
 
   # The host's unit tests on Windows on Arm, with ARM64 clock preemption
   # (Tier 1) opted in, so the preemption tests run on real ARM64. ARM64 apps
   # stay cooperative by default until this job has passed (see
   # docs/architecture.adoc#clock-preemption). Unit tests only: no benchmarks or
-  # long fuzz runs here.
+  # long fuzz runs here. This job runs cargo directly instead of a Blueprint
+  # task: Roc has no Windows ARM64 release, so the `dev` environment can't
+  # resolve here.
   windows-arm-host:
     name: Windows ARM64 host unit tests
     runs-on: windows-11-arm
@@ -231,11 +197,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: roc-lang/setup-roc@dd81390553b0a1236aedb61cdd4c0ed7cf7eaec4
+      - uses: ./.github/actions/setup-blueprint
         with:
-          version: nightly
-          nightly-tag: nightly-2026-11-26-890d6c8
-          cache: 'false'
+          cache: 'true'
+          cache-workload: stage-windows
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.1
@@ -255,7 +220,7 @@ jobs:
           shopt -s nullglob
           bundles=(dist/platform/*.tar.zst)
           test "${#bundles[@]}" -eq 1
-          roc scripts/release.roc -- --local 0.1.0 "${bundles[0]}" dist/release-preview
+          blueprint run release -- --local 0.1.0 "${bundles[0]}" dist/release-preview
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         id: upload-preview
         if: ${{ !cancelled() && inputs.standalone && steps.preview.conclusion == 'success' }}
@@ -272,36 +237,9 @@ jobs:
         run: |
           eval "$(tests/serve-bundle.sh dist/platform)"
           staging="$RUNNER_TEMP/windows-arm64-validation"
-          # The Programs example's tool is built, never checked in.
-          zig cc -target aarch64-windows-gnu -Os -s examples/programs/tool/progress.c -o examples/programs/assets/progress.exe
-          # Counter currently has a demo and no test-mode scenario.
-          for app in examples/{starter,todos,workers,files,http,appearance,variants,programs,tcp,graphics,fluent} tests/native-input tests/cmd-ungranted; do
-            (cd "$app" && roc ../../cli/windows.roc -- test --stage-native --target arm64mingw)
-            mkdir -p "$staging/scenarios/$app"
-            cp -R "$app/build/spec-executables/arm64mingw/." "$staging/scenarios/$app/"
-          done
-          # Stage the TCP example's dev-variant specs separately so they do not
-          # collide with the release-variant executable or plans.
-          rm -rf examples/tcp/build/spec-executables/arm64mingw
-          (cd examples/tcp && roc ../../cli/windows.roc -- test --config dev --specs tests/dev --stage-native --target arm64mingw)
-          mkdir -p "$staging/scenarios/examples/tcp-dev"
-          cp -R examples/tcp/build/spec-executables/arm64mingw/. "$staging/scenarios/examples/tcp-dev/"
-          printf '%s\n' "examples/tcp" > "$staging/scenarios/examples/tcp-dev/app-dir.txt"
-
+          blueprint run test-native -- --target arm64mingw --stage "$staging"
           if [[ "$ACCESSIBILITY" == true ]]; then
-            compiler=$(command -v roc)
-            launcher="$PWD/cli/windows.roc"
-            for app in examples/{starter,counter,todos,workers,files,http,appearance} tests/accessibility/progress; do
-              (cd "$app" && "$compiler" "$launcher" -- build --target arm64mingw --profile dev)
-              destination="$staging/accessibility/${app##*/}"
-              mkdir -p "$destination"
-              cp -R "$app/build/arm64mingw/." "$destination/"
-            done
-            generated="$RUNNER_TEMP/reading-list"
-            "$compiler" "$launcher" -- init --platform platform/main.roc "$generated"
-            (cd "$generated" && "$compiler" windows.roc -- build --target arm64mingw --profile dev)
-            mkdir -p "$staging/accessibility/fresh-starter"
-            cp -R "$generated/build/arm64mingw/." "$staging/accessibility/fresh-starter/"
+            blueprint run test-accessibility -- --target arm64mingw --stage "$staging"
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         id: upload-arm
@@ -340,7 +278,7 @@ jobs:
       - name: Probe Windows UI Automation
         if: matrix.suite == 'accessibility'
         shell: powershell
-        run: tests/accessibility/run.ps1 -Target arm64mingw -FreshStarter -BuiltApps "$env:RUNNER_TEMP/windows-arm64-validation/accessibility"
+        run: tests/accessibility/run.ps1 -Target arm64mingw -Mode Full -FreshStarter -BuiltApps "$env:RUNNER_TEMP/windows-arm64-validation/accessibility"
 
   windows-standalone:
     name: Windows x64 standalone Reading List
@@ -372,10 +310,9 @@ jobs:
             chmod +x "$RUNNER_TEMP/bin/unzip"
             cygpath -w "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           fi
-      - uses: roc-lang/setup-roc@dd81390553b0a1236aedb61cdd4c0ed7cf7eaec4
+      - uses: roc-lang/setup-roc@19c9da4f0158ca74c4ac27d8999c17b5c2739cbf
         with:
-          version: nightly
-          nightly-tag: nightly-2026-11-26-890d6c8
+          version: 0.1.0
           cache: 'false'
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
         with:

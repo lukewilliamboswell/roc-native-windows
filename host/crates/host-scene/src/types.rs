@@ -185,6 +185,17 @@ pub enum CapturePolicy {
     OnPress,
 }
 
+/// Wheel routing policy (`wheel-policy` wire attr).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WheelPolicy {
+    #[default]
+    Default,
+    /// When the focused node (or a descendant) is hit by the pointer, capture
+    /// wheel input as `SceneEvent::Wheel` instead of scrolling ancestor scroll
+    /// containers.
+    CaptureWhenFocused,
+}
+
 /// Layout container direction (`layout-dir` wire attr).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum LayoutDir {
@@ -194,15 +205,223 @@ pub enum LayoutDir {
     Stack,
 }
 
-/// CSS Grid column track specification (`layout-grid-columns` wire attr).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum GridColumns {
+/// Sticky positioning edges within the nearest enclosing `prim-scroll` (`layout-sticky`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct StickyEdges {
+    pub top: bool,
+    pub bottom: bool,
+    pub left: bool,
+    pub right: bool,
+}
+
+impl StickyEdges {
+    /// Returns `true` if at least one sticky edge is enabled.
+    #[must_use]
+    pub const fn is_sticky(self) -> bool {
+        self.top || self.bottom || self.left || self.right
+    }
+
+    /// Stacking tier for paint order (`0 -> 1 -> 2 -> 3`) and reverse hit-test
+    /// order (`3 -> 2 -> 1 -> 0`).
+    #[must_use]
+    pub const fn paint_rank(self) -> u8 {
+        let v = self.top || self.bottom;
+        let h = self.left || self.right;
+        match (v, h) {
+            (false, false) => 0, // normal flow
+            (false, true) => 1,  // pinned column cell (left/right)
+            (true, false) => 2,  // pinned header/footer row (top/bottom)
+            (true, true) => 3,   // pinned corner cell (top-left/top-right/bottom-left/bottom-right)
+        }
+    }
+}
+
+/// Visual policy for built-in Fluent 2 scrollbars on `prim-scroll` (`scrollbar-mode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ScrollbarMode {
     #[default]
+    Overlay,
+    Gutter,
+    Hidden,
+}
+
+/// Vertical alignment when jumping to a row index via `scroll_to_index`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ScrollAlign {
+    #[default]
+    Nearest,
+    Start,
+    Center,
+    End,
+}
+
+/// Motion policy for programmatic scroll commands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ScrollBehavior {
+    #[default]
+    Instant,
+    Smooth,
+}
+
+/// Movement constraint for the floating drag ghost (`drag-axis`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DragAxis {
+    #[default]
+    Both,
+    Horizontal,
+    Vertical,
+}
+
+/// Visual representation drawn by `host-scene` while dragging (`drag-ghost`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DragGhost {
+    #[default]
+    Clone,
+    Pill(String),
     None,
-    /// `fixed:<N>` (`N >= 1`): `N` equal `1fr` columns.
-    Fixed(u16),
-    /// `auto-fill:<min_w>` (`min_w > 0.0`): responsive `repeat(auto-fill, minmax(<min_w>px, 1fr))`.
-    AutoFill(f32),
+}
+
+/// Discrete drop slot relative to the hovered `drop-zone`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DropPlacement {
+    Before,
+    After,
+    Inside,
+}
+
+impl DropPlacement {
+    /// Wire word (`before` | `after` | `inside`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Before => "before",
+            Self::After => "after",
+            Self::Inside => "inside",
+        }
+    }
+}
+
+/// Allowed drop placements on a `drop-zone` (`drop-modes`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DropModes {
+    pub before: bool,
+    pub after: bool,
+    pub inside: bool,
+}
+
+impl Default for DropModes {
+    fn default() -> Self {
+        Self {
+            before: true,
+            after: true,
+            inside: false,
+        }
+    }
+}
+
+impl DropModes {
+    /// True if no drop placement mode is enabled.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        !self.before && !self.after && !self.inside
+    }
+
+    /// Resolve a normalized pointer position `t` in `[0.0, 1.0]` along the drop axis
+    /// into a discrete `DropPlacement`.
+    #[must_use]
+    pub fn resolve(self, t: f64) -> Option<DropPlacement> {
+        let t = t.clamp(0.0, 1.0);
+        match (self.before, self.after, self.inside) {
+            (true, true, true) => {
+                if t < 0.25 {
+                    Some(DropPlacement::Before)
+                } else if t <= 0.75 {
+                    Some(DropPlacement::Inside)
+                } else {
+                    Some(DropPlacement::After)
+                }
+            }
+            (true, true, false) => {
+                if t < 0.5 {
+                    Some(DropPlacement::Before)
+                } else {
+                    Some(DropPlacement::After)
+                }
+            }
+            (true, false, true) => {
+                if t < 0.35 {
+                    Some(DropPlacement::Before)
+                } else {
+                    Some(DropPlacement::Inside)
+                }
+            }
+            (false, true, true) => {
+                if t <= 0.65 {
+                    Some(DropPlacement::Inside)
+                } else {
+                    Some(DropPlacement::After)
+                }
+            }
+            (true, false, false) => Some(DropPlacement::Before),
+            (false, true, false) => Some(DropPlacement::After),
+            (false, false, true) => Some(DropPlacement::Inside),
+            (false, false, false) => None,
+        }
+    }
+}
+
+/// Axis used to split a `drop-zone` into `Before` / `Inside` / `After` (`drop-axis`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DropAxis {
+    #[default]
+    Auto,
+    Horizontal,
+    Vertical,
+}
+
+/// Host-supplied theme chrome colors for built-in scrollbars, sticky edge shadows,
+/// and drag-and-drop indicators/ghosts (updated in 0 Roc turns on theme change).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SceneChromeColors {
+    pub scroll_thumb: Color,
+    pub scroll_thumb_hover: Color,
+    pub scroll_thumb_pressed: Color,
+    pub scroll_track: Color,
+    pub sticky_shadow: Color,
+    /// When true (High Contrast), draw a crisp 1 DIP solid hairline instead of a soft gradient.
+    pub sticky_hairline: bool,
+    pub dnd_indicator: Color,
+    pub dnd_target_fill: Color,
+    pub dnd_ghost_border: Color,
+    pub dnd_ghost_bg: Color,
+    pub dnd_ghost_text: Color,
+}
+
+impl SceneChromeColors {
+    /// Construct a `peniko::Color` from straight-alpha RGBA8 bytes (convenience
+    /// helper for hosts without a direct `peniko` dependency).
+    #[must_use]
+    pub const fn rgba8(r: u8, g: u8, b: u8, a: u8) -> Color {
+        Color::from_rgba8(r, g, b, a)
+    }
+}
+
+impl Default for SceneChromeColors {
+    fn default() -> Self {
+        Self {
+            scroll_thumb: Color::from_rgba8(0x00, 0x00, 0x00, 0x72),
+            scroll_thumb_hover: Color::from_rgba8(0x00, 0x00, 0x00, 0x99),
+            scroll_thumb_pressed: Color::from_rgba8(0x00, 0x00, 0x00, 0xBD),
+            scroll_track: Color::from_rgba8(0x00, 0x00, 0x00, 0x0A),
+            sticky_shadow: Color::from_rgba8(0x00, 0x00, 0x00, 0x18),
+            sticky_hairline: false,
+            dnd_indicator: Color::from_rgba8(0x00, 0x5F, 0xB8, 0xFF),
+            dnd_target_fill: Color::from_rgba8(0x00, 0x5F, 0xB8, 0x1A),
+            dnd_ghost_border: Color::from_rgba8(0x00, 0x00, 0x00, 0x24),
+            dnd_ghost_bg: Color::from_rgba8(0xF9, 0xF9, 0xF9, 0xF0),
+            dnd_ghost_text: Color::from_rgba8(0x00, 0x00, 0x00, 0xE4),
+        }
+    }
 }
 
 /// Horizontal alignment for `prim-text` (`text-align` wire attr).
@@ -521,17 +740,24 @@ pub enum A11ySort {
 pub enum A11yRole {
     Table,
     Grid,
+    TreeGrid,
+    Header,
     Row,
     Cell,
     ColumnHeader,
+    RowHeader,
+    RowGroup,
     Tree,
     TreeItem,
+    MenuBar,
     Menu,
     MenuItem,
     Dialog,
     Tooltip,
     Splitter,
     Status,
+    Alert,
+    Navigation,
     Button,
     Link,
     CheckBox,
@@ -539,6 +765,7 @@ pub enum A11yRole {
     Radio,
     RadioGroup,
     Slider,
+    SpinButton,
     TextInput,
     MultilineTextInput,
     Search,
@@ -552,6 +779,7 @@ pub enum A11yRole {
     Label,
     TabList,
     Tab,
+    TabPanel,
     ComboBox,
     ListBox,
     ListBoxOption,
@@ -585,6 +813,36 @@ pub enum A11yChecked {
     Mixed,
 }
 
+/// Politeness level for an imperative screen-reader announcement (`a11y-announce`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AnnouncementPoliteness {
+    Polite,
+    Assertive,
+}
+
+/// Semantic category for an imperative screen-reader announcement (`a11y-announce`),
+/// matching Win32 UIA `NotificationKind`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AnnouncementKind {
+    ActionCompleted,
+    ActionAborted,
+    ItemAdded,
+    ItemRemoved,
+    Other,
+}
+
+/// Imperative screen-reader announcement parsed from `a11y-announce`
+/// (`<seq>|<politeness>|<kind>|<activity_id>|<display_text>`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct A11yAnnouncement {
+    pub node: NodeId,
+    pub seq: u64,
+    pub politeness: AnnouncementPoliteness,
+    pub kind: AnnouncementKind,
+    pub activity_id: String,
+    pub text: String,
+}
+
 /// Supported accessibility action flags (`a11y-actions` wire attr).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct A11yActions {
@@ -593,13 +851,27 @@ pub struct A11yActions {
     pub set_value: bool,
     pub increment: bool,
     pub decrement: bool,
+    pub expand: bool,
+    pub collapse: bool,
+    pub select: bool,
+    pub add_to_selection: bool,
+    pub remove_from_selection: bool,
 }
 
 impl A11yActions {
     /// True if no explicit actions are set.
     #[must_use]
     pub const fn is_empty(self) -> bool {
-        !self.click && !self.focus && !self.set_value && !self.increment && !self.decrement
+        !self.click
+            && !self.focus
+            && !self.set_value
+            && !self.increment
+            && !self.decrement
+            && !self.expand
+            && !self.collapse
+            && !self.select
+            && !self.add_to_selection
+            && !self.remove_from_selection
     }
 }
 
@@ -624,6 +896,10 @@ pub struct A11yProps {
     pub value_text: Option<String>,
     pub labelled_by: Option<String>,
     pub described_by: Option<String>,
+    /// Space/comma-separated `a11y-id` references to controlled elements (`a11y-controls`).
+    pub controls: Option<String>,
+    /// `a11y-id` reference to the active descendant within a composite widget (`a11y-active-descendant`).
+    pub active_descendant: Option<String>,
     pub actions: A11yActions,
     /// 0-based row index within a table / grid / tree (`a11y-row-index`).
     pub row_index: Option<usize>,
@@ -633,10 +909,26 @@ pub struct A11yProps {
     pub row_count: Option<usize>,
     /// Total column count of a table / grid (`a11y-col-count`).
     pub col_count: Option<usize>,
+    /// Row span for merged grid/table cells (`a11y-row-span`, >= 1).
+    pub row_span: Option<usize>,
+    /// Column span for merged grid/table cells (`a11y-col-span`, >= 1).
+    pub col_span: Option<usize>,
+    /// 1-based position in set (`a11y-pos-in-set`, >= 1).
+    pub pos_in_set: Option<usize>,
+    /// Total set size (`a11y-set-size`, >= 1).
+    pub set_size: Option<usize>,
     /// 1-based hierarchical level for tree items and headings (`a11y-level`).
     pub level: Option<usize>,
+    /// Whether this region participates in `F6` / `Shift+F6` landmark cycling (`a11y-landmark`).
+    pub landmark: bool,
+    /// Whether this form input is required (`a11y-required`).
+    pub required: bool,
     /// Whether a dialog is modal (`a11y-modal`).
     pub modal: bool,
+    /// Whether a collection/grid allows multiple selected items (`a11y-multiselectable`).
+    pub multiselectable: bool,
+    /// Stable identity key for collection rows/cells across sort/reorder (`a11y-stable-key`).
+    pub stable_key: Option<String>,
     /// Column-header sort direction (`a11y-sort`).
     pub sort: Option<A11ySort>,
     /// Decorative: the node and its subtree are omitted from the
@@ -702,14 +994,67 @@ pub enum SceneEvent {
         node: NodeId,
         text: String,
     },
+    /// Selection / caret change inside a `prim-text-edit` (`selection-change`,
+    /// payload `<anchor>,<focus>` in Unicode scalar indices).
+    SelectionChange {
+        node: NodeId,
+        anchor: usize,
+        focus: usize,
+    },
+    /// Wheel input captured by a focused node opting into
+    /// `wheel-policy="capture-when-focused"` (`wheel`, payload `<dx>,<dy>,<mods>`).
+    Wheel {
+        node: NodeId,
+        dx: f32,
+        dy: f32,
+        mods: Modifiers,
+    },
     Scroll {
         node: NodeId,
-        x: f32,
-        y: f32,
-        view_w: f32,
-        view_h: f32,
-        content_w: f32,
-        content_h: f32,
+        x: f64,
+        y: f64,
+        view_w: f64,
+        view_h: f64,
+        content_w: f64,
+        content_h: f64,
+    },
+    /// Discrete virtual viewport window update (`viewport-window`, comma-delimited).
+    ViewportWindow {
+        node: NodeId,
+        start: u64,
+        count: u64,
+        total: u64,
+        scroll_y: f64,
+        view_height: f64,
+    },
+    /// In-scene drag initiated after crossing `drag-threshold` (`drag-start`).
+    DragStart {
+        node: NodeId,
+        source_key: String,
+        channel: String,
+    },
+    /// Discrete drop-zone hover slot change (`drag-over`).
+    DragOver {
+        node: NodeId,
+        source_key: String,
+        target_key: String,
+        channel: String,
+        placement: DropPlacement,
+    },
+    /// In-scene drop committed on a valid accepting drop-zone (`drop`).
+    Drop {
+        node: NodeId,
+        source_key: String,
+        target_key: String,
+        channel: String,
+        placement: DropPlacement,
+    },
+    /// Terminal drag completion paired 1:1 with `DragStart` (`drag-end`).
+    DragEnd {
+        node: NodeId,
+        source_key: String,
+        channel: String,
+        accepted: bool,
     },
     A11yAction {
         node: NodeId,
@@ -738,10 +1083,27 @@ pub enum SceneEvent {
         code: crate::buffer::BufferErrorCode,
     },
     /// The live viewport of a `prim-canvas` moved (`viewport-change`,
-    /// payload `<phase>,<tx>,<ty>,<scale>,<source>,<momentum>`).
+    /// payload `<phase>,<tx>,<ty>,<scale_x>,<scale_y>,<source>,<momentum>`).
     ViewportChange {
         node: NodeId,
         change: crate::viewport::ViewportChange,
+    },
+    /// Host brush-drag selection changed (`brush-change`,
+    /// payload `phase|axis|x0_w|y0_w|x1_w|y1_w|x0_d|y0_d|x1_d|y1_d|mods`).
+    BrushChange {
+        node: NodeId,
+        phase: crate::viewport::ViewportPhase,
+        rect: crate::viewport::BrushRect,
+        mods: Modifiers,
+    },
+    /// Host freehand lasso selection changed (`lasso-change`,
+    /// payload `phase|world_points|dip_points|mods`).
+    LassoChange {
+        node: NodeId,
+        phase: crate::viewport::ViewportPhase,
+        world_points: Vec<kurbo::Point>,
+        dip_points: Vec<kurbo::Point>,
+        mods: Modifiers,
     },
     /// The laid-out logical DIP size of a size-observing node changed (`size`,
     /// payload `<width>,<height>`).

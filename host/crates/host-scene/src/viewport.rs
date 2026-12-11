@@ -33,6 +33,254 @@ pub const WHEEL_ZOOM_PER_NOTCH: f64 = 0.2;
 /// Previews remembered for echo detection while the host owns the preview.
 const EMITTED_CAP: usize = 64;
 
+/// Maximum vertices retained in a single freehand lasso polygon.
+pub const MAX_LASSO_VERTICES: usize = 2048;
+
+/// Default thinning distance between consecutive lasso vertices, in DIPs.
+pub const DEFAULT_LASSO_STEP_DIP: f64 = 4.0;
+
+/// Minimum DIP span for a brush release to emit `end` instead of `cancel`.
+pub const MIN_BRUSH_SPAN_DIP: f64 = 3.0;
+
+/// Which axes pan or zoom gestures are allowed to affect (`pan-axis:`, `zoom-axis:`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AxisLock {
+    #[default]
+    Both,
+    X,
+    Y,
+}
+
+/// Which axes a brush rectangle spans (`shift-brush:`, `drag:brush-*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrushAxis {
+    X,
+    Y,
+    XY,
+}
+
+impl BrushAxis {
+    /// Wire word (`x`, `y`, `xy`).
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::X => "x",
+            Self::Y => "y",
+            Self::XY => "xy",
+        }
+    }
+}
+
+/// What primary-button pointer dragging does on a canvas (`drag:`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DragMode {
+    #[default]
+    Pan,
+    BrushX,
+    BrushY,
+    BrushXY,
+    Lasso,
+}
+
+/// Normalized brush selection rectangle in both canvas-local DIPs and world units.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BrushRect {
+    pub axis: Option<BrushAxis>,
+    pub dip: Rect,
+    pub world: Rect,
+}
+
+/// Active axis-aligned brush selection preview on a `prim-canvas`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BrushState {
+    /// `(axis, anchor_dip, current_dip)` in canvas layout coordinates (DIPs).
+    pub active: Option<(BrushAxis, Point, Point)>,
+    pub pending_update: bool,
+}
+
+impl BrushState {
+    /// Compute the normalized [`BrushRect`] clamped to `bounds_dip` (layout DIPs),
+    /// with `dip` coordinates relative to `content_origin`.
+    #[must_use]
+    pub fn rect(
+        &self,
+        bounds_dip: Rect,
+        content_origin: Point,
+        dip_to_world: Affine,
+    ) -> Option<BrushRect> {
+        let (axis, a, b) = self.active?;
+        let clamp_pt = |p: Point| {
+            Point::new(
+                p.x.clamp(bounds_dip.x0, bounds_dip.x1),
+                p.y.clamp(bounds_dip.y0, bounds_dip.y1),
+            )
+        };
+        let ca = clamp_pt(a);
+        let cb = clamp_pt(b);
+        let layout_rect = match axis {
+            BrushAxis::X => Rect::new(ca.x.min(cb.x), bounds_dip.y0, ca.x.max(cb.x), bounds_dip.y1),
+            BrushAxis::Y => Rect::new(bounds_dip.x0, ca.y.min(cb.y), bounds_dip.x1, ca.y.max(cb.y)),
+            BrushAxis::XY => Rect::new(
+                ca.x.min(cb.x),
+                ca.y.min(cb.y),
+                ca.x.max(cb.x),
+                ca.y.max(cb.y),
+            ),
+        };
+        let world_raw = dip_to_world.transform_rect_bbox(layout_rect);
+        let world = Rect::new(
+            world_raw.x0.min(world_raw.x1),
+            world_raw.y0.min(world_raw.y1),
+            world_raw.x0.max(world_raw.x1),
+            world_raw.y0.max(world_raw.y1),
+        );
+        let origin = content_origin.to_vec2();
+        let dip = layout_rect - origin;
+        Some(BrushRect {
+            axis: Some(axis),
+            dip,
+            world,
+        })
+    }
+
+    /// Layout-space DIP rectangle for painting and incremental damage tracking.
+    #[must_use]
+    pub fn layout_rect(&self, bounds_dip: Rect) -> Option<Rect> {
+        let (axis, a, b) = self.active?;
+        let clamp_pt = |p: Point| {
+            Point::new(
+                p.x.clamp(bounds_dip.x0, bounds_dip.x1),
+                p.y.clamp(bounds_dip.y0, bounds_dip.y1),
+            )
+        };
+        let ca = clamp_pt(a);
+        let cb = clamp_pt(b);
+        Some(match axis {
+            BrushAxis::X => Rect::new(ca.x.min(cb.x), bounds_dip.y0, ca.x.max(cb.x), bounds_dip.y1),
+            BrushAxis::Y => Rect::new(bounds_dip.x0, ca.y.min(cb.y), bounds_dip.x1, ca.y.max(cb.y)),
+            BrushAxis::XY => Rect::new(
+                ca.x.min(cb.x),
+                ca.y.min(cb.y),
+                ca.x.max(cb.x),
+                ca.y.max(cb.y),
+            ),
+        })
+    }
+
+    /// Whether the dragged span on the constrained axis(es) meets [`MIN_BRUSH_SPAN_DIP`].
+    #[must_use]
+    pub fn meets_threshold(&self, bounds_dip: Rect) -> bool {
+        let Some((axis, a, b)) = self.active else {
+            return false;
+        };
+        let clamp_pt = |p: Point| {
+            Point::new(
+                p.x.clamp(bounds_dip.x0, bounds_dip.x1),
+                p.y.clamp(bounds_dip.y0, bounds_dip.y1),
+            )
+        };
+        let ca = clamp_pt(a);
+        let cb = clamp_pt(b);
+        let dx = (cb.x - ca.x).abs();
+        let dy = (cb.y - ca.y).abs();
+        match axis {
+            BrushAxis::X => dx >= MIN_BRUSH_SPAN_DIP,
+            BrushAxis::Y => dy >= MIN_BRUSH_SPAN_DIP,
+            BrushAxis::XY => dx >= MIN_BRUSH_SPAN_DIP || dy >= MIN_BRUSH_SPAN_DIP,
+        }
+    }
+}
+
+/// Active freehand closed-polygon lasso selection preview on a `prim-canvas`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LassoState {
+    /// Vertices in layout DIPs.
+    pub points_dip: Vec<Point>,
+    /// Matching vertices in world coordinates.
+    pub points_world: Vec<Point>,
+    pub pending_update: bool,
+}
+
+impl LassoState {
+    /// Start a new lasso gesture at `pt_dip` (clamped to `bounds_dip`).
+    #[must_use]
+    pub fn begin(pt_dip: Point, bounds_dip: Rect, dip_to_world: Affine) -> Self {
+        let clamped = Point::new(
+            pt_dip.x.clamp(bounds_dip.x0, bounds_dip.x1),
+            pt_dip.y.clamp(bounds_dip.y0, bounds_dip.y1),
+        );
+        Self {
+            points_dip: vec![clamped],
+            points_world: vec![dip_to_world * clamped],
+            pending_update: false,
+        }
+    }
+
+    /// Append a vertex if below [`MAX_LASSO_VERTICES`] and at least `step_dip`
+    /// away from the last recorded vertex. Returns `true` when appended.
+    pub fn push_if_far(
+        &mut self,
+        pt_dip: Point,
+        bounds_dip: Rect,
+        step_dip: f64,
+        dip_to_world: Affine,
+    ) -> bool {
+        if self.points_dip.len() >= MAX_LASSO_VERTICES {
+            return false;
+        }
+        let clamped = Point::new(
+            pt_dip.x.clamp(bounds_dip.x0, bounds_dip.x1),
+            pt_dip.y.clamp(bounds_dip.y0, bounds_dip.y1),
+        );
+        let far_enough = self
+            .points_dip
+            .last()
+            .is_none_or(|&last| (clamped - last).hypot() >= step_dip.max(0.5));
+        if !far_enough {
+            return false;
+        }
+        self.points_dip.push(clamped);
+        self.points_world.push(dip_to_world * clamped);
+        self.pending_update = true;
+        true
+    }
+
+    /// Bounding box in layout DIPs for incremental damage tracking.
+    #[must_use]
+    pub fn bounds_dip(&self) -> Option<Rect> {
+        let &first = self.points_dip.first()?;
+        let mut r = Rect::from_origin_size(first, (0.0, 0.0));
+        for &p in &self.points_dip[1..] {
+            r = r.union_pt(p);
+        }
+        Some(r)
+    }
+
+    /// Whether the polygon has at least 3 vertices and non-zero signed area.
+    #[must_use]
+    pub fn is_valid_polygon(&self) -> bool {
+        let n = self.points_dip.len();
+        if n < 3 {
+            return false;
+        }
+        let mut twice_area = 0.0;
+        for i in 0..n {
+            let a = self.points_dip[i];
+            let b = self.points_dip[(i + 1) % n];
+            twice_area += a.x * b.y - b.x * a.y;
+        }
+        twice_area.abs() > 1e-3
+    }
+}
+
+/// Unified host selection gesture state on a `prim-canvas`: either an
+/// axis-aligned brush rectangle or a freehand closed polygon lasso.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SelectionGesture {
+    Brush(BrushState),
+    Lasso(LassoState),
+}
+
 /// What the wheel does over the canvas (`wheel:` token).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WheelMode {
@@ -45,17 +293,27 @@ pub enum WheelMode {
     CtrlZoom,
 }
 
-/// `canvas-interaction` policy: `none`, or `;`-separated `pan`,
-/// `bounds:clamp|unbounded`, `zoom:<min>..<max>`, `wheel:scroll|zoom|ctrl-zoom`
-/// and `inertia`.
+/// `canvas-interaction` policy: `none`, or `;`-separated tokens:
+/// `pan`, `bounds:clamp|unbounded`, `zoom:<min>..<max>`, `zoom-x:<min>..<max>`,
+/// `zoom-y:<min>..<max>`, `pan-axis:both|x|y`, `zoom-axis:both|x|y`,
+/// `wheel:scroll|zoom|ctrl-zoom`, `inertia`, `drag:pan|brush-x|brush-y|brush-xy|lasso`,
+/// `shift-brush:none|x|y|xy`, `alt-lasso:none|poly`, `lasso-step:<dip>`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Interaction {
     pub pan: bool,
     pub clamp: bool,
     pub min_zoom: f64,
     pub max_zoom: f64,
+    pub min_zoom_y: Option<f64>,
+    pub max_zoom_y: Option<f64>,
+    pub pan_axis: AxisLock,
+    pub zoom_axis: AxisLock,
     pub wheel: WheelMode,
     pub inertia: bool,
+    pub drag: DragMode,
+    pub shift_brush: Option<BrushAxis>,
+    pub alt_lasso: bool,
+    pub lasso_step_dip: f64,
 }
 
 impl Interaction {
@@ -65,14 +323,28 @@ impl Interaction {
         clamp: false,
         min_zoom: 1.0,
         max_zoom: 1.0,
+        min_zoom_y: None,
+        max_zoom_y: None,
+        pan_axis: AxisLock::Both,
+        zoom_axis: AxisLock::Both,
         wheel: WheelMode::CtrlZoom,
         inertia: false,
+        drag: DragMode::Pan,
+        shift_brush: None,
+        alt_lasso: false,
+        lasso_step_dip: DEFAULT_LASSO_STEP_DIP,
     };
 
     /// Parse the attribute; unknown or malformed tokens are ignored.
     #[must_use]
     pub fn parse(value: &str) -> Self {
         let mut out = Self::NONE;
+        let parse_range = |range: &str| -> Option<(f64, f64)> {
+            let (lo, hi) = range.split_once("..")?;
+            let lo: f64 = lo.trim().parse().ok()?;
+            let hi: f64 = hi.trim().parse().ok()?;
+            (lo.is_finite() && hi.is_finite() && lo > 0.0 && hi >= lo).then_some((lo, hi))
+        };
         for token in value.split(';').map(str::trim) {
             match token {
                 "pan" => out.pan = true,
@@ -82,18 +354,45 @@ impl Interaction {
                 "wheel:scroll" => out.wheel = WheelMode::Scroll,
                 "wheel:zoom" => out.wheel = WheelMode::Zoom,
                 "wheel:ctrl-zoom" => out.wheel = WheelMode::CtrlZoom,
+                "pan-axis:both" => out.pan_axis = AxisLock::Both,
+                "pan-axis:x" => out.pan_axis = AxisLock::X,
+                "pan-axis:y" => out.pan_axis = AxisLock::Y,
+                "zoom-axis:both" => out.zoom_axis = AxisLock::Both,
+                "zoom-axis:x" => out.zoom_axis = AxisLock::X,
+                "zoom-axis:y" => out.zoom_axis = AxisLock::Y,
+                "drag:pan" => out.drag = DragMode::Pan,
+                "drag:brush-x" => out.drag = DragMode::BrushX,
+                "drag:brush-y" => out.drag = DragMode::BrushY,
+                "drag:brush-xy" => out.drag = DragMode::BrushXY,
+                "drag:lasso" => out.drag = DragMode::Lasso,
+                "shift-brush:none" => out.shift_brush = None,
+                "shift-brush:x" => out.shift_brush = Some(BrushAxis::X),
+                "shift-brush:y" => out.shift_brush = Some(BrushAxis::Y),
+                "shift-brush:xy" => out.shift_brush = Some(BrushAxis::XY),
+                "alt-lasso:none" => out.alt_lasso = false,
+                "alt-lasso:poly" => out.alt_lasso = true,
                 _ => {
                     if let Some(range) = token.strip_prefix("zoom:")
-                        && let Some((lo, hi)) = range.split_once("..")
-                        && let (Ok(lo), Ok(hi)) =
-                            (lo.trim().parse::<f64>(), hi.trim().parse::<f64>())
-                        && lo.is_finite()
-                        && hi.is_finite()
-                        && lo > 0.0
-                        && hi >= lo
+                        && let Some((lo, hi)) = parse_range(range)
                     {
                         out.min_zoom = lo;
                         out.max_zoom = hi;
+                    } else if let Some(range) = token.strip_prefix("zoom-x:")
+                        && let Some((lo, hi)) = parse_range(range)
+                    {
+                        out.min_zoom = lo;
+                        out.max_zoom = hi;
+                    } else if let Some(range) = token.strip_prefix("zoom-y:")
+                        && let Some((lo, hi)) = parse_range(range)
+                    {
+                        out.min_zoom_y = Some(lo);
+                        out.max_zoom_y = Some(hi);
+                    } else if let Some(step) = token.strip_prefix("lasso-step:")
+                        && let Ok(v) = step.trim().parse::<f64>()
+                        && v.is_finite()
+                        && v >= 0.5
+                    {
+                        out.lasso_step_dip = v.min(64.0);
                     }
                 }
             }
@@ -101,16 +400,56 @@ impl Interaction {
         out
     }
 
-    /// Whether any gesture can change the viewport.
+    /// Lower X zoom bound.
     #[must_use]
-    pub fn interactive(&self) -> bool {
-        self.pan || self.zooms()
+    pub const fn min_zoom_x(&self) -> f64 {
+        self.min_zoom
     }
 
-    /// Whether zoom gestures apply.
+    /// Upper X zoom bound.
+    #[must_use]
+    pub const fn max_zoom_x(&self) -> f64 {
+        self.max_zoom
+    }
+
+    /// Lower Y zoom bound (defaults to `min_zoom` when omitted).
+    #[must_use]
+    pub fn min_zoom_y(&self) -> f64 {
+        self.min_zoom_y.unwrap_or(self.min_zoom)
+    }
+
+    /// Upper Y zoom bound (defaults to `max_zoom` when omitted).
+    #[must_use]
+    pub fn max_zoom_y(&self) -> f64 {
+        self.max_zoom_y.unwrap_or(self.max_zoom)
+    }
+
+    /// Whether zoom gestures affect X.
+    #[must_use]
+    pub fn zooms_x(&self) -> bool {
+        self.zoom_axis != AxisLock::Y && self.max_zoom_x() > self.min_zoom_x()
+    }
+
+    /// Whether zoom gestures affect Y.
+    #[must_use]
+    pub fn zooms_y(&self) -> bool {
+        self.zoom_axis != AxisLock::X && self.max_zoom_y() > self.min_zoom_y()
+    }
+
+    /// Whether any gesture can change the viewport or start a selection.
+    #[must_use]
+    pub fn interactive(&self) -> bool {
+        self.pan
+            || self.zooms()
+            || self.drag != DragMode::Pan
+            || self.shift_brush.is_some()
+            || self.alt_lasso
+    }
+
+    /// Whether zoom gestures apply on either axis.
     #[must_use]
     pub fn zooms(&self) -> bool {
-        self.max_zoom > self.min_zoom
+        self.zooms_x() || self.zooms_y()
     }
 }
 
@@ -323,57 +662,71 @@ impl Default for ViewportState {
     }
 }
 
-/// Clamp `v` to the zoom range and, with `bounds:clamp`, keep the world
-/// covering the content box (or inside it when smaller).
+/// Clamp `v` to the zoom ranges and, with `bounds:clamp`, keep the world
+/// covering the content box (or inside it when smaller) independently per axis.
 #[must_use]
 pub fn clamp_viewport(v: Viewport, policy: &Interaction, frame: &ViewportFrame) -> Viewport {
-    let scale = if policy.zooms() {
-        v.scale.clamp(policy.min_zoom, policy.max_zoom)
+    let scale_x = if policy.zooms_x() {
+        v.scale_x.clamp(policy.min_zoom_x(), policy.max_zoom_x())
     } else {
-        v.scale
+        v.scale_x
     };
-    let mut out = Viewport { scale, ..v };
+    let scale_y = if policy.zooms_y() {
+        v.scale_y.clamp(policy.min_zoom_y(), policy.max_zoom_y())
+    } else {
+        v.scale_y
+    };
+    let mut out = Viewport {
+        scale_x,
+        scale_y,
+        ..v
+    };
     if policy.clamp {
         let visible = frame.visible_rest();
         let w = frame.world;
-        let clamp_axis = |t: f64, v0: f64, v1: f64, w0: f64, w1: f64| {
+        let clamp_axis = |t: f64, v0: f64, v1: f64, w0: f64, w1: f64, scale: f64| {
             let a = v0 - w0 * scale;
             let b = v1 - w1 * scale;
             t.clamp(a.min(b), a.max(b))
         };
-        out.tx = clamp_axis(v.tx, visible.x0, visible.x1, w.x0, w.x1);
-        out.ty = clamp_axis(v.ty, visible.y0, visible.y1, w.y0, w.y1);
+        out.tx = clamp_axis(v.tx, visible.x0, visible.x1, w.x0, w.x1, scale_x);
+        out.ty = clamp_axis(v.ty, visible.y0, visible.y1, w.y0, w.y1, scale_y);
     }
     out
 }
 
-/// `v` zoomed by `factor` about the DIP point `anchor`, then panned by
-/// `delta` DIPs.
+/// `v` zoomed by `(factor_x, factor_y)` about the DIP point `anchor`, then
+/// panned by `delta` DIPs.
 #[must_use]
 pub fn apply_step(
     v: Viewport,
     frame: &ViewportFrame,
     anchor: Point,
     delta: Vec2,
-    factor: f64,
+    factor_x: f64,
+    factor_y: f64,
 ) -> Viewport {
-    let factor = if factor.is_finite() && factor > 0.0 {
-        factor
+    let fx = if factor_x.is_finite() && factor_x > 0.0 {
+        factor_x
     } else {
         1.0
     };
-    // A rest-view point `r` is drawn where `p * s + t == r`; keep the point
-    // under `anchor` fixed: `t' = r - (r - t) * factor`.
+    let fy = if factor_y.is_finite() && factor_y > 0.0 {
+        factor_y
+    } else {
+        1.0
+    };
+    // A rest-view point `r` is drawn where `(p.x * sx + tx, p.y * sy + ty) == r`;
+    // keep the point under `anchor` fixed: `t' = r - (r - t) * f`.
     let r = frame.dip_to_rest() * anchor;
-    let mut tx = r.x - (r.x - v.tx) * factor;
-    let mut ty = r.y - (r.y - v.ty) * factor;
     let d = frame.rest_delta(delta);
-    tx += d.x;
-    ty += d.y;
+    let tx = r.x - (r.x - v.tx) * fx + d.x;
+    let ty = r.y - (r.y - v.ty) * fy + d.y;
     Viewport {
         tx,
         ty,
-        scale: v.scale * factor,
+        scale_x: v.scale_x * fx,
+        scale_y: v.scale_y * fy,
     }
 }
 
@@ -381,19 +734,37 @@ pub fn apply_step(
 #[must_use]
 pub fn same_viewport(a: Viewport, b: Viewport) -> bool {
     let close = |x: f64, y: f64| (x - y).abs() <= 1e-6 * x.abs().max(y.abs()).max(1.0);
-    close(a.tx, b.tx) && close(a.ty, b.ty) && close(a.scale, b.scale)
+    close(a.tx, b.tx)
+        && close(a.ty, b.ty)
+        && close(a.scale_x, b.scale_x)
+        && close(a.scale_y, b.scale_y)
 }
 
-/// Interpolate `from -> to` at eased progress `t`: pan linearly, scale in
-/// log space.
+/// Interpolate `from -> to` at eased progress `t`: pan linearly, scale_x and
+/// scale_y independently in log space.
 #[must_use]
 pub fn interpolate(from: Viewport, to: Viewport, t: f64) -> Viewport {
     let lerp = |a: f64, b: f64| a + (b - a) * t;
     Viewport {
         tx: lerp(from.tx, to.tx),
         ty: lerp(from.ty, to.ty),
-        scale: lerp(from.scale.ln(), to.scale.ln()).exp(),
+        scale_x: lerp(from.scale_x.ln(), to.scale_x.ln()).exp(),
+        scale_y: lerp(from.scale_y.ln(), to.scale_y.ln()).exp(),
     }
+}
+
+fn mask_pan(delta: Vec2, axis: AxisLock) -> Vec2 {
+    match axis {
+        AxisLock::Both => delta,
+        AxisLock::X => Vec2::new(delta.x, 0.0),
+        AxisLock::Y => Vec2::new(0.0, delta.y),
+    }
+}
+
+fn split_zoom(factor: f64, policy: &Interaction) -> (f64, f64) {
+    let fx = if policy.zooms_x() { factor } else { 1.0 };
+    let fy = if policy.zooms_y() { factor } else { 1.0 };
+    (fx, fy)
 }
 
 impl ViewportState {
@@ -490,10 +861,14 @@ impl ViewportState {
                     if !matches!(self.gesture, GestureState::Active { .. }) {
                         return false;
                     }
-                    let delta = if policy.pan { delta } else { Vec2::ZERO };
-                    let factor = if policy.zooms() { scale_factor } else { 1.0 };
+                    let delta = if policy.pan {
+                        mask_pan(delta, policy.pan_axis)
+                    } else {
+                        Vec2::ZERO
+                    };
+                    let (fx, fy) = split_zoom(scale_factor, policy);
                     let moved = clamp_viewport(
-                        apply_step(self.preview, frame, anchor, delta, factor),
+                        apply_step(self.preview, frame, anchor, delta, fx, fy),
                         policy,
                         frame,
                     );
@@ -561,8 +936,9 @@ impl ViewportState {
                 if !policy.zooms() {
                     return false;
                 }
+                let (fx, fy) = split_zoom(factor, policy);
                 self.discrete(
-                    |v| apply_step(v, frame, anchor, Vec2::ZERO, factor),
+                    |v| apply_step(v, frame, anchor, Vec2::ZERO, fx, fy),
                     source,
                     policy,
                     frame,
@@ -574,8 +950,9 @@ impl ViewportState {
                 if !policy.pan {
                     return false;
                 }
+                let delta = mask_pan(delta, policy.pan_axis);
                 self.discrete(
-                    |v| apply_step(v, frame, frame.content.center(), delta, 1.0),
+                    |v| apply_step(v, frame, frame.content.center(), delta, 1.0, 1.0),
                     source,
                     policy,
                     frame,
@@ -656,7 +1033,8 @@ impl ViewportState {
                     let target = Viewport {
                         tx: origin.tx + travelled.x,
                         ty: origin.ty + travelled.y,
-                        scale: origin.scale,
+                        scale_x: origin.scale_x,
+                        scale_y: origin.scale_y,
                     };
                     let moved = clamp_viewport(target, policy, frame);
                     // Hitting a bound stops the coast on that axis.
@@ -746,6 +1124,8 @@ impl ViewportState {
         let echo = self.emitted.iter().any(|e| same_viewport(*e, v));
         self.committed = v;
         let target = clamp_viewport(v, policy, frame);
+        let clamped = !same_viewport(v, target);
+        let mut reported_target = false;
         match self.gesture {
             GestureState::Active { .. } => {
                 if !echo {
@@ -760,6 +1140,7 @@ impl ViewportState {
                     self.velocity = Vec2::ZERO;
                     self.gesture = GestureState::Settling { syncs: 0 };
                     self.report(ViewportPhase::End, source, true, out);
+                    reported_target = true;
                     self.go_idle();
                 }
             }
@@ -774,6 +1155,18 @@ impl ViewportState {
                     self.move_to(target, motion, now_ms);
                 }
             }
+        }
+        if clamped && !echo && !reported_target {
+            self.committed = target;
+            if !matches!(self.gesture, GestureState::Idle) {
+                self.remember(target);
+            }
+            out.push(ViewportChange {
+                phase: ViewportPhase::End,
+                viewport: target,
+                source: GestureSource::App,
+                momentum: false,
+            });
         }
         !same_viewport(before, self.preview)
     }
@@ -841,20 +1234,19 @@ mod tests {
     #[test]
     fn zoom_keeps_the_anchor_fixed_and_clamps() {
         let f = frame();
-        let v = apply_step(Viewport::REST, &f, Point::new(20.0, 30.0), Vec2::ZERO, 2.0);
-        // The rest point (20, 30) stays at (20, 30): 20 * 2 + tx == 20.
-        assert_eq!((v.tx, v.ty, v.scale), (-20.0, -30.0, 2.0));
-        let c = clamp_viewport(
-            Viewport {
-                tx: 10.0,
-                ty: -500.0,
-                scale: 9.0,
-            },
-            &pan_zoom(),
+        let v = apply_step(
+            Viewport::REST,
             &f,
+            Point::new(20.0, 30.0),
+            Vec2::ZERO,
+            2.0,
+            2.0,
         );
+        // The rest point (20, 30) stays at (20, 30): 20 * 2 + tx == 20.
+        assert_eq!((v.tx, v.ty, v.scale_x, v.scale_y), (-20.0, -30.0, 2.0, 2.0));
+        let c = clamp_viewport(Viewport::uniform(10.0, -500.0, 9.0), &pan_zoom(), &f);
         // Scale clamps to 4; the 400-wide world must cover 0..100.
-        assert_eq!(c.scale, 4.0);
+        assert_eq!((c.scale_x, c.scale_y), (4.0, 4.0));
         assert_eq!((c.tx, c.ty), (0.0, -300.0));
     }
 
@@ -1033,11 +1425,7 @@ mod tests {
         );
         assert!(!s.commit(echoed, &p, m, &f, 33, &mut out));
         assert_eq!(s.preview.tx, 8.0);
-        let jump = Viewport {
-            tx: 30.0,
-            ty: 0.0,
-            scale: 1.0,
-        };
+        let jump = Viewport::uniform(30.0, 0.0, 1.0);
         assert!(s.commit(jump, &p, m, &f, 34, &mut out));
         assert_eq!(s.preview, jump);
     }
@@ -1052,18 +1440,45 @@ mod tests {
         };
         let mut s = ViewportState::default();
         let mut out = Vec::new();
-        let to = Viewport {
-            tx: 0.0,
-            ty: 0.0,
-            scale: 4.0,
-        };
+        let to = Viewport::uniform(0.0, 0.0, 4.0);
         assert!(!s.commit(to, &p, m, &f, 0, &mut out));
         assert!(s.needs_step());
         s.step(&p, m, &f, 50, &mut out);
-        assert!((s.preview.scale - 2.0).abs() < 1e-9, "geometric midpoint");
+        assert!(
+            (s.preview.scale_x - 2.0).abs() < 1e-9 && (s.preview.scale_y - 2.0).abs() < 1e-9,
+            "geometric midpoint"
+        );
         s.step(&p, m, &f, 100, &mut out);
         assert_eq!(s.preview, to);
         assert_eq!(s.gesture, GestureState::Idle);
         assert!(out.is_empty(), "app jumps are not reported back");
+    }
+
+    #[test]
+    fn clamped_app_commit_emits_reconciled_viewport_change() {
+        let f = frame();
+        let p = pan_zoom(); // zoom:0.5..4; bounds:clamp
+        let m = Motion::default();
+        let mut s = ViewportState::default();
+        let mut out = Vec::new();
+
+        // Commit out-of-bounds zoom + translation.
+        let unclamped = Viewport::uniform(50.0, -500.0, 9.0);
+        let expected = clamp_viewport(unclamped, &p, &f);
+        assert!(!same_viewport(unclamped, expected));
+
+        assert!(s.commit(unclamped, &p, m, &f, 10, &mut out));
+        assert_eq!(s.preview, expected);
+        assert_eq!(s.committed, expected);
+        assert_eq!(out.len(), 1, "clamped commit must reconcile back to Roc");
+        assert_eq!(out[0].phase, ViewportPhase::End);
+        assert_eq!(out[0].source, GestureSource::App);
+        assert!(!out[0].momentum);
+        assert_eq!(out[0].viewport, expected);
+
+        // Echoing the reconciled clamped viewport emits nothing further.
+        out.clear();
+        assert!(!s.commit(expected, &p, m, &f, 20, &mut out));
+        assert!(out.is_empty(), "already-clamped echo must not re-emit");
     }
 }

@@ -1,7 +1,12 @@
-import pf.Win
+import pf.Charts
+import pf.Dashboard
+import pf.Format
+import pf.Forms
+import pf.Ui
 
 ## Pure data, curated Fluent 2 palettes, category metadata, search filtering,
-## collection sorting, and data-grid validation for the Fluent 2 Gallery.
+## collection sorting, drag-reorder helpers, command palette entries, chart
+## datasets, and data-grid validation for the Fluent 2 Gallery.
 GalleryData := [].{
 	Theme : {
 		key : Str,
@@ -9,9 +14,9 @@ GalleryData := [].{
 		accent_hex : Str,
 		hue_turn : F32,
 		summary : Str,
-		accent : [SystemAccent, CustomAccent(Win.Ui.Rgb)],
-		light : Win.Ui.Tokens,
-		dark : Win.Ui.Tokens,
+		accent : [SystemAccent, CustomAccent(Ui.Rgb)],
+		light : Ui.Tokens,
+		dark : Ui.Tokens,
 	}
 
 	Category : {
@@ -20,12 +25,14 @@ GalleryData := [].{
 		subtitle : Str,
 		badge : Str,
 		keywords : Str,
+		icon : Ui.Glyph,
 	}
 
 	AppearanceChoice : {
 		mode : Str,
 		theme : Str,
 		backdrop : Str,
+		density : Str,
 	}
 
 	CatalogRow : {
@@ -33,7 +40,7 @@ GalleryData := [].{
 		name : Str,
 		category : Str,
 		status : Str,
-		tone : Win.Ui.SemanticTone,
+		tone : Ui.SemanticTone,
 		version : Str,
 	}
 
@@ -43,7 +50,22 @@ GalleryData := [].{
 		group : Str,
 		score : I32,
 		coverage : Str,
-		feedback : Win.Ui.Feedback,
+		coverage_pct : U64,
+		feedback : Ui.Feedback,
+	}
+
+	QueueItem : {
+		key : Str,
+		label : Str,
+		hex : Str,
+		role : Str,
+	}
+
+	DocTab : {
+		key : Str,
+		title : Str,
+		dirty : Bool,
+		summary : Str,
 	}
 
 	ScoreParseError : [EmptyDraft, NotAnInteger, OutOfRange]
@@ -106,7 +128,7 @@ GalleryData := [].{
 			label: "Slate",
 			accent_hex: "#4C5A67",
 			hue_turn: 0.58,
-			summary: "Restrained architectural steel-slate accent with crisp monochrome surfaces.",
+			summary: "Steel-slate accent paired with neutral monochrome surfaces.",
 			accent: CustomAccent(rgb(76, 90, 103)),
 			light: { window: rgb(242, 244, 247), surface: rgb(250, 251, 252), text: rgb(26, 32, 38) },
 			dark: { window: rgb(27, 32, 38), surface: rgb(37, 44, 52), text: rgb(236, 240, 244) },
@@ -134,51 +156,58 @@ GalleryData := [].{
 		{
 			key: "tokens",
 			label: "Tokens & Themes",
-			subtitle: "Fluent 2 typography ramp, elevation surfaces, borders, radii, and semantic color tokens.",
+			subtitle: "Fluent 2 typography ramp, elevation surfaces, density scoping, Advanced custom controls, and semantic color tokens.",
 			badge: "Design",
-			keywords: "tokens themes typography display title heading body caption monospace tabular surfaces elevation elevated inset accent tint border radius swatch palette light dark colors",
+			keywords: "tokens themes typography display title heading body caption monospace tabular surfaces elevation elevated inset accent tint border radius swatch palette light dark colors density scope advanced custom",
+			icon: Home,
 		},
 		{
 			key: "basic-input",
 			label: "Basic Input",
-			subtitle: "Interactive push buttons, selection toggles, checkboxes, sliders, histogram range sliders, dropdowns, and hyperlinks.",
-			badge: "9 controls",
-			keywords: "basic input button standard accent subtle critical disabled checkbox aggregate mixed toggle switch radio group slider range histogram bins combo box dropdown link hyperlink",
+			subtitle: "Push buttons, toggles, checkboxes, sliders, Forms NumberBox, paired range sliders, and guided 3-step Wizard.",
+			badge: "Forms",
+			keywords: "basic input button standard accent subtle critical disabled checkbox aggregate mixed toggle switch radio group slider range histogram bins combo box dropdown link hyperlink number box wizard stepper undo",
+			icon: Edit,
 		},
 		{
 			key: "text-pickers",
 			label: "Text & Pickers",
-			subtitle: "Single-line and password fields with validation, multiline text area, search box, civil date and time pickers, and clipboard copy.",
-			badge: "6 controls",
-			keywords: "text pickers text field password validation error disabled text area multiline search box date field picker calendar time clock copy button clipboard",
+			subtitle: "Validated Forms fields, masked inputs, AutoSuggestBox, SearchableComboBox, TagPicker, DateRangePicker, and clipboard copy.",
+			badge: "Pickers",
+			keywords: "text pickers text field password validation error disabled text area multiline search box date field picker calendar time clock copy button clipboard forms field mask auto suggest combo tag date range",
+			icon: Calendar,
 		},
 		{
 			key: "collections",
 			label: "Collections & Data",
-			subtitle: "Scrollable lists, sortable multi-column list views, hierarchical icon trees, and inline-editable tabular data grids.",
-			badge: "4 controls",
-			keywords: "collections data list box list view sortable columns pill tone tree view folder file icons data grid inline edit tabular heat map",
+			subtitle: "Virtualized ListView, TreeView, multi-column TreeGrid, pinned/sortable custom-cell DataGrid, in-scene drag-reorder, and anchored flyouts.",
+			badge: "Data",
+			keywords: "collections data list box list view sortable columns pill tone tree view tree grid folder file icons data grid inline edit tabular heat map pinned custom cell drag drop reorder flyout",
+			icon: Folder,
 		},
 		{
 			key: "layout",
 			label: "Layout & Navigation",
-			subtitle: "Underline and segmented tabs, command toolbars, accordions, resizable split panes, auto-fill grids, wrap flows, dividers, and drop zones.",
-			badge: "8 controls",
-			keywords: "layout navigation tabs underline segmented icon badge toolbar separator expander accordion split pane grid autofill wrap divider file drop target",
+			subtitle: "KPI cards, gauges, stat strips, chips, pagination, Underline/Segmented/Document tabs, toolbars, accordions, split panes, and drop zones.",
+			badge: "Shell",
+			keywords: "layout navigation tabs underline segmented document closable icon badge toolbar separator expander accordion split pane grid autofill wrap divider file drop target kpi gauge stat strip chip pagination",
+			icon: Filter,
 		},
 		{
 			key: "status-overlays",
 			label: "Status & Overlays",
-			subtitle: "Severity banners, semantic pill badges, determinate and indeterminate progress indicators, menus, tooltips, and modal Fluent ContentDialogs.",
-			badge: "8 controls",
-			keywords: "status overlays info bar banner informational positive success warning critical badge progress bar ring determinate indeterminate menu button context menu tooltip dialog modal contentdialog",
+			subtitle: "Severity banners, badges, progress indicators, skeletons, empty states, rich tooltips, teaching tips, passive toasts, menus, and ContentDialog.",
+			badge: "Overlays",
+			keywords: "status overlays info bar banner informational positive success warning critical badge progress bar ring determinate indeterminate menu button context menu tooltip dialog modal contentdialog skeleton empty state teaching tip toast announce",
+			icon: Info,
 		},
 		{
 			key: "graphics",
 			label: "Graphics & Surfaces",
-			subtitle: "Retained Direct2D vector canvas with linear gradients, interactive pan and zoom, mark picking, and animated viewport reset.",
-			badge: "Vector 2D",
-			keywords: "graphics surfaces canvas vector gradient linear pan zoom viewport animate reset view marks chart retained",
+			subtitle: "Host-tokenized @viz.* vector canvas, Format locale readouts, micro-charts (sparkline, bullet), and core Charts (line, bar, donut).",
+			badge: "Charts",
+			keywords: "graphics surfaces canvas vector gradient linear pan zoom viewport animate reset view marks chart retained viz tokens sparkline bullet line bar donut format locale",
+			icon: Star,
 		},
 	]
 
@@ -189,6 +218,7 @@ GalleryData := [].{
 		subtitle: "Fluent 2 typography ramp, elevation surfaces, borders, radii, and semantic color tokens.",
 		badge: "Design",
 		keywords: "tokens themes",
+		icon: Home,
 	}
 
 	find_category : Str -> Category
@@ -220,6 +250,13 @@ GalleryData := [].{
 		_ => "System"
 	}
 
+	next_mode : Str -> Str
+	next_mode = |mode| match mode {
+		"system" => "light"
+		"light" => "dark"
+		_ => "system"
+	}
+
 	backdrop_label : Str -> Str
 	backdrop_label = |backdrop| match backdrop {
 		"mica" => "Mica"
@@ -229,7 +266,38 @@ GalleryData := [].{
 		_ => "Solid"
 	}
 
-	appearance_for : AppearanceChoice -> Win.Ui.AppearanceProps
+	next_backdrop : Str -> Str
+	next_backdrop = |backdrop| match backdrop {
+		"mica" => "mica-alt"
+		"mica-alt" => "acrylic"
+		"acrylic" => "solid"
+		"solid" => "glow"
+		_ => "mica"
+	}
+
+	density_for : Str -> Ui.Density
+	density_for = |density| match density {
+		"compact" => Compact
+		"comfortable" => Comfortable
+		_ => Standard
+	}
+
+	density_label : Str -> Str
+	density_label = |density| match density {
+		"compact" => "Compact"
+		"comfortable" => "Comfortable"
+		_ => "Standard"
+	}
+
+	breakpoint_label : Dashboard.Breakpoint -> Str
+	breakpoint_label = |bp| match bp {
+		Compact => "Compact"
+		Medium => "Medium"
+		Expanded => "Expanded"
+		Wide => "Wide"
+	}
+
+	appearance_for : AppearanceChoice -> Ui.AppearanceProps
 	appearance_for = |choice| {
 		theme = find_theme(choice.theme)
 		{
@@ -242,13 +310,14 @@ GalleryData := [].{
 			palette: CustomPalette({ light: theme.light, dark: theme.dark }),
 			caption: SystemCaption,
 			corners: Rounded,
+			density: density_for(choice.density),
 			backdrop: match choice.backdrop {
 				"mica" => Mica
 				"mica-alt" => MicaAlt
 				"acrylic" => Acrylic
 				"glow" =>
 					ShaderBackdrop({
-						shader: Win.asset("glow"),
+						shader: Ui.asset("glow"),
 						parameters: [
 							{ name: "hue", value: theme.hue_turn },
 							{ name: "strength", value: 1.0.F32 },
@@ -259,8 +328,33 @@ GalleryData := [].{
 		}
 	}
 
+	## Command Palette actions across categories, themes, modes, density, and shell drawers.
+	palette_commands : List(Dashboard.PaletteCommand)
+	palette_commands = [
+		{ key: "cat:tokens", title: "Go to Tokens & Themes", group: "Categories", subtitle: "Typography, density scopes, and custom controls", icon: IconGlyph(Home), keywords: "tokens themes palette" },
+		{ key: "cat:basic-input", title: "Go to Basic Input", group: "Categories", subtitle: "Buttons, sliders, NumberBox, and 3-step Wizard", icon: IconGlyph(Edit), keywords: "input forms wizard numberbox" },
+		{ key: "cat:text-pickers", title: "Go to Text & Pickers", group: "Categories", subtitle: "Validated fields, masks, AutoSuggest, TagPicker, DateRange", icon: IconGlyph(Calendar), keywords: "text pickers forms range tag" },
+		{ key: "cat:collections", title: "Go to Collections & Data", group: "Categories", subtitle: "DataGrid pinning, TreeGrid, ListView, drag-reorder", icon: IconGlyph(Folder), keywords: "grid table tree drag drop" },
+		{ key: "cat:layout", title: "Go to Layout & Navigation", group: "Categories", subtitle: "KPI cards, gauges, Document tabs, pagination", icon: IconGlyph(Filter), keywords: "layout kpi gauge tabs pagination" },
+		{ key: "cat:status-overlays", title: "Go to Status & Overlays", group: "Categories", subtitle: "InfoBar, Skeleton, EmptyState, TeachingTip, Toasts, Dialog", icon: IconGlyph(Info), keywords: "status overlays toast dialog skeleton" },
+		{ key: "cat:graphics", title: "Go to Graphics & Surfaces", group: "Categories", subtitle: "@viz.* canvas, Format readouts, sparklines, Charts", icon: IconGlyph(Star), keywords: "graphics charts canvas sparkline" },
+		{ key: "theme:default", title: "Theme: Windows 11 Default", group: "Themes", subtitle: "#0078D4 Communication Blue", icon: IconGlyph(Star), keywords: "default blue" },
+		{ key: "theme:iris", title: "Theme: Iris", group: "Themes", subtitle: "#635BFF Electric Indigo", icon: IconGlyph(Star), keywords: "iris purple indigo" },
+		{ key: "theme:forest", title: "Theme: Forest", group: "Themes", subtitle: "#107C10 Botanical Green", icon: IconGlyph(Star), keywords: "forest green" },
+		{ key: "theme:amber", title: "Theme: Amber", group: "Themes", subtitle: "#CA5010 Warm Terracotta", icon: IconGlyph(Star), keywords: "amber orange" },
+		{ key: "theme:rose", title: "Theme: Rose", group: "Themes", subtitle: "#C239B3 Orchid Rose", icon: IconGlyph(Star), keywords: "rose pink" },
+		{ key: "theme:slate", title: "Theme: Slate", group: "Themes", subtitle: "#4C5A67 Steel Slate", icon: IconGlyph(Star), keywords: "slate grey monochrome" },
+		{ key: "mode:light", title: "Switch to Light Mode", group: "Appearance", shortcut: "Alt+L", icon: IconGlyph(Eye), keywords: "light scheme" },
+		{ key: "mode:dark", title: "Switch to Dark Mode", group: "Appearance", shortcut: "Alt+D", icon: IconGlyph(Eye), keywords: "dark scheme" },
+		{ key: "density:compact", title: "Density: Compact", group: "Density", subtitle: "28 DIP high-density controls", icon: IconGlyph(Filter), keywords: "compact dense" },
+		{ key: "density:standard", title: "Density: Standard", group: "Density", subtitle: "32 DIP desktop default", icon: IconGlyph(Filter), keywords: "standard normal" },
+		{ key: "density:comfortable", title: "Density: Comfortable", group: "Density", subtitle: "40 DIP touch-friendly spacing", icon: IconGlyph(Filter), keywords: "comfortable spacious" },
+		{ key: "action:inspector", title: "Toggle Theme Inspector Drawer", group: "Shell", shortcut: "Ctrl+I", icon: IconGlyph(Settings), keywords: "drawer inspector properties" },
+		{ key: "action:dialog", title: "Open ContentDialog", group: "Overlays", icon: IconGlyph(Info), keywords: "dialog modal preset" },
+	]
+
 	## Aggregate checkbox state from three independent flags.
-	aggregate_state : Bool, Bool, Bool -> Win.Ui.CheckState
+	aggregate_state : Bool, Bool, Bool -> Ui.CheckState
 	aggregate_state = |a, b, c|
 		if a and b and c {
 			Checked
@@ -281,14 +375,14 @@ GalleryData := [].{
 		{ key: "legacy-dialog", name: "OldDialog", category: "Overlay", status: "Deprecated", tone: Critical, version: "1.9" },
 	]
 
-	next_sort : Win.Ui.ColumnSort, Str -> Win.Ui.ColumnSort
+	next_sort : Ui.ColumnSort, Str -> Ui.ColumnSort
 	next_sort = |current, column| match current {
 		Ascending(col) if col == column => Descending(column)
 		Descending(col) if col == column => Unsorted
 		_ => Ascending(column)
 	}
 
-	sort_catalog : List(CatalogRow), Win.Ui.ColumnSort -> List(CatalogRow)
+	sort_catalog : List(CatalogRow), Ui.ColumnSort -> List(CatalogRow)
 	sort_catalog = |rows, sort| match sort {
 		Unsorted => rows
 		Ascending(col) => insert_sort_catalog(rows, col, Bool.False)
@@ -304,7 +398,7 @@ GalleryData := [].{
 	}
 
 	## Sample TreeView nodes using Segoe Fluent Icons.
-	project_tree : List(Win.Ui.TreeNode)
+	project_tree : List(Ui.TreeNode)
 	project_tree = [
 		{ key: "root-design", label: "Fluent 2", parent: Root, icon: IconGlyph(Star) },
 		{ key: "dir-tokens", label: "Tokens", parent: ChildOf("root-design"), icon: IconGlyph(Folder) },
@@ -316,14 +410,153 @@ GalleryData := [].{
 		{ key: "file-settings", label: "Theme.json", parent: ChildOf("root-design"), icon: IconGlyph(Settings) },
 	]
 
+	## Multi-column hierarchical nodes for the virtualized Ui.tree_grid showcase.
+	project_tree_grid : Set(Str) -> List(Ui.TreeGridNode)
+	project_tree_grid = |expanded| [
+		{
+			key: "tg-root",
+			parent: Root,
+			expanded: expanded.contains("tg-root"),
+			icon: "\u(E734)",
+			cells: [
+				Ui.list_cell("Fluent 2 Platform", {}),
+				Ui.list_cell("Package", { tone: Secondary }),
+				Ui.list_cell("100%", { tone: Positive, presentation: Pill }),
+			],
+		},
+		{
+			key: "tg-tokens",
+			parent: ChildOf("tg-root"),
+			expanded: expanded.contains("tg-tokens"),
+			icon: "\u(E8B7)",
+			cells: [
+				Ui.list_cell("Design Tokens", {}),
+				Ui.list_cell("Folder", { tone: Secondary }),
+				Ui.list_cell("42 active", { tone: Accent, presentation: Pill }),
+			],
+		},
+		{
+			key: "tg-viz",
+			parent: ChildOf("tg-tokens"),
+			expanded: Bool.False,
+			icon: "\u(E8A5)",
+			cells: [
+				Ui.list_cell("VizPalette.roc", {}),
+				Ui.list_cell("Module", { tone: Secondary }),
+				Ui.list_cell("WCAG AA", { tone: Positive, presentation: Pill }),
+			],
+		},
+		{
+			key: "tg-controls",
+			parent: ChildOf("tg-root"),
+			expanded: expanded.contains("tg-controls"),
+			icon: "\u(E8B7)",
+			cells: [
+				Ui.list_cell("Virtual Collections", {}),
+				Ui.list_cell("Folder", { tone: Secondary }),
+				Ui.list_cell("0-grant", { tone: Positive, presentation: Pill }),
+			],
+		},
+		{
+			key: "tg-grid",
+			parent: ChildOf("tg-controls"),
+			expanded: Bool.False,
+			icon: "\u(E8A5)",
+			cells: [
+				Ui.list_cell("FluentDataGrid.roc", {}),
+				Ui.list_cell("Module", { tone: Secondary }),
+				Ui.list_cell("100k rows", { tone: Accent, presentation: Pill }),
+			],
+		},
+	]
+
 	## Initial rows for the inline-editable DataGrid.
 	initial_metrics : List(MetricRow)
 	initial_metrics = [
-		{ id: 1, component: "Fluent Button", group: "Input", score: 96, coverage: "98.4%", feedback: Clear },
-		{ id: 2, component: "Fluent Tabs", group: "Navigation", score: 84, coverage: "92.1%", feedback: Clear },
-		{ id: 3, component: "Data Grid", group: "Collections", score: 71, coverage: "86.5%", feedback: Clear },
-		{ id: 4, component: "Date Picker", group: "Pickers", score: 58, coverage: "79.0%", feedback: Clear },
-		{ id: 5, component: "Content Dialog", group: "Overlays", score: 91, coverage: "95.0%", feedback: Clear },
+		{ id: 1, component: "Fluent Button", group: "Input", score: 96, coverage: "98.4%", coverage_pct: 98, feedback: Clear },
+		{ id: 2, component: "Fluent Tabs", group: "Navigation", score: 84, coverage: "92.1%", coverage_pct: 92, feedback: Clear },
+		{ id: 3, component: "Data Grid", group: "Collections", score: 71, coverage: "86.5%", coverage_pct: 87, feedback: Clear },
+		{ id: 4, component: "Date Picker", group: "Pickers", score: 58, coverage: "79.0%", coverage_pct: 79, feedback: Clear },
+		{ id: 5, component: "Content Dialog", group: "Overlays", score: 91, coverage: "95.0%", coverage_pct: 95, feedback: Clear },
+	]
+
+	## Drag-reorderable palette priority queue for in-scene DnD showcase.
+	initial_queue : List(QueueItem)
+	initial_queue = [
+		{ key: "default", label: "Communication Blue", hex: "#0078D4", role: "Primary" },
+		{ key: "iris", label: "Iris Indigo", hex: "#635BFF", role: "Creative" },
+		{ key: "forest", label: "Forest Botanical", hex: "#107C10", role: "Success" },
+		{ key: "amber", label: "Amber Terracotta", hex: "#CA5010", role: "Warm" },
+	]
+
+	reorder_queue : List(QueueItem), Str, Str, [Before, Inside, After] -> List(QueueItem)
+	reorder_queue = |items, source_key, target_key, placement| {
+		if source_key == target_key {
+			return items
+		}
+		moved = match items.find_first(|it| it.key == source_key) {
+			Ok(it) => it
+			Err(_) => return items
+		}
+		remaining = items.drop_if(|it| it.key == source_key)
+		var $out = List.with_capacity(items.len())
+		var $inserted = Bool.False
+		for item in remaining {
+			if item.key == target_key {
+				match placement {
+					Before => {
+						$out = $out.append(moved).append(item)
+						$inserted = Bool.True
+					}
+					Inside | After => {
+						$out = $out.append(item).append(moved)
+						$inserted = Bool.True
+					}
+				}
+			} else {
+				$out = $out.append(item)
+			}
+		}
+		if !$inserted {
+			$out = $out.append(moved)
+		}
+		$out
+	}
+
+	## Initial closable Document tabs for Layout & Navigation.
+	initial_doc_tabs : List(DocTab)
+	initial_doc_tabs = [
+		{ key: "doc-tokens", title: "Tokens.roc", dirty: Bool.True, summary: "Unsaved semantic color & density token overrides." },
+		{ key: "doc-shell", title: "Shell.roc", dirty: Bool.False, summary: "Adaptive NavigationView & BreadcrumbBar configuration." },
+		{ key: "doc-charts", title: "Charts.roc", dirty: Bool.False, summary: "Retained @viz.* line, bar, and donut analytics." },
+	]
+
+	## Lookup options for Forms AutoSuggestBox, SearchableComboBox, and TagPicker.
+	control_lookup_options : List(Forms.LookupOption(Str))
+	control_lookup_options = [
+		{ key: "data-grid", label: "DataGrid", subtitle: "Virtualized pinned grid", group: "Collections" },
+		{ key: "tree-grid", label: "TreeGrid", subtitle: "Hierarchical multi-column grid", group: "Collections" },
+		{ key: "number-box", label: "NumberBox", subtitle: "Decimal & expression input", group: "Forms" },
+		{ key: "date-range", label: "DateRangePicker", subtitle: "Presets & dual calendar", group: "Forms" },
+		{ key: "command-palette", label: "CommandPalette", subtitle: "Ctrl+K fuzzy launcher", group: "Dashboard" },
+		{ key: "line-chart", label: "LineChart", subtitle: "@viz.* analytical series", group: "Charts" },
+	]
+
+	region_lookup_options : List(Forms.LookupOption(Str))
+	region_lookup_options = [
+		{ key: "us-west", label: "US West (Seattle)", subtitle: "Primary Fluent studio", group: "Americas" },
+		{ key: "us-east", label: "US East (Virginia)", subtitle: "Low-latency edge", group: "Americas" },
+		{ key: "eu-central", label: "EU Central (Frankfurt)", subtitle: "GDPR compliant", group: "Europe" },
+		{ key: "ap-southeast", label: "Asia Pacific (Sydney)", subtitle: "ANZ regional hub", group: "APAC" },
+	]
+
+	tag_lookup_options : List(Forms.LookupOption(Str))
+	tag_lookup_options = [
+		{ key: "fluent2", label: "Fluent 2", subtitle: "WinUI 3 design tokens", group: "Design" },
+		{ key: "uia", label: "UI Automation", subtitle: "Screen-reader parity", group: "Quality" },
+		{ key: "dcomp", label: "DirectComposition", subtitle: "Single-surface 60 FPS", group: "Rendering" },
+		{ key: "zero-grant", label: "Zero-Grant", subtitle: "Zero host capabilities", group: "Security" },
+		{ key: "high-contrast", label: "High Contrast", subtitle: "WCAG AA tokens", group: "Quality" },
 	]
 
 	parse_score : Str -> Try(I32, ScoreParseError)
@@ -344,7 +577,7 @@ GalleryData := [].{
 		}
 	}
 
-	apply_metric_edit : MetricRow, Win.Ui.CellEdit -> MetricRow
+	apply_metric_edit : MetricRow, Ui.CellEdit -> MetricRow
 	apply_metric_edit = |row, edit| match parse_score(edit.draft) {
 		Ok(score) => { ..row, score, feedback: Clear }
 		Err(EmptyDraft) => { ..row, feedback: Invalid("Enter a score from 0 to 100") }
@@ -352,7 +585,19 @@ GalleryData := [].{
 		Err(OutOfRange) => { ..row, feedback: Invalid("Score must be between 0 and 100") }
 	}
 
-	heat_presentation : I32 -> Win.Ui.CellPresentation
+	## Numeric sort key for Engine.QueryPlan supporting Asc/Desc on Component, Category, and Score.
+	metric_sort_key : MetricRow, Ui.MultiSort -> I64
+	metric_sort_key = |row, terms| match terms.first() {
+		Ok({ column: "score", direction: Asc }) => row.score.to_i64()
+		Ok({ column: "score", direction: Desc }) => 0 - row.score.to_i64()
+		Ok({ column: "component", direction: Asc }) => str_order_code(row.component)
+		Ok({ column: "component", direction: Desc }) => 0 - str_order_code(row.component)
+		Ok({ column: "group", direction: Asc }) => str_order_code(row.group)
+		Ok({ column: "group", direction: Desc }) => 0 - str_order_code(row.group)
+		_ => row.id.to_i64_wrap()
+	}
+
+	heat_presentation : I32 -> Ui.CellPresentation
 	heat_presentation = |score|
 		if score >= 92 {
 			Heat6
@@ -378,7 +623,7 @@ GalleryData := [].{
 			"Needs work"
 		}
 
-	health_tone : I32 -> Win.Ui.SemanticTone
+	health_tone : I32 -> Ui.SemanticTone
 	health_tone = |score|
 		if score >= 85 {
 			Positive
@@ -403,6 +648,77 @@ GalleryData := [].{
 	format_pan : F32 -> Str
 	format_pan = |value| (value.to_f64().round_to_i64_try() ?? 0).to_str()
 
+	## Locale preset lookup for the Graphics & Surfaces Format showcase.
+	locale_for : Str -> Format.LocaleInfo
+	locale_for = |key| match key {
+		"de-DE" => Format.de_de
+		"ja-JP" => Format.ja_jp
+		_ => Format.en_us
+	}
+
+	format_demo_readouts : Str -> { compact_val : Str, currency_val : Str, delta_val : Str, bytes_val : Str, duration_val : Str }
+	format_demo_readouts = |locale_key| {
+		locale = locale_for(locale_key)
+		{
+			compact_val: Format.compact(1_480_000.0, { locale, max_decimals: 1 }),
+			currency_val: Format.currency(84250.75, { locale, decimals: locale.currency_decimals }),
+			delta_val: Format.delta(0.142, { locale, kind: DeltaPercent, decimals: 1 }),
+			bytes_val: Format.bytes(6_815_744, { locale, base: BinaryIec, decimals: 1 }),
+			duration_val: Format.duration_ms(4120, {}),
+		}
+	}
+
+	## Charts datasets for Graphics & Surfaces.
+	spark_fps_values : List(F64)
+	spark_fps_values = [58.2, 59.4, 60.0, 59.8, 60.0, 59.6, 60.0, 60.0, 59.9, 60.0]
+
+	spark_frame_ms : List(F64)
+	spark_frame_ms = [5.1, 4.4, 3.9, 4.2, 3.6, 3.8, 3.4, 3.7]
+
+	throughput_line_series : List(Charts.LineSeries)
+	throughput_line_series = [
+		{
+			key: "dcomp",
+			label: "DirectComposition",
+			points: [
+				{ x: 1.0, y: 42.0 },
+				{ x: 2.0, y: 51.0 },
+				{ x: 3.0, y: 57.0 },
+				{ x: 4.0, y: 60.0 },
+				{ x: 5.0, y: 60.0 },
+				{ x: 6.0, y: 60.0 },
+			],
+		},
+		{
+			key: "legacy",
+			label: "Legacy GDI",
+			points: [
+				{ x: 1.0, y: 24.0 },
+				{ x: 2.0, y: 29.0 },
+				{ x: 3.0, y: 31.0 },
+				{ x: 4.0, y: 34.0 },
+				{ x: 5.0, y: 33.0 },
+				{ x: 6.0, y: 35.0 },
+			],
+		},
+	]
+
+	bar_categories : List(Str)
+	bar_categories = ["Input", "Forms", "Data", "Shell", "Charts"]
+
+	bar_series : List(Charts.BarSeries)
+	bar_series = [
+		{ key: "controls", label: "Controls", values: [14.0, 11.0, 9.0, 16.0, 12.0] },
+		{ key: "specs", label: "Specs", values: [12.0, 9.0, 11.0, 13.0, 10.0] },
+	]
+
+	donut_slices : List(Charts.PieSlice)
+	donut_slices = [
+		{ key: "roc-ui", label: "Roc UI Layer", value: 68.0 },
+		{ key: "scene", label: "Direct2D Scene", value: 22.0 },
+		{ key: "os", label: "Opt-in OS Grants", value: 10.0 },
+	]
+
 	## Canvas node marks for the Graphics & Surfaces page.
 	CanvasNode : { id : U32, label : Str, role : Str, x : F32, y : F32, value : Str }
 
@@ -423,10 +739,40 @@ GalleryData := [].{
 		y: 120.0,
 		value: "42 tokens",
 	}
+
+	## Serialize DataGrid metric rows to RFC 4180 CSV for disk export.
+	metrics_to_csv : List(MetricRow) -> Str
+	metrics_to_csv = |rows| {
+		var $lines = ["Component,Category,Score,Coverage,Health"]
+		for row in rows {
+			line = "${csv_cell(row.component)},${csv_cell(row.group)},${row.score.to_str()},${csv_cell(row.coverage)},${csv_cell(health_label(row.score))}"
+			$lines = $lines.append(line)
+		}
+		"${Str.join_with($lines, "\n")}\n"
+	}
 }
 
-rgb : U8, U8, U8 -> Win.Ui.Rgb
+csv_cell : Str -> Str
+csv_cell = |value|
+	if value.contains(",") or value.contains("\"") or value.contains("\n") or value.contains("\r") {
+		escaped = Str.join_with(value.split_on("\""), "\"\"")
+		"\"${escaped}\""
+	} else {
+		value
+	}
+
+rgb : U8, U8, U8 -> Ui.Rgb
 rgb = |red, green, blue| { red, green, blue }
+
+str_order_code : Str -> I64
+str_order_code = |text| {
+	bytes = text.to_utf8()
+	b0 = (bytes.get(0) ?? 0).to_i64()
+	b1 = (bytes.get(1) ?? 0).to_i64()
+	b2 = (bytes.get(2) ?? 0).to_i64()
+	b3 = (bytes.get(3) ?? 0).to_i64()
+	b0 * 16_777_216 + b1 * 65_536 + b2 * 256 + b3
+}
 
 str_less_than : Str, Str -> Bool
 str_less_than = |a, b| {
@@ -488,9 +834,10 @@ expect GalleryData.filter_categories("gradient").map(|c| c.key) == ["graphics"]
 expect GalleryData.filter_categories("no-such-control").is_empty()
 
 expect {
-	chosen = GalleryData.appearance_for({ mode: "dark", theme: "forest", backdrop: "acrylic" })
+	chosen = GalleryData.appearance_for({ mode: "dark", theme: "forest", backdrop: "acrylic", density: "compact" })
 	scheme_ok = chosen.scheme == Dark
 	corners_ok = chosen.corners == Rounded
+	density_ok = chosen.density == Compact
 	backdrop_ok = match chosen.backdrop {
 		Acrylic => Bool.True
 		_ => Bool.False
@@ -499,7 +846,7 @@ expect {
 		CustomAccent(c) => c.red == 16 and c.green == 124 and c.blue == 16
 		_ => Bool.False
 	}
-	scheme_ok and corners_ok and backdrop_ok and accent_ok
+	scheme_ok and corners_ok and density_ok and backdrop_ok and accent_ok
 }
 
 expect GalleryData.aggregate_state(Bool.True, Bool.True, Bool.True) == Checked
@@ -517,6 +864,9 @@ expect {
 	(asc.first() ?? "") == "Button" and (desc.first() ?? "") == "RangeSlider"
 }
 
+expect GalleryData.reorder_queue(GalleryData.initial_queue, "amber", "default", Before).map(|i| i.key) == ["amber", "default", "iris", "forest"]
+expect GalleryData.reorder_queue(GalleryData.initial_queue, "default", "forest", After).map(|i| i.key) == ["iris", "forest", "default", "amber"]
+
 expect GalleryData.parse_score("85") == Ok(85)
 expect GalleryData.parse_score("  0 ") == Ok(0)
 expect GalleryData.parse_score("") == Err(EmptyDraft)
@@ -531,3 +881,15 @@ expect GalleryData.health_label(70) == "Good"
 expect GalleryData.health_label(50) == "Needs work"
 expect GalleryData.format_zoom(1.0) == "1.00x"
 expect GalleryData.format_zoom(2.5) == "2.50x"
+expect GalleryData.format_demo_readouts("en-US").compact_val == "1.5M"
+expect GalleryData.format_demo_readouts("en-US").currency_val == "$84,250.75"
+expect GalleryData.format_demo_readouts("de-DE").currency_val == "84.250,75 €"
+expect GalleryData.palette_commands.len() == 20
+
+## CSV export formats DataGrid rows with header and RFC 4180 quoting.
+expect {
+	csv = GalleryData.metrics_to_csv([
+		{ id: 1, component: "Button, Primary", group: "Input", score: 95, coverage: "98%", coverage_pct: 98, feedback: Clear },
+	])
+	csv == "Component,Category,Score,Coverage,Health\n\"Button, Primary\",Input,95,98%,Excellent\n"
+}

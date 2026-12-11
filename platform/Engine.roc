@@ -8,8 +8,12 @@ import ServiceWire
 import WorkerRuntime
 import engine.Engine as SharedEngine
 
-## The Windows platform Engine API forwards to the roc-signals 0.9.0 engine package.
-
+## Reactive state, signals, stores, tables, queries, HTTP, storage, and app lifecycle.
+##
+## **When to use:** Every application uses `Engine` to declare `main`, manage state
+## (`Signal`, `Cell`, `Table`, `OrderedTable`), handle events, and run async effects.
+## **Where to start:** Build `main` with `Engine.program` or `Engine.program_store`,
+## hold reactive state in `Engine.cell` / `Engine.store`, and derive views with `map`.
 Engine := [].{
 
 	## Validated element tag name.
@@ -125,7 +129,7 @@ Engine := [].{
 	## nothing from the event.
 	##
 	## ```
-	## Html.button("Reset", [], Engine.does([cells.form.reset, cells.note.set("Started again")]))
+	## Ui.button(Engine.const("Reset"), { on_press: Engine.does([cells.form.reset, cells.note.set("Started again")]) })
 	## ```
 	##
 	## The list is built where the handler is made, once, so it cannot
@@ -221,20 +225,12 @@ Engine := [].{
 		where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher]
 	table = SharedEngine.table
 
-	## The primitive form of a table-view plan: keep selects rows, sort gives
-	## their placement values, and compare orders those values. Prefer sort_by
-	## when the sort value and key have their own order. With an explicit
-	## comparator, Same must identify only one row, so include the key wherever
-	## a sorted field can tie, including between writes of one event.
+	## A table-view plan: `keep` selects rows, and `sort` gives the ordered
+	## value (`s.order_relative_to`) they are placed by. Ties where two rows
+	## have equal sort values keep the order their keys entered the table, so
+	## the view's order is total by construction and equal sort values never
+	## poison.
 	QueryPlan(k, v, s) : SharedEngine.QueryPlan(k, v, s)
-
-	## Build a plan from the sort value's own order, breaking ties by the key's
-	## own order. A table has no insertion order for ties to keep. The key's
-	## order must agree with its equality: Same exactly when the keys are equal.
-	## Use QueryPlan with an explicit compare for keys without an order.
-	sort_by : { keep : k, v -> Bool, sort : k, v -> s } -> QueryPlan(k, v, (s, k))
-		where [s.order_relative_to : s, s -> [Before, Same, After], k.order_relative_to : k, k -> [Before, Same, After]]
-	sort_by = SharedEngine.sort_by
 
 	## The part of a view that is drawn: `count` rows from position
 	## `start` of the view's order. A window that reaches past the last row
@@ -296,11 +292,12 @@ Engine := [].{
 	##
 	## A change of `query` to an unequal value, or a whole rewrite of the
 	## table, rebuilds the view in the size of the table; a change of
-	## `window` costs the two windows. A row removed from the table must
-	## not be read again by the handler that removed it: that is a
+	## `window` costs the two windows. Reading a drawn row after a keyed
+	## removal in the same turn falls back to the earlier row recorded in the
+	## turn's changes; a whole rewrite leaves no earlier row and stays a
 	## contract error.
 	table_view : Cell(st, Table(k, v)), TableViewProps(ctx, q, k, v, s), (Signal(ViewRow(ctx, k), k), State(ViewRow(ctx, k), v) -> Elem(ViewRow(ctx, k))) -> Elem(ctx)
-		where [ctx.store : () -> Reach(ctx, st), k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher, q.is_eq : q, q -> Bool]
+		where [ctx.store : () -> Reach(ctx, st), k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher, q.is_eq : q, q -> Bool, s.order_relative_to : s, s -> [Before, Same, After]]
 	table_view = SharedEngine.table_view
 
 	## `table_view_counted(table, props, name, template)` is a `table_view`
@@ -328,7 +325,7 @@ Engine := [].{
 	## attribute belongs to the view: do not also set it on the element,
 	## or the two overwrite each other.
 	table_view_counted : Cell(st, Table(k, v)), TableViewProps(ctx, q, k, v, s), AttrName, (Signal(ViewRow(ctx, k), k), State(ViewRow(ctx, k), v) -> Elem(ViewRow(ctx, k))) -> Elem(ctx)
-		where [ctx.store : () -> Reach(ctx, st), k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher, q.is_eq : q, q -> Bool]
+		where [ctx.store : () -> Reach(ctx, st), k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher, q.is_eq : q, q -> Bool, s.order_relative_to : s, s -> [Before, Same, After]]
 	table_view_counted = SharedEngine.table_view_counted
 
 	## Where a row goes in an [OrderedTable]: first, last, or just before or
@@ -531,14 +528,10 @@ Engine := [].{
 	## Why an HTTP request produced no response.
 	HttpFailure : ServiceWire.HttpFailure
 
-	## Ask through a declared request/result protocol, retaining its reader once.
-	ask_of : asker, input -> Ask(output, error)
-		where [asker.request : asker, input -> Request, asker.result : asker, Result -> Try(output, error)]
-	ask_of = SharedEngine.ask_of
-
-	## Keep the whole Result union deliberately for a protocol-level reaction.
-	raw : Request -> Ask(Result, [])
-	raw = SharedEngine.raw
+	## A non-zero duration in milliseconds (1 to 4,294,967,295 ms). Numeric
+	## literals check this while compiling, so `Ms(0)` and `Engine.interval(0)`
+	## are compile errors; computed durations enter through `Milliseconds.from_u32`.
+	Milliseconds : SharedEngine.Milliseconds
 
 	## Issue a command, which has no result, alongside a plan's typed asks.
 	command : Command -> Ask(output, error)
@@ -571,7 +564,7 @@ Engine := [].{
 	## Sample the wall clock on each interval tick until its site is disposed.
 	## A tick whose wall clock cannot be read delivers `Unavailable`, and the
 	## interval keeps running.
-	interval : U32 -> Ask(I64, [Refused, Unavailable])
+	interval : Milliseconds -> Ask(I64, [Refused, Unavailable])
 	interval = HostEffects.interval
 
 	## Queue a follow-up in this turn, answered with an empty value.
@@ -718,16 +711,23 @@ Engine := [].{
 	state : s, (State(In(ctx, s), s) -> Elem(In(ctx, s))) -> Elem(ctx)
 	state = SharedEngine.state
 
-	## `each(rows, key, template)` renders one row per item of `rows`, identified by
-	## `key(item)`. Rows are matched by key across updates: a surviving row is kept
+	## A list of items whose text keys are unique by construction, for `each`.
+	## Build one from outside data with `Rows.from_list` (which answers
+	## `DuplicateKey(key)` rather than poisoning), keep the first item of each
+	## key with `Rows.distinct`, or key by 0-based position with
+	## `Rows.by_position`.
+	Rows(item) : SharedEngine.Rows(item)
+
+	## `each(rows, template)` renders one row per keyed item of `rows`.
+	## Rows are matched by key across updates: a surviving row is kept
 	## (and moved if needed) rather than rebuilt, a row whose item is unchanged does
 	## no work, and a changed item re-evaluates only that row's holes that read it.
 	##
 	## `template` runs once per site against a [RowRef] and must return a single
-	## element. A duplicate key is a contract error. A row may name an element
+	## element. Keys are unique by construction (`Rows`). A row may name an element
 	## with `ref_s`, usually from its key; reference names must be unique among
 	## live elements, and the empty name names nothing.
-	each : Signal(ctx, List(item)), (item -> Str), (RowRef(ctx, item) -> Elem(Row(ctx, item))) -> Elem(ctx)
+	each : Signal(ctx, Rows(item)), (RowRef(ctx, item) -> Elem(Row(ctx, item))) -> Elem(ctx)
 		where [item.is_eq : item, item -> Bool]
 	each = SharedEngine.each
 
@@ -851,9 +851,8 @@ Engine := [].{
 	##   (a builder's bound is `Files.BuildError`'s `TooLarge`, which says
 	##   how far it would go);
 	## - `InvalidUtf8`: text was asked for and the bytes are not UTF-8;
-	## - `Unavailable`: the browser cannot perform the operation (a digest
-	##   without WebCrypto, which a page served over plain HTTP from another
-	##   host than localhost does not have);
+	## - `Unavailable`: the host cannot perform the operation (for example,
+	##   hashing or reading when the underlying Windows API is unavailable);
 	## - `Refused`: the in-flight bound turned the request away, as the typed
 	##   asks report
 	##   it (a raw result is `Refused` itself);
@@ -865,11 +864,11 @@ Engine := [].{
 	FileError : FileInternal.FileError
 
 	## Why a `Work` request produced no answer: the worker's instance faulted
-	## running the job (`Contract`, `ResourceLimit`, `OutOfMemory`, `AppCrash`
-	## and `ExpectFailed`, the fault classes of an instance; `ResourceLimit`
+	## running the job (`Contract`, `ResourceLimit`, `OutOfMemory`, `AppCrash`,
+	## `ExpectFailed`, and `Internal`, the fault classes of an instance; `ResourceLimit`
 	## also when the page has no room for the files of an answer), the
-	## browser has no workers or a job running on the page's thread reached a
-	## worker-only effect (`Unavailable`), the worker itself failed
+	## host has no workers enabled (`Grants.workers` missing) or a job running on
+	## the UI thread reached a worker-only effect (`Unavailable`), the worker itself failed
 	## (`Executor`), a handle the request carried was not the page's to send
 	## (`HandleUnavailable`: it was sent already, closed, or carried twice; a
 	## handle of a kind that moves goes with the request that carries it), or
@@ -881,8 +880,8 @@ Engine := [].{
 	WorkFault : WorkerRuntime.WorkFault
 
 	## Why an HTTP request did not produce a successful response, as `http_body`
-	## reports it: the browser could not reach the server (`Network`, with the
-	## browser's message), the request's `timeout_ms` expired (`Timeout`), the
+	## reports it: the host could not reach the server (`Network`, with the
+	## transport error message), the request's `timeout_ms` expired (`Timeout`), the
 	## server answered outside 2xx (`Status`), or the in-flight bound refused the
 	## request (`Refused`).
 	HttpError : [Network(Str), Timeout, Status(U16), Refused]
@@ -1042,20 +1041,19 @@ Engine := [].{
 	## question's answer meanwhile.
 	Gathered(output, error) : SharedEngine.Gathered(output, error)
 
-	## `gather(asker, inputs, body)` asks one request per input, all at
+	## `gather(ask, inputs, body)` asks `ask(input)` for each input, all at
 	## once, and gives `body` a signal gathering the answers (see
-	## [Gathered]): a worker task's jobs over shards of one question, or a
-	## port call per item. `asker` is anything with `request` and `result`
-	## (`Worker.gather` is this for tasks). An empty list is answered at
-	## once with `[]`.
+	## [Gathered]): a worker task's jobs over shards of one question, an HTTP
+	## request per URL, or a port call per item (`Worker.gather` adapts tasks
+	## directly). An empty list is answered at once with `[]`.
 	##
 	## A new, unequal list stops every request of the old one and asks
 	## again, as `resource` does; an equal list asks nothing. Each request
 	## takes a slot of the in-flight bound, and one refused there is its
 	## job's `Failed`, so split a question into no more parts than the bound
 	## allows (32 by default). Disposal follows `resource`.
-	gather : asker, Signal(ctx, List(input)), (Signal(In(ctx, Gathered(output, error)), Gathered(output, error)) -> Elem(In(ctx, Gathered(output, error)))) -> Elem(ctx)
-		where [asker.request : asker, input -> Request, asker.result : asker, Result -> Try(output, error), input.is_eq : input, input -> Bool, output.is_eq : output, output -> Bool, error.is_eq : error, error -> Bool]
+	gather : (input -> Ask(output, error)), Signal(ctx, List(input)), (Signal(In(ctx, Gathered(output, error)), Gathered(output, error)) -> Elem(In(ctx, Gathered(output, error)))) -> Elem(ctx)
+		where [input.is_eq : input, input -> Bool, output.is_eq : output, output -> Bool, error.is_eq : error, error -> Bool]
 	gather = SharedEngine.gather
 
 	## An outbox in the app's state: the latest thing a handler posted for
@@ -1144,12 +1142,18 @@ Engine := [].{
 	boot_media : Boot, Str -> Try(Bool, [Undeclared])
 	boot_media = HostBoot.boot_media
 
+	## The allowlisted custom-scheme URL passed when launching the app, or `NoUrl`
+	## when launched normally (or when the argument's scheme was not declared in
+	## `ProgramProps.url_schemes`).
+	boot_url : Boot -> Try(Str, [NoUrl])
+	boot_url = HostBoot.boot_url
+
 	## A signal that never changes. It reads no state or cell, so it triggers no refresh.
 	const : a -> Signal(ctx, a)
 	const = SharedEngine.const
 
-	## Build an element from a checked tag, attributes and children. `Html`
-	## offers typed helpers for common elements and controls.
+	## Build a low-level element from a checked tag, attributes, and children.
+	## Prefer `Ui` controls or `Advanced.Primitives` for native UI trees.
 	element : Tag, List(Attr(ctx)), List(Elem(ctx)) -> Elem(ctx)
 	element = SharedEngine.element
 
@@ -1169,15 +1173,17 @@ Engine := [].{
 	on_seen : SeenProps, HandlerOf(ctx, Layout.Seen) -> Attr(ctx)
 	on_seen = SharedEngine.on_seen
 
-	## A dialog controlled by a signal: the record form of Html.dialog. It is
-	## shown while open is true. Closing it sends False to on_close; the app
-	## writes the state that open reads. Content lives while the dialog is open.
+	## A dialog element controlled by a signal: shown while `open` is `True`.
+	## Closing it sends `False` to `on_close`; the app writes the state that
+	## `open` reads. Content stays mounted while the dialog is open. Prefer
+	## `Ui.dialog` for Fluent 2 dialogs.
 	dialog_element : { label : Str, open : Signal(ctx, Bool), on_close : HandlerOf(ctx, Bool), modal : [Modal, NonModal], attrs : List(Attr(ctx)), children : List(Elem(ctx)) } -> Elem(ctx)
 	dialog_element = SharedEngine.dialog_element
 
-	## A popover controlled by a signal: the record form of Html.popover.
-	## Browser dismissal sends False to on_toggle so the app can change the
-	## state read by open. Content lives while the popover is open.
+	## A popover element controlled by a signal. Host dismissal sends `False` to
+	## `on_toggle` so the app can update the state read by `open`. Content stays
+	## mounted while the popover is open. Prefer `Ui.flyout` or
+	## `Advanced.Overlay.flyout` for Fluent 2 popovers.
 	popover_element : { label : Str, open : Signal(ctx, Bool), on_toggle : HandlerOf(ctx, Bool), dismiss : [Auto, Manual], attrs : List(Attr(ctx)), children : List(Elem(ctx)) } -> Elem(ctx)
 	popover_element = SharedEngine.popover_element
 
@@ -1190,9 +1196,9 @@ Engine := [].{
 	text_s : Signal(ctx, Str) -> Elem(ctx)
 	text_s = SharedEngine.text_s
 
-	## Set literal attribute text, including empty and "false" text as present.
-	## Typed Html helpers decide absence upstream. Use a property builder for
-	## names a control claims.
+	## Set literal attribute text, including empty and `"false"` text as present.
+	## Typed control helpers handle optional attribute omission upstream. Use a
+	## property builder for names a control claims.
 	attr : AttrName, Str -> Attr(ctx)
 	attr = SharedEngine.attr
 
@@ -1203,8 +1209,8 @@ Engine := [].{
 	attr_s : AttrName, Signal(ctx, Str) -> Attr(ctx)
 	attr_s = SharedEngine.attr_s
 
-	## Follow explicit presence: empty and "false" text remain present, and
-	## `Absent` alone removes an attribute. Typed Html helpers choose absence
+	## Follow explicit presence: empty and `"false"` text remain present, and
+	## `Absent` alone removes an attribute. Typed control helpers choose absence
 	## upstream. As with `attr_s`,
 	## names claimed by a property must use that property's builder instead.
 	attr_presence : AttrName, Signal(ctx, [Absent, Present(Str)]) -> Attr(ctx)
@@ -1233,15 +1239,15 @@ Engine := [].{
 	on : EventType, Handler(ctx) -> Attr(ctx)
 	on = SharedEngine.on
 
-	## Browser policies fixed at declaration: prevention and stopping a
-	## bubbling event before it reaches listeners outside the mount.
+	## Event dispatch policies fixed at declaration: preventing the default action
+	## and stopping a bubbling event before it reaches listeners outside the mount.
 	Policy : SharedEngine.Policy
 
 	## Facts captured for one click: ctrl, alt, shift, meta, and link as NoLink
 	## or Link({ href, target, download }). Text is authored, never URL-resolved.
 	Click : SharedEngine.Click
 
-	## A pointer's state when the browser dispatches it. `at` is the nearest
+	## A pointer's state when the host dispatches it. `at` is the nearest
 	## declared zone under the pointer, independently of capture; its x and y
 	## are fractions from 0 to 10000. `Outside` means there is no usable zone.
 	Pointer : SharedEngine.Pointer
@@ -1249,7 +1255,7 @@ Engine := [].{
 	## Listen for text with policies whose fields the compiler checks.
 	## `prevent` prevents the default; `stop` keeps a bubbling event from
 	## listeners outside this mount. On a non-bubbling event `stop` does nothing,
-	## so the target's own browser listeners still run.
+	## so the target's own host listeners still run.
 	on_with : EventType, Policy, Handler(ctx) -> Attr(ctx)
 	on_with = SharedEngine.on_with
 
@@ -1268,13 +1274,13 @@ Engine := [].{
 	on_pointer_paced : HandlerOf(ctx, Pointer) -> Attr(ctx)
 	on_pointer_paced = SharedEngine.on_pointer_paced
 
-	## A browser key and the chord the rendered keymap heard.
+	## A key event and the chord the rendered keymap heard.
 	Key : SharedEngine.Key
 
 	## A key with exact modifiers; compare it with Key.heard.
 	Chord : SharedEngine.Chord
 
-	## An ordered filter and per-chord browser default policy.
+	## An ordered key filter and per-chord default-action policy.
 	Keymap : SharedEngine.Keymap
 
 	## Evidence that a declaration is outside every row lifetime.
@@ -1309,13 +1315,13 @@ Engine := [].{
 	prop_s : Prop(a), Signal(ctx, a) -> Attr(ctx)
 	prop_s = SharedEngine.prop_s
 
-	## Where the browser aligns a target within its scrolling ancestors.
+	## Where the host aligns a target within its scrolling ancestors.
 	Align : SharedEngine.Align
 
-	## One axis of an explicit scroll; End is resolved by the browser.
+	## One axis of an explicit scroll; `End` is resolved by the host.
 	Edge : SharedEngine.Edge
 
-	## Whether a scroll uses CSS behavior, moves instantly or animates.
+	## Whether a scroll uses the default behavior, moves instantly, or animates.
 	ScrollBehavior : SharedEngine.ScrollBehavior
 
 	## Scroll alignment with nearest-edge behavior unless the caller chooses otherwise.
@@ -1349,11 +1355,11 @@ Engine := [].{
 	on_click_with : Policy, HandlerOf(ctx, Click) -> Attr(ctx)
 	on_click_with = SharedEngine.on_click_with
 
-	## Receive handles from `Change` on a file input, `Drop` on a drop target,
-	## or `Paste`. `Drop` prevents the browser's default for drop and dragover
-	## on that target. An occurrence with no files runs no handler. Build the
-	## handler with the same generic decisions and reducers as a text handler;
-	## see `Html.file_input`.
+	## Receive handles from `Change` on a file picker, `Drop` on a drop target,
+	## or `Paste`. `Drop` prevents the host's default handling for drop and
+	## dragover on that target. An occurrence with no files runs no handler. Build
+	## the handler with the same generic decisions and reducers as a text handler;
+	## see `Ui.file_button` and `Ui.drop_zone`.
 	on_files : [Change, Drop, Paste], FilesHandler(ctx) -> Attr(ctx)
 	on_files = FileInternal.on_files
 
@@ -1397,14 +1403,14 @@ Engine := [].{
 	entries = SharedEngine.entries
 
 	## Build a deterministic first frame for every declared entry. The callback
-	## receives its fixed route, without live Boot. Later browser facts arrive
-	## through ordinary effects; generated pages bind the complete initial DOM.
+	## receives its fixed route, without live `Boot`. Later host facts arrive
+	## through ordinary effects.
 	program_startup : ProgramProps, Entries(route), (route -> Elem(Root)) -> Program({})
 	program_startup = ProgramCore.program_startup
 
 	## Start each deterministic route with its own fresh store and scopes. The
-	## fixed-route initializer may return an ordinary prepared Store description;
-	## it cannot sample the browser's live Boot or share mounted instance state.
+	## fixed-route initializer may return an ordinary prepared `Store` description;
+	## it cannot sample live `Boot` facts or share mounted instance state.
 	program_startup_store : ProgramProps, Entries(route), (route -> Store(st, h)), (route -> Elem(StoreRoot(st))) -> Program(st)
 	program_startup_store = ProgramCore.program_startup_store
 
@@ -1414,11 +1420,11 @@ Engine := [].{
 	program = ProgramCore.program
 
 	## Declare values the app reads at boot (`storage_keys`, `session_keys`,
-	## `env_vars`, `media`, `zone_days`, `max_inflight`). Every field has a
-	## default, so callers name only what differs. Worker tasks use `with_workers`
-	## on the resulting program. `zone_days` asks for that many days of zone
-	## offsets on each side of mount (default 366, at most 7305); zero asks only
-	## for the offset at mount.
+	## `env_vars`, `media`, `zone_days`, `max_inflight`, `url_schemes`,
+	## `launch_files`). Every field has a default, so callers name only what
+	## differs. Worker tasks use `with_workers` on the resulting program.
+	## `zone_days` asks for that many days of zone offsets on each side of mount
+	## (default 366, at most 7305); zero asks only for the offset at mount.
 	ProgramProps : HostBoot.ProgramProps
 
 	## The [Program] for an app that reads boot data: the host reads

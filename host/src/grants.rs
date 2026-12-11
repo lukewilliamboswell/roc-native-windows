@@ -1,7 +1,7 @@
 //! The startup pass and the sealed, process-wide grant table: the shell of
 //! `host_policy::grants`.
 //!
-//! The window thread opens a [`Startup`] table, runs the app's `native`
+//! The window thread opens a [`Startup`] table, runs the app's `grants`
 //! registrations through `roc_engine_register`, and seals the result into
 //! one write-once table for the life of the process. Each
 //! `roc_windows_register_*` function goes through [`register`]: outside an
@@ -61,7 +61,7 @@ pub(crate) fn in_startup() -> bool {
 
 /// Run `registrations` as a startup pass on this thread, then close it.
 /// `registrations` answers the bytes the platform reports, one per entry
-/// of `native`.
+/// of `grants`.
 pub(crate) fn run_pass(registrations: impl FnOnce() -> Vec<u8>) -> Result<Grants> {
     struct StartupGuard;
     impl Drop for StartupGuard {
@@ -109,6 +109,26 @@ pub(crate) fn http_policy() -> Policy {
         .unwrap_or_default()
 }
 
+/// Whether the sealed grant table contains `feature`.
+#[cfg(test)]
+pub(crate) fn has(feature: Feature) -> bool {
+    sealed().is_some_and(|grants| grants.has(feature))
+}
+
+/// The notifications AppUserModelID granted by `Grants.notifications`, if any.
+pub(crate) fn notifications_app_id() -> Option<String> {
+    sealed()
+        .and_then(|grants| grants.notifications().app_id())
+        .map(str::to_owned)
+}
+
+/// The single-instance application identifier granted by `Grants.single_instance`, if any.
+pub(crate) fn single_instance_app_id() -> Option<String> {
+    sealed()
+        .and_then(|grants| grants.single_instance().app_id())
+        .map(str::to_owned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,11 +148,11 @@ mod tests {
         let grants = run_pass(|| {
             vec![
                 register(Feature::Clipboard, install),
-                register(Feature::Grid, install),
+                register(Feature::Taskbar, install),
             ]
         })
         .unwrap();
-        assert!(grants.has(Feature::Clipboard) && grants.has(Feature::Grid));
+        assert!(grants.has(Feature::Clipboard) && grants.has(Feature::Taskbar));
         assert!(!grants.has(Feature::Http));
         assert_eq!(INSTALLED.get(), 2);
     }
@@ -150,16 +170,16 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             error,
-            "native entry 2, Win.Features.files, cannot be registered: it is listed more than once; list each feature once"
+            "grants entry 2, Grants.files, cannot be registered: it is listed more than once; list each feature once"
         );
         assert_eq!(INSTALLED.get(), 1);
     }
 
     #[test]
     fn after_the_pass_a_registration_changes_nothing() {
-        run_pass(|| vec![register(Feature::Grid, install)]).unwrap();
+        run_pass(|| vec![register(Feature::Workers, install)]).unwrap();
         assert_eq!(register(Feature::Taskbar, install), WRONG_CONTEXT);
-        assert_eq!(register(Feature::Grid, install), WRONG_CONTEXT);
+        assert_eq!(register(Feature::Workers, install), WRONG_CONTEXT);
         assert_eq!(INSTALLED.get(), 1);
     }
 

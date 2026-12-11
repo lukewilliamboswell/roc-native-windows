@@ -1,8 +1,9 @@
-import pf.Win
+import pf.Ui
 
-## The "Library" theme: warm paper, ink text, an oxblood accent and a serif title.
+## Library theme and layout defaults for Reading List: warm paper grounds,
+## ink text, oxblood accent, and the packaged Crimson Text title font.
 ReadingStyle := {
-	appearance : Win.Ui.AppearanceProps ?? {
+	appearance : Ui.AppearanceProps ?? {
 		accent: CustomAccent({ red: 122, green: 31, blue: 43 }),
 		caption: AccentCaption,
 		corners: Rounded,
@@ -19,16 +20,17 @@ ReadingStyle := {
 			},
 		}),
 	},
-	page : Win.Ui.StackProps ?? { spacing: 12, padding: 16, align: Stretch },
-	heading : Win.Ui.StackProps ?? { spacing: 12, align: Center },
-	entry : Win.Ui.StackProps ?? { spacing: 12, stack_below: 300, align: End },
-	page_title : Win.Ui.TextProps ?? {
+	page : Ui.StackProps ?? { spacing: 12, padding: 16, align: Stretch },
+	heading : Ui.StackProps ?? { spacing: 12, align: Center },
+	entry_group : Ui.StackProps ?? { spacing: 4, align: Stretch },
+	entry : Ui.StackProps ?? { spacing: 12, stack_below: 300, align: Center },
+	page_title : Ui.TextProps ?? {
 		style: Title,
 		tone: AccentText,
-		font: PackagedFont({ asset: Win.asset("title-font"), family: "Crimson Text", face: Bold }),
+		font: PackagedFont({ asset: Ui.asset("title-font"), family: "Crimson Text", face: Bold }),
 	},
-	entry_panel : Win.Ui.PanelProps ?? { surface: Elevated, border: Subtle, width: Fill, padding: 14, radius: 8 },
-	browse_panel : Win.Ui.PanelProps ?? { surface: Elevated, border: Subtle, width: Fill, padding: 14, radius: 8 },
-	list_panel : Win.Ui.PanelProps ?? { surface: Elevated, border: Subtle, width: Fill, padding: 12, radius: 8 },
-	browse : Win.Ui.StackProps ?? { spacing: 10, align: Stretch },
+	entry_panel : Ui.PanelProps ?? { surface: Elevated, border: Subtle, width: Fill, padding: 14, radius: 8 },
+	browse_panel : Ui.PanelProps ?? { surface: Elevated, border: Subtle, width: Fill, padding: 14, radius: 8 },
+	list_panel : Ui.PanelProps ?? { surface: Elevated, border: Subtle, width: Fill, padding: 12, radius: 8 },
+	browse : Ui.StackProps ?? { spacing: 10, align: Stretch },
 }

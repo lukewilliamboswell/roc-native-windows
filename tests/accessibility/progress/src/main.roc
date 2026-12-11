@@ -1,10 +1,11 @@
-app [main, native] { pf: platform "../../../../platform/main.roc" }
+app [grants, main] { pf: platform "../../../../platform/main.roc" }
 
 import pf.Engine
-import pf.Win
+import pf.Grants
+import pf.Ui
 
-main = Engine.program(|| Engine.state({}, |_| Win.Ui.window({}, progress)))
+main = Engine.program(|| Engine.state({}, |_| Ui.window({}, progress)))
 
-native = Win.Features.use([])
+grants = Grants.none
 
-progress = Win.Ui.progress_bar(Engine.const(Determinate({ completed: 1, total: 4 })), { label: "Transfer progress" })
+progress = Ui.progress_bar(Engine.const(Determinate({ completed: 1, total: 4 })), { label: "Transfer progress" })

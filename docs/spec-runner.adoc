@@ -151,7 +151,7 @@ committed frame at an integer pixel coordinate from the upper left.
 Primitive scenes, such as a canvas, take wheel, pinch and drag gestures.
 They go through the same normalization as real input, with no OS
 in between. The locator names the primitive, usually with
-`(test-id ...)` matching `Ui.canvas`'s `test_id` or `Engine.test_id`.
+`(test-id ...)` matching `Canvas.view`'s `test_id` or `Engine.test_id`.
 Positions are permille of its box, 0–1000 per axis. Note that this
 differs from the 0–10000 used by the pointer steps above.
 
@@ -412,7 +412,7 @@ fixture, which can serve several connections or runs in order. Fixture
 paths are relative to the app.
 
 The app's grants still apply first. A spec that scripts an endpoint the
-app was not granted still gets `NotPermitted`, because a fixture cannot
+app was not granted still gets `NotGranted`, because a fixture cannot
 grant anything. A granted endpoint or program with no fixture fails
 with `Unavailable(160)`, and one asked for more connections or runs than
 its fixture holds fails with `Unavailable(161)`. Nothing real is opened.
@@ -523,7 +523,7 @@ to an app reading only stdout stalls in the spec as it would for real.
 
 A simulated program is checked as a real launch is, in the same order:
 the caller must be a worker task, the app must register
-`Win.Features.cmd`, and the shell's own refusals still apply (a batch
+`Grants.cmd`, and the shell's own refusals still apply (a batch
 file, a NUL in an argument, a slice of a file passed to `arg_file`, a
 packaged file the catalog does not declare). Only then is the fixture
 asked. Its process is a `Process` like any other: it moves when a task
@@ -704,7 +704,7 @@ with the query pack:
 
 [source,powershell]
 ----
-sqlite3 -readonly -header -column examples/workers/build/specs/effects-1a2b/observatory.db ".read observatory/queries/spec_steps.sql"
+sqlite3 -readonly -header -column tests/workers-fixture/build/specs/effects-1a2b/observatory.db ".read observatory/queries/spec_steps.sql"
 ----
 
 [cols="1,3",options="header"]

@@ -144,7 +144,7 @@ proptest! {
         match Target::parse(&host, port) {
             None => {
                 // No target, so nothing to admit: the shell answers
-                // `NotPermitted` for it under every grant.
+                // `NotGranted` for it under every grant.
                 prop_assert!(Host::parse(&host).is_none() || port == 0);
             }
             Some(target) => {

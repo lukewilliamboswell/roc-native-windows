@@ -5,8 +5,12 @@
 
 == Roc compiler
 
-Built and tested with Roc `{roc-version}`. Earlier versions may be incompatible.
-https://github.com/roc-lang/nightlies/releases/tag/{roc-version}[Download the tested Roc nightly].
+Tested with Roc `{roc-version}` — pin this versioned Roc release when building apps.
+Use `roc version` to check your installation.
+{roc-release-url}[Download Roc {roc-version}].
+
+The platform bundle and release tooling were built with Roc `{roc-build-version}`,
+and the examples, Reading List starter, and installers were verified with Roc `{roc-version}`.
 
 == Use this release
 
@@ -14,7 +18,7 @@ The Reading List starter uses this header in `src/main.roc`.
 
 [source,roc]
 ----
-app [main, native] {
+app [main, grants] {
     logic: "../logic/main.roc",
     pf: platform "{platform-url}",
 }

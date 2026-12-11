@@ -2,10 +2,10 @@
 //! serve.
 //!
 //! **Policy first.** [`Programs::launch`] takes a [`CmdAdmitted`]: the
-//! proof that the app registered `Win.Features.cmd`. Only the host crate's
+//! proof that the app registered `Grants.cmd`. Only the host crate's
 //! grant check implements it, and no fixture carries one, so a spec that
 //! scripts a program for an app without the grant still gets
-//! `NotPermitted` before the simulation is asked.
+//! `NotGranted` before the simulation is asked.
 //!
 //! **Programs** are matched as the app names them: `Cmd.new("git")` is
 //! [`Program::Named`] `"git"`, and `Cmd.asset("tool")` is
@@ -35,7 +35,7 @@ use host_cmd::{Consumer, Pipes, Stderr, Stream, Taken};
 use host_net::io::IoFailure;
 use std::collections::BTreeMap;
 
-/// The proof that the app was granted `Win.Features.cmd`. Only the host
+/// The proof that the app was granted `Grants.cmd`. Only the host
 /// crate's grant check implements it.
 pub trait CmdAdmitted {}
 
@@ -70,7 +70,7 @@ pub struct Launch<'a> {
 }
 
 /// Why a simulated launch failed: P's `RunError`, less what the shell
-/// decides itself (`NotPermitted`, the live-process cap), plus the
+/// decides itself (`NotGranted`, the live-process cap), plus the
 /// simulation's own failures.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LaunchFailure {

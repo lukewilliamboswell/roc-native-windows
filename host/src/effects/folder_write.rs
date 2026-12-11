@@ -1,4 +1,4 @@
-//! Scoped, rooted write operations on a user-granted `Win.Files.Folder` capability.
+//! Scoped, rooted write operations on a user-granted `Files.Folder` capability.
 
 use super::{
     Outcome, Result,
@@ -38,6 +38,8 @@ pub(super) enum WriteError {
     /// The host could not run the write: its work queue was full or the
     /// write ended without an answer.
     Refused = 8,
+    /// `Grants.files` was not registered.
+    NotGranted = 253,
 }
 
 pub(super) fn error(tag: u16, code: WriteError) -> Vec<u8> {

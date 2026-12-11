@@ -14,7 +14,11 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_BAD_PATHNAME, ERROR_DIRECTORY, ERROR_DISK_FULL,
+    ERROR_FILENAME_EXCED_RANGE, ERROR_HANDLE_DISK_FULL, ERROR_INVALID_NAME, ERROR_LOCK_VIOLATION,
+    ERROR_SHARING_VIOLATION, ERROR_WRITE_PROTECT, HWND,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_TYPE_DISK, GetFileType,
@@ -22,6 +26,13 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 pub(super) const MAX_FILE_BYTES: u64 = 256 << 20;
+/// Maximum inline `Bytes`/`Text` payload accepted by `Files.save_file` (64 MiB).
+pub(crate) const MAX_SAVE_INLINE_BYTES: usize = 64 * 1024 * 1024;
+/// Service kind and answer tags for `Files.save_file` (`docs/allocations.adoc`).
+pub(crate) const SAVE_FILE_KIND: u16 = 65;
+pub(crate) const SAVE_FILE_OK_TAG: u16 = 264;
+pub(crate) const SAVE_FILE_ERR_TAG: u16 = 265;
+const SAVE_COPY_CHUNK: usize = 64 * 1024;
 /// Files open at once, process-wide: live plus retired, so a burst of
 /// drops the reaper has yet to finish still counts.
 pub(super) const MAX_HANDLES: usize = 4096;
@@ -664,9 +675,212 @@ pub(super) fn save(
     name: &str,
 ) -> Result<Option<SaveJob>> {
     let entry = resolve(token)?;
-    Ok(pickers::save(window, name)?.map(|destination| -> SaveJob {
-        Box::new(move || write_range(entry, start, len, || destination.open()))
-    }))
+    Ok(
+        pickers::save(window, name, &[], None)?.map(|destination| -> SaveJob {
+            Box::new(move || write_range(entry, start, len, || destination.open()))
+        }),
+    )
+}
+
+/// Wire error codes for `Files.save_file` (answer tag `265`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum SaveFileError {
+    NotGranted = 1,
+    NotAllowed = 2,
+    TooLarge = 3,
+    AccessDenied = 4,
+    DiskFull = 5,
+    InvalidName = 6,
+    Unavailable = 7,
+    Refused = 8,
+}
+
+/// Decoded payload to write in `Files.save_file`.
+pub(super) enum SavePayload {
+    Bytes(Vec<u8>),
+    File { entry: Entry, start: u64, len: u64 },
+}
+
+pub(crate) fn save_file_cancelled_answer() -> Vec<u8> {
+    service_answer(true, SAVE_FILE_OK_TAG, 0, &[0])
+}
+
+pub(crate) fn save_file_saved_answer(name: &str, bytes_written: u64) -> Vec<u8> {
+    let mut body = Vec::with_capacity(1 + 8 + 4 + name.len());
+    body.push(1);
+    body.extend(bytes_written.to_le_bytes());
+    put_string(&mut body, name);
+    service_answer(true, SAVE_FILE_OK_TAG, 0, &body)
+}
+
+pub(crate) fn save_file_err_answer(code: SaveFileError) -> Vec<u8> {
+    service_answer(true, SAVE_FILE_ERR_TAG, 0, &[code as u8])
+}
+
+pub(super) fn classify_save_io_error(error: &io::Error) -> SaveFileError {
+    if let Some(code) = error.raw_os_error() {
+        let code = code as u32;
+        if code == ERROR_DISK_FULL || code == ERROR_HANDLE_DISK_FULL {
+            return SaveFileError::DiskFull;
+        }
+        if matches!(
+            code,
+            ERROR_ACCESS_DENIED
+                | ERROR_SHARING_VIOLATION
+                | ERROR_LOCK_VIOLATION
+                | ERROR_WRITE_PROTECT
+        ) {
+            return SaveFileError::AccessDenied;
+        }
+        if matches!(
+            code,
+            ERROR_INVALID_NAME | ERROR_BAD_PATHNAME | ERROR_FILENAME_EXCED_RANGE | ERROR_DIRECTORY
+        ) {
+            return SaveFileError::InvalidName;
+        }
+    }
+    match error.kind() {
+        io::ErrorKind::StorageFull => SaveFileError::DiskFull,
+        io::ErrorKind::PermissionDenied => SaveFileError::AccessDenied,
+        io::ErrorKind::InvalidInput => SaveFileError::InvalidName,
+        _ => SaveFileError::Unavailable,
+    }
+}
+
+pub(super) fn write_save_payload(
+    payload: SavePayload,
+    destination: impl FnOnce() -> io::Result<File>,
+    stop: &AtomicBool,
+) -> std::result::Result<u64, SaveFileError> {
+    if stop.load(Ordering::Relaxed) {
+        return Err(SaveFileError::Unavailable);
+    }
+    match payload {
+        SavePayload::Bytes(data) => {
+            if data.len() > MAX_SAVE_INLINE_BYTES {
+                return Err(SaveFileError::TooLarge);
+            }
+            let mut output = destination().map_err(|err| classify_save_io_error(&err))?;
+            if !is_disk_file(&output)
+                || !output
+                    .metadata()
+                    .map_err(|err| classify_save_io_error(&err))?
+                    .is_file()
+            {
+                return Err(SaveFileError::InvalidName);
+            }
+            output
+                .set_len(0)
+                .map_err(|err| classify_save_io_error(&err))?;
+            for chunk in data.chunks(SAVE_COPY_CHUNK) {
+                if stop.load(Ordering::Relaxed) {
+                    return Err(SaveFileError::Unavailable);
+                }
+                output
+                    .write_all(chunk)
+                    .map_err(|err| classify_save_io_error(&err))?;
+            }
+            output.flush().map_err(|err| classify_save_io_error(&err))?;
+            Ok(data.len() as u64)
+        }
+        SavePayload::File { entry, start, len } => {
+            let end = start
+                .checked_add(len)
+                .filter(|&end| end <= entry.size)
+                .ok_or(SaveFileError::Unavailable)?;
+            let mut input = entry.lock_file().map_err(|_| SaveFileError::Unavailable)?;
+            let current_size = input
+                .metadata()
+                .map_err(|_| SaveFileError::Unavailable)?
+                .len();
+            if end > current_size {
+                return Err(SaveFileError::Unavailable);
+            }
+            let source_id = identity(&input).map_err(|_| SaveFileError::Unavailable)?;
+            let mut output = destination().map_err(|err| classify_save_io_error(&err))?;
+            if !is_disk_file(&output)
+                || !output
+                    .metadata()
+                    .map_err(|err| classify_save_io_error(&err))?
+                    .is_file()
+            {
+                return Err(SaveFileError::InvalidName);
+            }
+            let destination_id = identity(&output).map_err(|err| classify_save_io_error(&err))?;
+            if source_id == destination_id {
+                if start == 0 && len == current_size {
+                    return Ok(len);
+                }
+                if len > MAX_FILE_BYTES {
+                    return Err(SaveFileError::TooLarge);
+                }
+                let bytes =
+                    read_range(&mut input, start, len).map_err(|_| SaveFileError::Unavailable)?;
+                output
+                    .seek(SeekFrom::Start(0))
+                    .map_err(|err| classify_save_io_error(&err))?;
+                output
+                    .write_all(&bytes)
+                    .map_err(|err| classify_save_io_error(&err))?;
+                output
+                    .set_len(len)
+                    .map_err(|err| classify_save_io_error(&err))?;
+                output.flush().map_err(|err| classify_save_io_error(&err))?;
+                return Ok(len);
+            }
+            input
+                .seek(SeekFrom::Start(start))
+                .map_err(|_| SaveFileError::Unavailable)?;
+            output
+                .set_len(0)
+                .map_err(|err| classify_save_io_error(&err))?;
+            let mut remaining = len;
+            let mut buf = vec![0u8; SAVE_COPY_CHUNK];
+            while remaining > 0 {
+                if stop.load(Ordering::Relaxed) {
+                    return Err(SaveFileError::Unavailable);
+                }
+                let want = (remaining as usize).min(buf.len());
+                let read = input
+                    .read(&mut buf[..want])
+                    .map_err(|_| SaveFileError::Unavailable)?;
+                if read == 0 {
+                    return Err(SaveFileError::Unavailable);
+                }
+                output
+                    .write_all(&buf[..read])
+                    .map_err(|err| classify_save_io_error(&err))?;
+                remaining -= read as u64;
+            }
+            output.flush().map_err(|err| classify_save_io_error(&err))?;
+            Ok(len)
+        }
+    }
+}
+
+pub(super) fn run_save_file_to_destination(
+    payload: SavePayload,
+    destination: pickers::Destination,
+    stop: &AtomicBool,
+) -> Vec<u8> {
+    let name = destination.name().to_owned();
+    match write_save_payload(payload, || destination.open(), stop) {
+        Ok(bytes_written) => save_file_saved_answer(&name, bytes_written),
+        Err(err) => save_file_err_answer(err),
+    }
+}
+
+pub(super) fn run_save_file_to_path(
+    payload: SavePayload,
+    path: PathBuf,
+    name: String,
+    stop: &AtomicBool,
+) -> Vec<u8> {
+    match write_save_payload(payload, || open_fixture_export(&path), stop) {
+        Ok(bytes_written) => save_file_saved_answer(&name, bytes_written),
+        Err(err) => save_file_err_answer(err),
+    }
 }
 
 pub(super) fn save_to(token: u64, start: u64, len: u64, destination: PathBuf) -> Result<SaveJob> {
@@ -973,5 +1187,93 @@ mod tests {
         let refused = mint_entries_in(&table, &reserved, 10, vec![entry], &mut rolled_back);
         assert!(refused.is_none());
         assert_eq!(rolled_back, b"prefix");
+    }
+
+    #[test]
+    fn save_file_writes_bytes_and_file_slices_through_bound_destination() {
+        let root = std::env::temp_dir().join(format!(
+            "roc-save-file-unit-{}-{}",
+            std::process::id(),
+            next_token()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let stop = AtomicBool::new(false);
+
+        // 1. Write Bytes through TOCTOU-safe Destination.
+        let bytes_dest = root.join("export.png");
+        let bound = pickers::Destination::bind(&bytes_dest).unwrap();
+        let ans = run_save_file_to_destination(
+            SavePayload::Bytes(b"\x89PNG\r\n\x1a\nhello".to_vec()),
+            bound,
+            &stop,
+        );
+        assert_eq!(ans, save_file_saved_answer("export.png", 13));
+        assert_eq!(
+            std::fs::read(&bytes_dest).unwrap(),
+            b"\x89PNG\r\n\x1a\nhello"
+        );
+
+        // 2. Stream a slice of an existing File handle off the UI thread.
+        let src_path = root.join("source.bin");
+        std::fs::write(&src_path, b"0123456789abcdef").unwrap();
+        let entry = Entry::open_picked(&src_path).unwrap();
+        let slice_dest = root.join("slice.bin");
+        let bound_slice = pickers::Destination::bind(&slice_dest).unwrap();
+        let slice_ans = run_save_file_to_destination(
+            SavePayload::File {
+                entry: entry.clone(),
+                start: 4,
+                len: 6,
+            },
+            bound_slice,
+            &stop,
+        );
+        assert_eq!(slice_ans, save_file_saved_answer("slice.bin", 6));
+        assert_eq!(std::fs::read(&slice_dest).unwrap(), b"456789");
+
+        // 3. In-place slice save truncates safely without clobbering before reading.
+        let bound_inplace = pickers::Destination::bind(&src_path).unwrap();
+        let inplace_ans = run_save_file_to_destination(
+            SavePayload::File {
+                entry,
+                start: 10,
+                len: 6,
+            },
+            bound_inplace,
+            &stop,
+        );
+        assert_eq!(inplace_ans, save_file_saved_answer("source.bin", 6));
+        assert_eq!(std::fs::read(&src_path).unwrap(), b"abcdef");
+
+        // 4. Cancelled Stop flag aborts before writing.
+        let cancelled_stop = AtomicBool::new(true);
+        let aborted_dest = root.join("aborted.txt");
+        let bound_aborted = pickers::Destination::bind(&aborted_dest).unwrap();
+        let aborted_ans = run_save_file_to_destination(
+            SavePayload::Bytes(b"never".to_vec()),
+            bound_aborted,
+            &cancelled_stop,
+        );
+        assert_eq!(
+            aborted_ans,
+            save_file_err_answer(SaveFileError::Unavailable)
+        );
+        assert!(!aborted_dest.exists());
+
+        // 5. OS error classification maps disk-full, access-denied, and invalid-name.
+        assert_eq!(
+            classify_save_io_error(&io::Error::from_raw_os_error(ERROR_DISK_FULL as i32)),
+            SaveFileError::DiskFull
+        );
+        assert_eq!(
+            classify_save_io_error(&io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32)),
+            SaveFileError::AccessDenied
+        );
+        assert_eq!(
+            classify_save_io_error(&io::Error::from_raw_os_error(ERROR_INVALID_NAME as i32)),
+            SaveFileError::InvalidName
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

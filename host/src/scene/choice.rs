@@ -900,6 +900,7 @@ impl ChoiceWidget {
 
         ensure_node(scene, text_id, NodeKind::Text);
         scene.set_attr(text_id, "layout-grow", "1");
+        scene.set_attr(text_id, "layout-min-w", "0");
         scene.set_attr(text_id, "font-family", &self.palette.font_family);
         scene.set_attr(text_id, "font-size", &self.palette.font_size);
         scene.set_attr(
@@ -1567,7 +1568,7 @@ fn configure_option_row(
 fn scroll_row_into_view(scene: &mut Scene, scroll_id: NodeId, row_index: usize) {
     let Some((cur_y, view_h)) = scene
         .node(scroll_id)
-        .map(|n| (n.scroll_y, n.abs_rect.height() as f32))
+        .map(|n| (n.scroll_y as f32, n.abs_rect.height() as f32))
     else {
         return;
     };
@@ -1584,5 +1585,5 @@ fn scroll_row_into_view(scene: &mut Scene, scroll_id: NodeId, row_index: usize) 
     } else {
         return;
     };
-    scene.set_scroll_offset(scroll_id, 0.0, target_y);
+    scene.set_scroll_offset(scroll_id, 0.0, f64::from(target_y));
 }

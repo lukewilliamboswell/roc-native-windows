@@ -1,12 +1,12 @@
 # roc-native-windows
 
-Build native Windows desktop apps in Roc. [Roc Signals](https://github.com/lukewilliamboswell/roc-signals) manages application state, and a Rust host renders Win32 controls.
+Build native Windows desktop apps in Roc. [Roc Signals](https://github.com/lukewilliamboswell/roc-signals) connects application state to pure-Roc Fluent 2 controls, and a Rust host renders each window onto a single DirectComposition surface with Windows UI Automation.
 
 The platform targets Windows x64 and ARM64. See the [Windows validation checklist](docs/contributing.adoc#windows-handoff) for the native test coverage and remaining checks.
 
 ## Create an app
 
-Install the Roc nightly linked in the [platform release notes](https://github.com/lukewilliamboswell/roc-native-windows/releases) as `roc`. Copy the URL of the release's `windows-VERSION-HASH.tar.zst` CLI bundle and set `$env:WINDOWS_TOOL_URL` to it in PowerShell.
+Install [Roc 0.1.0](https://github.com/roc-lang/roc/releases/tag/0.1.0) as `roc` and pin that versioned release for app development (see the [platform release notes](https://github.com/lukewilliamboswell/roc-native-windows/releases) for the verified compiler version). Copy the URL of the release's `windows-VERSION-HASH.tar.zst` CLI bundle and set `$env:WINDOWS_TOOL_URL` to it in PowerShell.
 
 ```powershell
 roc $env:WINDOWS_TOOL_URL -- init my-app
@@ -17,7 +17,9 @@ roc windows.roc -- package --target x64mingw
 This creates the reading-list starter and writes `dist/my-app-x64mingw.msi`. Build on macOS, Linux, or Windows. Install and run the app on Windows. Use `init --simple my-app` for a single-file counter.
 
 - [Build, test, and package an app](docs/apps.adoc)
-- [Look up the Win32 controls](docs/ui.adoc)
+- [Capability-oriented security and grants](docs/security.adoc)
+- [Fluent 2 controls and Canvas reference](docs/ui.adoc)
+- Topic guides: [Shells and grids](docs/guide-shells-and-grids.adoc) · [Forms and formatting](docs/guide-forms-and-formatting.adoc) · [Graphics, charts, and maps](docs/guide-graphics-charts-maps.adoc) · [Desktop integration](docs/guide-desktop-integration.adoc)
 - [Run the examples on Windows and contribute](docs/contributing.adoc)
 - [Read the manual](https://lukewilliamboswell.github.io/roc-native-windows/) · [PDF](https://lukewilliamboswell.github.io/roc-native-windows/roc-native-windows.pdf)
 
@@ -33,14 +35,14 @@ Select a recording to open its example folder. [Run the examples on Windows](doc
       Add a title and mark it read.
     </td>
     <td width="33%" valign="top">
-      <a href="examples/counter/"><img src="docs/images/counter.gif" width="100%" alt="Counter increments, decrements, and resets its value"></a><br>
-      <a href="examples/counter/"><strong>Counter</strong></a><br>
-      Change and reset a local value.
+      <a href="examples/fluent/"><img src="docs/images/fluent.gif" width="100%" alt="Fluent 2 Gallery showcases all controls, themes, and light and dark modes"></a><br>
+      <a href="examples/fluent/"><strong>Fluent 2 Gallery</strong></a><br>
+      WinUI 3-style reference of every control, token, and curated theme.
     </td>
     <td width="33%" valign="top">
-      <a href="examples/todos/"><img src="docs/images/todos.gif" width="100%" alt="Todos adds two tasks and marks one complete"></a><br>
-      <a href="examples/todos/"><strong>Todos</strong></a><br>
-      Add and complete tasks.
+      <a href="examples/graphics/"><img src="docs/images/graphics.gif" width="100%" alt="Graphics pans a 12,000-sample time series, selects a node graph stage, and filters a region map"></a><br>
+      <a href="examples/graphics/"><strong>Graphics</strong></a><br>
+      Retained vector canvases: time series, node graph, and region map.
     </td>
   </tr>
   <tr>
@@ -55,31 +57,14 @@ Select a recording to open its example folder. [Run the examples on Windows](doc
       Fetch a response and inspect its status and body.
     </td>
     <td width="33%" valign="top">
-      <a href="examples/workers/"><img src="docs/images/workers.gif" width="100%" alt="Workers edits a stock count and shows the reconciliation result"></a><br>
-      <a href="examples/workers/"><strong>Workers</strong></a><br>
-      Reconcile stock counts in a background worker.
-    </td>
-  </tr>
-  <tr>
-    <td width="33%" valign="top">
       <a href="examples/appearance/"><img src="docs/images/appearance.gif" width="100%" alt="Appearance switches between light and dark mode and the example themes"></a><br>
       <a href="examples/appearance/"><strong>Appearance</strong></a><br>
       Switch mode and theme and watch the window restyle.
     </td>
-    <td width="33%" valign="top">
-      <a href="examples/graphics/"><img src="docs/images/graphics.gif" width="100%" alt="Graphics pans a 12,000-sample time series, selects a node graph stage, and filters a region map"></a><br>
-      <a href="examples/graphics/"><strong>Graphics</strong></a><br>
-      Retained vector canvases: time series, node graph, and region map.
-    </td>
-    <td width="33%" valign="top">
-      <a href="examples/fluent/"><img src="docs/images/fluent.gif" width="100%" alt="Fluent 2 Gallery showcases all controls, themes, and light and dark modes"></a><br>
-      <a href="examples/fluent/"><strong>Fluent 2 Gallery</strong></a><br>
-      WinUI 3-style reference of every control, token, and curated theme.
-    </td>
   </tr>
 </table>
 
-More examples in [`examples/`](examples/): [**Variants**](examples/variants/), [**Programs**](examples/programs/), and [**TCP**](examples/tcp/).
+More examples in [`examples/`](examples/): [**Counter**](examples/counter/) and [**TCP**](examples/tcp/).
 
 ## Architecture
 
@@ -96,7 +81,7 @@ flowchart LR
 
 ### Built on the Rust GUI & Open-Source Ecosystem
 
-This platform stands on the shoulders of generous open-source communities and crates:
+This platform builds on these open-source crates and communities:
 
 - **[Linebender](https://github.com/linebender)** ([`vello_cpu`](https://github.com/linebender/vello), [`parley` & `fontique`](https://github.com/linebender/parley), [`kurbo`](https://github.com/linebender/kurbo), [`peniko`](https://github.com/linebender/peniko)) — 2D vector and retained canvas rasterization, geometry, brushes, font fallback, and rich text layout.
 - **[Dioxus Labs](https://github.com/DioxusLabs)** ([`taffy`](https://github.com/DioxusLabs/taffy)) — Flexbox and CSS Grid layout engine.

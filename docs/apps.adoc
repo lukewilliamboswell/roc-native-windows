@@ -3,8 +3,10 @@
 [#get-started]
 == Create and package a starter app
 
-Install the https://github.com/roc-lang/nightlies/releases/tag/nightly-2026-11-26-890d6c8[Roc nightly for 0.1.0] as `roc`.
-Use the `windows-VERSION-HASH.tar.zst` CLI bundle URL from a
+Install https://github.com/roc-lang/roc/releases/tag/0.1.0[Roc 0.1.0] as `roc`
+and pin that versioned release when building apps (check the
+https://github.com/lukewilliamboswell/roc-native-windows/releases[platform release notes]
+for the verified compiler version). Use the `windows-VERSION-HASH.tar.zst` CLI bundle URL from a
 https://github.com/lukewilliamboswell/roc-native-windows/releases[platform release].
 Set `$env:WINDOWS_TOOL_URL` to that URL in PowerShell.
 
@@ -38,18 +40,18 @@ repository root to use the local platform.
 | `--target arm64mingw` | Windows ARM64
 |===
 
-On macOS and Linux the default target is x64. On Windows it follows
-the architecture running Roc. Build writes the executable and its assets
-to `build/<target>/`. Package writes a Windows MSI or ZIP to `dist/`.
-The release includes the Win32 host and its linker inputs, so the
-consumer build needs Roc. Use `ROC_WINDOWS_ROC` to select a particular
-compiler executable if needed.
+On macOS and Linux the default target is x64; on Windows it follows the
+architecture running Roc. `build` writes the executable and its assets to
+`build/<target>/`, and `package` writes a Windows MSI or ZIP to `dist/`.
+Because the release bundles the Windows host and its linker inputs, consumer
+builds only need Roc (set `ROC_WINDOWS_ROC` to pick a specific compiler
+executable).
 
-An MSI packager's filename identifies the machine running that tool.
-For example, `roc-windows-msi-0.1.0-linux-x64` runs on an x64 Linux
-machine and can produce either Windows target. The CLI selects the
-packager automatically and checks its SHA-256 before running it. For a
-custom platform, use `init --platform <platform/main.roc-or-bundle-URL>`.
+An MSI packager's filename identifies the host machine running the tool:
+for example, `roc-windows-msi-0.1.0-linux-x64` runs on x64 Linux and can
+package either Windows target. The CLI selects the matching packager
+automatically and verifies its SHA-256 before running it. To build against
+a custom platform, pass `init --platform <platform/main.roc-or-bundle-URL>`.
 
 [#build-profiles]
 == Choose a build profile
@@ -59,7 +61,7 @@ custom platform, use `init --platform <platform/main.roc-or-bundle-URL>`.
 `size` passes `--opt=size`, and `dev` uses the Roc dev backend, which builds
 in about a second but makes a larger, slower executable. `test` builds its
 scenario executable with `dev` unless you pass `--profile`. With the tested
-nightly, `speed` can miscompile `List.map`
+compiler, `speed` can miscompile `List.map`
 over a list of UI elements or signals
 (https://github.com/roc-lang/roc/issues/13391[roc-lang/roc#13391]), and on
 larger applications (roughly 10k LOC and above) `--profile speed` can also
@@ -110,8 +112,8 @@ differ in which file was read. Choose where each value belongs.
 
 Give one module the files and the parser, so the rest of the app sees only
 typed values. The
-https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/variants[Variants]
-example keeps its values in `src/Build.roc`.
+https://github.com/lukewilliamboswell/roc-native-windows/tree/main/tests/variants-fixture[Variants fixture]
+keeps its values in `src/Build.roc`.
 
 [source,roc]
 ----
@@ -158,25 +160,24 @@ top-level `expect` runs only in `roc test` and `test --check`, not in
 `build`. Use `expect` for extra checks of the parser itself.
 
 What the EXE keeps: the values the app uses, not the file. With the tested
-nightly, a value the app does not use, the raw text of a parsed file, and
+compiler, a value the app does not use, the raw text of a parsed file, and
 code behind a value that is `false` at compile time were all left out of
 the executable. Rely on that for size, not secrecy: see
 <<build-secrets>>.
 
 A file the app opens by name at run time is a packaged asset
 (<<packaged-assets>>): it is installed beside the EXE and the app reads it
-with `Win.asset`. A file import is a value inside the program, so nothing
+with `Ui.asset`. A file import is a value inside the program, so nothing
 is installed and nothing can be swapped after the build.
 
-Known issue: with the tested nightly, when a crashing compile-time
+Known issue: with the tested compiler, when a crashing compile-time
 constant is directly in a module the app imports, such as `Build`, a
 second `roc check` or build with a warm cache can stop with
 `Access violation in the Roc compiler` instead of the message that names
 the file. (A `crash` inside a `match` in a helper function called by the
 constant, as in the Variants example, did not reproduce it.) The build
-still fails, so the app never runs with the bad value, and no workaround
-is applied. `roc check --no-cache src/main.roc` restores the named
-message.
+still fails, so the app never runs with the bad value; run
+`roc check --no-cache src/main.roc` to restore the named message.
 
 [#build-variants]
 === Choose a build variant
@@ -282,11 +283,11 @@ environment variables (<<boot-env>>).
 == Read declared environment variables
 
 Compile-time build variants (<<build-variants>>) fix values at build time,
-and local storage (<<local-storage>>) persists user choices on disk. For
-launch-time switches on an already-built executable—such as feature flags,
-enterprise deployment toggles or diagnostic overlays—declare an explicit
-allowlist in `ProgramProps.env_vars` and read the values synchronously from
-`Boot.Facts` with `Engine.boot_env`:
+and local storage (<<local-storage>>) persists user choices on disk. When
+an already-built executable needs launch-time switches (such as feature
+flags, enterprise deployment toggles, or diagnostic overlays), declare an
+explicit allowlist in `ProgramProps.env_vars` and read the values
+synchronously from `Boot.Facts` with `Engine.boot_env`:
 
 [source,roc]
 ----
@@ -306,32 +307,33 @@ main = Engine.program_store(
 
 Because declared values arrive in `Boot.Facts` before the first frame mounts,
 views and stores can act on them immediately with no loading flash and no
-`Win.Features.cmd` registration. `Engine.environment({})` refreshes deliver
+`Grants.cmd` grant. `Engine.environment({})` refreshes deliver
 the same startup snapshot.
 
-* **Lookup and spelling.** Windows environment variable lookup is
-  case-insensitive, so `app_experimental_features=1` matches a declared
-  `"APP_EXPERIMENTAL_FEATURES"`. The host always encodes the declared key
-  spelling, so exact lookup with `Engine.boot_env(boot, name)` matches
-  reliably.
-* **Empty vs. unset.** An unset (or undeclared) variable returns
-  `Err(Missing)`. A variable present in the process environment with an
-  empty value returns `Ok("")`.
-* **Allowlist limits.** An app may declare at most 64 variable names. Each
-  name must be 1 to 256 UTF-8 bytes, contain no `=` or NUL bytes, not start
-  with the reserved `ROC_WINDOWS_SPEC` prefix (case-insensitive), and not
-  repeat another declared name under ASCII case-insensitive comparison.
-  Values may be up to 32,768 UTF-8 bytes; values that exceed the cap or
-  contain invalid UTF-16 surrogates are omitted rather than truncated or
-  repaired.
-* **Non-secret configuration only.** Declared environment variables are
-  intended for non-secret switches, never credentials or tokens. Avoid
-  printing them with `dbg` if users may share Observatory captures
-  (xref:observatory.adoc#observatory-privacy[Observatory privacy]).
-* **No capability escalation.** Declared environment variables are read-only
-  application data. They never grant or extend `Win.Features` authority
-  (`http` origins, `tcp` endpoints, `cmd` or `files`), which remains sealed
-  in source at startup.
+Lookup and spelling::
+Windows environment variable lookup is case-insensitive, so
+`app_experimental_features=1` matches a declared
+`"APP_EXPERIMENTAL_FEATURES"`. The host always encodes the declared key
+spelling, so exact lookup with `Engine.boot_env(boot, name)` matches
+reliably.
+Empty vs. unset::
+An unset (or undeclared) variable returns `Err(Missing)`. A variable
+present in the process environment with an empty value returns `Ok("")`.
+Allowlist limits::
+An app may declare at most 64 variable names. Each name must be 1 to 256
+UTF-8 bytes, contain no `=` or NUL bytes, not start with the reserved
+`ROC_WINDOWS_SPEC` prefix (case-insensitive), and not repeat another
+declared name under ASCII case-insensitive comparison. Values may be up to
+32,768 UTF-8 bytes; values that exceed the cap or contain invalid UTF-16
+surrogates are omitted rather than truncated or repaired.
+Non-secret configuration only::
+Declared environment variables are intended for non-secret switches, never
+credentials or tokens. Avoid printing them with `dbg` if users may share
+Observatory captures (xref:observatory.adoc#observatory-privacy[Observatory privacy]).
+No capability escalation::
+Declared environment variables are read-only application data. They never
+grant or extend `Grants` authority (`http` origins, `tcp` endpoints, `cmd`,
+or `files`), which remains sealed in source at startup.
 
 In behaviour specs, every run starts with an empty environment isolated from
 the launching shell. Seed declared variables explicitly with
@@ -366,47 +368,56 @@ travel with the new code. To preview a shipping build, run `build` and launch
 `build/<target>/<app>.exe`.
 
 [#native-features]
-== Select native features
+== Select capability grants
 
-Export `native` alongside `main` in the app header. Keep the configuration
-pure by listing registrations from `Win.Features` in `Win.Features.use`.
+Export `grants` alongside `main` in the app header. Keep the configuration
+pure by listing grants from `Grants` in `Grants.use`, or set
+`grants = Grants.none` for a zero-authority app.
 For an app that fetches HTTP responses and displays packaged images, use
 the following configuration.
 
 [source,roc]
 ----
-native = Win.Features.use([Win.Features.http({ origins: ["https://api.example.com"] }), Win.Features.image_codecs])
+grants = Grants.use([Grants.http({ origins: ["https://api.example.com"] }), Grants.image_codecs])
 ----
 
-The platform runs the selected registrations before mounting the UI.
-A registration is opaque: only `Win.Features` builds one, and app code can
-neither make its own nor run one. Use
-`Win.Features.use([])` for an app that only needs the core Win32 controls.
+The platform runs the selected grant registrations before mounting the UI.
+A grant is opaque: only `Grants` builds one, and app code can
+neither make its own nor run one. Use `Grants.none` for an app that only
+needs core Fluent 2 controls and pure-Roc UI modules: `Canvas`, `Charts`,
+`GeoMap` (xref:guide-graphics-charts-maps.adoc#graphics-charts-maps[Graphics, charts, and maps]),
+`Dashboard` (xref:guide-shells-and-grids.adoc#shells-and-grids[Shells and grids]),
+and `Forms` and `Format` (xref:guide-forms-and-formatting.adoc#forms-and-formatting[Forms and formatting]).
 The core includes native accessibility, keyboard input, signals, and app
-settings. The linker can discard optional implementations when the app
-omits their registration. Every configuration uses the same platform
-package and build commands.
+settings. The linker discards optional implementations when the app omits their
+grant. Every configuration uses the same platform package and build commands.
+See xref:security.adoc#security[Capability-oriented security and grants] for
+the full three-layer authority model, object capabilities, execution-context
+isolation, and threat model.
 
 [cols="1,3",options="header"]
 |===
-| Registration | Use it for
-| `Win.Features.clipboard` | Copy buttons that write plain text.
-| `Win.Features.cmd` | Running other programs from worker tasks (<<run-programs>>). With it, the app and every package it depends on can run any program.
-| `Win.Features.direct3d` | Shader views and their image textures. Includes image codecs.
-| `Win.Features.files` | Native file and folder pickers, drops, file operations, and folder listings.
-| `Win.Features.grid` | Editable data grids with their accessibility provider.
-| `Win.Features.http({ origins })` | Native HTTP requests to exactly the origins listed.
-| `Win.Features.image_codecs` | PNG, JPEG, and BMP assets and selected file decoding.
-| `Win.Features.taskbar` | Progress on the Windows taskbar button.
-| `Win.Features.tcp({ endpoints })` | TCP and TLS connections from worker tasks to the endpoints listed.
-| `Win.Features.workers` | Background Roc workers declared through `with_workers`.
+| Grant | Use it for
+| `Grants.clipboard` | Copy buttons and `Clipboard` commands that write plain text.
+| `Grants.cmd` | Running other programs from worker tasks (<<run-programs>>). With it, the app and every package it depends on can run any program.
+| `Grants.direct3d` | Shader views and their image textures. Includes image codecs.
+| `Grants.files` | Native file and folder pickers, drops, file operations, and folder listings (`Files`).
+| `Grants.http({ origins })` | Native HTTP requests (`Engine.http`) to exactly the origins listed.
+| `Grants.image_codecs` | PNG, JPEG, and BMP assets and selected file decoding.
+| `Grants.notifications({ app_id })` | Native Windows 11 toast notifications (`Notifications`) under the declared AppUserModelID (`app_id`, 2 to 4 dot-separated ASCII segments such as `"Acme.Notebook"`). See xref:guide-desktop-integration.adoc#desktop-integration[Desktop integration].
+| `Grants.print` | User-confirmed native Windows printing (`Print`) via `PrintDlgExW`. See xref:guide-desktop-integration.adoc#desktop-integration[Desktop integration].
+| `Grants.single_instance({ app_id })` | Single running instance per user session for `app_id` (`SingleInstance`), forwarding subsequent custom-scheme URLs and Explorer-opened files to the primary instance. See xref:guide-desktop-integration.adoc#desktop-integration[Desktop integration].
+| `Grants.taskbar` | Progress on the Windows taskbar button.
+| `Grants.tcp({ endpoints })` | TCP and TLS connections from worker tasks (`Tcp`) to the endpoints listed.
+| `Grants.tray` | Windows notification area (system tray) icon and context menu (`Tray`). See xref:guide-desktop-integration.adoc#desktop-integration[Desktop integration].
+| `Grants.workers` | Background Roc workers (`Worker`) declared through `with_workers`.
 |===
 
 [#http-capabilities]
 === Grant HTTP origins
 
 The app can use HTTP only for the exact origins listed in
-`Win.Features.http({ origins })`. Write each as a scheme, an ASCII DNS
+`Grants.http({ origins })`. Write each as a scheme, an ASCII DNS
 name or IPv4 address, and an optional port. An omitted port uses the
 scheme's default. An origin grants all paths at that scheme, host and
 port. Apps without the registration can still use native pickers,
@@ -430,7 +441,7 @@ describes a distinct policy result.
 === Grant TCP endpoints
 
 Worker tasks can open TCP connections (<<tcp>>) only to the endpoints
-listed in `Win.Features.tcp({ endpoints })`. Use the narrowest form that
+listed in `Grants.tcp({ endpoints })`. Use the narrowest form that
 fits.
 
 [cols="1,3",options="header"]
@@ -457,7 +468,7 @@ A wildcard is a large grant. With `AnyHostOn` or `AnyEndpoint`, any code
 in the app, its dependencies included, can reach any host the machine
 can, and the target may come from data the app does not trust.
 `AnyHostOn(443)` lets code speak HTTPS by hand, so the exact origins of
-`Win.Features.http` then limit only that feature, not the app.
+`Grants.http` then limit only that feature, not the app.
 
 The host checks the list when the app starts. More than 64 endpoints, a
 malformed host, a port of 0, or the same endpoint listed twice in any
@@ -479,7 +490,7 @@ so do not read origins from one.
 ----
 api_origins = ["https://api.example.com"]
 
-native = Win.Features.use([Win.Features.http({ origins: api_origins })])
+grants = Grants.use([Grants.http({ origins: api_origins })])
 ----
 
 [source,roc]
@@ -490,9 +501,9 @@ api_origins = match Build.config.kind {
 }
 ----
 
-To move a project to this platform version, add `native` to `app [main,
-native]` and select the registrations used by the project. Both `init`
-templates supply the configuration for their own features.
+To move a project to this platform version, export `grants` in `app [main,
+grants]` and list the grants used by the project (or `Grants.none`). Both `init`
+templates supply the grants for their own capabilities.
 
 [#test-an-app]
 == Check an app
@@ -538,20 +549,31 @@ and multiply linked entries, and stages replacements in the same directory.
 [#copy-text]
 == Copy text from an app action
 
-Use `Win.Ui.copy_button(title, { text, on_result })` for a custom Copy command.
-The native button copies its current text once when the user activates it.
-The host checks plain text, including Windows line endings, against a
-64 KiB UTF-16 limit before touching the clipboard. The result is
-`Copied`, `Unavailable` for a busy clipboard, `InvalidText` for embedded
-NUL, or `TooLarge`. Retrying takes another activation. Native edit Copy,
-Cut, and Paste continue to follow focus.
+Use `Ui.copy_button(title, { text, on_result })` for a custom Copy command;
+activating the button copies its current text once, and retrying requires
+another activation. Before touching the clipboard, the host checks plain
+text (including Windows line endings) against a 64 KiB UTF-16 limit and
+reports `Copied`, `Unavailable` for a busy clipboard, `InvalidText` for an
+embedded NUL, or `TooLarge`. Native edit Copy, Cut, and Paste continue to
+follow focus.
 
-Files uses this button for Copy SHA-256. HTTP uses it for Copy request
-details. An app-authored `Clipboard.text` request returns `NotAllowed`.
-Move its text signal and response handling to the button.
+The Files example uses this button for Copy SHA-256, and HTTP uses it for
+Copy request details. An app-authored `Clipboard.text` request returns
+`NotAllowed`, so move its text signal and response handling to
+`Ui.copy_button`.
 
 [#system-services]
 == Read time and regional settings
+
+All `System` services work without an external-resource grant and give the
+app no way to modify system settings or query Windows user account identity.
+The host checks request bounds before native allocation (repeating those
+checks for raw requests), runs region and time-zone refreshes on a worker
+where only the active effect can deliver a response, and keeps returned data
+inside the app until the app shares it (clipboard export remains a separate
+user action).
+
+=== Clocks and timers
 
 `boot.now_ms` and `Engine.timer(0)` provide signed Unix milliseconds.
 `Engine.interval(milliseconds)` uses a monotonic schedule and samples the
@@ -563,32 +585,36 @@ running after one. For elapsed time, request
 current app process. Equal millisecond marks are valid, and reversing
 the order returns `OutOfOrder`.
 
+=== Regional settings, locales, and time zones
+
 `boot.languages` contains the user's ordered Windows display languages.
 Use `System.regional_settings({})` for the separate formatting locale
-and optional Windows time-zone key. Use `System.locale_info({})` to query
-Windows user locale formatting conventions once (`GetLocaleInfoEx`)—including
-`locale_tag`, `decimal_separator`, `grouping_separator`, `grouping`,
-`currency_symbol`, `currency_decimals`, `currency_positive_format`,
-`currency_negative_format`, `negative_sign`, `list_separator` (for
-Excel-compatible CSV), `short_date_pattern`, and `short_time_pattern`—so
-numbers, currencies, and CSV output can be formatted synchronously in pure Roc.
-For local offsets, use
-`boot.zone.offset_at(unix_ms)` and handle `OutsideZone` by requesting a
-fresh `Engine.environment({})` snapshot. The zone table uses minutes
-east of UTC and has inclusive bounds. Windows zone keys are provided in
-regional settings. At boot, Windows may supply coverage for only the
-sample instant when extended rules are unavailable. If that offset
-cannot be read, boot logs a diagnostic and uses UTC. A failed refresh
+and optional Windows time-zone key. To format numbers, currencies, and CSV
+synchronously in pure Roc (see `Format` in
+xref:guide-forms-and-formatting.adoc#forms-and-formatting[Forms and formatting]),
+call `System.locale_info({})` once to read Windows user locale conventions
+via `GetLocaleInfoEx`. It returns `locale_tag`, `decimal_separator`,
+`grouping_separator`, `grouping`, `currency_symbol`, `currency_decimals`,
+`currency_positive_format`, `currency_negative_format`, `negative_sign`,
+`list_separator` (for Excel-compatible CSV), `short_date_pattern`, and
+`short_time_pattern`.
+
+For local offsets, use `boot.zone.offset_at(unix_ms)` and handle
+`OutsideZone` by requesting a fresh `Engine.environment({})` snapshot. The
+zone table uses minutes east of UTC and has inclusive bounds. Windows zone
+keys are provided in regional settings. At boot, Windows may supply coverage
+for only the sample instant when extended rules are unavailable. If that
+offset cannot be read, boot logs a diagnostic and uses UTC. A failed refresh
 reports why: `Unavailable(TimeZone)`, `Unavailable(Clock)`, or
-`Unavailable(Seed)` names the fact Windows could not supply,
-`TimedOut` means sampling outlived its deadline, and `Refused` means
-the request was not admitted or could not run. Use `Engine.utc` when
-the app wants an explicit UTC policy.
+`Unavailable(Seed)` names the fact Windows could not supply, `TimedOut`
+means sampling outlived its deadline, and `Refused` means the request was
+not admitted or could not run. Use `Engine.utc` when the app wants an
+explicit UTC policy.
 
 `System.format_timestamps(instants, {})` formats up to 64 timestamps
 using the local time zone and the Windows short date format by default.
 Pass `{ zone: Utc, date: LongDate }` to choose both options explicitly.
-The returned date and time are presentation strings. Keep the original
+The returned date and time are presentation strings; keep the original
 timestamps for storage and comparison. The formatting call returns
 `OutsideRange` for an unsupported calendar date, `TooLarge` for an
 oversized batch, `Unavailable` when Windows cannot format the batch,
@@ -598,11 +624,15 @@ Regional settings report `Unavailable`, `TimedOut`, or `Refused` the
 same way. Monotonic requests answer on the UI thread and report only
 `Unavailable` or `Refused`.
 
+=== Random bytes
+
 `System.secure_random(count)` draws up to 65,536 bytes from Windows CNG.
 Zero returns an empty list. Handle `TooLarge`, `Unavailable`, and
 `Refused` explicitly. The HTTP example asks for 16 bytes for each
 request and still offers Copy request details when the reference is
 unavailable.
+
+=== Worker-task clocks, randomness, and sleep
 
 A worker task reads the same sources directly, with no request:
 `System.random_bytes!(count)` draws up to 65,536 bytes from CNG,
@@ -625,6 +655,8 @@ world, so the host never runs it again from the start; if it must stop
 the job for memory, the job answers `Lost(Interrupted)`. In a spec the
 sleep takes real time and the virtual clocks do not move.
 
+=== Machine identifier
+
 `System.machine_id({})` reads a stable 64-character lowercase hex SHA-256
 digest derived from Windows' `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid`
 (opened with `KEY_READ | KEY_WOW64_64KEY` so 32-bit and 64-bit registry views
@@ -636,27 +668,17 @@ avoid logging or transmitting it unless the user's workflow requires
 machine-bound state (such as offline device licensing). In specs, pin the
 result with `(machine-id "...")` in `(setup ...)`.
 
-These services read the clock, language and format preferences, OS
-entropy, and the hashed machine identifier for the current app. They need no
-external-resource grant and give the app no ability to change system settings
-or query Windows user account identity. Bound checks precede native
-allocation and are repeated in the host for raw requests. Region and
-time-zone refreshes run on a worker and only the current effect can deliver a
-response. Regional facts, timestamps, machine digests, and random bytes stay
-in the app until it chooses to share them. Clipboard export is a separate
-user action.
-
 [#background-workers]
 == Run background workers and preparations
 
-Register `Win.Features.workers` in `native` and attach each task's
+Grant `Grants.workers` in `grants` and attach each task's
 registration to `main` with `Program.with_workers` to move CPU-heavy parsing,
-calculations, file I/O (`Files.build!`, `file.contents!`), `Win.Tcp`, or
-`Win.Cmd` off the UI thread.
+calculations, file I/O (`Files.build!`, `file.contents!`), `Tcp`, or
+`Cmd` off the UI thread.
 
 [source,roc]
 ----
-native = Win.Features.use([Win.Features.workers])
+grants = Grants.use([Grants.workers])
 
 summarise : Worker.Task(Str, U64, Str)
 summarise = Worker.task({
@@ -670,51 +692,50 @@ main = Engine.program_store(props, init_store, view)
 	.with_worker_budget(Auto)
 ----
 
-* **One-shot tasks (`Worker.task`).** Ask for a job with `task.ask(input)` in
-  an effect plan, or follow a reactive input with `Worker.resource` /
-  `Worker.resource_when` (using `Worker.status` to match a flat status union).
-  `TaskProps` accepts optional `timeout` (`Unlimited` or `Ms(U32)`, capped at
-  ten minutes), `on_dispose` (`Stop` or `Keep`), `on_cancel` (`Stop` or
-  `Finish`), `memory_expect` (`Auto` or `Mib(U32)`), and `memory_limit`
-  (`Unlimited` or `Mib(U32)`). A task that cannot fail uses `Worker.Never` as
-  its error type.
-* **Cached preparations (`Worker.preparation`).** When several tasks query
-  the same parsed index or document, declare a `Worker.preparation` with a
-  pure `prepare!` function from `init` to `state`, create tasks from it, and
-  register the preparation alongside its tasks. A worker may reuse the
-  prepared `state` across consecutive jobs with an identical `init` input.
-  Because matching compares the `init` wire payload on each job, pass large
-  inputs as an `Engine.File` (or slice) so matching compares the file handle
-  and range rather than raw bytes.
-* **Parallel fan-out (`Worker.gather`).** Use `Worker.gather(task, inputs, body)`
-  to run one job per shard in `inputs` concurrently across the worker pool
-  and receive an `Engine.Gathered` layer in input order. Each shard holds one
-  slot of `ProgramProps.max_inflight` (32 by default) while running.
-* **Pool budget and capacity (`Program.with_worker_budget`, `Worker.capacity`).**
-  `Program.with_worker_budget` sets the pool-wide memory ceiling to `Auto`
-  (derived from free physical memory; 4 GiB in specs) or `Mib(n)`. Set the
-  environment variable `ROC_HOST_WORKER_BUDGET_MIB` at launch to override the
-  budget without rebuilding. Subscribe to `Worker.capacity({})` to read live
-  pool snapshots (`budget`, `reserved`, `committed`, `running`,
-  `waiting_cpu`, `waiting_memory`, `waiting_io`, and `low_memory`).
+One-shot tasks (`Worker.task`)::
+Ask for a job with `task.ask(input)` in an effect plan, or follow a
+reactive input with `Worker.resource` / `Worker.resource_when` (using
+`Worker.status` to match a flat status union). `TaskProps` accepts optional
+`timeout` (`Unlimited` or `Ms(U32)`, capped at ten minutes), `on_dispose`
+(`Stop` or `Keep`), `on_cancel` (`Stop` or `Finish`), `memory_expect`
+(`Auto` or `Mib(U32)`), and `memory_limit` (`Unlimited` or `Mib(U32)`). A
+task that cannot fail uses `Worker.Never` as its error type.
+Cached preparations (`Worker.preparation`)::
+When several tasks query the same parsed index or document, declare a
+`Worker.preparation` with a pure `prepare!` function from `init` to `state`,
+create tasks from it, and register the preparation alongside its tasks. A
+worker may reuse the prepared `state` across consecutive jobs with an
+identical `init` input. Because matching compares the `init` wire payload
+on each job, pass large inputs as an `Engine.File` (or slice) so matching
+compares the file handle and range rather than raw bytes.
+Parallel fan-out (`Worker.gather`)::
+Use `Worker.gather(task, inputs, body)` to run one job per shard in
+`inputs` concurrently across the worker pool and receive an
+`Engine.Gathered` layer in input order. Each shard holds one slot of
+`ProgramProps.max_inflight` (32 by default) while running.
+Pool budget and capacity (`Program.with_worker_budget`, `Worker.capacity`)::
+`Program.with_worker_budget` sets the pool-wide memory ceiling to `Auto`
+(derived from free physical memory; 4 GiB in specs) or `Mib(n)`. Set the
+environment variable `ROC_HOST_WORKER_BUDGET_MIB` at launch to override the
+budget without rebuilding. Subscribe to `Worker.capacity({})` to read live
+pool snapshots (`budget`, `reserved`, `committed`, `running`,
+`waiting_cpu`, `waiting_memory`, `waiting_io`, and `low_memory`).
 
 === Size worker payloads and handles
 
 Inputs, outputs, and errors cross between the UI thread and workers through
-compiler-derived `Wire.Sendable` codecs. Two platform bounds apply to every
-message:
+compiler-derived `Wire.Sendable` codecs. Every message may nest containers
+at most 128 levels (`TooDeep`) and carry at most 64 handles
+(`MAX_MESSAGE_HANDLES`; exceeding it returns `TooManyFiles` or
+`Lost(ResourceLimit)`).
 
-* **Nesting and handle caps.** A message may nest containers at most 128
-  levels (`TooDeep`) and carry at most **64 handles** (`MAX_MESSAGE_HANDLES`;
-  exceeding it returns `TooManyFiles` or `Lost(ResourceLimit)`).
-* **Pack large payloads with `Wire.Bytes` or `Engine.File`.** Derived
-  `WireCodec` encodes lists and nested records element by element, which can
-  allocate heavily on the UI thread when passing large tables or snapshots.
-  As a rule of thumb, for payloads larger than roughly **64 KiB** or lists of
-  more than a few hundred records, encode the bulk payload into a single
-  `Wire.Bytes` block (which crosses as one contiguous byte string) or write
-  large binary outputs to a scoped `Engine.File` with `Files.build!` and
-  return the handle instead.
+Derived `WireCodec` encodes lists and nested records element by element,
+which can allocate heavily on the UI thread when passing large tables or
+snapshots. For payloads larger than roughly 64 KiB or lists of more than a
+few hundred records, pack the bulk payload into a single `Wire.Bytes` block
+(which crosses as one contiguous byte string), or write large binary
+outputs to a scoped `Engine.File` with `Files.build!` and return the handle
+instead.
 
 [#streaming-tasks]
 == Stream updates from a worker task
@@ -785,12 +806,12 @@ has no timeout unless its props give one.
 [#run-programs]
 == Run other programs
 
-A worker task can run other programs with `Win.Cmd`. Register
-`Win.Features.cmd` in `native` first:
+A worker task can run other programs with `Cmd`. Grant
+`Grants.cmd` in `grants` first:
 
 [source,roc]
 ----
-native = Win.Features.use([Win.Features.workers, Win.Features.cmd])
+grants = Grants.use([Grants.workers, Grants.cmd])
 ----
 
 === What the grant means
@@ -801,7 +822,7 @@ The platform does not confine it. Every package the app depends on can do
 the same, so review your dependencies as you would code that runs
 programs itself.
 
-Without the registration, every `Cmd` call answers `NotPermitted` and no
+Without the registration, every `Cmd` call answers `NotGranted` and no
 process starts. The executable also leaves out the code that starts
 processes, so an app that does not use `Cmd` cannot run a program through
 the platform.
@@ -814,10 +835,10 @@ start.
 
 Start a command from a program, then add arguments and settings:
 
-* `Win.Cmd.new(program)` runs a program on the machine. Give a full path,
+* `Cmd.new(program)` runs a program on the machine. Give a full path,
   or a name that the platform looks for in the folders on the `PATH` the
   app started with. It tries the name as written, then with `.exe` added.
-* `Win.Cmd.asset(name)` runs a program packaged with the app, by its name
+* `Cmd.asset(name)` runs a program packaged with the app, by its name
   in `assets.json` (<<packaged-assets>>).
 * `args(list)` adds arguments, and `arg_asset(name)` adds the real path of
   a packaged file. Each argument reaches the program exactly as written.
@@ -847,7 +868,7 @@ error output:
 
 [source,roc]
 ----
-match Win.Cmd.new("git").args(["status", "--short"]).cwd(folder).output!() {
+match Cmd.new("git").args(["status", "--short"]).cwd(folder).output!() {
 	Ok({ exit_code: 0, stdout, stderr: _ }) => Ok(Str.from_utf8_lossy(stdout))
 	Ok({ exit_code, stdout: _, stderr }) => Err(Failed(exit_code, Str.from_utf8_lossy(stderr)))
 	Err(problem) => Err(CouldNotRun(problem))
@@ -890,7 +911,7 @@ stall still stops promptly when it is stopped, and its program ends.
 
 === Three common uses
 
-The Programs example (`examples/programs`) runs all three, with specs for each on
+The Cmd fixture (`tests/cmd-app`) runs all three, with specs for each on
 simulated processes.
 
 A tool that ships with the app. Declare it in `assets.json`, for example
@@ -899,7 +920,7 @@ A tool that ships with the app. Declare it in `assets.json`, for example
 [source,roc]
 ----
 convert! = |input| {
-	process = Win.Cmd.asset("converter").arg_file(input).stderr(MergeStdout).spawn!()?
+	process = Cmd.asset("converter").arg_file(input).stderr(MergeStdout).spawn!()?
 	Ok(process.stdout_lines().map(|line| parse_progress(line)))
 }
 ----
@@ -915,18 +936,17 @@ PowerShell:
 
 [source,roc]
 ----
-Win.Cmd.new("powershell.exe")
+Cmd.new("powershell.exe")
 	.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
 	.arg_asset("report")
 	.args(["-Month", month])
 	.output!()
 ----
 
-Use `-File`, never `-Command`. `-Command` reads its arguments as
-PowerShell code, so an argument could run commands. `-ExecutionPolicy
-Bypass` applies to that one PowerShell process only. It changes no
-setting on the machine. A machine-wide group policy may still override
-it. The platform has not verified that.
+Use `-File`, never `-Command`, because `-Command` evaluates its arguments
+as PowerShell code. `-ExecutionPolicy Bypass` applies only to that
+PowerShell process and changes no machine setting, though a machine-wide
+Group Policy can still override it.
 
 Every supported Windows version includes Windows PowerShell 5.1
 (`powershell.exe`) and `cmd.exe`. Do not assume PowerShell 7 (`pwsh.exe`),
@@ -936,17 +956,17 @@ A program on the machine, run on a file the user chose:
 
 [source,roc]
 ----
-Win.Cmd.new("notepad.exe").arg_file(chosen).spawn!()
+Cmd.new("notepad.exe").arg_file(chosen).spawn!()
 ----
 
 The example runs `certutil.exe -hashfile` on a file from
-`Win.Ui.file_button` and reads the digest from `output!`.
+`Ui.file_button` and reads the digest from `output!`.
 
 === Errors
 
 A run that fails answers a `RunError`:
 
-* `NotPermitted`: the app did not register `Win.Features.cmd`.
+* `NotGranted`: the app did not grant `Grants.cmd`.
 * `WrongContext`: the call was not made in a worker task.
 * `NotFound`: there is no such program or packaged file.
 * `BatchFile`: the program is a batch file.
@@ -967,27 +987,27 @@ process was sent away or its input is closed, `WrongContext`, or
 In a spec, no program runs unless the spec's `setup` has
 `(live-effects cmd)`. Without it, a `process-fixture` scripts what each
 program prints and how it ends, and a program with no fixture answers
-`Unavailable(160)`. The app must still register `Win.Features.cmd`. See
+`Unavailable(160)`. The app must still grant `Grants.cmd`. See
 "Simulate connections and processes" in the spec runner guide, and
 `record-fixtures` to record a fixture from the real program.
 
 [#tcp]
 == Open TCP connections
 
-A worker task opens a connection with `Win.Tcp`, to an endpoint the app
+A worker task opens a connection with `Tcp`, to an endpoint the app
 granted (<<tcp-endpoints>>). Lead with `connect_tls!`: the connection is
 encrypted and verified from the first byte. The TCP example
 (`examples/tcp`) shows each part of this section in one app.
 
 [source,roc]
 ----
-native = Win.Features.use([Win.Features.workers, Win.Features.tcp({ endpoints: [Exact("ldap.example.com", 636)] })])
+grants = Grants.use([Grants.workers, Grants.tcp({ endpoints: [Exact("ldap.example.com", 636)] })])
 
 who : Worker.Task({}, Str, Str)
 who = Worker.task({
 	name: "example/who",
 	run!: |{}| {
-		connection = Win.Tcp.connect_tls!({ host: "ldap.example.com", port: 636 }) ? |problem| Str.inspect(problem)
+		connection = Tcp.connect_tls!({ host: "ldap.example.com", port: 636 }) ? |problem| Str.inspect(problem)
 		connection.write!(bind_request) ? |problem| Str.inspect(problem)
 		reply = connection.read!(4096) ? |problem| Str.inspect(problem)
 		Ok(describe(reply))
@@ -1058,7 +1078,7 @@ a connection of its own.
 In a spec, TCP is simulated: no real socket opens unless the spec names
 `tcp` in `live-effects`. A `tcp-fixture` scripts what an endpoint says,
 and a granted endpoint without one answers `Unavailable(160)`. The grant
-is checked first, so a denied endpoint still answers `NotPermitted`.
+is checked first, so a denied endpoint still answers `NotGranted`.
 `record-fixtures` writes a fixture from a run against a real loopback
 server, as the TCP example's `tests/dev/` specs were recorded. See "Simulate connections and processes" in the spec runner
 guide.
@@ -1078,42 +1098,39 @@ Paths are relative to `assets/`.
 }
 ----
 
-Import `pf.Win` and pass `Win.asset("logo")` to a control that accepts an
+Import `pf.Ui` and pass `Ui.asset("logo")` to a control that accepts an
 asset path. For an image's signal parameter, use
-`Engine.const(Win.asset("logo"))` when the image is fixed. Use the same
+`Engine.const(Ui.asset("logo"))` when the image is fixed. Use the same
 lookup for a command icon, shader, texture, or font. Existing literal
 paths still work and remain useful for computed paths.
 
-`windows.roc test --check` and the build validate the asset tree and every
-declared path. The build checks the staged files before running Roc and
-replaces the previous executable only after staging succeeds. The checks
-cover regular files, Windows-safe path components and supported media
-headers and size limits. Windows still verifies decoding and font or
-shader compatibility when loading the asset.
+Both `windows.roc test --check` and `build` validate the asset tree and
+every declared path. During a build, staging runs before Roc compiles, and
+the previous executable is replaced only after staging succeeds. Those
+checks enforce regular files, Windows-safe path components, supported media
+headers, and size limits, while Windows still verifies decoding and font or
+shader compatibility at load time.
 
-The launcher embeds the name-to-path catalog in the executable.
-The app opens requested files directly and uses no directory scan at
-startup. An unknown name or an asset unavailable after installation uses
-the consuming control's normal fallback. A name computed by Roc is
-resolved when the app uses it.
+Because the launcher embeds the name-to-path catalog in the executable, the
+app opens requested files directly without scanning directories at startup.
+Names computed by Roc resolve on use, and an unknown or missing asset uses
+the consuming control's normal fallback.
 
 [#ship-a-windows-app]
 == Package an app for distribution
 
-Set app and MSI metadata in `windows.json` at the app root, beside `windows.roc`.
-The optional `display_name` supplies the initial window title, the MSI
-product name and the Start shortcut label.
-Use a Windows-safe ASCII name of up to 64 bytes.
-The name defaults to the executable's basename. The ZIP retains the
-title through the executable resource.
-Set `icon` to a catalog name or an `.ico` path relative to `assets/` to
-brand the executable on both Windows architectures. A multi-size icon serves the window, Start
-shortcut and Explorer. The launcher embeds it in the staged executable and
-uses that executable for both MSI and ZIP. The Reading List scaffold
-includes an icon you can replace with your own.
-The starter sets an example ID from the project name. Choose your own
-stable reverse-DNS ID before publishing, and keep it for upgrades. The version is a three-part MSI
-product version. The ID, publisher, and asset filenames use ASCII.
+Set app and MSI metadata in `windows.json` at the app root, beside
+`windows.roc`. The `id`, `publisher`, and asset filenames must use ASCII.
+
+[cols="1,3",options="header"]
+|===
+| Field | Requirement and behaviour
+| `id` | Stable reverse-DNS identifier kept across upgrades. The starter generates an example ID from the project name; replace it before publishing.
+| `version` | Three-part MSI product version (such as `"1.0.0"`).
+| `publisher` | ASCII publisher name embedded in the MSI metadata.
+| `display_name` | Optional Windows-safe ASCII name (up to 64 bytes; defaults to the executable's basename). Sets the initial window title, MSI product name, and Start shortcut label; the ZIP retains the title in the executable resource.
+| `icon` | Optional catalog name or `.ico` path relative to `assets/` used to brand the staged executable on both Windows architectures (reused for both MSI and ZIP). Supply a multi-size `.ico` for the window, Start shortcut, and Explorer; the Reading List scaffold includes a starter icon you can replace.
+|===
 
 [source,json]
 ----
@@ -1170,14 +1187,14 @@ roc-windows-msi x64mingw <app> <id> <version> <publisher> build/x64mingw dist/<a
 . Sign `dist/<app>-x64mingw.msi` with `signtool.exe` and verify both the
   MSI signature and the installed executable signature.
 
-In CI jobs or git worktrees where the relative path to `platform/main.roc`
-differs from the path written in `src/main.roc`—or where every job should
-reuse one prebuilt platform bundle—set `ROC_WINDOWS_PLATFORM_SOURCE` to the
-exact platform path declared in `src/main.roc` (absolute or relative to the
-app directory) and `ROC_WINDOWS_PLATFORM_BUNDLE` to the replacement bundle
-URL (or local `platform/main.roc` path). The launcher forwards both to Roc
-via `--replace-dep` for `build`, `dev`, `test`, and `package` without editing
-app source files.
+CI jobs and git worktrees sometimes need a different relative path to
+`platform/main.roc` than the one written in `src/main.roc`, or need every
+job to reuse one prebuilt platform bundle. Set `ROC_WINDOWS_PLATFORM_SOURCE`
+to the exact platform path declared in `src/main.roc` (absolute or relative
+to the app directory) and `ROC_WINDOWS_PLATFORM_BUNDLE` to the replacement
+bundle URL or local `platform/main.roc` path. The launcher forwards both to
+Roc via `--replace-dep` for `build`, `dev`, `test`, and `package` without
+editing app source files.
 
 [#examples]
 == Choose an example
@@ -1185,15 +1202,14 @@ app source files.
 [cols="1,3",options="header"]
 |===
 | Example | What it demonstrates
-| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/starter[Reading List] | A pure logic package, specs, and fuzz cases
+| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/starter[Reading List] | A pure logic package, specs, and state-machine + performance tests
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/counter[Counter] | Local state and a label updated by button actions
-| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/todos[Todos] | Tasks, due dates, and notes in a modal dialog
-| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/workers[Workers] | A stock-count grid with validation, snapshot reconciliation on a Roc worker, and a CSV export a worker job writes with `Files.build!`
+| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/fluent[Fluent 2 Gallery] | WinUI 3-style reference of every control, token, theme, and adaptive shell pattern
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/files[Files] | File selection, text and raster previews, contrast adjustment, image comparison and SHA-256
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/http[HTTP] | WinHTTP requests and bounded response previews
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/appearance[Appearance] | Light, dark and themed appearances derived from app state, with toggle switches
-| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/variants[Variants] | Values built in at compile time: release and dev variants, a debug panel, a service address and a git-ignored personal value
-| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/programs[Programs] | Running other programs from worker tasks: a bundled tool's output streamed line by line with Stop, a bundled PowerShell script, and `certutil` on a picked file
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/tcp[TCP] | Connections from worker tasks: `connect_tls!` to any host on port 443, a connection kept in state and reused across requests, a response streamed line by line, a distinct message for each failure, and a dev variant that grants a loopback test server
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/graphics[Graphics] | Vector canvases from Roc data: a 12,000-sample time series decimated to the chart's width with a sparkline, a node graph with clickable stages, and a region map with hover, picking and a companion data table
 |===
+
+Additional end-to-end fixture apps live under `tests/`: `tests/todos-fixture` (forms, dates, tray, notifications), `tests/workers-fixture` (worker reconciliation, CSV export, multi-page printing), `tests/variants-fixture` (compile-time build variants), and `tests/cmd-app` (streaming bundled tools, PowerShell, and `certutil` via `Cmd`).

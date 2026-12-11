@@ -3,6 +3,6 @@
 // Record user-visible changes here as they land on the integration branch.
 // When cutting a release, fold these entries into the versioned notes.
 
-See link:0.3.0.adoc[the 0.3.0 release notes] for changes in that version.
+See link:0.4.0.adoc[the 0.4.0 release notes] for changes in that version.
 
 == Unreleased changes

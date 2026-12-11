@@ -2,17 +2,8 @@
 
 use super::*;
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum StatusChange {
-    None,
-    /// Its texts or pane widths.
-    Parts,
-    /// It appeared or went, which changes the content's height.
-    Presence,
-}
-
 impl Surface {
-    /// Carry the palette into the frame, status bar, overlays, and scene host,
+    /// Carry the palette into the frame, overlays, and scene host,
     /// then release unused brushes.
     pub(super) fn restyle(&mut self) {
         self.brushes.begin();
@@ -24,7 +15,6 @@ impl Surface {
         let redrawn = native::covered(switched || repaint, || {
             let redrawn = theme::frame(self.window, &self.palette, brush, self.framed);
             self.overlays.set_dark(dark);
-            self.style_status();
             redrawn
         });
         self.framed = Some(dark);
@@ -44,27 +34,10 @@ impl Surface {
         }
     }
 
-    pub(super) fn style_status(&mut self) {
-        if let Some(status) = &self.status {
-            let palette = &self.palette;
-            let background = palette.background();
-            let brush = self.brushes.get(background);
-            theme::set_colors(
-                status.handle,
-                brush,
-                background,
-                palette.foreground_on(background),
-                palette.dark(),
-                palette.high_contrast(),
-                palette.rtl(),
-            );
-        }
-    }
-
-    /// If `self.content` is (or wraps via `""` / `"ui-window-content"` /
-    /// `"ui-dialog-content"`) a single pure-primitive `prim-*` root, return
-    /// that primitive element's `Key` so the window mounts directly on top-level
-    /// `Surface.scene_host` (`allow_dcomp = true`) with zero child HWNDs.
+    /// If `self.content` is (or wraps via `""` / `"ui-window-content"`) a single
+    /// pure-primitive `prim-*` root, return that primitive element's `Key` so
+    /// the window mounts directly on top-level `Surface.scene_host`
+    /// (`allow_dcomp = true`) with zero child HWNDs.
     fn primitive_scene_root(&self, tree: &Tree) -> Result<Option<Key>> {
         let mut cur = self.content;
         loop {
@@ -79,13 +52,9 @@ impl Surface {
                 validate_pure_primitive(tree, cur)?;
                 return Ok(Some(cur));
             }
-            if matches!(tag.as_str(), "" | "ui-window-content" | "ui-dialog-content") {
+            if matches!(tag.as_str(), "" | "ui-window-content") {
                 let mut elems = node.children.iter().copied().filter(|&c| {
-                    tree.contains(c)
-                        && matches!(
-                            &tree.node(c).kind,
-                            Kind::Element(t) if t != "ui-dialog"
-                        )
+                    tree.contains(c) && matches!(&tree.node(c).kind, Kind::Element(_))
                 });
                 let Some(only) = elems.next() else {
                     return Ok(None);
@@ -109,7 +78,7 @@ impl Surface {
     fn sync_top_level_scene(
         &mut self,
         tree: &Tree,
-        wrapper: WindowDeclaration<'_>,
+        wrapper: WindowDeclaration,
         scene_root: Key,
         appearance: Appearance,
         changes: Option<&Changes>,
@@ -125,7 +94,6 @@ impl Surface {
         let backdrop_changed = self.backdrop != wrapper.backdrop;
         self.backdrop = wrapper.backdrop;
         self.taskbar_progress = wrapper.taskbar_progress;
-        let status_change = self.sync_status(wrapper.status)?;
 
         let background = self.palette.background();
         let dark = self.palette.dark();
@@ -137,18 +105,8 @@ impl Surface {
             self.framed = Some(dark);
             self.brushes.sweep();
         }
-        if status_change == StatusChange::Presence || restyle {
-            self.style_status();
-        }
-        let bar_height = if status_change != StatusChange::None || !self.mounted {
-            self.arrange_status_height()?
-        } else {
-            self.status_height_px
-        };
-        let inset_changed = bar_height != self.status_height_px;
-        self.status_height_px = bar_height;
 
-        if !self.mounted || restyle || backdrop_changed || status_change == StatusChange::Presence {
+        if !self.mounted || restyle || backdrop_changed {
             let _shader_bake = (self.backdrop.material == Material::Shader)
                 .then(|| crate::work::span(crate::work::Span::ShaderBake));
             self.sync_ground()?;
@@ -180,7 +138,7 @@ impl Surface {
             let mut host = host.borrow_mut();
             host.set_dpi(self.dpi);
             host.set_backdrop_colorref(background);
-            host.set_bottom_inset_px(bar_height);
+            host.set_bottom_inset_px(0);
             top_font_loaded = self
                 .appearance
                 .font
@@ -241,7 +199,7 @@ impl Surface {
             tree,
             &dirty_images,
             &dirty_shaders,
-            full_walk || inset_changed || changes.is_some_and(|c| !c.structure.is_empty()),
+            full_walk || changes.is_some_and(|c| !c.structure.is_empty()),
         )?;
 
         if let Some(active_drop) = self.active_scene_drop.get() {
@@ -260,13 +218,7 @@ impl Surface {
 
         if let Some(host) = &self.scene_host {
             let mut host = host.borrow_mut();
-            if fresh_host
-                || root_changed
-                || restyle
-                || backdrop_changed
-                || inset_changed
-                || status_change == StatusChange::Presence
-            {
+            if fresh_host || root_changed || restyle || backdrop_changed {
                 host.present_with_inset()?;
             } else {
                 host.present_with_inset_if_dirty()?;
@@ -288,7 +240,7 @@ impl Surface {
     fn sync_empty_surface(
         &mut self,
         tree: &Tree,
-        wrapper: WindowDeclaration<'_>,
+        wrapper: WindowDeclaration,
         appearance: Appearance,
     ) -> Result<bool> {
         self.content = wrapper.content;
@@ -304,7 +256,6 @@ impl Surface {
         let backdrop_changed = self.backdrop != wrapper.backdrop;
         self.backdrop = wrapper.backdrop;
         self.taskbar_progress = wrapper.taskbar_progress;
-        let status_change = self.sync_status(wrapper.status)?;
 
         let background = self.palette.background();
         let dark = self.palette.dark();
@@ -316,13 +267,7 @@ impl Surface {
             self.framed = Some(dark);
             self.brushes.sweep();
         }
-        if status_change == StatusChange::Presence || restyle {
-            self.style_status();
-        }
-        if status_change != StatusChange::None || !self.mounted {
-            self.status_height_px = self.arrange_status_height()?;
-        }
-        if !self.mounted || restyle || backdrop_changed || status_change == StatusChange::Presence {
+        if !self.mounted || restyle || backdrop_changed {
             let _shader_bake = (self.backdrop.material == Material::Shader)
                 .then(|| crate::work::span(crate::work::Span::ShaderBake));
             self.sync_ground()?;
@@ -387,7 +332,7 @@ impl Surface {
             let Kind::Element(tag) = &node.kind else {
                 continue;
             };
-            if tag == "ui-dialog" || !belongs_to_content(tree, key, scene_root) {
+            if !belongs_to_content(tree, key, scene_root) {
                 continue;
             }
             if crate::scene::overlay::bridge::is_overlay_node(tree, key) {
@@ -663,7 +608,7 @@ impl Surface {
     pub(crate) fn sync_guarded(
         &mut self,
         tree: &Tree,
-        wrapper: WindowDeclaration<'_>,
+        wrapper: WindowDeclaration,
         _scopes: &BTreeMap<Key, Key>,
         _owner: Key,
         appearance: Appearance,
@@ -682,7 +627,7 @@ impl Surface {
     pub(crate) fn sync_changed_guarded(
         &mut self,
         tree: &Tree,
-        wrapper: WindowDeclaration<'_>,
+        wrapper: WindowDeclaration,
         scopes: &BTreeMap<Key, Key>,
         owner: Key,
         appearance: Appearance,
@@ -722,58 +667,12 @@ impl Surface {
             let effective_change =
                 font != self.font || ui_fonts.is_some() || self.ui_fonts.is_some();
             if effective_change {
-                if let Some(status) = &self.status {
-                    status.font(font);
-                }
                 self.font = font;
                 self.ui_fonts = ui_fonts;
                 self.repaint = true;
             }
         }
         Ok(true)
-    }
-
-    fn sync_status(
-        &mut self,
-        declaration: Option<crate::window_chrome::StatusDeclaration<'_>>,
-    ) -> Result<StatusChange> {
-        let Some(declaration) = declaration else {
-            return Ok(if self.status.take().is_some() {
-                StatusChange::Presence
-            } else {
-                StatusChange::None
-            });
-        };
-        let created = self.status.is_none();
-        if created {
-            self.status = Some(StatusBar::new(self.window, self.font)?);
-        }
-        let changed = self.status.as_mut().unwrap().update(declaration);
-        Ok(if created {
-            StatusChange::Presence
-        } else if changed {
-            StatusChange::Parts
-        } else {
-            StatusChange::None
-        })
-    }
-
-    /// Show new status texts in place and return the reserved status bar height
-    /// in physical pixels (`0` when no status bar is mounted).
-    pub(super) fn arrange_status_height(&mut self) -> Result<u32> {
-        if let Some(status) = &mut self.status {
-            let mut client = RECT::default();
-            // SAFETY: The client rectangle and app HWND are live.
-            unsafe { GetClientRect(self.window, &mut client) };
-            let height = status.arrange(
-                client.right,
-                client.bottom,
-                self.dpi,
-                self.preferences.text_scale,
-            )?;
-            return Ok(height.max(0) as u32);
-        }
-        Ok(0)
     }
 
     fn check_default_button(&self) -> Result<()> {
@@ -800,12 +699,31 @@ impl Surface {
             .collect();
         let scale = self.dpi as f32 / 96.0;
         let scene_host = &self.scene_host;
+        let owner_hwnd = self.window;
         self.overlays.sync_from_wire(
             tree,
             &keys,
-            |key| resolve_overlay_anchor_rect(tree, key, scene_host),
+            |key| resolve_overlay_anchor_rect(tree, key, scene_host, owner_hwnd),
             scale,
         )
+    }
+
+    /// Drain queued imperative UIA announcements (`a11y-announce`) from this
+    /// surface's `SceneHost` and any open overlay surfaces.
+    pub(crate) fn take_pending_announcements(
+        &mut self,
+    ) -> Vec<(
+        Option<windows::Win32::UI::Accessibility::IRawElementProviderSimple>,
+        host_scene::A11yAnnouncement,
+    )> {
+        let mut out = Vec::new();
+        if let Some(host) = &self.scene_host
+            && let Ok(mut host) = host.inner().try_borrow_mut()
+        {
+            out.extend(host.take_pending_announcements());
+        }
+        out.extend(self.overlays.take_pending_announcements());
+        out
     }
 
     /// Whether this surface currently has an open modal overlay.
@@ -899,9 +817,6 @@ fn collect_scene_registries(
     let Kind::Element(tag) = &node.kind else {
         return;
     };
-    if tag == "ui-dialog" {
-        return;
-    }
     if node.attr("window-default").is_some_and(enabled_flag) {
         default_buttons.insert(key);
     }
@@ -1019,19 +934,15 @@ fn decode_wic_extra_asset(root: &Path, resolved_name: &str, is_ico: bool) -> Res
     }
 }
 
-/// Collect all `overlay-kind` wire nodes under `key` (excluding `ui-dialog`
-/// subtrees, which own their own top-level `Surface`).
+/// Collect all `overlay-kind` wire nodes under `key`.
 fn collect_overlay_keys(tree: &Tree, key: Key, out: &mut BTreeSet<Key>) {
     if !tree.contains(key) {
         return;
     }
     let node = tree.node(key);
-    let Kind::Element(tag) = &node.kind else {
+    let Kind::Element(_) = &node.kind else {
         return;
     };
-    if tag == "ui-dialog" {
-        return;
-    }
     if crate::scene::overlay::bridge::is_overlay_node(tree, key) {
         out.insert(key);
     }
@@ -1040,7 +951,7 @@ fn collect_overlay_keys(tree: &Tree, key: Key, out: &mut BTreeSet<Key>) {
     }
 }
 
-/// True when `key` sits inside `content` without crossing a `ui-dialog` boundary.
+/// True when `key` sits inside `content`.
 fn belongs_to_content(tree: &Tree, mut key: Key, content: Key) -> bool {
     loop {
         if key == content {
@@ -1049,9 +960,6 @@ fn belongs_to_content(tree: &Tree, mut key: Key, content: Key) -> bool {
         let Some(parent) = tree.parent(key) else {
             return false;
         };
-        if matches!(&tree.node(parent).kind, Kind::Element(tag) if tag == "ui-dialog") {
-            return false;
-        }
         key = parent;
     }
 }
@@ -1071,8 +979,8 @@ fn has_overlay_ancestor(tree: &Tree, mut key: Key, content: Key) -> bool {
 }
 
 /// Validate that every non-overlay element under `key` is a `prim-*` node,
-/// empty fragment, separate-surface `ui-dialog`, or data-only child projected
-/// by `SceneHost` / `RasterBridge` / `ShaderInputs` (zero legacy child HWNDs).
+/// empty fragment, or data-only child projected by `SceneHost` /
+/// `RasterBridge` / `ShaderInputs` (zero legacy child HWNDs).
 fn validate_pure_primitive(tree: &Tree, key: Key) -> Result<()> {
     if !tree.contains(key) {
         return Ok(());
@@ -1081,26 +989,12 @@ fn validate_pure_primitive(tree: &Tree, key: Key) -> Result<()> {
     let Kind::Element(tag) = &node.kind else {
         return Ok(());
     };
-    if tag == "ui-dialog" {
-        return Ok(());
-    }
     if tag == "ui-window" {
         return Err("Ui.window must be the single outermost element".into());
     }
     let is_scene_data_tag = matches!(
         tag.as_str(),
-        "" | "ui-choice"
-            | "ui-list-column"
-            | "ui-list-group"
-            | "ui-list-row"
-            | "ui-list-cell"
-            | "ui-tree-item"
-            | "ui-tree-node"
-            | "ui-grid-column"
-            | "ui-grid-row"
-            | "ui-grid-cell"
-            | "ui-image-raster"
-            | "ui-shader-raster"
+        "" | "ui-choice" | "ui-image-raster" | "ui-shader-raster"
     );
     if !is_scene_data_tag && !crate::scene::is_primitive_tag(tag) {
         return Err(format!("unsupported native control {tag}"));
@@ -1114,11 +1008,28 @@ fn validate_pure_primitive(tree: &Tree, key: Key) -> Result<()> {
     Ok(())
 }
 
+/// Parse `"x,y,w,h"` DIP anchor rect allowing `w == 0 || h == 0` point anchors.
+fn parse_anchor_rect_dip(raw: &str) -> Option<[f32; 4]> {
+    let mut parts = raw.split(',');
+    let x = parts.next()?.trim().parse::<f32>().ok()?;
+    let y = parts.next()?.trim().parse::<f32>().ok()?;
+    let w = parts.next()?.trim().parse::<f32>().ok()?;
+    let h = parts.next()?.trim().parse::<f32>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w < 0.0 || h < 0.0 {
+        return None;
+    }
+    Some([x, y, w, h])
+}
+
 /// Resolve the anchor screen `RECT` for an overlay or plain tooltip `key`.
 fn resolve_overlay_anchor_rect(
     tree: &Tree,
     key: Key,
     scene_host: &Option<crate::scene::SceneHandle>,
+    owner_hwnd: HWND,
 ) -> Option<RECT> {
     if !tree.contains(key) {
         return None;
@@ -1141,11 +1052,157 @@ fn resolve_overlay_anchor_rect(
             }
             cur = tree.parent(p);
         }
-        cur?
+        cur
     } else {
-        key
+        Some(key)
     };
     let host = scene_host.as_ref()?;
     let h = host.inner().try_borrow().ok()?;
-    h.node_screen_rect(host_scene::NodeId(anchor_key as u64))
+    if let Some([x, y, w, height]) = node
+        .attr("overlay-anchor-rect")
+        .and_then(parse_anchor_rect_dip)
+    {
+        let scale = h.scale().max(0.25);
+        let (origin_x, origin_y) =
+            if node.attr("overlay-anchor-space").map(str::trim) == Some("window") {
+                if owner_hwnd.is_null() {
+                    return None;
+                }
+                let mut origin = POINT { x: 0, y: 0 };
+                // SAFETY: `ClientToScreen` converts the live owner client origin to screen pixels.
+                if unsafe { ClientToScreen(owner_hwnd, &mut origin) } == 0 {
+                    return None;
+                }
+                (origin.x, origin.y)
+            } else {
+                let base = h.node_screen_rect(host_scene::NodeId(anchor_key? as u64))?;
+                (base.left, base.top)
+            };
+        return Some(RECT {
+            left: origin_x + (x * scale).round() as i32,
+            top: origin_y + (y * scale).round() as i32,
+            right: origin_x + ((x + w) * scale).round() as i32,
+            bottom: origin_y + ((y + height) * scale).round() as i32,
+        });
+    }
+    h.node_screen_rect(host_scene::NodeId(anchor_key? as u64))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_anchor_rect_dip_allows_point_anchors_and_rejects_invalid() {
+        assert_eq!(
+            parse_anchor_rect_dip("120,48,0,0"),
+            Some([120.0, 48.0, 0.0, 0.0])
+        );
+        assert_eq!(
+            parse_anchor_rect_dip(" 10.5 , 20.25 , 80 , 32 "),
+            Some([10.5, 20.25, 80.0, 32.0])
+        );
+        assert_eq!(parse_anchor_rect_dip("10,20,-1,32"), None);
+        assert_eq!(parse_anchor_rect_dip("10,20,80,-5"), None);
+        assert_eq!(parse_anchor_rect_dip("10,20,80"), None);
+        assert_eq!(parse_anchor_rect_dip("10,20,80,32,0"), None);
+        assert_eq!(parse_anchor_rect_dip("NaN,20,80,32"), None);
+        assert_eq!(parse_anchor_rect_dip("inf,20,80,32"), None);
+    }
+
+    #[test]
+    fn resolve_overlay_anchor_rect_scales_parent_and_window_point_anchors() {
+        use crate::scene::SceneHandle;
+        use crate::wire_builder::Commands;
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::core::w;
+
+        // SAFETY: Built-in `STATIC` class requires no registration; destroyed at test end.
+        let owner = unsafe {
+            CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("Anchor Rect Test"),
+                WS_POPUP,
+                100,
+                100,
+                400,
+                300,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                std::ptr::null(),
+            )
+        };
+        assert!(!owner.is_null(), "create test window");
+        let mut tree = Tree::new();
+        let mut c = Commands::new();
+        c.element(1, 0, 0, "prim-box")
+            .attr(1, "layout-dir", Some("column"))
+            .attr(1, "layout-w", Some("400"))
+            .attr(1, "layout-h", Some("300"))
+            .element(2, 1, 0, "prim-box")
+            .attr(2, "layout-margin", Some("20,0,0,30"))
+            .attr(2, "layout-w", Some("200"))
+            .attr(2, "layout-h", Some("150"))
+            .element(3, 2, 0, "prim-box")
+            .attr(3, "overlay-kind", Some("tooltip"))
+            .attr(3, "overlay-open", Some("true"))
+            .attr(3, "overlay-placement", Some("top"))
+            .attr(3, "overlay-anchor-rect", Some("40,50,0,0"))
+            .attr(3, "overlay-anchor-space", Some("parent"))
+            .element(4, 2, 0, "prim-box")
+            .attr(4, "overlay-kind", Some("flyout"))
+            .attr(4, "overlay-open", Some("true"))
+            .attr(4, "overlay-placement", Some("bottom-end"))
+            .attr(4, "overlay-anchor-rect", Some("10,20,60,30"))
+            .attr(4, "overlay-anchor-space", Some("window"));
+        c.apply(&mut tree).expect("apply tree");
+
+        let root_key = tree.key(1).unwrap();
+        let parent_key = tree.key(2).unwrap();
+        let tip_key = tree.key(3).unwrap();
+        let fly_key = tree.key(4).unwrap();
+
+        let handle = SceneHandle::new(owner, false, "Anchor Rect Test");
+        {
+            let mut h = handle.borrow_mut();
+            h.set_dpi(144); // 1.5x scale
+            let _ = h.sync_wire_tree(&tree, root_key).expect("sync scene");
+            h.layout_to_client();
+        }
+        let parent_rect = handle
+            .inner()
+            .borrow()
+            .node_screen_rect(host_scene::NodeId(parent_key as u64))
+            .expect("parent screen rect");
+        let mut client_origin = POINT { x: 0, y: 0 };
+        // SAFETY: `owner` is a live window on this UI thread.
+        unsafe {
+            ClientToScreen(owner, &mut client_origin);
+        }
+
+        let scene_opt = Some(handle);
+        let tip_anchor = resolve_overlay_anchor_rect(&tree, tip_key, &scene_opt, owner)
+            .expect("parent-space point anchor");
+        // 40 * 1.5 = 60, 50 * 1.5 = 75, point anchor w=0, h=0
+        assert_eq!(tip_anchor.left, parent_rect.left + 60);
+        assert_eq!(tip_anchor.top, parent_rect.top + 75);
+        assert_eq!(tip_anchor.right, tip_anchor.left);
+        assert_eq!(tip_anchor.bottom, tip_anchor.top);
+
+        let fly_anchor = resolve_overlay_anchor_rect(&tree, fly_key, &scene_opt, owner)
+            .expect("window-space box anchor");
+        // 10 * 1.5 = 15, 20 * 1.5 = 30, (10+60)*1.5 = 105, (20+30)*1.5 = 75
+        assert_eq!(fly_anchor.left, client_origin.x + 15);
+        assert_eq!(fly_anchor.top, client_origin.y + 30);
+        assert_eq!(fly_anchor.right, client_origin.x + 105);
+        assert_eq!(fly_anchor.bottom, client_origin.y + 75);
+
+        drop(scene_opt);
+        // SAFETY: Destroying our own test window.
+        unsafe {
+            DestroyWindow(owner);
+        }
+    }
 }

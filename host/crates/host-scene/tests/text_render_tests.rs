@@ -324,3 +324,257 @@ fn ellipsis_handles_multibyte_utf8_trailing_space_and_tiny_widths() {
     let display = scene.node(LABEL).unwrap().display_text();
     assert_eq!(display, "Alpha\u{2026}");
 }
+
+#[test]
+fn fixed_grid_tracks_bound_wide_ellipsis_children_without_overflow() {
+    let grid = NodeId(10);
+    let left_card = NodeId(11);
+    let left_text = NodeId(12);
+    let right_card = NodeId(13);
+    let right_text = NodeId(14);
+    let long_caption = "A".repeat(120);
+
+    let mut scene = Scene::new();
+    scene.register_font_data(fixture_font());
+    scene.create_node(grid, NodeKind::Box);
+    scene.set_attr(grid, "layout-grid-tracks", "repeat(2,minmax(0px,1fr))");
+    scene.set_attr(grid, "layout-w", "400");
+    scene.set_attr(grid, "layout-h", "120");
+
+    scene.create_node(left_card, NodeKind::Box);
+    scene.set_attr(left_card, "layout-dir", "column");
+    scene.set_attr(left_card, "layout-pad", "8");
+
+    scene.create_node(left_text, NodeKind::Text);
+    scene.set_attr(left_text, "font-family", "IBM Plex Sans");
+    scene.set_attr(left_text, "font-size", "14");
+    scene.set_attr(left_text, "color", "#000000FF");
+    scene.set_attr(left_text, "text-wrap", "ellipsis");
+    scene.set_text(left_text, &long_caption);
+    scene.set_children(left_card, &[left_text]);
+
+    scene.create_node(right_card, NodeKind::Box);
+    scene.set_attr(right_card, "layout-dir", "column");
+    scene.set_attr(right_card, "layout-pad", "8");
+
+    scene.create_node(right_text, NodeKind::Text);
+    scene.set_attr(right_text, "font-family", "IBM Plex Sans");
+    scene.set_attr(right_text, "font-size", "14");
+    scene.set_attr(right_text, "color", "#000000FF");
+    scene.set_attr(right_text, "text-wrap", "ellipsis");
+    scene.set_text(right_text, "Neighbor card");
+    scene.set_children(right_card, &[right_text]);
+
+    scene.set_children(grid, &[left_card, right_card]);
+    scene.set_root(Some(grid));
+    scene.layout(400.0, 120.0, 1.0);
+
+    let grid_rect = scene.node(grid).unwrap().abs_rect;
+    let left_rect = scene.node(left_card).unwrap().abs_rect;
+    let right_rect = scene.node(right_card).unwrap().abs_rect;
+    let left_text_node = scene.node(left_text).unwrap();
+
+    assert!(
+        grid_rect.width() <= 400.0 + 0.5,
+        "grid width overflowed 400 DIP: {grid_rect:?}"
+    );
+    assert!(
+        left_rect.width() <= 200.0 + 0.5,
+        "left column track blew out past 200 DIP: {left_rect:?}"
+    );
+    assert!(
+        right_rect.width() <= 200.0 + 0.5,
+        "right column track blew out past 200 DIP: {right_rect:?}"
+    );
+    assert!(
+        right_rect.x0 >= left_rect.x1 - 0.5 && right_rect.x1 <= 400.0 + 0.5,
+        "columns must sit side-by-side inside 400 DIP: left={left_rect:?} right={right_rect:?}"
+    );
+    assert!(
+        left_text_node.abs_rect.width() <= 184.0 + 0.5,
+        "ellipsis text must fit inside padded 200 DIP card: {:?}",
+        left_text_node.abs_rect
+    );
+    assert!(
+        left_text_node.display_text().ends_with('\u{2026}'),
+        "120-char caption must ellipsize inside narrow track, got {:?}",
+        left_text_node.display_text()
+    );
+}
+
+#[test]
+fn wrapped_text_clips_overlong_unspaced_token_to_layout_box() {
+    let root = NodeId(20);
+    let text = NodeId(21);
+    let mut scene = Scene::new();
+    scene.register_font_data(fixture_font());
+
+    scene.create_node(root, NodeKind::Box);
+    scene.set_attr(root, "layout-dir", "row");
+    scene.set_attr(root, "layout-w", "200");
+    scene.set_attr(root, "layout-h", "48");
+    scene.set_attr(root, "fill", "#FFFFFFFF");
+
+    scene.create_node(text, NodeKind::Text);
+    scene.set_attr(text, "layout-w", "80");
+    scene.set_attr(text, "font-family", "IBM Plex Sans");
+    scene.set_attr(text, "font-size", "14");
+    scene.set_attr(text, "color", "#000000FF");
+    scene.set_attr(text, "text-wrap", "wrap");
+    scene.set_text(
+        text,
+        "very_long_underscore_filename_that_exceeds_80_dip.csv",
+    );
+
+    scene.set_children(root, &[text]);
+    scene.set_root(Some(root));
+    scene.layout(200.0, 48.0, 1.0);
+
+    let text_rect = scene.node(text).unwrap().abs_rect;
+    assert!(
+        (text_rect.width() - 80.0).abs() < 0.5,
+        "expected fixed 80 DIP text box, got {text_rect:?}"
+    );
+
+    let frame = scene.render_rgba(200, 48);
+    let mut ink_inside = 0usize;
+    let mut ink_outside = 0usize;
+    for y in 0..48usize {
+        for x in 0..200usize {
+            let i = (y * 200 + x) * 4;
+            let is_ink =
+                frame.pixels[i] < 255 || frame.pixels[i + 1] < 255 || frame.pixels[i + 2] < 255;
+            if is_ink {
+                if x < 80 {
+                    ink_inside += 1;
+                } else {
+                    ink_outside += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        ink_inside > 40,
+        "expected visible glyphs inside the 80 DIP box, got {ink_inside}"
+    );
+    assert_eq!(
+        ink_outside, 0,
+        "wrapped overlong unspaced token bled {ink_outside} pixels past x=80"
+    );
+}
+
+fn ink_x_range(pixels: &[u8], width: usize, height: usize) -> Option<(usize, usize)> {
+    let mut min_x = usize::MAX;
+    let mut max_x = 0usize;
+    for y in 0..height {
+        for x in 0..width {
+            let i = (y * width + x) * 4;
+            if pixels[i] < 245 || pixels[i + 1] < 245 || pixels[i + 2] < 245 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+            }
+        }
+    }
+    (min_x <= max_x).then_some((min_x, max_x))
+}
+
+#[test]
+fn text_edit_align_and_tabular_apply_to_parley_layout_and_rendering() {
+    let root = NodeId(30);
+    let edit = NodeId(31);
+    let mut scene = Scene::new();
+    scene.register_font_data(fixture_font());
+
+    scene.create_node(root, NodeKind::Box);
+    scene.set_attr(root, "layout-w", "200");
+    scene.set_attr(root, "layout-h", "40");
+    scene.set_attr(root, "fill", "#FFFFFFFF");
+
+    scene.create_node(edit, NodeKind::TextEdit);
+    scene.set_attr(edit, "layout-w", "200");
+    scene.set_attr(edit, "layout-h", "40");
+    scene.set_attr(edit, "layout-pad", "4,8,4,8");
+    scene.set_attr(edit, "font-family", "IBM Plex Sans");
+    scene.set_attr(edit, "font-size", "14");
+    scene.set_attr(edit, "color", "#000000FF");
+    scene.set_attr(edit, "value", "123");
+
+    scene.set_children(root, &[edit]);
+    scene.set_root(Some(root));
+    scene.layout(200.0, 40.0, 1.0);
+
+    // Start alignment renders near the left padding edge.
+    let start_frame = scene.render_rgba(200, 40);
+    let (start_min, start_max) = ink_x_range(&start_frame.pixels, 200, 40).expect("start ink");
+    assert!(
+        start_min < 25,
+        "start-aligned text should start near left: {start_min}"
+    );
+    assert!(
+        start_max < 80,
+        "start-aligned short text should stay on left: {start_max}"
+    );
+
+    // Center alignment shifts glyphs near the middle of the 200 DIP box.
+    scene.set_attr(edit, "text-align", "center");
+    let center_frame = scene.render_rgba(200, 40);
+    let (center_min, center_max) = ink_x_range(&center_frame.pixels, 200, 40).expect("center ink");
+    assert!(
+        center_min > start_min + 40 && center_max < 150,
+        "center-aligned text should sit in the middle: ({center_min}, {center_max})"
+    );
+
+    // End alignment pushes glyphs flush to the right padding edge.
+    scene.set_attr(edit, "text-align", "end");
+    let end_frame = scene.render_rgba(200, 40);
+    let (end_min, end_max) = ink_x_range(&end_frame.pixels, 200, 40).expect("end ink");
+    assert!(
+        end_min > 140 && end_max > 180,
+        "end-aligned text should sit flush right: ({end_min}, {end_max})"
+    );
+
+    // Placeholder respects `text-align="end"` when value is empty.
+    scene.set_attr(edit, "value", "");
+    scene.set_attr(edit, "placeholder", "0.00");
+    scene.set_attr(edit, "placeholder-color", "#000000FF");
+    let ph_frame = scene.render_rgba(200, 40);
+    let (ph_min, ph_max) = ink_x_range(&ph_frame.pixels, 200, 40).expect("placeholder ink");
+    assert!(
+        ph_min > 130 && ph_max > 175,
+        "end-aligned placeholder should sit flush right: ({ph_min}, {ph_max})"
+    );
+
+    // Tabular numerals (`text-tabular="true"`) toggle cleanly and shape with `tnum=1`.
+    scene.set_attr(edit, "text-tabular", "true");
+    scene.set_attr(edit, "value", "1111");
+    let w_ones = {
+        let mut st = scene.node_mut(edit).unwrap().text_edit.take().unwrap();
+        assert!(st.is_tabular());
+        let (fcx, lcx) = scene.text_contexts_mut();
+        let w = st.layout(fcx, lcx).width();
+        scene.node_mut(edit).unwrap().text_edit = Some(st);
+        w
+    };
+    scene.set_attr(edit, "value", "8888");
+    let w_eights = {
+        let mut st = scene.node_mut(edit).unwrap().text_edit.take().unwrap();
+        let (fcx, lcx) = scene.text_contexts_mut();
+        let w = st.layout(fcx, lcx).width();
+        scene.node_mut(edit).unwrap().text_edit = Some(st);
+        w
+    };
+    assert!(
+        (w_ones - w_eights).abs() < 0.5,
+        "tabular numerals must give equal advance width for 1111 ({w_ones}) vs 8888 ({w_eights})"
+    );
+    scene.set_attr(edit, "text-tabular", "false");
+    assert!(
+        !scene
+            .node(edit)
+            .unwrap()
+            .text_edit
+            .as_ref()
+            .unwrap()
+            .is_tabular()
+    );
+}

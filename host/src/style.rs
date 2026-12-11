@@ -58,16 +58,45 @@ pub(crate) enum WindowCorners {
     Square,
 }
 
+/// Visual density scale for controls, spacing, rows, and typography.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum Density {
+    Compact,
+    #[default]
+    Standard,
+    Comfortable,
+}
+
+impl Density {
+    /// Parse a wire density word (`"compact"`, `"standard"`, `"comfortable"`).
+    #[must_use]
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "compact" => Some(Self::Compact),
+            "standard" => Some(Self::Standard),
+            "comfortable" => Some(Self::Comfortable),
+            _ => None,
+        }
+    }
+}
+
 /// The decoded `appearance` attribute of `Ui.window`.
 ///
-/// The wire form is `scheme;accent;palette;caption` with an optional fifth
-/// field `system` or `packaged|face|family|asset` (with `%`, `;`, `|`
-/// percent-encoded in `family` and `asset`), and optional sixth and seventh
-/// fields `border;corners`. Each field is `system` or a value: `light` or
-/// `dark`; `r,g,b`; six `/`-separated `r,g,b` colors for the light window,
-/// surface and text, then the dark ones; `accent` or `r,g,b`; `accent`,
-/// `none` or `r,g,b`; and `rounded`, `small-rounded` or `square`. An empty
-/// attribute means every field follows the system.
+/// The canonical wire form is 8 semicolon-delimited fields:
+/// `scheme;accent;palette;caption;font;border;corners;density`.
+/// Each field is `system` (or `standard` for density) or a value:
+/// - `scheme`: `system`, `light`, or `dark`
+/// - `accent`: `system` or `r,g,b`
+/// - `palette`: `system` or six `/`-separated `r,g,b` colors (light window,
+///   surface, text, then dark window, surface, text)
+/// - `caption`: `system`, `accent`, or `r,g,b`
+/// - `font`: `system` or `packaged|face|family|asset` (with `%`, `;`, `|`
+///   percent-encoded in `family` and `asset`)
+/// - `border`: `system`, `accent`, `none`, or `r,g,b`
+/// - `corners`: `system`, `rounded`, `small-rounded`, or `square`
+/// - `density`: `compact`, `standard`, or `comfortable`
+///
+/// An empty attribute means every field follows its default.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Appearance {
     pub(crate) scheme: Scheme,
@@ -77,6 +106,7 @@ pub(crate) struct Appearance {
     pub(crate) font: Option<AppearanceFont>,
     pub(crate) border: WindowBorder,
     pub(crate) corners: WindowCorners,
+    pub(crate) density: Density,
     /// What fills the window behind its content. The `backdrop` attribute,
     /// not the appearance word, carries it.
     pub(crate) material: crate::backdrop::Material,
@@ -88,26 +118,21 @@ impl Appearance {
             return Ok(Self::default());
         }
         let parts = value.split(';').collect::<Vec<_>>();
-        let (scheme, accent, palette, caption, font_part, border_part, corners_part) = match parts[..]
-        {
-            [scheme, accent, palette, caption] => {
-                (scheme, accent, palette, caption, None, None, None)
-            }
-            [scheme, accent, palette, caption, font] => {
-                (scheme, accent, palette, caption, Some(font), None, None)
-            }
-            [scheme, accent, palette, caption, font, border, corners] => (
-                scheme,
-                accent,
-                palette,
-                caption,
-                Some(font),
-                Some(border),
-                Some(corners),
-            ),
-            _ => {
-                return Err("a window appearance needs scheme, accent, palette and caption".into());
-            }
+        let [
+            scheme,
+            accent,
+            palette,
+            caption,
+            font_part,
+            border_part,
+            corners_part,
+            density_part,
+        ] = parts[..]
+        else {
+            return Err(
+                "a window appearance needs 8 fields: scheme;accent;palette;caption;font;border;corners;density"
+                    .into(),
+            );
         };
         let scheme = match scheme {
             "system" => Scheme::FollowSystem,
@@ -146,22 +171,24 @@ impl Appearance {
             color => Caption::Custom(rgb(color)?),
         };
         let font = match font_part {
-            None | Some("system") => None,
-            Some(encoded) => Some(parse_appearance_font(encoded)?),
+            "system" => None,
+            encoded => Some(parse_appearance_font(encoded)?),
         };
         let border = match border_part {
-            None | Some("system") => WindowBorder::System,
-            Some("accent") => WindowBorder::Accent,
-            Some("none") => WindowBorder::None,
-            Some(color) => WindowBorder::Custom(rgb(color)?),
+            "system" => WindowBorder::System,
+            "accent" => WindowBorder::Accent,
+            "none" => WindowBorder::None,
+            color => WindowBorder::Custom(rgb(color)?),
         };
         let corners = match corners_part {
-            None | Some("system") => WindowCorners::System,
-            Some("rounded") => WindowCorners::Rounded,
-            Some("small-rounded") => WindowCorners::SmallRounded,
-            Some("square") => WindowCorners::Square,
-            Some(other) => return Err(format!("unknown window corner preference {other:?}")),
+            "system" => WindowCorners::System,
+            "rounded" => WindowCorners::Rounded,
+            "small-rounded" => WindowCorners::SmallRounded,
+            "square" => WindowCorners::Square,
+            other => return Err(format!("unknown window corner preference {other:?}")),
         };
+        let density = Density::parse(density_part)
+            .ok_or_else(|| format!("unknown window density {density_part:?}"))?;
         Ok(Self {
             scheme,
             accent,
@@ -170,6 +197,7 @@ impl Appearance {
             font,
             border,
             corners,
+            density,
             material: crate::backdrop::Material::Solid,
         })
     }
@@ -248,15 +276,17 @@ mod appearance_tests {
     fn empty_and_system_words_follow_the_system() {
         assert_eq!(Appearance::parse("").unwrap(), Appearance::default());
         assert_eq!(
-            Appearance::parse("system;system;system;system").unwrap(),
+            Appearance::parse("system;system;system;system;system;system;system;standard").unwrap(),
             Appearance::default()
         );
     }
 
     #[test]
     fn parses_every_field() {
-        let appearance =
-            Appearance::parse("dark;1,2,3;9,9,9/9,0,0/0,0,9/8,8,8/8,0,0/0,0,8;4,5,6").unwrap();
+        let appearance = Appearance::parse(
+            "dark;1,2,3;9,9,9/9,0,0/0,0,9/8,8,8/8,0,0/0,0,8;4,5,6;system;system;system;compact",
+        )
+        .unwrap();
         assert_eq!(appearance.scheme, Scheme::Dark);
         assert_eq!(appearance.accent, Some(0x0003_0201));
         let [light, dark] = appearance.palette.unwrap();
@@ -270,24 +300,31 @@ mod appearance_tests {
         );
         assert_eq!(dark.window, 0x0008_0808);
         assert_eq!(appearance.caption, Caption::Custom(0x0006_0504));
+        assert_eq!(appearance.density, Density::Compact);
         assert_eq!(
-            Appearance::parse("light;system;system;accent")
+            Appearance::parse("light;system;system;accent;system;system;system;comfortable")
                 .unwrap()
                 .caption,
             Caption::Accent
+        );
+        assert_eq!(
+            Appearance::parse("light;system;system;accent;system;system;system;comfortable")
+                .unwrap()
+                .density,
+            Density::Comfortable
         );
     }
 
     #[test]
     fn parses_packaged_appearance_font_and_escapes() {
         assert_eq!(
-            Appearance::parse("light;system;system;system;system")
+            Appearance::parse("light;system;system;system;system;system;system;standard")
                 .unwrap()
                 .font,
             None
         );
         let plain = Appearance::parse(
-            "dark;system;system;system;packaged|regular|App Sans|fonts/App-Regular.ttf",
+            "dark;system;system;system;packaged|regular|App Sans|fonts/App-Regular.ttf;system;system;standard",
         )
         .unwrap();
         assert_eq!(
@@ -299,7 +336,7 @@ mod appearance_tests {
             })
         );
         let escaped = Appearance::parse(
-            "system;system;system;system;packaged|bold-italic|A%7CB%3BC%25D|fonts/100%25%7Csemi%3Bbold.ttf",
+            "system;system;system;system;packaged|bold-italic|A%7CB%3BC%25D|fonts/100%25%7Csemi%3Bbold.ttf;system;system;standard",
         )
         .unwrap();
         assert_eq!(
@@ -313,37 +350,37 @@ mod appearance_tests {
     }
 
     #[test]
-    fn parses_window_border_and_corners_preserving_legacy_forms() {
-        let legacy4 = Appearance::parse("light;system;system;system").unwrap();
-        assert_eq!(legacy4.border, WindowBorder::System);
-        assert_eq!(legacy4.corners, WindowCorners::System);
-
-        let legacy5 = Appearance::parse("dark;system;system;system;system").unwrap();
-        assert_eq!(legacy5.border, WindowBorder::System);
-        assert_eq!(legacy5.corners, WindowCorners::System);
-
+    fn parses_window_border_corners_and_density() {
         let accent_round =
-            Appearance::parse("dark;10,20,30;system;system;system;accent;rounded").unwrap();
+            Appearance::parse("dark;10,20,30;system;system;system;accent;rounded;compact").unwrap();
         assert_eq!(accent_round.border, WindowBorder::Accent);
         assert_eq!(accent_round.corners, WindowCorners::Rounded);
+        assert_eq!(accent_round.density, Density::Compact);
 
         let custom_small = Appearance::parse(
-            "light;system;system;system;packaged|regular|App Sans|a.otf;12,34,56;small-rounded",
+            "light;system;system;system;packaged|regular|App Sans|a.otf;12,34,56;small-rounded;standard",
         )
         .unwrap();
         assert_eq!(custom_small.border, WindowBorder::Custom(0x0038_220C));
         assert_eq!(custom_small.corners, WindowCorners::SmallRounded);
+        assert_eq!(custom_small.density, Density::Standard);
         assert!(custom_small.font.is_some());
 
         let none_square =
-            Appearance::parse("system;system;system;system;system;none;square").unwrap();
+            Appearance::parse("system;system;system;system;system;none;square;comfortable")
+                .unwrap();
         assert_eq!(none_square.border, WindowBorder::None);
         assert_eq!(none_square.corners, WindowCorners::Square);
+        assert_eq!(none_square.density, Density::Comfortable);
 
         for bad in [
-            "light;system;system;system;system;purple;rounded",
-            "light;system;system;system;system;accent;beveled",
-            "light;system;system;system;system;accent;rounded;extra",
+            "light;system;system;system",
+            "dark;system;system;system;system",
+            "light;system;system;system;system;accent;rounded",
+            "light;system;system;system;system;purple;rounded;standard",
+            "light;system;system;system;system;accent;beveled;standard",
+            "light;system;system;system;system;accent;rounded;cozy",
+            "light;system;system;system;system;accent;rounded;standard;extra",
         ] {
             assert!(Appearance::parse(bad).is_err(), "{bad}");
         }
@@ -353,20 +390,19 @@ mod appearance_tests {
     fn rejects_malformed_appearance() {
         for bad in [
             "dark",
-            "dusk;system;system;system",
-            "light;1,2;system;system",
-            "light;1,2,300;system;system",
-            "light;system;1,2,3/4,5,6;system",
-            "light;system;system;system;extra",
-            "light;system;system;teal",
-            "light;system;system;system;system;extra",
-            "light;system;system;system;packaged|regular|App",
-            "light;system;system;system;packaged|thin|App|a.ttf",
-            "light;system;system;system;packaged|regular||a.ttf",
-            "light;system;system;system;packaged|regular|App|",
-            "light;system;system;system;packaged|regular|A%2|a.ttf",
-            "light;system;system;system;packaged|regular|A%ZZ|a.ttf",
-            "light;system;system;system;packaged|regular|A%00|a.ttf",
+            "dusk;system;system;system;system;system;system;standard",
+            "light;1,2;system;system;system;system;system;standard",
+            "light;1,2,300;system;system;system;system;system;standard",
+            "light;system;1,2,3/4,5,6;system;system;system;system;standard",
+            "light;system;system;system;extra;system;system;standard",
+            "light;system;system;teal;system;system;system;standard",
+            "light;system;system;system;packaged|regular|App;system;system;standard",
+            "light;system;system;system;packaged|thin|App|a.ttf;system;system;standard",
+            "light;system;system;system;packaged|regular||a.ttf;system;system;standard",
+            "light;system;system;system;packaged|regular|App|;system;system;standard",
+            "light;system;system;system;packaged|regular|A%2|a.ttf;system;system;standard",
+            "light;system;system;system;packaged|regular|A%ZZ|a.ttf;system;system;standard",
+            "light;system;system;system;packaged|regular|A%00|a.ttf;system;system;standard",
         ] {
             assert!(Appearance::parse(bad).is_err(), "{bad}");
         }
@@ -379,7 +415,7 @@ pub(crate) mod native {
     use crate::Result;
     use crate::backdrop::Material;
     use std::ptr::null;
-    use windows_sys::Win32::Foundation::{COLORREF, HWND, RECT};
+    use windows_sys::Win32::Foundation::{COLORREF, HWND};
     use windows_sys::Win32::Globalization::{GetLocaleInfoEx, LOCALE_IREADINGLAYOUT};
     use windows_sys::Win32::Graphics::Dwm::{
         DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE, DWMWCP_DEFAULT, DWMWCP_DONOTROUND, DWMWCP_ROUND,
@@ -389,8 +425,6 @@ pub(crate) mod native {
     use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
     use windows_sys::Win32::UI::HiDpi::SystemParametersInfoForDpi;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
-
-    const MAX_BACKBUFFER_PIXELS: i64 = 1_048_576;
 
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub(crate) enum FontRole {
@@ -459,6 +493,7 @@ pub(crate) mod native {
         background: COLORREF,
         foreground: COLORREF,
         accent: COLORREF,
+        custom_tokens: Option<super::Tokens>,
         caption: Option<COLORREF>,
         border: WindowBorder,
         corners: WindowCorners,
@@ -516,33 +551,37 @@ pub(crate) mod native {
                         && style & WS_EX_DLGMODALFRAME == 0
                         && crate::theme::ground::supported(material)
                 });
-                let (background, foreground) =
-                    if let (false, Some(tokens)) = (high_contrast, appearance.palette) {
-                        let tokens = tokens[usize::from(dark)];
-                        (tokens.window, tokens.text)
-                    } else if let Some(tone) =
-                        material.and_then(|material| material_tone(material, dark))
-                    {
-                        if dark {
-                            (tone, DARK.1)
-                        } else {
-                            (tone, GetSysColor(COLOR_WINDOWTEXT))
-                        }
-                    } else if dark {
-                        DARK
+                let custom_tokens = if !high_contrast {
+                    appearance.palette.map(|tokens| tokens[usize::from(dark)])
+                } else {
+                    None
+                };
+                let (background, foreground) = if let Some(tokens) = custom_tokens {
+                    (tokens.window, tokens.text)
+                } else if let Some(tone) =
+                    material.and_then(|material| material_tone(material, dark))
+                {
+                    if dark {
+                        (tone, DARK.1)
                     } else {
-                        let (background, foreground) = if style & WS_EX_DLGMODALFRAME != 0 {
-                            (COLOR_BTNFACE, COLOR_BTNTEXT)
-                        } else {
-                            (COLOR_WINDOW, COLOR_WINDOWTEXT)
-                        };
-                        (GetSysColor(background), GetSysColor(foreground))
+                        (tone, GetSysColor(COLOR_WINDOWTEXT))
+                    }
+                } else if dark {
+                    DARK
+                } else {
+                    let (background, foreground) = if style & WS_EX_DLGMODALFRAME != 0 {
+                        (COLOR_BTNFACE, COLOR_BTNTEXT)
+                    } else {
+                        (COLOR_WINDOW, COLOR_WINDOWTEXT)
                     };
+                    (GetSysColor(background), GetSysColor(foreground))
+                };
                 let ground = material.map(|material| (material, ground_key(background)));
                 Self {
                     background,
                     foreground,
                     accent,
+                    custom_tokens,
                     caption: match appearance.caption {
                         _ if high_contrast => None,
                         Caption::System => None,
@@ -628,6 +667,12 @@ pub(crate) mod native {
 
         pub(crate) fn accent(&self) -> COLORREF {
             self.accent
+        }
+
+        /// Active custom palette tokens for the resolved Light/Dark scheme, or
+        /// `None` when using `SystemPalette` or while High Contrast is active.
+        pub(crate) fn custom_tokens(&self) -> Option<super::Tokens> {
+            self.custom_tokens
         }
 
         pub(crate) fn rtl(&self) -> bool {
@@ -757,108 +802,6 @@ pub(crate) mod native {
         }
     }
 
-    /// Reusable off-screen bitmap per UI thread for flicker-free status bar painting.
-    struct BackBuffer {
-        dc: HDC,
-        bitmap: HBITMAP,
-        previous: HGDIOBJ,
-        width: i32,
-        height: i32,
-    }
-
-    impl BackBuffer {
-        fn ensure(slot: &mut Option<Self>, target: HDC, width: i32, height: i32) -> Option<HDC> {
-            if let Some(back) = slot.as_ref()
-                && back.width >= width
-                && back.height >= height
-            {
-                return Some(back.dc);
-            }
-            let (width, height) = slot.as_ref().map_or((width, height), |back| {
-                (back.width.max(width), back.height.max(height))
-            });
-            *slot = None;
-            // SAFETY: The DC and bitmap are owned by the buffer and freed on drop.
-            unsafe {
-                let dc = CreateCompatibleDC(target);
-                if dc.is_null() {
-                    return None;
-                }
-                let bitmap = CreateCompatibleBitmap(target, width, height);
-                if bitmap.is_null() {
-                    DeleteDC(dc);
-                    return None;
-                }
-                let previous = SelectObject(dc, bitmap);
-                *slot = Some(Self {
-                    dc,
-                    bitmap,
-                    previous,
-                    width,
-                    height,
-                });
-                Some(dc)
-            }
-        }
-    }
-
-    impl Drop for BackBuffer {
-        fn drop(&mut self) {
-            // SAFETY: The buffer owns both objects; deselect before deleting.
-            unsafe {
-                SelectObject(self.dc, self.previous);
-                crate::native::delete_object(self.bitmap);
-                DeleteDC(self.dc);
-            }
-        }
-    }
-
-    thread_local! {
-        static BACK_BUFFER: std::cell::RefCell<Option<BackBuffer>> =
-            const { std::cell::RefCell::new(None) };
-    }
-
-    /// Paint a window's client area off screen and copy it in one blit.
-    pub(crate) unsafe fn buffered(hwnd: HWND, dc: HDC, paint: impl FnOnce(HDC)) {
-        if dc.is_null() {
-            return;
-        }
-        // SAFETY: The shared memory DC's state is saved and restored around
-        // each paint; the target is this window's paint DC.
-        unsafe {
-            let mut client = RECT::default();
-            GetClientRect(hwnd, &mut client);
-            let (width, height) = (client.right, client.bottom);
-            let mut paint = Some(paint);
-            BACK_BUFFER.with(|back| {
-                let Ok(mut back) = back.try_borrow_mut() else {
-                    return;
-                };
-                if width <= 0 || height <= 0 {
-                    return;
-                }
-                let Some(memory) = BackBuffer::ensure(&mut back, dc, width, height) else {
-                    return;
-                };
-                let saved = SaveDC(memory);
-                SetLayout(memory, GetLayout(dc));
-                (paint.take().unwrap())(memory);
-                BitBlt(dc, 0, 0, width, height, memory, 0, 0, SRCCOPY);
-                RestoreDC(memory, saved);
-                if let Some(existing) = back.as_ref() {
-                    let existing_area = i64::from(existing.width) * i64::from(existing.height);
-                    let used_area = i64::from(width) * i64::from(height);
-                    if existing_area > MAX_BACKBUFFER_PIXELS && used_area * 4 < existing_area {
-                        *back = None;
-                    }
-                }
-            });
-            if let Some(paint) = paint {
-                paint(dc);
-            }
-        }
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -872,9 +815,12 @@ pub(crate) mod native {
             // SAFETY: GetSysColor has no preconditions.
             let white = unsafe { GetSysColor(COLOR_WINDOW) };
             for (word, base) in [
-                ("light;0,120,215;system;system", white),
                 (
-                    "light;system;250,250,250/240,240,240/0,0,0/32,32,32/40,40,40/255,255,255;system",
+                    "light;0,120,215;system;system;system;system;system;standard",
+                    white,
+                ),
+                (
+                    "light;system;250,250,250/240,240,240/0,0,0/32,32,32/40,40,40/255,255,255;system;system;system;system;standard",
                     0x00fa_fafa,
                 ),
             ] {
@@ -885,7 +831,9 @@ pub(crate) mod native {
                 assert_eq!((material, key), (Material::Shader, ground_key(base)));
                 assert_eq!(palette.background(), key);
             }
-            let mut mica = Appearance::parse("light;system;system;system").unwrap();
+            let mut mica =
+                Appearance::parse("light;system;system;system;system;system;system;standard")
+                    .unwrap();
             mica.material = Material::Mica;
             let palette = Palette::new(&mica, window.0);
             if crate::theme::ground::supported(Material::Mica) {
@@ -911,8 +859,10 @@ pub(crate) mod native {
             }
             for material in [Material::Mica, Material::MicaAlt, Material::Acrylic] {
                 for (word, dark) in [("light", false), ("dark", true)] {
-                    let mut appearance =
-                        Appearance::parse(&format!("{word};system;system;system")).unwrap();
+                    let mut appearance = Appearance::parse(&format!(
+                        "{word};system;system;system;system;system;system;standard"
+                    ))
+                    .unwrap();
                     appearance.material = material;
                     let palette = Palette::new(&appearance, window.0);
                     let tone = material_tone(material, dark).unwrap();
@@ -927,14 +877,17 @@ pub(crate) mod native {
             system_changed();
             let ((), work) = crate::work::measure(|| {
                 for hue in 0..50u32 {
-                    let wire = format!("system;{hue},120,215;system;accent");
+                    let wire =
+                        format!("system;{hue},120,215;system;accent;system;system;system;standard");
                     let appearance = Appearance::parse(&wire).unwrap();
                     Palette::new(&appearance, window);
                 }
             });
             assert_eq!(work.get(crate::work::Op::SystemQuery), 1);
             system_changed();
-            let appearance = Appearance::parse("light;0,120,215;system;accent").unwrap();
+            let appearance =
+                Appearance::parse("light;0,120,215;system;accent;system;system;system;standard")
+                    .unwrap();
             let ((), work) = crate::work::measure(|| {
                 Palette::new(&appearance, window);
             });
@@ -948,6 +901,7 @@ pub(crate) mod native {
                     background: 0x00f0_f0f0,
                     foreground: 0,
                     accent,
+                    custom_tokens: None,
                     caption: Some(accent),
                     border: WindowBorder::System,
                     corners: WindowCorners::System,

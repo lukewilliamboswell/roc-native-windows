@@ -5,9 +5,8 @@ import IconInternal
 import Primitive
 import SystemFacts
 
-## Pure-Roc Fluent 2 overlay surfaces (menu, flyout, tooltip and ContentDialog)
-## composed from `Primitive` `prim-box` overlay nodes, aligned 1:1 with
-## `docs/design/fluent/{menu,flyout,tooltip,dialog}.md`. Overlay roots carry the
+## Pure-Roc Fluent 2 overlay surfaces (menu, flyout, tooltip, and ContentDialog)
+## composed from `Primitive` `prim-box` overlay nodes. Overlay roots carry the
 ## `overlay-*` wire markers the Win32 overlay host lifts into popup surfaces and
 ## receive `overlay-dismiss` (Escape, click outside, dialog close) back.
 FluentOverlays := [].{
@@ -19,27 +18,59 @@ FluentOverlays := [].{
 	OverlayKind : [Menu, Flyout, Tooltip, Dialog]
 
 	## Where the host places an overlay relative to its anchor (`overlay-placement`).
-	Placement : [BottomStart, Bottom, Top, RightStart, Auto, Cursor, Center]
+	Placement : [
+		TopStart,
+		Top,
+		TopEnd,
+		BottomStart,
+		Bottom,
+		BottomEnd,
+		LeftStart,
+		Left,
+		RightStart,
+		Right,
+		Auto,
+		Cursor,
+		Center,
+	]
+
+	## Virtual anchor box in DIPs for coordinate-anchored overlays
+	## (`overlay-anchor-rect`). Zero `w` or `h` represents a point anchor
+	## (for example a chart crosshair or hovered mark coordinate).
+	AnchorRect := {
+		x : F32,
+		y : F32,
+		w : F32 ?? 0.0,
+		h : F32 ?? 0.0,
+	}.{
+		is_eq : _
+	}
+
+	## Coordinate origin of an [AnchorRect] (`overlay-anchor-space`).
+	AnchorSpace : [ParentSpace, WindowSpace]
+
+	## Width preset for a modal Fluent 2 ContentDialog.
+	DialogSize : [Compact, Standard, Wide, Max, Custom(U32)]
 
 	## Material behind an overlay surface (`overlay-backdrop`).
 	Backdrop : [Acrylic, Solid, Smoke]
 
-	## Colors for one menu item interaction state (`menu.md` §2).
+	## Colors for one menu item interaction state.
 	MenuItemStateTokens : FluentTokens.MenuItemStateTokens
 
-	## Chevron colors of a menu (drop-down) button (`menu.md` §2 DropDownButton chevron).
+	## Chevron colors of a menu (drop-down) button.
 	MenuButtonChevronTokens : FluentTokens.MenuButtonChevronTokens
 
 	## Resolved MenuFlyout presenter, item, separator and menu-button chevron tokens.
 	MenuTokens : FluentTokens.MenuTokens
 
-	## Resolved FlyoutPresenter surface tokens (`flyout.md` §2).
+	## Resolved FlyoutPresenter surface tokens.
 	FlyoutTokens : FluentTokens.FlyoutTokens
 
-	## Resolved ToolTip surface and text tokens (`tooltip.md` §2).
+	## Resolved ToolTip surface and text tokens.
 	TooltipTokens : FluentTokens.TooltipTokens
 
-	## Resolved ContentDialog smoke, surface, area and text tokens (`dialog.md` §2, §4).
+	## Resolved ContentDialog smoke, surface, area, and text tokens.
 	DialogTokens : FluentTokens.DialogTokens
 
 	## Complete overlay token set: the shared Fluent tokens plus every overlay surface.
@@ -108,7 +139,7 @@ FluentOverlays := [].{
 	## Whether a menu level is the top-level presenter or a cascading submenu.
 	MenuLevel : [RootMenu, NestedMenu]
 
-	## The effect of one key inside an open menu level (`menu.md` §3).
+	## The effect of one key press inside an open menu level.
 	MenuKeyAction : [Move(U64), OpenSubmenu(U64), CloseSubmenu, Dismiss, Invoke(U64)]
 
 	## Resolved visual state of one menu row.
@@ -151,20 +182,27 @@ FluentOverlays := [].{
 	}
 
 	## Props for `FluentOverlays.flyout`. `label` names the surface for UIA.
+	## Layout defaults match WinUI `FlyoutPresenter` (`pad: 15/16/17/16`, `min: 96x40`,
+	## `max: 456x758`), and may be overridden for compact steppers or wide multi-month pickers.
 	FlyoutProps(ctx) := {
 		open : Signal(ctx, Bool),
 		on_dismiss : HandlerOf(ctx, {}),
 		label : Signal(ctx, Str) ?? Engine.const(""),
 		placement : Placement ?? Top,
+		pad : Primitive.Edges ?? Primitive.Edges.{ top: 15.0, right: 16.0, bottom: 17.0, left: 16.0 },
+		min_w : Primitive.Dim ?? Px(96.0),
+		min_h : Primitive.Dim ?? Px(40.0),
+		max_w : Primitive.Dim ?? Px(456.0),
+		max_h : Primitive.Dim ?? Px(758.0),
 	}
 
 	## Whether the host shows a tooltip on hover / keyboard focus after its delay,
 	## or the caller decides.
 	TooltipVisibility(ctx) : [Automatic, Controlled(Signal(ctx, Bool))]
 
-	## Props for `FluentOverlays.tooltip`. Delays default to `tooltip.md` §2:
-	## 2x the default 400 ms mouse hover time to show, 600 ms to re-show
-	## (our rule), and the 83 ms `controlFaster` fade out.
+	## Props for `FluentOverlays.tooltip`. Delays default to 800 ms to show
+	## (2x the 400 ms mouse hover time), 600 ms to re-show, and the 83 ms
+	## `controlFaster` fade out.
 	TooltipProps(ctx) := {
 		text : Signal(ctx, Str),
 		visibility : TooltipVisibility(ctx) ?? Automatic,
@@ -173,13 +211,40 @@ FluentOverlays := [].{
 		reshow_delay_ms : U32 ?? 600,
 	}
 
-	## Props for `FluentOverlays.dialog`, matching `Ui.DialogProps`.
+	## Props for `FluentOverlays.hosted_anchored_tooltip`: a click-through,
+	## non-focusable Fluent 2 Acrylic tooltip anchored to a reactive [AnchorRect].
+	AnchoredTooltipProps(ctx) := {
+		open : Signal(ctx, Bool),
+		anchor : Signal(ctx, AnchorRect),
+		space : AnchorSpace ?? ParentSpace,
+		placement : Placement ?? Top,
+		gap_dip : U32 ?? 8,
+		label : Signal(ctx, Str) ?? Engine.const(""),
+	}
+
+	## Props for `FluentOverlays.hosted_anchored_flyout`: a focusable,
+	## light-dismissing Fluent 2 Acrylic flyout anchored to a reactive [AnchorRect].
+	AnchoredFlyoutProps(ctx) := {
+		open : Signal(ctx, Bool),
+		anchor : Signal(ctx, AnchorRect),
+		on_dismiss : HandlerOf(ctx, {}),
+		space : AnchorSpace ?? ParentSpace,
+		placement : Placement ?? Top,
+		gap_dip : U32 ?? 8,
+		label : Signal(ctx, Str) ?? Engine.const(""),
+	}
+
+	## Props for `FluentOverlays.dialog` and `FluentOverlays.hosted_dialog`.
 	DialogProps(ctx) := {
 		title : Signal(ctx, Str),
 		open : Signal(ctx, Bool),
 		on_close_request : HandlerOf(ctx, {}),
 		subtitle : Signal(ctx, Str) ?? Engine.const(""),
 		footer : [NoFooter, Footer(Elem(ctx))] ?? NoFooter,
+		size : DialogSize ?? Standard,
+		dismiss_on_outside : Bool ?? Bool.False,
+		initial_focus : Str ?? "",
+		return_focus : Str ?? "",
 	}
 
 	## `HKCU\Control Panel\Desktop\MenuShowDelay` default: hover delay before a submenu opens.
@@ -210,7 +275,7 @@ FluentOverlays := [].{
 	default_dark : OverlayTokens
 	default_dark = derive(SystemFacts.default_dark)
 
-	## Pure-Roc Fluent 2 MenuFlyout presenter (`menu.md`): radius 8, 1 DIP
+	## Pure-Roc Fluent 2 MenuFlyout presenter: radius 8, 1 DIP
 	## `stroke.surface.flyout` border (2 DIP `windowText` in HC), acrylic, 32 DIP
 	## min height, keyboard navigation with wrapping, Home/End, cascading
 	## submenus and type-ahead, `a11y-role="menu"` with `menu-item` rows.
@@ -274,7 +339,7 @@ FluentOverlays := [].{
 		)
 	}
 
-	## Pure-Roc Fluent 2 DropDownButton (`menu.md` §1): a Standard button body
+	## Pure-Roc Fluent 2 DropDownButton: a Standard button body
 	## with a trailing 12 DIP down chevron (`U+E96E` fallback glyph at 8), opening
 	## its menu `BottomStart` on click, Space / Enter, Alt+Down or F4, exposing
 	## `a11y-expanded` and returning focus to the button when the menu closes.
@@ -302,7 +367,7 @@ FluentOverlays := [].{
 		items,
 	)
 
-	## Pure-Roc Fluent 2 context menu (`menu.md` §1 Context menu placement):
+	## Pure-Roc Fluent 2 context menu:
 	## opens on right-click (`button == 2`), Shift+F10 or the ContextMenu key on
 	## `content`, placed at the cursor (`overlay-placement="cursor"`).
 	context_menu : ContextMenuProps(ctx), List(MenuItem(ctx)), Elem(ctx), Signal(ctx, OverlayTokens) -> Elem(ctx)
@@ -427,16 +492,26 @@ FluentOverlays := [].{
 		)
 	}
 
-	## Pure-Roc Fluent 2 Flyout (`flyout.md`): radius 8, acrylic, 1 DIP
+	## Pure-Roc Fluent 2 Flyout: radius 8, acrylic, 1 DIP
 	## `stroke.surface.flyout` border (2 DIP `windowText` in HC), WinUI content
 	## padding 16 / 15 / 16 / 17 inside the border, 96 x 40 min and 456 x 758 max,
 	## `shadow.flyout`, light dismiss and Escape (`overlay-dismiss`).
 	flyout : FlyoutProps(ctx), Elem(ctx), Signal(ctx, OverlayTokens) -> Elem(ctx)
 	flyout = |props, content, tokens| {
 		dismiss = props.on_dismiss.from_payload_by(Engine.const({}), |_, _| {})
+		open_layout = |inset| flyout_open_layout_sized(
+			inset,
+			{
+				pad: props.pad,
+				min_w: props.min_w,
+				min_h: props.min_h,
+				max_w: props.max_w,
+				max_h: props.max_h,
+			},
+		)
 		Primitive.box(
 			{
-				layout: props.open.map(|open| overlay_layout(open, props.placement, flyout_open_layout)),
+				layout: props.open.map(|open| overlay_layout(open, props.placement, open_layout)),
 				paint: { open: props.open, tokens }.Engine.Signal.map(
 					|{ open, tokens: t }| surface_paint(open, t.flyout.fill, t.flyout.border, t.flyout.border_width, 8.0, Bool.True),
 				),
@@ -458,7 +533,16 @@ FluentOverlays := [].{
 		dismiss = props.on_dismiss.from_payload_by(Engine.const({}), |_, _| {})
 		Primitive.static_box(
 			{
-				layout: flyout_open_layout(placement_inset(props.placement)),
+				layout: flyout_open_layout_sized(
+					placement_inset(props.placement),
+					{
+						pad: props.pad,
+						min_w: props.min_w,
+						min_h: props.min_h,
+						max_w: props.max_w,
+						max_h: props.max_h,
+					},
+				),
 				paint: Primitive.Paint.{
 					fill_token: "@menu.fill",
 					border_token: "@menu.border",
@@ -478,7 +562,7 @@ FluentOverlays := [].{
 		)
 	}
 
-	## Pure-Roc Fluent 2 ToolTip (`tooltip.md`) attached to `owner`: radius 4,
+	## Pure-Roc Fluent 2 ToolTip attached to `owner`: radius 4,
 	## acrylic, 1 DIP `stroke.surface.flyout` border, padding 9 / 6 / 9 / 8 inside
 	## the border, `caption` text in `text.primary`, 320 DIP max width,
 	## `shadow.tooltip`, never focusable, `a11y-role="tooltip"`.
@@ -604,7 +688,72 @@ FluentOverlays := [].{
 		)
 	}
 
-	## Pure-Roc Fluent 2 ContentDialog (`dialog.md`): modal, centred over a
+	## Self-hosted coordinate-anchored Fluent 2 ToolTip styled with host-resolved
+	## `@tooltip.*` tokens. Accepts an arbitrary `Elem(ctx)` body (e.g. a
+	## multi-series chart crosshair readout), is click-through (`WS_EX_TRANSPARENT`),
+	## and repositions smoothly at 60 fps without recreating its popup HWND.
+	hosted_anchored_tooltip : AnchoredTooltipProps(ctx), Elem(ctx) -> Elem(ctx)
+	hosted_anchored_tooltip = |props, content| Primitive.static_box(
+		{
+			layout: Primitive.Layout.{
+				dir: Column,
+				pos: Absolute,
+				inset: placement_inset(props.placement),
+				pad: Primitive.Edges.{ top: 6.0, right: 9.0, bottom: 8.0, left: 9.0 },
+				max_w: Px(320.0),
+			},
+			paint: Primitive.Paint.{
+				fill_token: "@tooltip.fill",
+				border_token: "@tooltip.border",
+				border_width: Uniform(1.0),
+				radius: 4.0,
+			},
+			a11y: Primitive.A11y.{ role: Role(Tooltip) },
+			extra_attrs: hosted_overlay_root_attrs(Tooltip, props.open, props.placement)
+				.concat([
+					Engine.attr("spec-kind", "tooltip"),
+					Engine.attr("tooltip-trigger", "controlled"),
+					Engine.attr_s("overlay-anchor-rect", props.anchor.map(FluentOverlays.encode_anchor_rect)),
+					Engine.attr("overlay-anchor-space", FluentOverlays.encode_anchor_space(props.space)),
+					Engine.attr("overlay-gap-dip", props.gap_dip.to_str()),
+					Engine.attr_s("a11y-name", props.label),
+				]),
+		},
+		[Engine.when(props.open, || content, || empty_elem())],
+	)
+
+	## Self-hosted coordinate-anchored Fluent 2 Flyout styled with host-resolved
+	## `@menu.*` tokens. Focusable and light-dismissing on outside clicks or Escape,
+	## suitable for chart mark drill-down popovers and canvas inspectors.
+	hosted_anchored_flyout : AnchoredFlyoutProps(ctx), Elem(ctx) -> Elem(ctx)
+	hosted_anchored_flyout = |props, content| {
+		dismiss = props.on_dismiss.from_payload_by(Engine.const({}), |_, _| {})
+		Primitive.static_box(
+			{
+				layout: flyout_open_layout(placement_inset(props.placement)),
+				paint: Primitive.Paint.{
+					fill_token: "@menu.fill",
+					border_token: "@menu.border",
+					border_width: Uniform(1.0),
+					radius: 8.0,
+					clip: Bool.True,
+				},
+				a11y: Primitive.A11y.{ role: Role(Group) },
+				extra_attrs: hosted_overlay_root_attrs(Flyout, props.open, props.placement)
+					.concat([
+						Engine.attr("spec-kind", "flyout"),
+						Engine.attr_s("overlay-anchor-rect", props.anchor.map(FluentOverlays.encode_anchor_rect)),
+						Engine.attr("overlay-anchor-space", FluentOverlays.encode_anchor_space(props.space)),
+						Engine.attr("overlay-gap-dip", props.gap_dip.to_str()),
+						Engine.attr_s("a11y-name", props.label),
+						Engine.on("overlay-dismiss", dismiss),
+					]),
+			},
+			[Engine.when(props.open, || content, || empty_elem())],
+		)
+	}
+
+	## Pure-Roc Fluent 2 ContentDialog: modal, centered over a
 	## `background.smoke.default` smoke layer, 320..548 wide and 184..756 tall,
 	## radius 8, 1 DIP `stroke.surface.default` border (2 DIP `windowText` in HC),
 	## a 24 DIP `background.layer.alt` content area with a `subtitle` title and
@@ -631,16 +780,52 @@ FluentOverlays := [].{
 		Dialog => "dialog"
 	}
 
-	## Encode a [Placement] as its `overlay-placement` wire word.
+	## Encode a [Placement] as its canonical `overlay-placement` wire word.
 	encode_placement : Placement -> Str
 	encode_placement = |placement| match placement {
+		TopStart => "top-start"
+		Top => "top"
+		TopEnd => "top-end"
 		BottomStart => "bottom-start"
 		Bottom => "bottom"
-		Top => "top"
+		BottomEnd => "bottom-end"
+		LeftStart => "left-start"
+		Left => "left"
 		RightStart => "right-start"
+		Right => "right"
 		Auto => "auto"
 		Cursor => "cursor"
 		Center => "center"
+	}
+
+	## Encode an [AnchorRect] as its `overlay-anchor-rect` wire string (`"x,y,w,h"`),
+	## clamping negative sizes to `0`.
+	encode_anchor_rect : AnchorRect -> Str
+	encode_anchor_rect = |rect| {
+		w = if (rect.w < 0.0) 0.0 else rect.w
+		h = if (rect.h < 0.0) 0.0 else rect.h
+		"${rect.x.to_str()},${rect.y.to_str()},${w.to_str()},${h.to_str()}"
+	}
+
+	## Encode an [AnchorSpace] as its `overlay-anchor-space` wire word.
+	encode_anchor_space : AnchorSpace -> Str
+	encode_anchor_space = |space| match space {
+		ParentSpace => "parent"
+		WindowSpace => "window"
+	}
+
+	## Minimum and maximum width bounds in DIPs for a [DialogSize] preset.
+	## The host additionally clamps dialogs to `owner_client_rect.inset(12 * scale)`.
+	dialog_size_bounds : DialogSize -> { min_w : U32, max_w : U32 }
+	dialog_size_bounds = |size| match size {
+		Compact => { min_w: 320, max_w: 360 }
+		Standard => { min_w: 320, max_w: 548 }
+		Wide => { min_w: 480, max_w: 760 }
+		Max => { min_w: 480, max_w: 1200 }
+		Custom(w) => {
+			clamped = if (w < 320) 320 else if (w > 1200) 1200 else w
+			{ min_w: 320, max_w: clamped }
+		}
 	}
 
 	## Encode a [Backdrop] as its `overlay-backdrop` wire word.
@@ -660,7 +845,7 @@ FluentOverlays := [].{
 	}
 
 	## Whether the host light-dismisses an overlay kind on an outside press
-	## (`flyout.md` §3; dialogs have no light dismiss, tooltips never take input).
+	## (menus and flyouts light-dismiss; dialogs do not; tooltips never take input).
 	dismisses_on_outside : OverlayKind -> Bool
 	dismisses_on_outside = |kind| match kind {
 		Menu | Flyout => Bool.True
@@ -687,12 +872,18 @@ FluentOverlays := [].{
 	is_focusable_entry : MenuEntry -> Bool
 	is_focusable_entry = |entry| entry.enabled and entry.kind != Separator
 
+	## Whether a menu panel container itself should accept keyboard focus:
+	## only when the level has zero enabled non-separator items, so focus
+	## starts on and stays strictly on `MenuItem`s whenever items exist.
+	menu_panel_focusable : List(MenuEntry) -> Bool
+	menu_panel_focusable = |entries| !entries.any(FluentOverlays.is_focusable_entry)
+
 	## The first focusable row of a menu level, or `NoFocus` when every row is
 	## disabled or a separator.
 	first_focusable : List(MenuEntry) -> MenuFocus
 	first_focusable = |entries| scan_focusable(entries, 0, Next)
 
-	## Step keyboard focus within one menu level (`menu.md` §3): Down/Up move to
+	## Step keyboard focus within one menu level: Down/Up move to
 	## the next/previous focusable row and wrap, skipping separators and disabled
 	## rows (from `NoFocus` Down picks the first, Up the last); Home/End jump;
 	## Right opens a focused submenu; Left closes a submenu; Escape closes a
@@ -782,24 +973,38 @@ FluentOverlays := [].{
 		Disabled => menu.disabled
 	}
 
-	## Label indent of a menu level (`menu.md` §1): 0 with neither checks nor
+	## Label indent of a menu level in DIPs: 0 with neither checks nor
 	## icons, 28 with either, 56 with both.
 	menu_label_indent : Bool, Bool -> F32
 	menu_label_indent = |has_check, has_icon| (if (has_check) 28.0 else 0.0) + (if (has_icon) 28.0 else 0.0)
 
 	## Whether a key opens a menu button's menu besides click / Space / Enter:
-	## Alt+Down or F4 (`menu.md` §3, our rule matching SplitButton and ComboBox).
+	## Alt+Down or F4 (matching SplitButton and ComboBox).
 	is_menu_open_key : Primitive.KeyEvent -> Bool
 	is_menu_open_key = |key_ev|
 		(key_ev.key == "ArrowDown" and key_ev.mods.alt and !key_ev.mods.ctrl)
 			or (key_ev.key == "F4" and !key_ev.mods.alt and !key_ev.mods.ctrl and !key_ev.mods.shift)
 
 	## Whether a key requests a context menu: Shift+F10 or the ContextMenu
-	## (Application) key (`menu.md` §1).
+	## (Application) key.
 	is_context_menu_key : Primitive.KeyEvent -> Bool
 	is_context_menu_key = |key_ev|
 		(key_ev.key == "F10" and key_ev.mods.shift and !key_ev.mods.ctrl and !key_ev.mods.alt)
 			or key_ev.key == "ContextMenu"
+
+	## Apply a UIA `a11y-action` (`Expand`, `Collapse`, `Click`) to a menu button's `open` flag.
+	apply_menu_button_a11y_action : Bool, Bool, Try(Primitive.A11yActionEvent, Primitive.A11yActionDecodeError) -> Bool
+	apply_menu_button_a11y_action = |open, enabled, ev|
+		if !enabled {
+			open
+		} else {
+			match ev {
+				Ok(Expand) => Bool.True
+				Ok(Collapse) => Bool.False
+				Ok(Click) => !open
+				_ => open
+			}
+		}
 }
 
 MenuNav : {
@@ -881,9 +1086,10 @@ hosted_overlay_root_attrs = |kind, open, placement| [
 ## The overlay host replaces it with monitor-aware placement.
 placement_inset : FluentOverlays.Placement -> Primitive.Insets
 placement_inset = |placement| match placement {
-	BottomStart | Bottom => Primitive.Insets.{ top: Pct(100.0), left: Px(0.0) }
-	Top => Primitive.Insets.{ bottom: Pct(100.0), left: Px(0.0) }
-	RightStart => Primitive.Insets.{ top: Px(0.0), left: Pct(100.0) }
+	BottomStart | Bottom | BottomEnd => Primitive.Insets.{ top: Pct(100.0), left: Px(0.0) }
+	TopStart | Top | TopEnd => Primitive.Insets.{ bottom: Pct(100.0), left: Px(0.0) }
+	RightStart | Right => Primitive.Insets.{ top: Px(0.0), left: Pct(100.0) }
+	LeftStart | Left => Primitive.Insets.{ top: Px(0.0), right: Pct(100.0) }
 	Auto | Cursor | Center => Primitive.Insets.{ top: Px(0.0), left: Px(0.0) }
 }
 
@@ -899,7 +1105,7 @@ overlay_layout = |open, placement, open_layout| {
 	}
 }
 
-## MenuFlyoutPresenter (`menu.md` §1): padding 0 / 2 / 0 / 2, min 96 x 32.
+## MenuFlyoutPresenter layout: padding 0 / 2 / 0 / 2, min 96 x 32.
 menu_open_layout : Primitive.Insets -> Primitive.Layout
 menu_open_layout = |inset| Primitive.Layout.{
 	dir: Column,
@@ -910,27 +1116,40 @@ menu_open_layout = |inset| Primitive.Layout.{
 	min_h: Px(32.0),
 }
 
-## FlyoutPresenter (`flyout.md` §1): WinUI padding 16 / 15 / 16 / 17 inside the border, min 96 x 40, max 456 x 758.
-flyout_open_layout : Primitive.Insets -> Primitive.Layout
-flyout_open_layout = |inset| Primitive.Layout.{
+## FlyoutPresenter layout with configurable padding and min/max bounds.
+flyout_open_layout_sized : Primitive.Insets, { pad : Primitive.Edges, min_w : Primitive.Dim, min_h : Primitive.Dim, max_w : Primitive.Dim, max_h : Primitive.Dim } -> Primitive.Layout
+flyout_open_layout_sized = |inset, sizing| Primitive.Layout.{
 	dir: Column,
 	pos: Absolute,
 	inset,
-	pad: Primitive.Edges.{ top: 15.0, right: 16.0, bottom: 17.0, left: 16.0 },
-	min_w: Px(96.0),
-	min_h: Px(40.0),
-	max_w: Px(456.0),
-	max_h: Px(758.0),
+	pad: sizing.pad,
+	min_w: sizing.min_w,
+	min_h: sizing.min_h,
+	max_w: sizing.max_w,
+	max_h: sizing.max_h,
 }
 
-## ContentDialog (`dialog.md` §1): min 320 x 184, max 548 x 756.
-dialog_open_layout : Primitive.Insets -> Primitive.Layout
-dialog_open_layout = |inset| Primitive.Layout.{
+## FlyoutPresenter layout: WinUI padding 16 / 15 / 16 / 17 inside the border, min 96 x 40, max 456 x 758.
+flyout_open_layout : Primitive.Insets -> Primitive.Layout
+flyout_open_layout = |inset| flyout_open_layout_sized(
+	inset,
+	{
+		pad: Primitive.Edges.{ top: 15.0, right: 16.0, bottom: 17.0, left: 16.0 },
+		min_w: Px(96.0),
+		min_h: Px(40.0),
+		max_w: Px(456.0),
+		max_h: Px(758.0),
+	},
+)
+
+## ContentDialog layout with configurable `min_w`/`max_w` bounds.
+dialog_open_layout_sized : Primitive.Insets, U32, U32 -> Primitive.Layout
+dialog_open_layout_sized = |inset, min_w, max_w| Primitive.Layout.{
 	dir: Column,
 	pos: Absolute,
 	inset,
-	min_w: Px(320.0),
-	max_w: Px(548.0),
+	min_w: Px(min_w.to_f32()),
+	max_w: Px(max_w.to_f32()),
 	min_h: Px(184.0),
 	max_h: Px(756.0),
 }
@@ -1067,6 +1286,20 @@ nav_open_sub = |nav, path|
 		{ ..nav, pending: NoPending }
 	} else {
 		{ ..nav, open: path, pending: NoPending }
+	}
+
+## Apply a UIA `a11y-action` (`Expand`, `Collapse`, `Click`) to a submenu trigger row.
+nav_on_a11y_action : MenuNav, List(U64), Bool, Try(Primitive.A11yActionEvent, Primitive.A11yActionDecodeError) -> MenuNav
+nav_on_a11y_action = |nav, path, enabled, ev|
+	if !enabled {
+		nav
+	} else {
+		match ev {
+			Ok(Expand) => nav_open_sub(nav, path)
+			Ok(Collapse) => nav_close_sub(nav, path)
+			Ok(Click) => if (has_prefix(nav.open, path)) nav_close_sub(nav, path) else nav_open_sub(nav, path)
+			_ => nav
+		}
 	}
 
 ## Pointer hover enters or leaves the row at `path`.
@@ -1274,7 +1507,7 @@ menu_panel = |reference, local, chain, items, dismiss, tokens| {
 	Primitive.box(
 		{
 			layout: Engine.const(Primitive.Layout.{ dir: Column }),
-			input: { focusable: Engine.const(Bool.True), on_key_down: Handle(on_key) },
+			input: { focusable: entries.map(FluentOverlays.menu_panel_focusable), on_key_down: Handle(on_key) },
 			reference: panel_ref(reference, chain),
 		},
 		$rows,
@@ -1396,6 +1629,10 @@ menu_item_box = |site, row, dismiss| {
 			Ok(key_ev) => nav_on_key(current, chain, current_entries, key_ev)
 			Err(_) => current
 		},
+	)
+	on_a11y = local.set_value_by(
+		row.enabled,
+		|current, enabled, ev| nav_on_a11y_action(current, path, enabled, ev),
 	)
 
 	visual = { nav, enabled: row.enabled, tokens }.Engine.Signal.map(
@@ -1542,7 +1779,7 @@ menu_item_box = |site, row, dismiss| {
 
 	Primitive.box(
 		{
-			# Item margin 4 / 2 / 4 / 2 and WinUI narrow padding 11 / 4 / 11 / 5 (`menu.md` §1),
+			# Item margin 4 / 2 / 4 / 2 and WinUI narrow padding 11 / 4 / 11 / 5,
 			# less the 2 DIP focus-ring border reserved on every side.
 			layout: Engine.const(
 				Primitive.Layout.{
@@ -1563,6 +1800,7 @@ menu_item_box = |site, row, dismiss| {
 				on_pointer_down: Handle(on_down),
 				on_pointer_up: Handle(on_up),
 				on_key_down: Handle(on_key),
+				on_a11y_action: if (is_submenu) Handle(on_a11y) else NoHandler,
 			},
 			reference: item_ref(reference, path),
 		},
@@ -1570,7 +1808,7 @@ menu_item_box = |site, row, dismiss| {
 	)
 }
 
-## A cascading submenu presenter anchored to its row (`menu.md` §1 Submenu placement).
+## A cascading submenu presenter anchored to its parent row.
 submenu_overlay : Str, Engine.State(ctx, MenuNav), List(U64), List(FluentOverlays.MenuItem(ctx)), Signal(ctx, Str), Signal(ctx, Bool), HandlerOf(ctx, {}), Signal(ctx, FluentOverlays.OverlayTokens) -> Elem(ctx)
 submenu_overlay = |reference, local, path, items, label, open, dismiss, tokens| Primitive.box(
 	{
@@ -1632,6 +1870,10 @@ menu_button_view = |title, props, items, tokens| Engine.state(
 				_ => s
 			},
 		)
+		on_a11y = local.set_value_by(
+			enabled_l,
+			|s, enabled, ev| { ..s, open: FluentOverlays.apply_menu_button_a11y_action(s.open, enabled, ev), pressed: Bool.False },
+		)
 		on_dismiss = local.set_value(|s, _| { ..s, open: Bool.False })
 
 		visual = { local: state, enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
@@ -1677,7 +1919,7 @@ menu_button_view = |title, props, items, tokens| Engine.state(
 				}
 			},
 		)
-		# Elevation border (`button.md`): a 1 DIP bottom (Light) or top (Dark Standard) band.
+		# Elevation border: a 1 DIP bottom (Light) or top (Dark Standard) band.
 		show_elev = visual.map(
 			|v| !v.t.high_contrast and !v.focused and v.colors.bottom_border != v.colors.border and v.colors.bottom_border.a > 0,
 		)
@@ -1744,6 +1986,7 @@ menu_button_view = |title, props, items, tokens| Engine.state(
 					on_pointer_down: Handle(on_down),
 					on_pointer_up: Handle(on_up),
 					on_key_down: Handle(on_key),
+					on_a11y_action: Handle(on_a11y),
 				},
 				reference: props.reference,
 				extra_attrs: [
@@ -1753,7 +1996,7 @@ menu_button_view = |title, props, items, tokens| Engine.state(
 			},
 			[
 				Primitive.text(title_l, { style: visual.map(|v| text_paint_aligned(v.t.base.typography.body, v.colors.text, Center, Ellipsis)) }),
-				# AnimatedChevronDownSmall fallback: U+E96E at 8 in a 12 x 12 box (`menu.md` §1).
+				# AnimatedChevronDownSmall fallback: U+E96E at 8 DIP in a 12 x 12 box.
 				Primitive.text(
 					Engine.const("\u(E96E)"),
 					{
@@ -1825,7 +2068,7 @@ hosted_menu_panel = |reference, local, chain, items, dismiss| {
 	}
 	Primitive.static_box(
 		{
-			input: { focusable: Focusable, on_key_down: Handle(on_key) },
+			input: { focusable: FocusableS(entries.map(FluentOverlays.menu_panel_focusable)), on_key_down: Handle(on_key) },
 			reference: panel_ref(reference, chain),
 		},
 		$rows,
@@ -1936,6 +2179,10 @@ hosted_menu_item_box = |site, row, dismiss| {
 			Ok(key_ev) => nav_on_key(current, chain, current_entries, key_ev)
 			Err(_) => current
 		},
+	)
+	on_a11y = local.set_value_by(
+		row.enabled,
+		|current, enabled, ev| nav_on_a11y_action(current, path, enabled, ev),
 	)
 
 	check_slot =
@@ -2106,6 +2353,7 @@ hosted_menu_item_box = |site, row, dismiss| {
 				on_click: OnClick(row.on_click),
 				on_hover_change: Handle(on_hover),
 				on_key_down: Handle(on_key),
+				on_a11y_action: if (is_submenu) Handle(on_a11y) else NoHandler,
 			},
 			reference: item_ref(reference, path),
 			extra_attrs: [
@@ -2315,6 +2563,10 @@ hosted_menu_button_view = |title, props, items| Engine.state(
 				_ => open
 			},
 		)
+		on_a11y = local.set_value_by(
+			enabled_l,
+			|open, enabled, ev| FluentOverlays.apply_menu_button_a11y_action(open, enabled, ev),
+		)
 		on_dismiss = local.set_value(|_, _| Bool.False)
 		a11y_name = { title: title_l, tooltip: tooltip_l }.Engine.Signal.map(|{ title: name, tooltip: desc }| if (name.is_empty()) desc else name)
 		focus_return = Engine.watch_changes(
@@ -2337,12 +2589,12 @@ hosted_menu_button_view = |title, props, items| Engine.state(
 			{
 				layout: Primitive.Layout.{
 					dir: Row,
-					gap: 8.0,
-					pad: Primitive.Edges.{ top: 5.0, right: 11.0, bottom: 6.0, left: 11.0 },
+					gap_token: "@space.gap",
+					pad_token: "@space.pad-y,@space.pad-x",
 					align: Center,
 					justify: Center,
 					shrink: 0.0,
-					min_h: Px(32.0),
+					min_h_token: "@size.control-h",
 				},
 				paint: chrome.box_paint,
 				a11y: Primitive.A11y.{ role: Role(Button) },
@@ -2351,6 +2603,7 @@ hosted_menu_button_view = |title, props, items| Engine.state(
 					capture_pointer: CaptureOnPress,
 					on_click: OnClick(on_click),
 					on_key_down: Handle(on_key),
+					on_a11y_action: Handle(on_a11y),
 				},
 				reference: props.reference,
 				extra_attrs: [
@@ -2365,7 +2618,7 @@ hosted_menu_button_view = |title, props, items| Engine.state(
 			},
 			[
 				Primitive.static_text(title_l, { layout: Primitive.Layout.{ shrink: 0.0 }, style: chrome.text_paint }),
-				# AnimatedChevronDownSmall fallback: U+E96E at 8 in a 12 x 12 box (`menu.md` §1).
+				# AnimatedChevronDownSmall fallback: U+E96E at 8 DIP in a 12 x 12 box.
 				Primitive.static_text_literal(
 					"\u(E96E)",
 					{
@@ -2383,14 +2636,72 @@ hosted_menu_button_view = |title, props, items| Engine.state(
 hosted_dialog_view : FluentOverlays.DialogProps(ctx), Elem(ctx) -> Elem(ctx)
 hosted_dialog_view = |props, content| {
 	close = props.on_close_request.from_payload_by(Engine.const({}), |_, _| {})
-	has_footer = match props.footer {
-		NoFooter => Bool.False
-		Footer(_) => Bool.True
-	}
+	bounds = FluentOverlays.dialog_size_bounds(props.size)
 	has_subtitle = props.subtitle.map(|text| !text.is_empty())
 	title_elem = Primitive.static_text(
 		props.title,
-		{ style: Primitive.TextPaint.{ text_style: "subtitle", text_tone: "primary" } },
+		{
+			layout: Primitive.Layout.{ grow: 1.0, min_w: Px(0.0) },
+			style: Primitive.TextPaint.{ text_style: "subtitle", text_tone: "primary" },
+		},
+	)
+	close_button = if props.dismiss_on_outside {
+		Primitive.static_box(
+			{
+				layout: Primitive.Layout.{
+					dir: Row,
+					w: Px(32.0),
+					h: Px(32.0),
+					align: Center,
+					justify: Center,
+					shrink: 0.0,
+				},
+				paint: Primitive.Paint.{
+					fill_token: "@subtle.transparent",
+					hover_fill: "@subtle.secondary",
+					pressed_fill: "@subtle.tertiary",
+					focus_border: "@stroke.focus.outer",
+					radius: 4.0,
+				},
+				a11y: Primitive.A11y.{ role: Role(Button), name: "Close dialog" },
+				input: {
+					focusable: Focusable,
+					capture_pointer: CaptureOnPress,
+					on_click: OnClickRaw(close),
+				},
+				extra_attrs: [
+					Engine.attr("spec-kind", "dialog-close"),
+					Engine.attr("a11y-actions", "click,focus"),
+				],
+			},
+			[
+				Primitive.static_text_literal(
+					"\u(E8BB)",
+					{
+						style: Primitive.TextPaint.{
+							font_family: "Segoe Fluent Icons",
+							font_size: 12.0,
+							color_token: "@text.primary",
+							align: Center,
+							wrap: NoWrap,
+						},
+					},
+				),
+			],
+		)
+	} else {
+		empty_elem()
+	}
+	title_row = Primitive.static_box(
+		{
+			layout: Primitive.Layout.{
+				dir: Row,
+				justify: Between,
+				align: Start,
+				gap: 12.0,
+			},
+		},
+		[title_elem, close_button],
 	)
 	subtitle_elem = Engine.when(
 		has_subtitle,
@@ -2401,39 +2712,52 @@ hosted_dialog_view = |props, content| {
 		|| empty_elem(),
 	)
 	header = Primitive.static_box(
-		{ layout: Primitive.Layout.{ dir: Column, gap: 4.0 } },
-		[title_elem, subtitle_elem],
-	)
-	content_area = Primitive.static_box(
 		{
 			layout: Primitive.Layout.{
 				dir: Column,
-				gap: 12.0,
-				pad: Primitive.edges_all(24.0),
-				grow: 1.0,
+				gap: 4.0,
+				shrink: 0.0,
+				pad: Primitive.Edges.{ top: 24.0, right: 24.0, bottom: 12.0, left: 24.0 },
 			},
-			paint: Primitive.Paint.{
-				fill_token: "@dialog.content",
-				border_token: if (has_footer) "@dialog.separator" else "",
-				border_width: PerEdge(Primitive.Edges.{ bottom: if (has_footer) 1.0 else 0.0 }),
-			},
+			paint: Primitive.Paint.{ fill_token: "@dialog.content" },
+			extra_attrs: [Engine.attr("spec-kind", "dialog-header")],
 		},
-		[header, content],
+		[title_row, subtitle_elem],
+	)
+	scroll_body = Primitive.static_scroll(
+		{
+			axis: Y,
+			layout: Primitive.Layout.{
+				dir: Column,
+				grow: 1.0,
+				min_h: Px(0.0),
+				pad: Primitive.Edges.{ top: 0.0, right: 24.0, bottom: 24.0, left: 24.0 },
+			},
+			paint: Primitive.Paint.{ fill_token: "@dialog.content" },
+			extra_attrs: [Engine.attr("spec-kind", "dialog-body")],
+		},
+		[content],
 	)
 	areas = match props.footer {
-		NoFooter => [content_area]
+		NoFooter => [header, scroll_body]
 		Footer(footer) => [
-			content_area,
+			header,
+			scroll_body,
 			Primitive.static_box(
 				{
 					layout: Primitive.Layout.{
 						dir: Row,
 						gap: 8.0,
+						shrink: 0.0,
 						pad: Primitive.edges_all(24.0),
 						align: Center,
 						justify: End,
 					},
-					paint: Primitive.Paint.{ fill_token: "@dialog.footer" },
+					paint: Primitive.Paint.{
+						fill_token: "@dialog.footer",
+						border_token: "@dialog.separator",
+						border_width: PerEdge(Primitive.Edges.{ top: 1.0 }),
+					},
 					extra_attrs: [Engine.attr("spec-kind", "dialog-footer")],
 				},
 				[footer],
@@ -2442,12 +2766,29 @@ hosted_dialog_view = |props, content| {
 	}
 	body = Engine.when(
 		props.open,
-		|| Primitive.static_box({ layout: Primitive.Layout.{ dir: Column, grow: 1.0 } }, areas),
+		|| Primitive.static_box({ layout: Primitive.Layout.{ dir: Column, grow: 1.0, min_h: Px(0.0) } }, areas),
 		|| empty_elem(),
 	)
+	children = if props.initial_focus.is_empty() and props.return_focus.is_empty() {
+		[body]
+	} else {
+		focus_sync = Engine.watch_changes(
+			props.open,
+			|is_open|
+				if is_open and !props.initial_focus.is_empty() {
+					[Engine.command(Focus(props.initial_focus))]
+				} else if !is_open and !props.return_focus.is_empty() {
+					[Engine.command(Focus(props.return_focus))]
+				} else {
+					[]
+				},
+			Engine.ignore({}),
+		)
+		[body, focus_sync]
+	}
 	Primitive.static_box(
 		{
-			layout: dialog_open_layout(placement_inset(Center)),
+			layout: dialog_open_layout_sized(placement_inset(Center), bounds.min_w, bounds.max_w),
 			paint: Primitive.Paint.{
 				fill_token: "@dialog.fill",
 				border_token: "@dialog.border",
@@ -2456,25 +2797,33 @@ hosted_dialog_view = |props, content| {
 				clip: Bool.True,
 			},
 			a11y: Primitive.A11y.{ role: Role(Dialog) },
-			extra_attrs: hosted_overlay_root_attrs(Dialog, props.open, Center)
-				.concat([
-					Engine.attr("spec-kind", "dialog"),
-					Engine.attr("a11y-modal", "true"),
-					Engine.attr_s("a11y-name", props.title),
-					Engine.attr_s("dialog-title", props.title),
-					Engine.attr_s("dialog-subtitle", props.subtitle),
-					Engine.attr("overlay-smoke", "@smoke"),
-					Engine.on("overlay-dismiss", close),
-					Engine.on("close-request", close),
-				]),
+			extra_attrs: [
+				Engine.attr("overlay-kind", "dialog"),
+				Engine.attr_s("overlay-open", props.open.map(bool_word)),
+				Engine.attr("overlay-placement", "center"),
+				Engine.attr("overlay-backdrop", "smoke"),
+				Engine.attr("overlay-dismiss-on-outside", bool_word(props.dismiss_on_outside)),
+				Engine.attr("overlay-modal", "true"),
+				Engine.attr("overlay-min-w", bounds.min_w.to_str()),
+				Engine.attr("overlay-max-w", bounds.max_w.to_str()),
+				Engine.attr("spec-kind", "dialog"),
+				Engine.attr("a11y-modal", "true"),
+				Engine.attr_s("a11y-name", props.title),
+				Engine.attr_s("dialog-title", props.title),
+				Engine.attr_s("dialog-subtitle", props.subtitle),
+				Engine.attr("overlay-smoke", "@smoke"),
+				Engine.on("overlay-dismiss", close),
+				Engine.on("close-request", close),
+			],
 		},
-		[body],
+		children,
 	)
 }
 
 dialog_view : FluentOverlays.DialogProps(ctx), Elem(ctx), Signal(ctx, FluentOverlays.OverlayTokens) -> Elem(ctx)
 dialog_view = |props, content, tokens| {
 	close = props.on_close_request.from_payload_by(Engine.const({}), |_, _| {})
+	bounds = FluentOverlays.dialog_size_bounds(props.size)
 	has_footer = match props.footer {
 		NoFooter => Bool.False
 		Footer(_) => Bool.True
@@ -2544,13 +2893,16 @@ dialog_view = |props, content, tokens| {
 	)
 	Primitive.box(
 		{
-			layout: props.open.map(|open| overlay_layout(open, Center, dialog_open_layout)),
+			layout: props.open.map(|open| overlay_layout(open, Center, |inset| dialog_open_layout_sized(inset, bounds.min_w, bounds.max_w))),
 			paint: { open: props.open, tokens }.Engine.Signal.map(
 				|{ open, tokens: t }| surface_paint(open, t.dialog.fill, t.dialog.border, t.dialog.border_width, 8.0, Bool.True),
 			),
 			a11y: props.title.map(|name| Primitive.A11y.{ role: Role(Dialog), name }),
 			extra_attrs: overlay_root_attrs(Dialog, props.open, Center, tokens)
 				.concat([
+					Engine.attr("overlay-dismiss-on-outside", bool_word(props.dismiss_on_outside)),
+					Engine.attr("overlay-min-w", bounds.min_w.to_str()),
+					Engine.attr("overlay-max-w", bounds.max_w.to_str()),
 					Engine.attr("spec-kind", "dialog"),
 					Engine.attr("a11y-modal", "true"),
 					Engine.attr_s("overlay-smoke", tokens.map(|t| FluentTokens.format_rgba(t.dialog.smoke))),
@@ -2581,7 +2933,7 @@ expect {
 		and kinds.map(|kind| FluentOverlays.shadow_preset(kind, hc)) == [NoShadow, NoShadow, NoShadow, NoShadow]
 }
 
-## Light overlay tokens match `tokens.json` `color.light` / `material` exactly.
+## Light overlay tokens match Fluent 2 Light surface and material colors.
 expect {
 	t = FluentOverlays.default_light
 	hex = FluentTokens.format_rgba
@@ -2638,7 +2990,7 @@ expect {
 		and !t.dark
 }
 
-## Dark overlay tokens match `tokens.json` `color.dark` / `material` exactly.
+## Dark overlay tokens match Fluent 2 Dark surface and material colors.
 expect {
 	t = FluentOverlays.default_dark
 	hex = FluentTokens.format_rgba
@@ -2828,7 +3180,7 @@ expect {
 		and focus_in_level(opened, []) == NoFocus
 }
 
-## Row visual precedence, label indents, and opening / context-menu keys follow `menu.md`.
+## Row visual precedence, label indents, and opening/context-menu keys match Fluent 2 menu rules.
 expect {
 	k = |key, mods| Primitive.KeyEvent.{ key, mods }
 	none = Primitive.KeyMods.{}
@@ -2924,7 +3276,7 @@ expect {
 	bytes > 0
 }
 
-## Uncontrolled self-hosted Wave 4A wrappers (`hosted_uncontrolled_menu_button`,
+## Uncontrolled self-hosted overlay wrappers (`hosted_uncontrolled_menu_button`,
 ## `hosted_uncontrolled_context_menu`, and `hosted_dialog`) compile in any `ctx`,
 ## keep `Elem(ctx)` children without lifting, and mount cleanly via Engine.mounts.
 expect {
@@ -3063,6 +3415,226 @@ expect {
 		and (crit.box_paint.fill_token, crit.box_paint.hover_fill, crit.text_paint.color_token)
 			== ("@critical.default", "@critical.secondary", "@critical.text")
 		and hosted_bytes > 0
+}
+
+## UIA `Expand`, `Collapse`, and `Click` actions open, close, and toggle `menu_button` and
+## `submenu` triggers while respecting `enabled` and ignoring unrelated actions.
+expect {
+	sub_opened = nav_on_a11y_action(initial_nav, [4], Bool.True, Ok(Expand))
+	sub_closed = nav_on_a11y_action(sub_opened, [4], Bool.True, Ok(Collapse))
+	sub_toggled_on = nav_on_a11y_action(initial_nav, [4], Bool.True, Ok(Click))
+	sub_toggled_off = nav_on_a11y_action(sub_toggled_on, [4], Bool.True, Ok(Click))
+	sub_disabled = nav_on_a11y_action(initial_nav, [4], Bool.False, Ok(Expand))
+	sub_ignored = nav_on_a11y_action(initial_nav, [4], Bool.True, Err(UnknownAction("noop")))
+
+	FluentOverlays.apply_menu_button_a11y_action(Bool.False, Bool.True, Ok(Expand)) == Bool.True
+		and FluentOverlays.apply_menu_button_a11y_action(Bool.True, Bool.True, Ok(Expand)) == Bool.True
+		and FluentOverlays.apply_menu_button_a11y_action(Bool.True, Bool.True, Ok(Collapse)) == Bool.False
+		and FluentOverlays.apply_menu_button_a11y_action(Bool.False, Bool.True, Ok(Collapse)) == Bool.False
+		and FluentOverlays.apply_menu_button_a11y_action(Bool.False, Bool.True, Ok(Click)) == Bool.True
+		and FluentOverlays.apply_menu_button_a11y_action(Bool.True, Bool.True, Ok(Click)) == Bool.False
+		and FluentOverlays.apply_menu_button_a11y_action(Bool.False, Bool.False, Ok(Expand)) == Bool.False
+		and FluentOverlays.apply_menu_button_a11y_action(Bool.True, Bool.False, Ok(Collapse)) == Bool.True
+		and FluentOverlays.apply_menu_button_a11y_action(Bool.False, Bool.True, Ok(Increment)) == Bool.False
+		and FluentOverlays.apply_menu_button_a11y_action(Bool.True, Bool.True, Err(UnknownAction("bad"))) == Bool.True
+		and sub_opened.open == [4]
+		and sub_closed.open == []
+		and sub_toggled_on.open == [4]
+		and sub_toggled_off.open == []
+		and sub_disabled.open == []
+		and sub_ignored.open == []
+}
+
+## All 12 canonical placements, coordinate anchor encoders, `DialogSize` presets,
+## coordinate-anchored tooltips/flyouts, and the 3-region upgraded `hosted_dialog`
+## encode and mount cleanly.
+expect {
+	placements = [
+		TopStart,
+		Top,
+		TopEnd,
+		BottomStart,
+		Bottom,
+		BottomEnd,
+		LeftStart,
+		Left,
+		RightStart,
+		Right,
+		Auto,
+		Cursor,
+		Center,
+	]
+	encoded_placements = placements.map(FluentOverlays.encode_placement)
+	expected_placements = [
+		"top-start",
+		"top",
+		"top-end",
+		"bottom-start",
+		"bottom",
+		"bottom-end",
+		"left-start",
+		"left",
+		"right-start",
+		"right",
+		"auto",
+		"cursor",
+		"center",
+	]
+	pt = FluentOverlays.AnchorRect.{ x: 120.0, y: 48.0 }
+	box = FluentOverlays.AnchorRect.{ x: 10.0, y: 20.0, w: 80.0, h: 32.0 }
+	neg = FluentOverlays.AnchorRect.{ x: 5.0, y: 6.0, w: -4.0, h: -2.0 }
+	size_bounds = [Compact, Standard, Wide, Max].map(FluentOverlays.dialog_size_bounds)
+	mounted = Engine.mounts(
+		Engine.program(
+			|| Engine.state(
+				{ open: Bool.True, anchor: pt },
+				|local| {
+					open = local.signal().map(|s| s.open)
+					anchor = local.signal().map(|s| s.anchor)
+					close = local.set_value(|s, _| { ..s, open: Bool.False })
+					Primitive.static_box(
+						{ layout: { dir: Column, gap: 8.0 } },
+						[
+							FluentOverlays.hosted_anchored_tooltip(
+								{
+									open,
+									anchor,
+									space: ParentSpace,
+									placement: TopEnd,
+									gap_dip: 8,
+									label: Engine.const("Crosshair readout"),
+								},
+								Primitive.static_text_literal("Series A: 42.5", {}),
+							),
+							FluentOverlays.hosted_anchored_flyout(
+								{
+									open,
+									anchor,
+									on_dismiss: close,
+									space: WindowSpace,
+									placement: LeftStart,
+									gap_dip: 6,
+									label: Engine.const("Point drill-down"),
+								},
+								Primitive.static_text_literal("Inspect point", {}),
+							),
+							FluentOverlays.hosted_dialog(
+								{
+									title: Engine.const("Export Workspace"),
+									subtitle: Engine.const("Choose output format and options."),
+									open,
+									on_close_request: close,
+									size: Wide,
+									dismiss_on_outside: Bool.True,
+									initial_focus: "export-confirm",
+									return_focus: "export-trigger",
+									footer: Footer(Primitive.static_text_literal("Export", {})),
+								},
+								Primitive.static_text_literal("Scrollable dialog body content", {}),
+							),
+						],
+					)
+				},
+			),
+		),
+	)
+	encoded_placements == expected_placements
+		and FluentOverlays.encode_anchor_rect(pt) == "120,48,0,0"
+		and FluentOverlays.encode_anchor_rect(box) == "10,20,80,32"
+		and FluentOverlays.encode_anchor_rect(neg) == "5,6,0,0"
+		and [ParentSpace, WindowSpace].map(FluentOverlays.encode_anchor_space) == ["parent", "window"]
+		and size_bounds == [
+			{ min_w: 320, max_w: 360 },
+			{ min_w: 320, max_w: 548 },
+			{ min_w: 480, max_w: 760 },
+			{ min_w: 480, max_w: 1200 },
+		]
+		and mounted > 0
+}
+
+## `menu_panel_focusable` is `False` whenever enabled items exist and `True` only when zero
+## enabled items exist; `hosted_flyout` supports compact and wide layout overrides.
+expect {
+	enabled_action : FluentOverlays.MenuEntry
+	enabled_action = { kind: Action, enabled: Bool.True, label: "Open" }
+	disabled_action : FluentOverlays.MenuEntry
+	disabled_action = { kind: Action, enabled: Bool.False, label: "Disabled" }
+	sep : FluentOverlays.MenuEntry
+	sep = { kind: Separator, enabled: Bool.True, label: "" }
+
+	compact_layout = flyout_open_layout_sized(
+		placement_inset(RightStart),
+		{
+			pad: Primitive.edges_all(4.0),
+			min_w: Px(36.0),
+			min_h: Px(40.0),
+			max_w: Px(44.0),
+			max_h: Px(758.0),
+		},
+	)
+	wide_layout = flyout_open_layout_sized(
+		placement_inset(BottomStart),
+		{
+			pad: Primitive.Edges.{ top: 15.0, right: 16.0, bottom: 17.0, left: 16.0 },
+			min_w: Px(96.0),
+			min_h: Px(40.0),
+			max_w: Px(760.0),
+			max_h: Px(758.0),
+		},
+	)
+
+	mounted = Engine.mounts(
+		Engine.program(
+			|| Engine.state(
+				Bool.True,
+				|local| {
+					close = local.set_value(|_, _| Bool.False)
+					Primitive.static_box(
+						{},
+						[
+							FluentOverlays.hosted_flyout(
+								{
+									open: local.signal(),
+									on_dismiss: close,
+									placement: RightStart,
+									pad: Primitive.edges_all(4.0),
+									min_w: Px(36.0),
+									max_w: Px(44.0),
+								},
+								Primitive.static_text_literal("+", {}),
+							),
+							FluentOverlays.hosted_flyout(
+								{
+									open: local.signal(),
+									on_dismiss: close,
+									placement: BottomStart,
+									max_w: Px(760.0),
+								},
+								Primitive.static_text_literal("Wide", {}),
+							),
+							FluentOverlays.hosted_menu_surface(
+								{ reference: "m1", open: local.signal(), on_dismiss: close },
+								[MenuAction({ key: "a", label: Engine.const("Action"), on_select: close })],
+							),
+							FluentOverlays.hosted_menu_surface(
+								{ reference: "m2", open: local.signal(), on_dismiss: close },
+								[],
+							),
+						],
+					)
+				},
+			),
+		),
+	)
+
+	FluentOverlays.menu_panel_focusable([])
+		and FluentOverlays.menu_panel_focusable([sep, disabled_action])
+		and !FluentOverlays.menu_panel_focusable([sep, disabled_action, enabled_action])
+		and compact_layout.min_w == Px(36.0)
+		and compact_layout.max_w == Px(44.0)
+		and compact_layout.pad == Primitive.edges_all(4.0)
+		and wide_layout.max_w == Px(760.0)
+		and mounted > 0
 }
 
 aquatic_palette : SystemFacts.ContrastPalette

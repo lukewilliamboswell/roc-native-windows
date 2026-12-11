@@ -6,7 +6,13 @@ import engine.Engine exposing [Elem, In, Signal]
 import FileWire as Wire
 import engine.WireCodec
 
-## Worker tasks: registered Roc functions an app runs off the page's thread.
+## Background Roc tasks, streaming tasks, and prepared stateful workers.
+##
+## **When to use:** Offload CPU-heavy work, file streaming, subprocesses (`Cmd`),
+## or TCP/TLS I/O (`Tcp`) off the UI thread.
+## **Where to start:** Add `Grants.workers` to `grants`, declare a task with
+## `Worker.task` or `Worker.stream`, register it via `Program.with_workers`, and
+## bind it to UI state with `Worker.resource`.
 ##
 ## A [Task] is a name and a function `run!` from an input to a `Try` of an
 ## output and the task's own error, made with `task` from a props record.
@@ -24,20 +30,19 @@ import engine.WireCodec
 ## when the job starts. A writable snapshot arrives as a read-only file.
 ## Keep its save target on the page and save the job's output from a
 ## result turn. A task, but not a preparation, may also wait on the outside
-## world: sleep (`System.sleep!`), talk over a connection (`Win.Tcp`) or
-## run another program (`Win.Cmd`). A job reports nothing until it
+## world: sleep (`System.sleep!`), talk over a connection (`Tcp`) or
+## run another program (`Cmd`). A job reports nothing until it
 ## answers, unless it is a streaming task's (below).
 ##
 ## The page and each worker run the same compiled module, so both know the
-## types of every task: inputs, outputs and errors cross as `Wire` payloads
-## the compiler derives, and an app writes no codec. A type crosses if it is
-## `Wire.Sendable`: numbers, `Bool`, `Str`, lists, sets, dictionaries,
-## records, tuples, tag unions, files (as handles, never their bytes), and
-## nominal types that declare `parser_for : _` and `encoder_for : _`.
-## Functions, states and signals do not, and using one is a
-## compile error at the task's declaration. Send bulk bytes as `Wire.Bytes`,
-## which crosses as one block. A task that cannot fail names its error
-## [Never].
+## types of every task: inputs, outputs and errors cross as `Advanced.Wire`
+## payloads the compiler derives, and an app writes no codec. A type crosses
+## if it is `Advanced.Wire.Sendable`: numbers, `Bool`, `Str`, lists, sets,
+## dictionaries, records, tuples, tag unions, files (as handles, never their
+## bytes), and nominal types that declare `parser_for : _` and `encoder_for : _`.
+## Functions, states and signals do not, and using one is a compile error at
+## the task's declaration. Send bulk bytes as `Advanced.Wire.Bytes`, which
+## crosses as one block. A task that cannot fail names its error [Never].
 ##
 ## One execution of a task is a job, and a job runs in an instance that
 ## shares nothing with the page but the input it is sent, possibly one that
@@ -113,7 +118,7 @@ Worker := [].{
 	## goes to the page's console). `Lost(ResourceLimit)` includes a request
 	## or a job that exceeded a file attachment limit. A crash in a job is `Lost`, never
 	## `Failed`: `Failed` is only what `run!` chose to answer.
-	Error(error) : [Failed(error), Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)]
+	Error(error) : [Failed(error), NotGranted, Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)]
 
 	## The error of a task that cannot fail: a type with no values.
 	## `Worker.Task(Str, U64, Worker.Never)` declares a task that always
@@ -143,7 +148,7 @@ Worker := [].{
 	##   and two tasks with one name are a contract error.
 	## - `run!`: what a job does with its input. It answers `Ok(output)`, or
 	##   `Err(error)` for a failure the app expects (input that does not
-	##   parse, a file the browser can no longer read, a builder over its
+	##   parse, a file the host can no longer read, a builder over its
 	##   bound). A pure calculation is written as a lambda,
 	##   `run!: |text| Ok(count_words(text))`.
 	## - `timeout`: `Ms(ms)` stops a job that has not answered `ms`
@@ -177,7 +182,7 @@ Worker := [].{
 	TaskProps(input, output, error) := {
 		name : Str,
 		run! : input => Try(output, error),
-		timeout : [Unlimited, Ms(U32)] ?? Unlimited,
+		timeout : [Unlimited, Ms(Engine.Milliseconds)] ?? Unlimited,
 		on_dispose : [Stop, Keep] ?? Stop,
 		on_cancel : [Stop, Finish] ?? Stop,
 		memory_expect : [Auto, Mib(U32)] ?? Auto,
@@ -210,7 +215,7 @@ Worker := [].{
 
 		## Ask for a job and carry this task's output reader with its input.
 		ask : Task(input, output, error), input -> Engine.Ask(output, Error(error))
-		ask = |t, input| Engine.ask_of(t, input)
+		ask = |t, input| EngineHost.make_ask(t.request(input), |raw| t.result(raw))
 
 		## The task's name, as the props record gave it: what a request
 		## carries, what the monitor and a spec's `expect-pending-work` name
@@ -300,7 +305,7 @@ Worker := [].{
 	## pool queues the jobs beyond `maxWorkers` by itself.
 	gather : work, Signal(ctx, List(input)), (Signal(In(ctx, Engine.Gathered(output, Error(error))), Engine.Gathered(output, Error(error))) -> Elem(In(ctx, Engine.Gathered(output, Error(error))))) -> Elem(ctx)
 		where [work.request : work, input -> Engine.Request, work.result : work, Engine.Result -> Try(output, Error(error)), input.is_eq : input, input -> Bool, output.is_eq : output, output -> Bool, error.is_eq : error, error -> Bool]
-	gather = |work, inputs, body| Engine.gather(work, inputs, body)
+	gather = |work, inputs, body| Engine.gather(|input| EngineHost.make_ask(work.request(input), |raw| work.result(raw)), inputs, body)
 
 	## A snapshot of the worker pool's memory budget and job counts.
 	##
@@ -349,7 +354,7 @@ Worker := [].{
 	## none: the task's own error (`Failed`) beside the platform's.
 	# Tracking upstream roc-signals support for per-job Waiting([Cpu, Memory]) /
 	# Running states in resources: https://github.com/lukewilliamboswell/roc-signals/issues/327
-	Status(output, error) : [Unasked, Working, Answered(output), Failed(error), Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)]
+	Status(output, error) : [Unasked, Working, Answered(output), Failed(error), NotGranted, Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)]
 
 	## A worker resource's value as a [Status], so a view matches one flat union
 	## instead of `Failed(Failed(problem))`. While a newer job is `Working`,
@@ -359,6 +364,7 @@ Worker := [].{
 		(Pending, _) => Working
 		(Idle, Answered(output)) => Answered(output)
 		(Idle, Failed(Failed(error))) => Failed(error)
+		(Idle, Failed(NotGranted)) => NotGranted
 		(Idle, Failed(Timeout)) => Timeout
 		(Idle, Failed(Refused)) => Refused
 		(Idle, Failed(TooDeep)) => TooDeep
@@ -392,7 +398,7 @@ Worker := [].{
 		name : Str,
 		run! : input => Try(Stream(Try(update, error)), error),
 		keep : [All, Latest] ?? All,
-		timeout : [Unlimited, Ms(U32)] ?? Unlimited,
+		timeout : [Unlimited, Ms(Engine.Milliseconds)] ?? Unlimited,
 		memory_expect : [Auto, Mib(U32)] ?? Auto,
 		memory_limit : [Unlimited, Mib(U32)] ?? Unlimited,
 	}
@@ -407,7 +413,7 @@ Worker := [].{
 	## after the updates before it; or one of the platform's reasons, as for
 	## a task ([Error]). `TooDeep` and `NanKeys` also end a stream whose
 	## update could not be sent.
-	StreamError(error) : [NotStarted(error), Failed(error), Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)]
+	StreamError(error) : [NotStarted(error), Failed(error), NotGranted, Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)]
 
 	## A streaming task from `input` to updates of type `update`, failing
 	## with `error`. Make one with `stream`, register it once with
@@ -437,7 +443,7 @@ Worker := [].{
 		## reaction, one turn each: each update in order, then the end.
 		## Disposing the site stops the job.
 		ask : StreamTask(input, update, error), input -> Engine.Ask(Frame(update), StreamError(error))
-		ask = |t, input| Engine.ask_of(t, input)
+		ask = |t, input| EngineHost.make_ask(t.request(input), |raw| t.result(raw))
 
 		## The raw request of a stream on `input`, for the asker protocol and
 		## pure tests: a subscription that holds one slot of the engine's
@@ -500,7 +506,7 @@ Worker := [].{
 	Streaming(update, error) : {
 		latest : Try(update, [NoUpdate]),
 		updates : U64,
-		state : [Unasked, Open, Ended, NotStarted(error), Failed(error), Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)],
+		state : [Unasked, Open, Ended, NotStarted(error), Failed(error), NotGranted, Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)],
 	}
 
 	## `stream_resource(task, input, body)` follows a stream as `input`
@@ -601,7 +607,7 @@ Worker := [].{
 	PreparedTaskProps(state, input, output, error) := {
 		name : Str,
 		run! : (state, input => Try(output, error)),
-		timeout : [Unlimited, Ms(U32)] ?? Unlimited,
+		timeout : [Unlimited, Ms(Engine.Milliseconds)] ?? Unlimited,
 		on_dispose : [Stop, Keep] ?? Stop,
 		on_cancel : [Stop, Finish] ?? Stop,
 		memory_expect : [Auto, Mib(U32)] ?? Auto,
@@ -645,7 +651,7 @@ Worker := [].{
 
 		## Ask over a preparation with this task's own result reader retained.
 		ask : PreparedTask(init, state, input, output, error), Question(init, input) -> Engine.Ask(output, Error(error))
-		ask = |t, input| Engine.ask_of(t, input)
+		ask = |t, input| EngineHost.make_ask(t.request(input), |raw| t.result(raw))
 
 		## The raw request to run the task on `input` over the preparation's
 		## `init`, for the asker protocol and pure tests. Both are snapshots,
@@ -797,6 +803,7 @@ frame_of = |outcome, receive_update, receive| match outcome {
 			EndNanKeys => Err(NanKeys)
 			EndTooManyFiles => Err(TooManyFiles)
 		}
+	End(NotGranted) => Err(NotGranted)
 	End(Timeout) => Err(Timeout)
 	End(Refused) => Err(Refused)
 	End(TooDeep) => Err(TooDeep)
@@ -870,6 +877,7 @@ followed = |state, frame| match frame {
 	Ok(Ended) => { ..state, state: Ended }
 	Err(NotStarted(error)) => { ..state, state: NotStarted(error) }
 	Err(Failed(error)) => { ..state, state: Failed(error) }
+	Err(NotGranted) => { ..state, state: NotGranted }
 	Err(Timeout) => { ..state, state: Timeout }
 	Err(Refused) => { ..state, state: Refused }
 	Err(TooDeep) => { ..state, state: TooDeep }
@@ -909,10 +917,10 @@ received = |name, bytes, handles| {
 }
 
 ## A worker request's result as a task's: its answer, or why there is none.
-answered : Engine.Result, (List(U8), List(WorkerRuntime.Handle) -> Answer(output, error)) -> Try(output, [Failed(error), Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)])
+answered : Engine.Result, (List(U8), List(WorkerRuntime.Handle) -> Answer(output, error)) -> Try(output, [Failed(error), NotGranted, Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)])
 answered = |res, receive| answer_from(WorkerRuntime.outcome(res), receive)
 
-answer_from : WorkerRuntime.Outcome, (List(U8), List(WorkerRuntime.Handle) -> Answer(output, error)) -> Try(output, [Failed(error), Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)])
+answer_from : WorkerRuntime.Outcome, (List(U8), List(WorkerRuntime.Handle) -> Answer(output, error)) -> Try(output, [Failed(error), NotGranted, Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)])
 answer_from = |outcome, receive| match outcome {
 	Reply({ output, handles }) =>
 		match receive(output, WorkerRuntime.on_page(handles)) {
@@ -922,6 +930,7 @@ answer_from = |outcome, receive| match outcome {
 			NanKeys => Err(NanKeys)
 			TooManyFiles => Err(TooManyFiles)
 		}
+	NotGranted => Err(NotGranted)
 	TooDeep => Err(TooDeep)
 	NanKeys => Err(NanKeys)
 	Lost(fault) => Err(Lost(fault))
@@ -942,12 +951,11 @@ refusal_of = |why| match why {
 	NanKeys => NanKeys
 }
 
-## Use the shared timeout conversion so Ms(0) cannot become no deadline.
-timeout_ms_of : [Unlimited, Ms(U32)] -> U32
+## Convert a non-zero millisecond timeout (or `Unlimited`) to wire milliseconds.
+timeout_ms_of : [Unlimited, Ms(Engine.Milliseconds)] -> U32
 timeout_ms_of = |timeout| match timeout {
 	Unlimited => 0
-	Ms(0) => crash "contract: a timeout of Ms(0) would be read as no timeout; write Unlimited for none"
-	Ms(ms) => ms
+	Ms(ms) => ms.to_u32()
 }
 
 ## Maximum declared memory in MiB (1 TiB).
@@ -1077,6 +1085,7 @@ expect {
 	outcome = Reply({ output: WireCodec.encode(42.U64).append(0), handles: [] })
 	shown = match answer_from(outcome, receive) {
 		Ok(n) => n.to_str()
+		Err(NotGranted) => "not granted"
 		Err(Timeout) => "late"
 		Err(Refused) => "refused"
 		Err(TooDeep) => "too deep"

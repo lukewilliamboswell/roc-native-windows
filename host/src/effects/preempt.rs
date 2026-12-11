@@ -171,7 +171,7 @@ pub(crate) enum GateDecision {
 }
 
 /// Plug-in hook connecting `gate_reserve` and decommit notifications to the
-/// scheduler (Wave 3 `scheduler.rs`) or a standalone test budget.
+/// worker scheduler (`scheduler.rs`) or a standalone test budget.
 pub(crate) trait GateHook: Send + Sync {
     /// Request at least `bytes` of additional memory reservation for `job_id`.
     /// Called with `depth >= 1` and zero owned host values on the job fiber.

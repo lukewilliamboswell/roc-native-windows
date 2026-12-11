@@ -6,10 +6,14 @@
 Use this path to work on Win32 behaviour and test the app examples. To
 write your own app, start at xref:apps.adoc#get-started[Create and package a starter app].
 
-Install the x64 Windows builds of
-https://github.com/lukewilliamboswell/roc-blueprint/releases/tag/0.13.0[Blueprint 0.13.0]
-and https://github.com/roc-lang/nightlies/releases[Roc]. Put
-`blueprint.exe` and `roc.exe` on your PowerShell path. Use a platform bundle
+Install the x64 Windows build of
+https://github.com/lukewilliamboswell/roc-blueprint/releases/tag/0.15.0[Blueprint 0.15.0]
+and put `blueprint.exe` on your PowerShell path. Blueprint fetches and
+verifies https://github.com/roc-lang/roc/releases/tag/0.1.0[Roc 0.1.0]
+for every task and puts it first on the task's path, so tasks never use
+another `roc` you have installed. Pull-request CI runs the same tasks, and
+release CI uses Roc 0.1.0 too, the release recommended for app
+development. Install Roc 0.1.0 yourself only to run apps by hand. Use a platform bundle
 built from this checkout. In a scratch directory, run `roc unbundle` on
 its raw `HASH.tar.zst` archive and copy the extracted `targets/` folder
 into `platform/` in your checkout.
@@ -25,6 +29,19 @@ On Windows on Arm, run the x64 Blueprint and Roc binaries under Windows
 emulation and pass `--target arm64mingw` to test native ARM64 executables.
 The task runs Roc expects and the app's specs where present.
 
+To test ARM64 executables on a Windows on Arm machine without building
+there, stage them on any machine, as CI's Windows ARM64 jobs do:
+
+[source,powershell]
+----
+blueprint run test-native -- --target arm64mingw --stage C:\arm64
+blueprint run test-accessibility -- --target arm64mingw --stage C:\arm64
+----
+
+Copy the directory to the Arm machine and the checkout, then run
+`tests/run-staged-scenarios.ps1 -Directory C:\arm64\scenarios` and
+`tests/accessibility/run.ps1 -Target arm64mingw -FreshStarter -BuiltApps C:\arm64\accessibility`.
+
 For host changes on Windows, install Rustup and Zig 0.17.1. Run
 `blueprint run build` to rebuild the local link inputs and cross-build the
 examples with the Roc dev backend.
@@ -32,19 +49,31 @@ examples with the Roc dev backend.
 Run `blueprint run check` before opening or updating a pull request. It
 checks formatting, runs Clippy with warnings denied and the Cargo tests
 with your native Rust toolchain, and checks every app and its expects with
-Roc warnings treated as errors. It builds no hosts or app executables, so
-it finishes in a few minutes. Install the linker for your toolchain if
-Cargo needs it.
+Roc warnings treated as errors. It also checks the newest release notes
+and resolves every source component a release records, with its license
+notices, so it reads crates.io and GitHub. It builds no hosts or app
+executables, so it finishes in a few minutes. Install the linker for your
+toolchain if Cargo needs it.
 Run `blueprint run bundle` from a checkout with spaces in its path as part
 of the first native contributor verification.
 
-To develop one example interactively, open PowerShell at the repository root.
+To build and launch one example from the repository root (rebuilding only the
+selected target's host library and Windows manifest instead of every example),
+run the `example` task:
 
 [source,powershell]
 ----
-Set-Location examples/starter
-roc ../../cli/windows.roc -- dev --target x64mingw
+blueprint run example -- fluent
+blueprint run example -- fluent --dev
+blueprint run example -- fluent --skip-host
+blueprint run example -- tcp --config dev
+blueprint run example -- starter --target arm64mingw
 ----
+
+Pass `--dev` to start an interactive `windows.roc dev` session with Ctrl+R live
+reload, `--skip-host` to reuse the already-built `libhost.a` and manifest,
+`--config` to select a build variant under `config/`, and `--target` to choose
+`x64mingw` (default) or `arm64mingw`.
 
 When verifying a release, use the same staged bundle on each architecture
 and bootstrap a fresh project with an empty Roc package cache. Use an
@@ -129,6 +158,11 @@ Windows on Arm.
 blueprint run test-native -- --target x64mingw
 blueprint run test-accessibility -- -FreshStarter
 ----
+
+The accessibility probes run on a private desktop by default, so they
+don't take your keyboard or mouse; `-Mode Full` does (see
+xref:accessibility.adoc#probe-modes[probe tiers]). Native scenarios
+drive their windows directly and ignore real input.
 
 Run the keyboard probes in `tests/native-keyboard/` and repeat the
 Reading List accessibility check on a project created by the standalone
@@ -798,7 +832,7 @@ runs once at sizes up to 100,000 list rows and takes much longer.
 `--repeat N` sets the repeats, `--no-examples` skips the examples and
 `--examples-only` skips the sweep.
 
-`examples/bench` is one app with a scenario per dimension. Its boot
+`bench/app` is one app with a scenario per dimension. Its boot
 storage picks the scenario and the size, and shared buttons change one
 row, a tenth of the rows or every row, reorder, filter, unmount and
 remount, switch the appearance and advance a shader. Each
@@ -845,7 +879,7 @@ allow 2 handles plus 1% for a caret or a tooltip. Add a pair to
 `round_trips` when a scenario gains a step that undoes another.
 
 To add a scenario, add a case to `Bench.Scenario` and its view in
-`examples/bench/src/main.roc`, and add `tests/specs/NAME.scm` with
+`bench/app/src/main.roc`, and add `tests/specs/NAME.scm` with
 `(setup (local-storage "bench-scenario" "NAME") (local-storage "bench-size" "N"))`.
 Add its quick and large sizes to `sizes_for` in `scripts/bench.roc`, and
 add a step to `constant_steps` if its change has a fixed size. Keep a
@@ -968,7 +1002,7 @@ to inspect individual findings.
   finished with `appverif -delete settings -for workers-verifier.exe`.
 * For image metadata and hashes, extract
   https://learn.microsoft.com/sysinternals/downloads/sigcheck[Sigcheck].
-  From the repository root, run `sigcheck64 -a -h -r examples/workers/build/x64mingw/workers.exe`
+  From the repository root, run `sigcheck64 -a -h -r tests/workers-fixture/build/x64mingw/workers-fixture.exe`
   with the tool on `PATH`, or use its extracted path. Use `sigcheck64a` on
   Windows on Arm. Compare the SHA-256 with the executable being debugged.
 * For file, registry, and DLL activity, extract
@@ -989,8 +1023,8 @@ structure] for where its code goes. If the host can run the whole
 exchange itself and no app code acts between its steps, make a service
 request from the page instead, as HTTP does.
 
-The steps below follow the two effects built this way: `Win.Tcp` and
-`Win.Cmd`. Take every name and number (hosted function prefix, feature
+The steps below follow the two effects built this way: `Tcp` and
+`Cmd`. Take every name and number (hosted function prefix, feature
 number, handle kind, answer codes, spec codes, loopback ports) from
 your range in `docs/allocations.adoc`.
 
@@ -1009,21 +1043,21 @@ your range in `docs/allocations.adoc`.
   property tests in `host-cmd/tests/`. It has no model: none of it is a
   state machine worth one.
 . *The grant.* Add the feature to `host_policy::grants::Feature`, a
-  registration to `platform/Features.roc` with its hosted function in
-  `platform/FeatureHost.roc`, and its `roc_windows_register_<feature>`
+  grant to `platform/Grants.roc` with its hosted function in
+  `platform/GrantHost.roc`, and its `roc_windows_register_<feature>`
   entry point in the host crate. The registration goes through
   `host/src/grants.rs`, which checks the grant in the startup pass and
   seals it. A grant that a worker thread reads goes in the sealed
   process-wide table.
-  TCP: `Win.Features.tcp({ endpoints })` encodes its list in
-  `Features.roc` (`tcp_grant`), and `roc_windows_register_tcp` in
+  TCP: `Grants.tcp({ endpoints })` encodes its list in
+  `Grants.roc` (`tcp_grant`), and `roc_windows_register_tcp` in
   `host/src/effects/tcp/mod.rs` parses it with `host_policy::tcp`.
-  Cmd: `Win.Features.cmd` carries no grant; `roc_windows_register_cmd`
+  Cmd: `Grants.cmd` carries no grant; `roc_windows_register_cmd`
   is in `host/src/effects/cmd.rs`.
 . *The policy.* Every hosted function checks, in order: the caller
   context (`host_policy::context::Effect`, through `host/src/context.rs`),
   then the grant, then anything else. A denial answers `WrongContext`
-  (254) or `NotPermitted` (253), and touches nothing: no lookup, no
+  (254) or `NotGranted` (253), and touches nothing: no lookup, no
   socket, no process, no slot, no fixture. Write a host test that proves
   it.
   TCP: `admit` in `host/src/effects/tcp/mod.rs` checks `Effect::Tcp`,
@@ -1067,7 +1101,7 @@ your range in `docs/allocations.adoc`.
   examples import neither `secur32` nor `crypt32`, and `examples/tcp`
   imports both.
   Cmd: `platform/CmdHost.roc`, `roc_cmd_*`; those examples contain no
-  `CreateProcessW`, and `examples/programs` does.
+  `CreateProcessW`, and `tests/cmd-app` does.
 . *Roc decoding at the door.* The API module turns each answer into a
   typed result in one place, with an `expect` for every code, and
   crashes on an answer the contract does not allow. Document the
@@ -1083,7 +1117,7 @@ your range in `docs/allocations.adoc`.
   `examples/tcp/tests/specs` and `tests/native-input`.
   Cmd: `host_spec_io::process`, reached from
   `host/src/effects/cmd/simulated.rs`, with `process-fixture` specs in
-  `examples/programs/tests/specs`, `tests/native-input` and
+  `tests/cmd-app/tests/specs`, `tests/native-input` and
   `tests/cmd-ungranted`.
 . *Security discussion.* Add the feature's section to
   xref:architecture.adoc#feature-security[Security of each feature], as
@@ -1091,7 +1125,7 @@ your range in `docs/allocations.adoc`.
 . *Docs.* The app's guide in `docs/apps.adoc`, the spec forms in
   `docs/spec-runner.adoc`, the model in `models/README.md`, the change
   in `docs/releases/unreleased.adoc`, and an example under `examples/`
-  with specs on fixtures. TCP: `examples/tcp`. Cmd: `examples/programs`.
+  with specs on fixtures. TCP: `examples/tcp`. Cmd: `tests/cmd-app`.
 
 [#review-host-authority]
 == Review each feature's security model
@@ -1157,12 +1191,12 @@ roc ../../scripts/serve.roc -- tests/fixtures --port 48393
 [#build-the-platform]
 == Cross-build the platform from source
 
-For the maintainer build on Apple Silicon macOS, install Blueprint 0.13.0,
+For the maintainer build on Apple Silicon macOS, install Blueprint 0.15.0,
 Roc as `roc`, Zig 0.17.1, and Rustup.
 `Blueprint.roc` names the tooling compiler and `Blueprint.lock` carries
 the fetched digests. `rust-toolchain.toml` selects the Rust version and
-Windows targets. Use the Roc nightly validated by this checkout when
-testing the current compiler and platform together.
+Windows targets. Pull-request CI, platform/script builds, and release CI all
+use https://github.com/roc-lang/roc/releases/tag/0.1.0[Roc 0.1.0].
 
 [source,sh]
 ----
@@ -1323,6 +1357,17 @@ The CLI and platform bundle use underscores in the version so Roc can
 read URLs containing a dotted release tag. The standalone launcher and
 the two license files use the dotted version. The scaffold writes the
 fetched launcher as `windows.roc`.
+
+The release workflow then adds the license notices, an SPDX document for
+each file and `SHA256SUMS` to the staged directory. To do the same locally, run these from the repository root with Rust and
+Zig 0.17.1 installed. `--sources-only` checks the same source components
+without staged files.
+
+[source,sh]
+----
+roc scripts/release_evidence.roc -- dist/release 0.1.1 "$RELEASE_BASE_URL"
+roc scripts/release_evidence.roc -- --sources-only
+----
 
 Stage and serve the files to test a local HTTP URL. A preview copies the
 pinned packagers beside the platform and links to those copies. Without

@@ -6,6 +6,6 @@
     (fill (text-field "Title") "Roc guide")
     (click (button "Add"))
     (wait 700)
-    (click (toolbar-button "Mark read"))
+    (click (button "Mark read"))
     (screenshot "finished")
     (wait 900)))

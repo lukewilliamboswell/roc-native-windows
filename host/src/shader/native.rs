@@ -55,7 +55,7 @@ fn install() {
 }
 
 /// Register the Direct3D backend on this test thread, as
-/// `Win.Features.direct3d` does for an app.
+/// `Grants.direct3d` does for an app.
 #[cfg(test)]
 pub(crate) fn register_for_tests() {
     install();
@@ -65,7 +65,7 @@ pub(crate) fn register_for_tests() {
 pub(crate) fn backdrop() -> Result<Box<dyn BackdropBake>> {
     let backend = BACKEND
         .get()
-        .ok_or("a shader backdrop requires Win.Features.direct3d")?;
+        .ok_or("a shader backdrop requires Grants.direct3d")?;
     (backend.backdrop)()
 }
 

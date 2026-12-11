@@ -29,9 +29,9 @@ mod workers;
 
 use host_policy::grants::Feature;
 use std::cell::Cell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
@@ -44,6 +44,7 @@ use windows_sys::Win32::UI::Shell::{DragAcceptFiles, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
 
 use crate::clipboard;
+use crate::media_query::{MediaSnapshot, ParsedMediaQuery};
 use crate::observe::{self, Detail, EffectEvent};
 use crate::regional::{self, Snapshot, Unsampled};
 use crate::spec::effects::{self as spec_effects, Simulated};
@@ -52,6 +53,7 @@ use crate::wire::{Declarations, MAX_ENV_VALUE_BYTES, Reader, service_answer};
 use crate::work::{self, Span};
 use crate::{Event, Result};
 
+pub(crate) use files::SAVE_FILE_KIND;
 pub(crate) use pickers::parse_filters;
 pub(crate) use waits::simulation_time;
 
@@ -67,6 +69,10 @@ const ENVIRONMENT_TIMED_OUT: u16 = 82;
 /// An environment refresh the host could not run: its work queue was full
 /// or the sampler ended without an answer.
 const ENVIRONMENT_REFUSED: u16 = 83;
+/// Service kind for subscribing to a declared media query (`Environment.media_kind`).
+const MEDIA_SERVICE_KIND: u16 = 16;
+/// Answer tag for a media query match update (`Environment.media_answer`).
+const MEDIA_ANSWER_TAG: u16 = 22;
 /// How long a live environment sampler may run before it times out.
 const ENVIRONMENT_TIMEOUT_MS: u32 = 15_000;
 /// The upper bound on jobs admitted at once. Live apps reserve one core for
@@ -161,17 +167,32 @@ impl Stop {
 }
 
 type NativeSave = fn(HWND, u64, u64, u64, &str) -> Result<Option<files::SaveJob>>;
+type NativeSaveAsk =
+    fn(HWND, &str, &[pickers::FileFilter], Option<&str>) -> Result<Option<pickers::Destination>>;
 type FolderList = fn(folders::ListRequest, &AtomicBool) -> Outcome;
 type FolderOpen = fn(folders::OpenRequest, &AtomicBool) -> Outcome;
 type FolderWrite = fn(folder_write::Request, &AtomicBool) -> Outcome;
 type CopyText = fn(HWND, &str) -> bool;
+type CopyImage = fn(HWND, u32, u32, &[u8], &[u8]) -> bool;
 type DroppedPaths = (Option<POINT>, Vec<PathBuf>);
+
+/// Service kind and answer tags for `Canvas.export_png` (`docs/allocations.adoc`).
+pub(crate) const CANVAS_EXPORT_PNG_KIND: u16 = 123;
+pub(crate) const CANVAS_EXPORT_PNG_OK_TAG: u16 = 260;
+pub(crate) const CANVAS_EXPORT_PNG_ERR_TAG: u16 = 261;
+
+/// Service kind and answer tags for `Clipboard.copy_canvas` / `copy_png_bytes`
+/// (`docs/allocations.adoc`).
+pub(crate) const CANVAS_COPY_IMAGE_KIND: u16 = 64;
+pub(crate) const CANVAS_COPY_IMAGE_OK_TAG: u16 = 262;
+pub(crate) const CANVAS_COPY_IMAGE_ERR_TAG: u16 = 263;
 
 #[derive(Clone, Copy)]
 struct FileOperations {
     open: fn(HWND, bool, &[pickers::FileFilter]) -> Result<Option<files::Selection>>,
     folder: fn(HWND) -> pickers::FolderChoice,
     save: NativeSave,
+    save_ask: NativeSaveAsk,
     run: fn(files::FileTask, &AtomicBool) -> Vec<u8>,
     list: FolderList,
     entries: FolderList,
@@ -186,6 +207,7 @@ thread_local! {
     static FILES: Cell<Option<FileOperations>> = const { Cell::new(None) };
     static WORKER_RUN: Cell<Option<worker_coordinator::WorkerBodyFn>> = const { Cell::new(None) };
     static COPY_TEXT: Cell<Option<CopyText>> = const { Cell::new(None) };
+    static COPY_IMAGE: Cell<Option<CopyImage>> = const { Cell::new(None) };
 }
 
 #[unsafe(no_mangle)]
@@ -203,6 +225,7 @@ fn install_files() {
                 Ok(None)
             })
         },
+        save_ask: pickers::save,
         run: files::FileTask::run,
         list: |request, stop| match request.folder.list(request.limit, &request.after, stop) {
             Ok((files, flags)) => Outcome::Folder { files, flags },
@@ -265,6 +288,9 @@ extern "C" fn roc_windows_register_clipboard() -> u8 {
 
 fn install_clipboard() {
     COPY_TEXT.set(Some(|owner, text| clipboard::write(owner, text).is_some()));
+    COPY_IMAGE.set(Some(|owner, w, h, bgra, png| {
+        clipboard::write_image(owner, w, h, bgra, png).is_some()
+    }));
 }
 
 #[cfg(test)]
@@ -280,7 +306,7 @@ fn clear_files_for_test() {
 fn file_operations() -> Result<FileOperations> {
     FILES
         .get()
-        .ok_or("file operations require Win.Features.files".into())
+        .ok_or("file operations require Grants.files".into())
 }
 
 pub(crate) fn require_file_operations() -> Result<()> {
@@ -292,9 +318,22 @@ pub(crate) fn register_files_for_tests() {
     install_files();
 }
 
+pub(crate) fn is_clipboard_installed() -> bool {
+    COPY_TEXT.get().is_some()
+}
+
 #[cfg(test)]
 pub(crate) fn register_clipboard_for_tests() {
     install_clipboard();
+}
+
+pub(crate) struct SaveFileAskRequest {
+    owner: HWND,
+    id: u32,
+    suggested_name: String,
+    filters: Vec<pickers::FileFilter>,
+    default_extension: Option<String>,
+    payload: files::SavePayload,
 }
 
 pub(crate) enum ModalDialog {
@@ -327,9 +366,15 @@ pub(crate) enum ModalDialog {
         len: u64,
         name: String,
     },
+    SaveFileAsk(Box<SaveFileAskRequest>),
     SaveError {
         owner: HWND,
         message: String,
+    },
+    Print {
+        owner: HWND,
+        id: u32,
+        job: crate::print::PreparedPrintJob,
     },
 }
 
@@ -361,6 +406,17 @@ impl Drop for FileHandles {
     }
 }
 
+enum SaveFileDialogOutcome {
+    Confirmed(Box<(pickers::Destination, files::SavePayload)>),
+    Cancelled,
+    Unavailable,
+}
+
+pub(crate) struct SaveFileModalOutcome {
+    id: u32,
+    outcome: SaveFileDialogOutcome,
+}
+
 pub(crate) enum ModalOutcome {
     Files {
         node: u32,
@@ -377,13 +433,22 @@ pub(crate) enum ModalOutcome {
         owner: HWND,
         job: files::SaveJob,
     },
+    SaveFileAsk(SaveFileModalOutcome),
+    Print {
+        id: u32,
+        job: crate::print::PreparedPrintJob,
+        outcome: crate::print::DialogOutcome,
+    },
     Canceled,
 }
 
 impl ModalDialog {
     pub(crate) fn ask_id(&self) -> Option<u32> {
-        match *self {
-            Self::OpenAsk { id, .. } | Self::FolderAsk { id, .. } => Some(id),
+        match self {
+            Self::OpenAsk { id, .. } | Self::FolderAsk { id, .. } | Self::Print { id, .. } => {
+                Some(*id)
+            }
+            Self::SaveFileAsk(req) => Some(req.id),
             Self::Open { .. }
             | Self::Folder { .. }
             | Self::Save { .. }
@@ -396,8 +461,9 @@ impl ModalDialog {
         match self {
             Self::Open { .. } | Self::OpenAsk { .. } => "file picker",
             Self::Folder { .. } | Self::FolderAsk { .. } => "folder picker",
-            Self::Save { .. } => "Save As dialog",
+            Self::Save { .. } | Self::SaveFileAsk(_) => "Save As dialog",
             Self::SaveError { .. } => "save error message box",
+            Self::Print { .. } => "print dialog",
         }
     }
 
@@ -408,6 +474,11 @@ impl ModalDialog {
         if let Self::SaveError { owner, message } = self {
             show_save_error(owner, &message);
             return Ok(ModalOutcome::Canceled);
+        }
+        if let Self::Print { owner, id, job } = self {
+            let outcome = crate::print::open_dialog_via_vtable(owner, &job)
+                .unwrap_or(crate::print::DialogOutcome::PrinterUnavailable);
+            return Ok(ModalOutcome::Print { id, job, outcome });
         }
         let operations = file_operations()?;
         match self {
@@ -518,7 +589,33 @@ impl ModalDialog {
                 Some(job) => ModalOutcome::Save { owner, job },
                 None => ModalOutcome::Canceled,
             }),
-            Self::SaveError { .. } => unreachable!(),
+            Self::SaveFileAsk(req) => {
+                let SaveFileAskRequest {
+                    owner,
+                    id,
+                    suggested_name,
+                    filters,
+                    default_extension,
+                    payload,
+                } = *req;
+                let outcome = match (operations.save_ask)(
+                    owner,
+                    &suggested_name,
+                    &filters,
+                    default_extension.as_deref(),
+                ) {
+                    Ok(Some(destination)) => {
+                        SaveFileDialogOutcome::Confirmed(Box::new((destination, payload)))
+                    }
+                    Ok(None) => SaveFileDialogOutcome::Cancelled,
+                    Err(_) => SaveFileDialogOutcome::Unavailable,
+                };
+                Ok(ModalOutcome::SaveFileAsk(SaveFileModalOutcome {
+                    id,
+                    outcome,
+                }))
+            }
+            Self::SaveError { .. } | Self::Print { .. } => unreachable!(),
         }
     }
 }
@@ -606,6 +703,42 @@ fn system_options(timeout: u32, failure: fn(u8) -> Vec<u8>) -> WorkOptions {
         finish_on_cancel: false,
         unavailable: failure(system::REFUSED),
     }
+}
+
+fn save_file_options() -> WorkOptions {
+    WorkOptions {
+        timeout: 0,
+        timed_out: Vec::new(),
+        finish_on_cancel: false,
+        unavailable: files::save_file_err_answer(files::SaveFileError::Refused),
+    }
+}
+
+fn resolve_spec_save_path(
+    output_root: &Path,
+    raw_path: &str,
+) -> std::result::Result<PathBuf, files::SaveFileError> {
+    use std::path::Component;
+
+    if raw_path.is_empty() {
+        return Err(files::SaveFileError::InvalidName);
+    }
+    let candidate = Path::new(raw_path);
+    if candidate.is_absolute() {
+        return Ok(candidate.to_path_buf());
+    }
+    if candidate
+        .components()
+        .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(files::SaveFileError::InvalidName);
+    }
+    let saved_root = output_root.join("saved");
+    let dest = saved_root.join(candidate);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| files::classify_save_io_error(&err))?;
+    }
+    Ok(dest)
 }
 
 /// A folder listing (`error_tag` 41 or 52) answers its own timeout and
@@ -724,6 +857,14 @@ pub(crate) struct SpecOptions {
     pub(crate) regional: crate::spec::regional::Regional,
     pub(crate) machine_id: Option<String>,
     pub(crate) worker_limit: usize,
+    pub(crate) launch_url: Option<String>,
+    pub(crate) launch_files: Vec<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StubSaveFileOutcome {
+    SaveAt(String),
+    Cancel,
 }
 
 pub(crate) struct SpecState {
@@ -732,6 +873,15 @@ pub(crate) struct SpecState {
     pub(crate) clipboard_writes: usize,
     pub(crate) clipboard_text: String,
     pub(crate) clipboard_busy: bool,
+    pub(crate) clipboard_image_writes: usize,
+    pub(crate) clipboard_image_png: Vec<u8>,
+    pub(crate) clipboard_seq: u32,
+    pub(crate) clipboard_has_text: bool,
+    pub(crate) clipboard_owner_app: Option<String>,
+    pub(crate) clipboard_image_pixels: Option<Arc<crate::raster::Pixels>>,
+    pub(crate) notifications: crate::notifications::VirtualNotificationSink,
+    pub(crate) printer: crate::print::SpecPrinter,
+    pub(crate) save_file_queue: VecDeque<StubSaveFileOutcome>,
 }
 
 impl SpecState {
@@ -750,8 +900,23 @@ impl SpecState {
             clipboard_writes: 0,
             clipboard_text: String::new(),
             clipboard_busy: false,
+            clipboard_image_writes: 0,
+            clipboard_image_png: Vec::new(),
+            clipboard_seq: 0,
+            clipboard_has_text: false,
+            clipboard_owner_app: None,
+            clipboard_image_pixels: None,
+            notifications: crate::notifications::VirtualNotificationSink::default(),
+            printer: crate::print::SpecPrinter::default(),
+            save_file_queue: VecDeque::new(),
         }
     }
+}
+
+/// One active `Engine.media_changes` subscription (service kind 16).
+struct MediaSub {
+    parsed: ParsedMediaQuery,
+    last_sent: bool,
 }
 
 pub(crate) struct Effects {
@@ -775,6 +940,22 @@ pub(crate) struct Effects {
     workers: Option<worker_coordinator::WorkerCoordinator>,
     /// Active `Worker.capacity` subscriptions (kind 23, rate-limited <= 4/sec).
     capacity_subs: HashMap<u32, CapacitySub>,
+    /// Current live window & OS media snapshot for Boot Section 6 and kind-16 subscriptions.
+    media_snapshot: MediaSnapshot,
+    /// Active `Engine.media_changes` subscriptions (kind 16, edge-triggered only).
+    media_subs: HashMap<u32, MediaSub>,
+    /// Active `Notifications.events` subscriptions (kind 211).
+    notification_subs: BTreeSet<u32>,
+    /// Active `SingleInstance.activations` subscriptions (kind 224).
+    single_instance_subs: BTreeSet<u32>,
+    /// Active `Clipboard.watch_changes` subscriptions (kind 262).
+    clipboard_watch_subs: BTreeSet<u32>,
+    /// Message-only pump HWND used for `AddClipboardFormatListener` / `OpenClipboard`.
+    clipboard_hwnd: HWND,
+    /// Whether `AddClipboardFormatListener` is currently registered on `clipboard_hwnd`.
+    clipboard_listener_active: bool,
+    /// Application display name used for unpackaged AUMID registration.
+    display_name: String,
     /// The delivery queues of open streaming requests (kind 184).
     streams: streams::Streams,
     timers: HashMap<u32, Timer>,
@@ -822,6 +1003,14 @@ impl Effects {
             admitted: Arc::default(),
             workers: None,
             capacity_subs: HashMap::new(),
+            media_snapshot: MediaSnapshot::default(),
+            media_subs: HashMap::new(),
+            notification_subs: BTreeSet::new(),
+            single_instance_subs: BTreeSet::new(),
+            clipboard_watch_subs: BTreeSet::new(),
+            clipboard_hwnd: null_mut(),
+            clipboard_listener_active: false,
+            display_name: String::new(),
             streams: streams::Streams::default(),
             timers: HashMap::new(),
             session: HashMap::new(),
@@ -838,6 +1027,50 @@ impl Effects {
             kinds: HashMap::new(),
             pool: pool::Pool::new(lower_worker_thread_priority),
         })
+    }
+
+    pub(crate) fn declarations(&self) -> &Declarations {
+        &self.declarations
+    }
+
+    pub(crate) fn set_clipboard_hwnd(&mut self, hwnd: HWND) {
+        self.clipboard_hwnd = hwnd;
+    }
+
+    pub(crate) fn media_snapshot(&self) -> MediaSnapshot {
+        self.media_snapshot
+    }
+
+    pub(crate) fn set_media_snapshot(&mut self, snapshot: MediaSnapshot) {
+        self.media_snapshot = snapshot;
+    }
+
+    /// Update the live media snapshot and emit `service_answer(false, 22, 0, &[matched])`
+    /// only for active subscriptions whose boolean match actually flipped.
+    /// Returns `true` if at least one subscription update was sent.
+    pub(crate) fn update_media_snapshot(&mut self, next: MediaSnapshot) -> bool {
+        if self.media_snapshot == next {
+            return false;
+        }
+        self.media_snapshot = next;
+        let mut changed = Vec::new();
+        for (&id, sub) in &mut self.media_subs {
+            let matched = sub.parsed.matches(&next);
+            if matched != sub.last_sent {
+                sub.last_sent = matched;
+                changed.push((id, matched));
+            }
+        }
+        if changed.is_empty() {
+            return false;
+        }
+        for (id, matched) in changed {
+            self.answer(
+                id,
+                service_answer(false, MEDIA_ANSWER_TAG, 0, &[u8::from(matched)]),
+            );
+        }
+        true
     }
 
     pub(crate) fn spec(&self) -> Result<&SpecState> {
@@ -1536,6 +1769,14 @@ impl Effects {
         };
         let timer = self.timers.remove(&id);
         let cap_sub = self.capacity_subs.remove(&id).is_some();
+        let media_sub = self.media_subs.remove(&id).is_some();
+        let notif_sub = self.notification_subs.remove(&id);
+        let si_sub = self.single_instance_subs.remove(&id);
+        let clip_sub = self.clipboard_watch_subs.remove(&id);
+        if clip_sub && self.clipboard_watch_subs.is_empty() && self.clipboard_listener_active {
+            clipboard::remove_listener(self.clipboard_hwnd);
+            self.clipboard_listener_active = false;
+        }
         self.streams.close(id);
         let worker_cancelled = self
             .workers
@@ -1545,6 +1786,10 @@ impl Effects {
             && (simulated
                 || timer.is_some()
                 || cap_sub
+                || media_sub
+                || notif_sub
+                || si_sub
+                || clip_sub
                 || worker_cancelled
                 || self.flights.contains_key(&id))
         {
@@ -1606,10 +1851,11 @@ impl Effects {
         /// the delivery of their answers.
         const KEEP: usize = 1024;
         if self.kinds.len() >= 4 * KEEP {
-            let (flights, timers, cap_subs, workers) = (
+            let (flights, timers, cap_subs, media_subs, workers) = (
                 &self.flights,
                 &self.timers,
                 &self.capacity_subs,
+                &self.media_subs,
                 &self.workers,
             );
             self.kinds.retain(|&known, _| {
@@ -1617,6 +1863,7 @@ impl Effects {
                     || flights.contains_key(&known)
                     || timers.contains_key(&known)
                     || cap_subs.contains_key(&known)
+                    || media_subs.contains_key(&known)
                     || workers.as_ref().is_some_and(|w| w.has_live(known))
             });
         }
@@ -1646,7 +1893,7 @@ impl Effects {
         }
         let Some(body_fn) = WORKER_RUN.get() else {
             self.streams.close(id);
-            self.answer(id, service_answer(true, 11, 0, &[1]));
+            self.answer(id, service_answer(true, 11, 0, &[253]));
             return Ok(());
         };
         if self.request.is_some_and(|(request, _)| request == id) {
@@ -1697,7 +1944,7 @@ impl Effects {
                     return Ok(());
                 }
                 let Some(transport) = http::transport() else {
-                    self.answer(id, http::failure("HTTP requires Win.Features.http"));
+                    self.answer(id, http::failure("HTTP requires Grants.http"));
                     return Ok(());
                 };
                 if let Some(spec) = self.spec.as_mut().filter(|spec| !spec.options.live_http) {
@@ -1797,10 +2044,12 @@ impl Effects {
                 );
             }
             19 => {
-                // A raw request carries no native Copy gesture. Consume the
-                // whole frame and deny it before the simulator or clipboard.
+                // Consume the whole frame, then report NotGranted (253) when
+                // `Grants.clipboard` is missing or NotAllowed (1) because a
+                // raw request carries no native Copy gesture.
                 clipboard::request(reader)?;
-                self.answer(id, service_answer(true, 24, 0, &[1]));
+                let code = if COPY_TEXT.get().is_none() { 253 } else { 1 };
+                self.answer(id, service_answer(true, 24, 0, &[code]));
             }
             WORKER_KIND => self.start_worker(id, handles, reader, None)?,
             streams::STREAM_KIND => {
@@ -1813,9 +2062,15 @@ impl Effects {
                 } else {
                     folders::CHILDREN_ERROR
                 };
-                if let (Some(request), Some(operations)) =
-                    (folders::list_request(handles, reader)?, FILES.get())
-                {
+                let request = folders::list_request(handles, reader)?;
+                let Some(operations) = FILES.get() else {
+                    self.answer(
+                        id,
+                        folders::list_error(error_tag, folders::ListError::NotGranted),
+                    );
+                    return Ok(());
+                };
+                if let Some(request) = request {
                     let list = if kind == 40 {
                         operations.list
                     } else {
@@ -1833,9 +2088,12 @@ impl Effects {
             }
             45 | 46 => {
                 let error_tag = if kind == 45 { 48 } else { 50 };
-                if let (Some(request), Some(operations)) =
-                    (folders::open_request(handles, reader)?, FILES.get())
-                {
+                let request = folders::open_request(handles, reader)?;
+                let Some(operations) = FILES.get() else {
+                    self.answer(id, folders::OpenError::NotGranted.answer(error_tag));
+                    return Ok(());
+                };
+                if let Some(request) = request {
                     let open = if kind == 45 {
                         operations.subdirectory
                     } else {
@@ -1854,7 +2112,7 @@ impl Effects {
                 let Some(operations) = FILES.get() else {
                     self.answer(
                         id,
-                        folder_write::error(err_tag, folder_write::WriteError::Unavailable),
+                        folder_write::error(err_tag, folder_write::WriteError::NotGranted),
                     );
                     return Ok(());
                 };
@@ -1989,8 +2247,9 @@ impl Effects {
                 if handles.len() != 1 {
                     return Err("file path request requires one file handle".into());
                 }
-                let payload = if FILES.get().is_some()
-                    && let Ok(entry) = files::resolve(handles[0])
+                let payload = if FILES.get().is_none() {
+                    bookmarks::path_not_granted()
+                } else if let Ok(entry) = files::resolve(handles[0])
                     && let Some(path) = entry.path().and_then(std::path::Path::to_str)
                     && !path.is_empty()
                 {
@@ -2004,8 +2263,9 @@ impl Effects {
                 if handles.len() != 1 {
                     return Err("folder bookmark request requires one folder handle".into());
                 }
-                let payload = if FILES.get().is_some()
-                    && let Ok(entry) = files::resolve(handles[0])
+                let payload = if FILES.get().is_none() {
+                    bookmarks::bookmark_not_granted()
+                } else if let Ok(entry) = files::resolve(handles[0])
                     && entry.folder.is_some()
                     && let Some(path) = entry.path()
                     && let Some(store) = self.bookmarks.as_mut()
@@ -2025,7 +2285,7 @@ impl Effects {
                 if FILES.get().is_none() {
                     self.answer(
                         id,
-                        bookmarks::open_bookmark_err(bookmarks::BOOKMARK_UNAVAILABLE),
+                        bookmarks::open_bookmark_err(bookmarks::BOOKMARK_NOT_GRANTED),
                     );
                     return Ok(());
                 }
@@ -2069,7 +2329,7 @@ impl Effects {
                 }
                 let raw = reader.string()?.to_owned();
                 if FILES.get().is_none() {
-                    self.answer(id, bookmarks::open_folder_err(bookmarks::PATH_UNAVAILABLE));
+                    self.answer(id, bookmarks::open_folder_err(bookmarks::PATH_NOT_GRANTED));
                     return Ok(());
                 }
                 let path = match bookmarks::validate_path(&raw, self.spec.is_some()) {
@@ -2100,7 +2360,7 @@ impl Effects {
                 }
                 let raw = reader.string()?.to_owned();
                 if FILES.get().is_none() {
-                    self.answer(id, bookmarks::open_file_err(bookmarks::PATH_UNAVAILABLE));
+                    self.answer(id, bookmarks::open_file_err(bookmarks::PATH_NOT_GRANTED));
                     return Ok(());
                 }
                 let path = match bookmarks::validate_path(&raw, self.spec.is_some()) {
@@ -2142,8 +2402,306 @@ impl Effects {
                     move |stop, _| Outcome::Bytes((operations.run)(task, stop)),
                 );
             }
-            16 | 18 => {
+            MEDIA_SERVICE_KIND => {
+                if !handles.is_empty() {
+                    return Err("media subscription takes no handles".into());
+                }
+                let query = reader.string()?;
+                if !reader.done() {
+                    return Err("media subscription has trailing bytes".into());
+                }
+                if !self.declarations.media_queries.iter().any(|q| q == query) {
+                    return Err(format!("undeclared media query {query:?}"));
+                }
+                let parsed = ParsedMediaQuery::parse(query);
+                let matched = parsed.matches(&self.media_snapshot);
+                self.media_subs.insert(
+                    id,
+                    MediaSub {
+                        parsed,
+                        last_sent: matched,
+                    },
+                );
+                // Subscription stays live until cancelled; do not log it as a
+                // completed synchronous request.
+                if self.request == Some((id, MEDIA_SERVICE_KIND)) {
+                    self.request = None;
+                }
+                self.answer(
+                    id,
+                    service_answer(false, MEDIA_ANSWER_TAG, 0, &[u8::from(matched)]),
+                );
+            }
+            18 => {
                 reader.string()?;
+            }
+            crate::notifications::KIND_SEND => {
+                if !handles.is_empty() {
+                    return Err("notification send takes no handles".into());
+                }
+                let raw = reader.raw(reader.rest().len())?;
+                let req = crate::notifications::decode_send_request(raw)?;
+                let Some(app_id) = crate::grants::notifications_app_id()
+                    .filter(|_| crate::notifications::is_installed())
+                else {
+                    self.answer(id, crate::notifications::not_granted_answer());
+                    return Ok(());
+                };
+                if let Some(spec) = &mut self.spec {
+                    let ans = spec.notifications.send(req);
+                    self.answer(id, ans);
+                    return Ok(());
+                }
+                let Some(job) = crate::notifications::make_live_send_job(
+                    app_id,
+                    self.display_name.clone(),
+                    req,
+                ) else {
+                    self.answer(id, crate::notifications::not_granted_answer());
+                    return Ok(());
+                };
+                self.spawn(
+                    id,
+                    WorkOptions {
+                        timeout: 15_000,
+                        timed_out: crate::notifications::err_answer(8),
+                        finish_on_cancel: false,
+                        unavailable: crate::notifications::refused_answer(),
+                    },
+                    move |_, _| Outcome::Bytes(job()),
+                );
+            }
+            crate::notifications::KIND_DISMISS => {
+                if !handles.is_empty() {
+                    return Err("notification dismiss takes no handles".into());
+                }
+                let raw = reader.raw(reader.rest().len())?;
+                let req = crate::notifications::decode_dismiss_request(raw)?;
+                let Some(app_id) = crate::grants::notifications_app_id()
+                    .filter(|_| crate::notifications::is_installed())
+                else {
+                    self.answer(id, crate::notifications::not_granted_answer());
+                    return Ok(());
+                };
+                if let Some(spec) = &mut self.spec {
+                    let ans = spec.notifications.dismiss(req);
+                    self.answer(id, ans);
+                    return Ok(());
+                }
+                let Some(job) = crate::notifications::make_live_dismiss_job(
+                    app_id,
+                    self.display_name.clone(),
+                    req,
+                ) else {
+                    self.answer(id, crate::notifications::not_granted_answer());
+                    return Ok(());
+                };
+                self.spawn(
+                    id,
+                    WorkOptions {
+                        timeout: 15_000,
+                        timed_out: crate::notifications::err_answer(8),
+                        finish_on_cancel: false,
+                        unavailable: crate::notifications::refused_answer(),
+                    },
+                    move |_, _| Outcome::Bytes(job()),
+                );
+            }
+            crate::notifications::KIND_CLEAR_ALL => {
+                if !handles.is_empty() || !reader.done() {
+                    return Err("notification clear_all takes no payload or handles".into());
+                }
+                let Some(app_id) = crate::grants::notifications_app_id()
+                    .filter(|_| crate::notifications::is_installed())
+                else {
+                    self.answer(id, crate::notifications::not_granted_answer());
+                    return Ok(());
+                };
+                if let Some(spec) = &mut self.spec {
+                    let ans = spec.notifications.clear_all();
+                    self.answer(id, ans);
+                    return Ok(());
+                }
+                let Some(job) = crate::notifications::make_live_clear_all_job(
+                    app_id,
+                    self.display_name.clone(),
+                ) else {
+                    self.answer(id, crate::notifications::not_granted_answer());
+                    return Ok(());
+                };
+                self.spawn(
+                    id,
+                    WorkOptions {
+                        timeout: 15_000,
+                        timed_out: crate::notifications::err_answer(8),
+                        finish_on_cancel: false,
+                        unavailable: crate::notifications::refused_answer(),
+                    },
+                    move |_, _| Outcome::Bytes(job()),
+                );
+            }
+            crate::notifications::KIND_EVENTS => {
+                if !handles.is_empty() || !reader.done() {
+                    return Err(
+                        "notification events subscription takes no payload or handles".into(),
+                    );
+                }
+                if !crate::notifications::is_installed()
+                    || crate::grants::notifications_app_id().is_none()
+                {
+                    self.answer(id, crate::notifications::not_granted_answer());
+                    return Ok(());
+                }
+                self.notification_subs.insert(id);
+                if self.request == Some((id, crate::notifications::KIND_EVENTS)) {
+                    self.request = None;
+                }
+            }
+            crate::notifications::KIND_STATUS => {
+                if !handles.is_empty() || !reader.done() {
+                    return Err("notification status takes no payload or handles".into());
+                }
+                let Some(app_id) = crate::grants::notifications_app_id()
+                    .filter(|_| crate::notifications::is_installed())
+                else {
+                    self.answer(id, crate::notifications::not_granted_answer());
+                    return Ok(());
+                };
+                if let Some(spec) = &self.spec {
+                    let status = spec.notifications.status();
+                    self.answer(id, crate::notifications::status_answer(status));
+                    return Ok(());
+                }
+                let Some(job) =
+                    crate::notifications::make_live_status_job(app_id, self.display_name.clone())
+                else {
+                    self.answer(id, crate::notifications::not_granted_answer());
+                    return Ok(());
+                };
+                self.spawn(
+                    id,
+                    WorkOptions {
+                        timeout: 15_000,
+                        timed_out: crate::notifications::status_answer(
+                            crate::notifications::NotificationStatus::Unavailable,
+                        ),
+                        finish_on_cancel: false,
+                        unavailable: crate::notifications::refused_answer(),
+                    },
+                    move |_, _| Outcome::Bytes(job()),
+                );
+            }
+            crate::single_instance::KIND_ACTIVATIONS => {
+                if !handles.is_empty() || !reader.done() {
+                    return Err(
+                        "single-instance activations subscription takes no payload or handles"
+                            .into(),
+                    );
+                }
+                if !crate::single_instance::is_installed()
+                    || crate::grants::single_instance_app_id().is_none()
+                {
+                    self.answer(id, crate::single_instance::not_granted_answer());
+                    return Ok(());
+                }
+                self.single_instance_subs.insert(id);
+                if self.request == Some((id, crate::single_instance::KIND_ACTIVATIONS)) {
+                    self.request = None;
+                }
+            }
+            clipboard::KIND_WATCH_CHANGES => {
+                if !handles.is_empty() || !reader.done() {
+                    return Err(
+                        "clipboard watch_changes subscription takes no payload or handles".into(),
+                    );
+                }
+                if !clipboard::is_read_installed() {
+                    self.answer(id, clipboard::encode_error(clipboard::ERR_NOT_GRANTED));
+                    return Ok(());
+                }
+                if self.spec.is_none() && self.clipboard_watch_subs.is_empty() {
+                    if self.clipboard_hwnd.is_null()
+                        || !clipboard::add_listener(self.clipboard_hwnd)
+                    {
+                        self.answer(id, clipboard::encode_error(clipboard::ERR_UNAVAILABLE));
+                        return Ok(());
+                    }
+                    self.clipboard_listener_active = true;
+                }
+                self.clipboard_watch_subs.insert(id);
+                if self.request == Some((id, clipboard::KIND_WATCH_CHANGES)) {
+                    self.request = None;
+                }
+            }
+            clipboard::KIND_READ_TEXT => {
+                if !handles.is_empty() || !reader.done() {
+                    return Err("clipboard read_text takes no payload or handles".into());
+                }
+                if !clipboard::is_read_installed() {
+                    self.answer(id, clipboard::encode_error(clipboard::ERR_NOT_GRANTED));
+                    return Ok(());
+                }
+                if let Some(spec) = &mut self.spec {
+                    let reply = if std::mem::take(&mut spec.clipboard_busy) {
+                        clipboard::encode_error(clipboard::ERR_UNAVAILABLE)
+                    } else if !spec.clipboard_has_text {
+                        clipboard::encode_error(clipboard::ERR_EMPTY)
+                    } else if spec.clipboard_text.len() > clipboard::MAX_READ_TEXT_BYTES {
+                        clipboard::encode_error(clipboard::ERR_TOO_LARGE)
+                    } else {
+                        clipboard::encode_text_answer(&spec.clipboard_text)
+                    };
+                    self.answer(id, reply);
+                    return Ok(());
+                }
+                let reply = match clipboard::read_text_bounded(self.clipboard_hwnd) {
+                    Ok(text) => clipboard::encode_text_answer(&text),
+                    Err(code) => clipboard::encode_error(code),
+                };
+                self.answer(id, reply);
+            }
+            clipboard::KIND_READ_IMAGE => {
+                if !handles.is_empty() || !reader.done() {
+                    return Err("clipboard read_image takes no payload or handles".into());
+                }
+                if !clipboard::is_read_installed() {
+                    self.answer(id, clipboard::encode_error(clipboard::ERR_NOT_GRANTED));
+                    return Ok(());
+                }
+                if let Some(spec) = &mut self.spec {
+                    if std::mem::take(&mut spec.clipboard_busy) {
+                        self.answer(id, clipboard::encode_error(clipboard::ERR_UNAVAILABLE));
+                        return Ok(());
+                    }
+                    let Some(pixels) = spec.clipboard_image_pixels.clone() else {
+                        self.answer(id, clipboard::encode_error(clipboard::ERR_EMPTY));
+                        return Ok(());
+                    };
+                    self.file_answer(
+                        id,
+                        clipboard::TAG_READ_IMAGE_ANSWER,
+                        Vec::new(),
+                        vec![files::Entry::image(pixels)],
+                        &[],
+                        clipboard::encode_error(clipboard::ERR_UNAVAILABLE),
+                    );
+                    return Ok(());
+                }
+                match clipboard::read_image_bounded(self.clipboard_hwnd) {
+                    Ok(pixels) => {
+                        self.file_answer(
+                            id,
+                            clipboard::TAG_READ_IMAGE_ANSWER,
+                            Vec::new(),
+                            vec![files::Entry::image(pixels)],
+                            &[],
+                            clipboard::encode_error(clipboard::ERR_UNAVAILABLE),
+                        );
+                    }
+                    Err(code) => {
+                        self.answer(id, clipboard::encode_error(code));
+                    }
+                }
             }
             _ => return Err(format!("unsupported effect kind {kind}")),
         }
@@ -2182,10 +2740,12 @@ impl Effects {
         let local = sampled(false, &declarations.local_keys);
         let session = sampled(true, &declarations.session_keys);
         let env = self.env.clone();
+        let media = self.media_snapshot;
         let encode = move |facts: std::result::Result<Snapshot, Unsampled>| match facts {
             Ok(facts) => {
                 let body = declarations.environment(
                     &facts,
+                    &media,
                     |is_session, key| {
                         if is_session {
                             session.get(key)
@@ -2242,11 +2802,150 @@ impl Effects {
     }
 
     pub(crate) fn copy_from_button(&mut self, owner: HWND, text: &str) -> &'static str {
+        if COPY_TEXT.get().is_none() {
+            return "not-granted";
+        }
         match clipboard::validate_copy(text) {
             Ok(()) if self.copy_text(owner, text) => "copied",
             Ok(()) => "unavailable",
             Err(clipboard::CopyRefusal::InvalidText) => "invalid",
             Err(clipboard::CopyRefusal::TooLarge) => "too-large",
+        }
+    }
+
+    pub(crate) fn canvas_export_png_err(&mut self, id: u32, code: u8) {
+        self.answer(
+            id,
+            service_answer(true, CANVAS_EXPORT_PNG_ERR_TAG, 0, &[code]),
+        );
+    }
+
+    pub(crate) fn spawn_canvas_export_png(&mut self, id: u32, frame: host_scene::RenderedFrame) {
+        self.spawn(
+            id,
+            WorkOptions {
+                timeout: 15_000,
+                timed_out: service_answer(true, CANVAS_EXPORT_PNG_ERR_TAG, 0, &[4]),
+                finish_on_cancel: false,
+                unavailable: service_answer(true, CANVAS_EXPORT_PNG_ERR_TAG, 0, &[6]),
+            },
+            move |_, _| {
+                let bgra = crate::raster::unpremultiply_rgba_to_straight_bgra(&frame.pixels);
+                match crate::raster::encode_png_from_straight_bgra(frame.width, frame.height, &bgra)
+                {
+                    Ok(png) if png.len() <= crate::raster::MAX_ENCODED_BYTES => {
+                        let mut payload = Vec::with_capacity(1 + png.len());
+                        payload.push(0);
+                        payload.extend_from_slice(&png);
+                        Outcome::Bytes(service_answer(false, CANVAS_EXPORT_PNG_OK_TAG, 0, &payload))
+                    }
+                    Ok(_) => {
+                        Outcome::Bytes(service_answer(true, CANVAS_EXPORT_PNG_ERR_TAG, 0, &[3]))
+                    }
+                    Err(_) => {
+                        Outcome::Bytes(service_answer(true, CANVAS_EXPORT_PNG_ERR_TAG, 0, &[4]))
+                    }
+                }
+            },
+        );
+    }
+
+    pub(crate) fn canvas_copy_image_ok(&mut self, id: u32) {
+        self.answer(id, service_answer(false, CANVAS_COPY_IMAGE_OK_TAG, 0, &[]));
+    }
+
+    pub(crate) fn canvas_copy_image_err(&mut self, id: u32, code: u8) {
+        self.answer(
+            id,
+            service_answer(true, CANVAS_COPY_IMAGE_ERR_TAG, 0, &[code]),
+        );
+    }
+
+    /// Copy a rendered canvas frame to the clipboard (`CF_DIBV5` + `"PNG"`),
+    /// or simulate deterministically in spec mode. Returns `Ok(())` or an
+    /// error code (`253=NotGranted, 1=NotAllowed, 2=Unavailable, 3=TooLarge, 4=InvalidImage`).
+    pub(crate) fn copy_image_frame(
+        &mut self,
+        owner: HWND,
+        frame: &host_scene::RenderedFrame,
+    ) -> std::result::Result<(), u8> {
+        let Some(copy) = COPY_IMAGE.get() else {
+            return Err(253);
+        };
+        let straight_bgra = crate::raster::unpremultiply_rgba_to_straight_bgra(&frame.pixels);
+        let png =
+            crate::raster::encode_png_from_straight_bgra(frame.width, frame.height, &straight_bgra)
+                .map_err(|_| 4u8)?;
+        if png.len() > crate::raster::MAX_ENCODED_BYTES {
+            return Err(3);
+        }
+        if let Some(spec) = &mut self.spec {
+            if std::mem::take(&mut spec.clipboard_busy) {
+                return Err(2);
+            }
+            spec.clipboard_image_writes += 1;
+            spec.clipboard_image_png = png;
+            return Ok(());
+        }
+        if copy(owner, frame.width, frame.height, &straight_bgra, &png) {
+            Ok(())
+        } else {
+            Err(2)
+        }
+    }
+
+    /// Copy caller-supplied PNG bytes to the clipboard (`CF_DIBV5` + `"PNG"`),
+    /// validating the PNG via WIC decode first.
+    pub(crate) fn copy_image_png_bytes(
+        &mut self,
+        owner: HWND,
+        png_bytes: &[u8],
+    ) -> std::result::Result<(), u8> {
+        let Some(copy) = COPY_IMAGE.get() else {
+            return Err(253);
+        };
+        if png_bytes.len() > crate::raster::MAX_ENCODED_BYTES {
+            return Err(3);
+        }
+        if !png_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err(4);
+        }
+        let decoded = crate::raster::decode_bytes(png_bytes).map_err(|_| 4u8)?;
+        // `decoded.bgra` is premultiplied BGRA8; unpremultiply to straight BGRA8 for CF_DIBV5.
+        let mut straight_bgra = vec![0u8; decoded.bgra.len()];
+        let (src_chunks, _) = decoded.bgra.as_chunks::<4>();
+        let (dst_chunks, _) = straight_bgra.as_chunks_mut::<4>();
+        for (s, d) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+            let [b, g, r, a] = *s;
+            if a == 0 {
+                *d = [0, 0, 0, 0];
+            } else if a == 255 {
+                *d = [b, g, r, 255];
+            } else {
+                let a32 = u32::from(a);
+                let half = a32 / 2;
+                let unp = |c: u8| ((u32::from(c) * 255 + half) / a32).min(255) as u8;
+                *d = [unp(b), unp(g), unp(r), a];
+            }
+        }
+        if let Some(spec) = &mut self.spec {
+            if std::mem::take(&mut spec.clipboard_busy) {
+                return Err(2);
+            }
+            spec.clipboard_image_writes += 1;
+            spec.clipboard_image_png = png_bytes.to_vec();
+            return Ok(());
+        }
+        if copy(
+            owner,
+            decoded.width,
+            decoded.height,
+            &straight_bgra,
+            png_bytes,
+        ) {
+            Ok(())
+        } else {
+            Err(2)
         }
     }
 
@@ -2266,7 +2965,76 @@ impl Effects {
         spec.clipboard_writes += 1;
         spec.clipboard_text.clear();
         spec.clipboard_text.push_str(text);
+        spec.clipboard_has_text = true;
+        spec.clipboard_image_pixels = None;
+        spec.clipboard_seq = spec.clipboard_seq.wrapping_add(1).max(1);
+        spec.clipboard_owner_app = Some("self.exe".into());
+        let summary = clipboard::ClipboardSummary {
+            sequence: spec.clipboard_seq,
+            formats: vec![clipboard::ClipboardFormat::PlainText],
+            owner_app: spec.clipboard_owner_app.clone(),
+        };
+        self.deliver_clipboard_summary(&summary);
         true
+    }
+
+    /// Handle a live `WM_CLIPBOARDUPDATE` on the pump window: snapshot the
+    /// clipboard (respecting Windows privacy exclusion formats) and deliver
+    /// `Clipboard.Summary` to all active `Clipboard.watch_changes` subscriptions.
+    pub(crate) fn on_clipboard_update(&mut self) {
+        if self.clipboard_watch_subs.is_empty() || self.spec.is_some() {
+            return;
+        }
+        if let Some(summary) = clipboard::snapshot_summary(self.clipboard_hwnd) {
+            self.deliver_clipboard_summary(&summary);
+        }
+    }
+
+    pub(crate) fn deliver_clipboard_summary(&mut self, summary: &clipboard::ClipboardSummary) {
+        if self.clipboard_watch_subs.is_empty() {
+            return;
+        }
+        let packet = clipboard::encode_summary(summary);
+        let subs: Vec<u32> = self.clipboard_watch_subs.iter().copied().collect();
+        for sub_id in subs {
+            self.answer(sub_id, packet.clone());
+        }
+    }
+
+    pub(crate) fn spec_set_clipboard_text(&mut self, text: &str) -> Result<()> {
+        let spec = self.spec_mut()?;
+        spec.clipboard_seq = spec.clipboard_seq.wrapping_add(1).max(1);
+        spec.clipboard_text.clear();
+        spec.clipboard_text.push_str(text);
+        spec.clipboard_has_text = true;
+        spec.clipboard_image_pixels = None;
+        spec.clipboard_owner_app = Some("spec.exe".into());
+        let summary = clipboard::ClipboardSummary {
+            sequence: spec.clipboard_seq,
+            formats: vec![clipboard::ClipboardFormat::PlainText],
+            owner_app: spec.clipboard_owner_app.clone(),
+        };
+        self.deliver_clipboard_summary(&summary);
+        Ok(())
+    }
+
+    pub(crate) fn spec_set_clipboard_image(
+        &mut self,
+        pixels: Arc<crate::raster::Pixels>,
+    ) -> Result<()> {
+        let spec = self.spec_mut()?;
+        spec.clipboard_seq = spec.clipboard_seq.wrapping_add(1).max(1);
+        spec.clipboard_text.clear();
+        spec.clipboard_has_text = false;
+        spec.clipboard_image_pixels = Some(pixels);
+        spec.clipboard_owner_app = Some("spec.exe".into());
+        let summary = clipboard::ClipboardSummary {
+            sequence: spec.clipboard_seq,
+            formats: vec![clipboard::ClipboardFormat::ImagePng],
+            owner_app: spec.clipboard_owner_app.clone(),
+        };
+        self.deliver_clipboard_summary(&summary);
+        Ok(())
     }
 
     pub(crate) fn boot_value(&self, session: bool, key: &str) -> Option<String> {
@@ -2342,13 +3110,243 @@ impl Effects {
                 }
             }
             ModalOutcome::Save { owner, job } => self.spawn_save_job(owner, job),
+            ModalOutcome::SaveFileAsk(SaveFileModalOutcome { id, outcome }) => {
+                if active == Some((id, true)) {
+                    return Ok(());
+                }
+                match outcome {
+                    SaveFileDialogOutcome::Cancelled => {
+                        self.answer(id, files::save_file_cancelled_answer());
+                    }
+                    SaveFileDialogOutcome::Unavailable => {
+                        self.answer(
+                            id,
+                            files::save_file_err_answer(files::SaveFileError::Unavailable),
+                        );
+                    }
+                    SaveFileDialogOutcome::Confirmed(confirmed) => {
+                        let (destination, payload) = *confirmed;
+                        self.spawn(id, save_file_options(), move |stop, _| {
+                            Outcome::Bytes(files::run_save_file_to_destination(
+                                payload,
+                                destination,
+                                stop,
+                            ))
+                        });
+                    }
+                }
+                Ok(())
+            }
+            ModalOutcome::Print { id, job, outcome } => {
+                if active == Some((id, true)) {
+                    return Ok(());
+                }
+                match outcome {
+                    crate::print::DialogOutcome::Completed(answer) => {
+                        self.answer(id, answer);
+                    }
+                    crate::print::DialogOutcome::Cancelled => {
+                        self.answer(id, crate::print::cancelled_answer());
+                    }
+                    crate::print::DialogOutcome::PrinterUnavailable => {
+                        self.answer(id, crate::print::unavailable_answer());
+                    }
+                    crate::print::DialogOutcome::PageRangeInvalid => {
+                        self.answer(id, crate::print::page_range_invalid_answer());
+                    }
+                    crate::print::DialogOutcome::Print(choice) => {
+                        let Some(spool) = crate::print::make_spool_job_via_vtable(job, choice)
+                        else {
+                            self.answer(id, crate::print::not_granted_answer());
+                            return Ok(());
+                        };
+                        self.spawn(
+                            id,
+                            WorkOptions {
+                                timeout: 0,
+                                timed_out: Vec::new(),
+                                finish_on_cancel: false,
+                                unavailable: crate::print::refused_answer(),
+                            },
+                            move |stop, _| Outcome::Bytes(spool(stop)),
+                        );
+                    }
+                }
+                Ok(())
+            }
             ModalOutcome::Canceled => Ok(()),
         }
     }
 
+    /// Record the application display name used for unpackaged AUMID registration.
+    pub(crate) fn set_display_name(&mut self, name: String) {
+        self.display_name = name;
+    }
+
+    /// Prepare a `Print.scene` (216 / 218) or `Print.pages` (217 / 219) service
+    /// request on the UI thread. In `--test` mode, executes immediately against
+    /// `SpecPrinter`; in live mode returns `Ok(Some(ModalDialog::Print { .. }))`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_print(
+        &mut self,
+        id: u32,
+        kind: u16,
+        owner: HWND,
+        handles: &[u64],
+        reader: &mut Reader<'_>,
+        tree: &crate::wire::Tree,
+        screen_tokens: &crate::scene::tokens::SceneTokens,
+        default_viewport_dip: (f32, f32),
+    ) -> Result<Option<ModalDialog>> {
+        if !handles.is_empty() {
+            return Err("print request takes no handles".into());
+        }
+        let raw = reader.raw(reader.rest().len())?;
+        let decoded = crate::print::decode_print_request(kind, raw);
+        let req = match decoded {
+            Ok(req) => req,
+            Err(err) if err.starts_with("too_many_pages:") => {
+                self.answer(
+                    id,
+                    crate::print::too_many_pages_answer(
+                        host_desktop::print_layout::MAX_PRINT_PAGES,
+                    ),
+                );
+                return Ok(None);
+            }
+            Err(err) if err == "invalid_target" => {
+                self.answer(id, crate::print::invalid_target_answer());
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        if !crate::print::is_installed() {
+            self.answer(id, crate::print::not_granted_answer());
+            return Ok(None);
+        }
+        let job =
+            match crate::print::prepare_print_job(req, tree, screen_tokens, default_viewport_dip) {
+                Ok(job) => job,
+                Err(err_ans) => {
+                    self.answer(id, err_ans);
+                    return Ok(None);
+                }
+            };
+        if let Some(spec) = &mut self.spec {
+            let ans = spec.printer.run(job);
+            self.answer(id, ans);
+            return Ok(None);
+        }
+        Ok(Some(ModalDialog::Print { owner, id, job }))
+    }
+
+    /// Mint read-only `Engine.File` handles for cold-start Boot Section 16 or
+    /// warm-start `SingleInstance.activations`. Only mints when
+    /// `declarations.accept_launch_files` and `Grants.files` are both active.
+    pub(crate) fn mint_launch_files(
+        &self,
+        paths: &[String],
+        extra_refused: u64,
+    ) -> (Vec<u8>, FileHandles) {
+        if !self.declarations.accept_launch_files || FILES.get().is_none() {
+            let total_refused = extra_refused
+                .saturating_add(paths.len() as u64)
+                .min(u64::from(u32::MAX)) as u32;
+            let mut record = Vec::with_capacity(8);
+            record.extend_from_slice(&0u32.to_le_bytes());
+            record.extend_from_slice(&total_refused.to_le_bytes());
+            return (record, FileHandles::new(Vec::new()));
+        }
+        let mut entries = Vec::new();
+        let mut refused = extra_refused;
+        let cap = files::remaining_handles();
+        for p in paths {
+            if entries.len() >= cap {
+                refused = refused.saturating_add(1);
+                continue;
+            }
+            match files::Entry::open_picked(Path::new(p)) {
+                Ok(entry) => entries.push(entry),
+                Err(_) => refused = refused.saturating_add(1),
+            }
+        }
+        let accepted = entries.len() as u32;
+        let refused_u32 = refused.min(u64::from(u32::MAX)) as u32;
+        let mut record = Vec::new();
+        record.extend_from_slice(&accepted.to_le_bytes());
+        record.extend_from_slice(&refused_u32.to_le_bytes());
+        match files::mint_entries(entries, &mut record) {
+            Some(handles) => (record, FileHandles::new(handles)),
+            None => {
+                let all_refused = refused
+                    .saturating_add(u64::from(accepted))
+                    .min(u64::from(u32::MAX)) as u32;
+                let mut fallback = Vec::with_capacity(8);
+                fallback.extend_from_slice(&0u32.to_le_bytes());
+                fallback.extend_from_slice(&all_refused.to_le_bytes());
+                (fallback, FileHandles::new(Vec::new()))
+            }
+        }
+    }
+
+    /// Poll live WinRT and virtual-sink notification events and deliver them to
+    /// all active `Notifications.events` subscriptions. Returns `true` if any
+    /// foreground toast activation arrived.
+    pub(crate) fn poll_desktop_events(&mut self) -> bool {
+        let mut events = crate::notifications::poll_live_events();
+        if let Some(spec) = &mut self.spec {
+            events.extend(spec.notifications.drain_events());
+        }
+        let mut foreground = false;
+        let subs: Vec<u32> = self.notification_subs.iter().copied().collect();
+        for ev in events {
+            if matches!(
+                ev,
+                crate::notifications::NotificationEvent::Activated {
+                    foreground: true,
+                    ..
+                }
+            ) {
+                foreground = true;
+            }
+            let encoded = ev.encode_answer();
+            for &sub_id in &subs {
+                self.answer(sub_id, encoded.clone());
+            }
+        }
+        foreground
+    }
+
+    /// Deliver a forwarded single-instance activation (from live `WM_COPYDATA`
+    /// or spec `(second-instance ...)`) to every active `SingleInstance.activations`
+    /// subscription.
+    pub(crate) fn deliver_single_instance_activation(
+        &mut self,
+        url: Option<&str>,
+        file_paths: &[String],
+        extra_refused: u64,
+    ) -> Result<()> {
+        let subs: Vec<u32> = self.single_instance_subs.iter().copied().collect();
+        if subs.is_empty() {
+            return Ok(());
+        }
+        for sub_id in subs {
+            let (files_body, handles) = self.mint_launch_files(file_paths, extra_refused);
+            let record =
+                crate::single_instance::encode_activation_answer(url, &files_body, handles.len());
+            let raw_handles = handles.take();
+            if raw_handles.is_empty() {
+                self.answer(sub_id, record);
+            } else {
+                self.send_files(EFFECT_NODE, sub_id, record, raw_handles)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Decode a programmatic file or folder picker service ask (kinds 59 and 60).
     /// Returns `Ok(None)` and answers Unavailable cleanly in spec mode or when
-    /// `Win.Features.files` is not registered.
+    /// `Grants.files` is not registered.
     pub(crate) fn prepare_picker(
         &mut self,
         id: u32,
@@ -2382,7 +3380,11 @@ impl Effects {
                         filters.push(pickers::FileFilter { label, extensions });
                     }
                 }
-                if self.spec.is_some() || FILES.get().is_none() {
+                if FILES.get().is_none() {
+                    self.answer(id, service_answer(true, 77, 0, &[253]));
+                    return Ok(None);
+                }
+                if self.spec.is_some() {
                     self.answer(id, service_answer(true, 77, 0, &[]));
                     return Ok(None);
                 }
@@ -2397,7 +3399,11 @@ impl Effects {
                 if !handles.is_empty() {
                     return Err("pick folder request takes no handles".into());
                 }
-                if self.spec.is_some() || FILES.get().is_none() {
+                if FILES.get().is_none() {
+                    self.answer(id, service_answer(true, 80, 0, &[253]));
+                    return Ok(None);
+                }
+                if self.spec.is_some() {
                     self.answer(id, service_answer(true, 80, 0, &[]));
                     return Ok(None);
                 }
@@ -2405,6 +3411,181 @@ impl Effects {
             }
             _ => Err(format!("unsupported picker effect kind {kind}")),
         }
+    }
+
+    /// Decode a `Files.save_file` Ask (service kind 65). Enforces `Grants.files`,
+    /// active user-gesture authority, the 64 MiB inline cap, and filename rules.
+    /// In `--test` spec mode, pops the scripted `(save-file-at "path")` or
+    /// `(cancel-save-file)` response without opening a native COM dialog.
+    pub(crate) fn prepare_save_file(
+        &mut self,
+        id: u32,
+        owner: HWND,
+        has_user_gesture: bool,
+        handles: &[u64],
+        reader: &mut Reader<'_>,
+    ) -> Result<Option<ModalDialog>> {
+        let suggested_name = reader.string()?.to_owned();
+        let filter_count = reader.u32()? as usize;
+        let mut filters = Vec::new();
+        for _ in 0..filter_count {
+            let label = pickers::sanitize_label(reader.string()?);
+            let ext_count = reader.u32()? as usize;
+            let mut extensions = Vec::new();
+            for _ in 0..ext_count {
+                if let Some(ext) = pickers::sanitize_extension(reader.string()?) {
+                    extensions.push(ext);
+                }
+            }
+            if !label.is_empty() && !extensions.is_empty() {
+                filters.push(pickers::FileFilter { label, extensions });
+            }
+        }
+        let default_extension = match reader.u8()? {
+            0 => None,
+            1 => pickers::sanitize_extension(reader.string()?),
+            other => return Err(format!("invalid save_file default_extension tag {other}")),
+        };
+        enum RawPayload<'a> {
+            Bytes(&'a [u8]),
+            File { token: u64, start: u64, len: u64 },
+        }
+        let raw_payload = match reader.u8()? {
+            0 => {
+                if !handles.is_empty() {
+                    return Err("save_file Bytes payload takes no handles".into());
+                }
+                let len = reader.u32()? as usize;
+                RawPayload::Bytes(reader.raw(len)?)
+            }
+            1 => {
+                if !handles.is_empty() {
+                    return Err("save_file Text payload takes no handles".into());
+                }
+                RawPayload::Bytes(reader.string()?.as_bytes())
+            }
+            2 => {
+                if handles.len() != 1 {
+                    return Err("save_file File payload requires one file handle".into());
+                }
+                let start = reader.u64()?;
+                let len = reader.u64()?;
+                RawPayload::File {
+                    token: handles[0],
+                    start,
+                    len,
+                }
+            }
+            other => return Err(format!("invalid save_file payload tag {other}")),
+        };
+
+        if FILES.get().is_none() {
+            self.answer(
+                id,
+                files::save_file_err_answer(files::SaveFileError::NotGranted),
+            );
+            return Ok(None);
+        }
+        if !has_user_gesture {
+            self.answer(
+                id,
+                files::save_file_err_answer(files::SaveFileError::NotAllowed),
+            );
+            return Ok(None);
+        }
+        let payload = match raw_payload {
+            RawPayload::Bytes(bytes) => {
+                if bytes.len() > files::MAX_SAVE_INLINE_BYTES {
+                    self.answer(
+                        id,
+                        files::save_file_err_answer(files::SaveFileError::TooLarge),
+                    );
+                    return Ok(None);
+                }
+                files::SavePayload::Bytes(bytes.to_vec())
+            }
+            RawPayload::File { token, start, len } => {
+                let Ok(entry) = files::resolve(token) else {
+                    self.answer(
+                        id,
+                        files::save_file_err_answer(files::SaveFileError::Unavailable),
+                    );
+                    return Ok(None);
+                };
+                if !start.checked_add(len).is_some_and(|end| end <= entry.size) {
+                    self.answer(
+                        id,
+                        files::save_file_err_answer(files::SaveFileError::Unavailable),
+                    );
+                    return Ok(None);
+                }
+                files::SavePayload::File { entry, start, len }
+            }
+        };
+        if !suggested_name.is_empty() && !valid_file_name(&suggested_name) {
+            self.answer(
+                id,
+                files::save_file_err_answer(files::SaveFileError::InvalidName),
+            );
+            return Ok(None);
+        }
+
+        if let Some(spec) = self.spec.as_mut() {
+            let outcome = spec.save_file_queue.pop_front();
+            let Some(outcome) = outcome else {
+                self.answer(
+                    id,
+                    files::save_file_err_answer(files::SaveFileError::Unavailable),
+                );
+                return Ok(None);
+            };
+            match outcome {
+                StubSaveFileOutcome::Cancel => {
+                    self.answer(id, files::save_file_cancelled_answer());
+                    return Ok(None);
+                }
+                StubSaveFileOutcome::SaveAt(raw_path) => {
+                    let output_root = spec.options.output.clone();
+                    let dest = match resolve_spec_save_path(&output_root, &raw_path) {
+                        Ok(path) => path,
+                        Err(code) => {
+                            self.answer(id, files::save_file_err_answer(code));
+                            return Ok(None);
+                        }
+                    };
+                    let Some(leaf) = dest.file_name().and_then(|n| n.to_str()) else {
+                        self.answer(
+                            id,
+                            files::save_file_err_answer(files::SaveFileError::InvalidName),
+                        );
+                        return Ok(None);
+                    };
+                    if !valid_file_name(leaf) {
+                        self.answer(
+                            id,
+                            files::save_file_err_answer(files::SaveFileError::InvalidName),
+                        );
+                        return Ok(None);
+                    }
+                    let name = leaf.to_owned();
+                    self.spawn(id, save_file_options(), move |stop, _| {
+                        Outcome::Bytes(files::run_save_file_to_path(payload, dest, name, stop))
+                    });
+                    return Ok(None);
+                }
+            }
+        }
+
+        Ok(Some(ModalDialog::SaveFileAsk(Box::new(
+            SaveFileAskRequest {
+                owner,
+                id,
+                suggested_name,
+                filters,
+                default_extension,
+                payload,
+            },
+        ))))
     }
 
     pub(crate) fn deliver_folder(
@@ -2609,6 +3790,10 @@ pub(crate) fn discard_test_file_handles(tokens: Vec<u64>) {
 
 impl Drop for Effects {
     fn drop(&mut self) {
+        if self.clipboard_listener_active {
+            clipboard::remove_listener(self.clipboard_hwnd);
+            self.clipboard_listener_active = false;
+        }
         self.workers.take();
         for flight in self.flights.values() {
             flight.cancelled.cancel();
@@ -2757,6 +3942,8 @@ mod tests {
             regional: Default::default(),
             machine_id: None,
             worker_limit,
+            launch_url: None,
+            launch_files: Vec::new(),
         }
     }
 
@@ -3104,9 +4291,36 @@ mod tests {
 
     #[test]
     fn raw_clipboard_denial_leaves_a_native_copy_and_its_fixture_available() {
-        install_clipboard();
+        COPY_TEXT.set(None);
+        COPY_IMAGE.set(None);
         let (send, receive) = mpsc::channel();
         let mut effects = Effects::new(send, Declarations::default()).unwrap();
+        // Without Grants.clipboard, raw clipboard text returns NotGranted (253),
+        // copy_from_button reports "not-granted", and image copy returns Err(253).
+        let mut ungranted_req = Reader::new(b"\x01\0\0\0a\x00");
+        effects.start(41, 19, 0, &[], &mut ungranted_req).unwrap();
+        let Event::Turn {
+            node,
+            handler,
+            payload,
+        } = receive.try_recv().unwrap()
+        else {
+            panic!("expected NotGranted clipboard answer");
+        };
+        assert_eq!(
+            (node, handler, payload),
+            (EFFECT_NODE, 41, service_answer(true, 24, 0, &[253]))
+        );
+        assert_eq!(
+            effects.copy_from_button(std::ptr::null_mut(), "a"),
+            "not-granted"
+        );
+        assert_eq!(
+            effects.copy_image_png_bytes(std::ptr::null_mut(), b""),
+            Err(253)
+        );
+
+        install_clipboard();
         effects.spec = Some(SpecState::new(SpecOptions {
             storage: PathBuf::new(),
             output: PathBuf::new(),
@@ -3120,6 +4334,8 @@ mod tests {
             regional: Default::default(),
             machine_id: None,
             worker_limit: 1,
+            launch_url: None,
+            launch_files: Vec::new(),
         }));
         effects.spec_mut().unwrap().clipboard_busy = true;
         let mut request = Reader::new(b"\x01\0\0\0a\x00\x55");
@@ -3392,7 +4608,7 @@ mod tests {
         put_string(&mut payload, ".csv");
         put_string(&mut payload, "*.bad");
 
-        // Unregistered FILES feature answers Unavailable cleanly for both kinds.
+        // Unregistered FILES feature answers NotGranted (253) cleanly for both kinds.
         FILES.set(None);
         let mut reader = Reader::new(&payload);
         assert!(
@@ -3415,18 +4631,18 @@ mod tests {
             payload: files_answer,
         } = receive.try_recv().unwrap()
         else {
-            panic!("expected pick_files unavailable answer");
+            panic!("expected pick_files NotGranted answer");
         };
-        assert_eq!(files_answer, service_answer(true, 77, 0, &[]));
+        assert_eq!(files_answer, service_answer(true, 77, 0, &[253]));
         let Event::Turn {
             node: 0xffff_ffff,
             handler: 11,
             payload: folder_answer,
         } = receive.try_recv().unwrap()
         else {
-            panic!("expected pick_folder unavailable answer");
+            panic!("expected pick_folder NotGranted answer");
         };
-        assert_eq!(folder_answer, service_answer(true, 80, 0, &[]));
+        assert_eq!(folder_answer, service_answer(true, 80, 0, &[253]));
 
         // Registered FILES feature queues modal dialogs in live mode.
         install_files();
@@ -3492,6 +4708,310 @@ mod tests {
             panic!("expected spec pick_folder unavailable answer");
         };
         assert_eq!(spec_folder, service_answer(true, 80, 0, &[]));
+    }
+
+    fn encode_save_file_request(
+        suggested_name: &str,
+        filters: &[(&str, &[&str])],
+        default_ext: Option<&str>,
+        mode: u8,
+        bytes: &[u8],
+        file_range: Option<(u64, u64)>,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_string(&mut out, suggested_name);
+        out.extend((filters.len() as u32).to_le_bytes());
+        for (label, exts) in filters {
+            put_string(&mut out, label);
+            out.extend((exts.len() as u32).to_le_bytes());
+            for ext in *exts {
+                put_string(&mut out, ext);
+            }
+        }
+        match default_ext {
+            None => out.push(0),
+            Some(ext) => {
+                out.push(1);
+                put_string(&mut out, ext);
+            }
+        }
+        out.push(mode);
+        match mode {
+            0 | 1 => {
+                out.extend((bytes.len() as u32).to_le_bytes());
+                out.extend(bytes);
+            }
+            2 => {
+                let (start, len) = file_range.unwrap();
+                out.extend(start.to_le_bytes());
+                out.extend(len.to_le_bytes());
+            }
+            _ => unreachable!(),
+        }
+        out
+    }
+
+    #[test]
+    fn save_file_enforces_grant_gesture_limits_and_spec_scripts() {
+        clear_files_for_test();
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+
+        let text_req = encode_save_file_request(
+            "series-chart.svg",
+            &[("SVG Vector Image", &["svg"])],
+            Some("svg"),
+            1,
+            b"<svg/>",
+            None,
+        );
+
+        // 1. Missing Grants.files -> NotGranted (code 1).
+        let mut reader = Reader::new(&text_req);
+        assert!(
+            effects
+                .prepare_save_file(20, null_mut(), true, &[], &mut reader)
+                .unwrap()
+                .is_none()
+        );
+        assert!(reader.done());
+        let Event::Turn {
+            handler: 20,
+            payload,
+            ..
+        } = receive.try_recv().unwrap()
+        else {
+            panic!("expected NotGranted answer");
+        };
+        assert_eq!(
+            payload,
+            files::save_file_err_answer(files::SaveFileError::NotGranted)
+        );
+
+        // 2. Missing active user gesture -> NotAllowed (code 2).
+        install_files();
+        let mut reader = Reader::new(&text_req);
+        assert!(
+            effects
+                .prepare_save_file(21, null_mut(), false, &[], &mut reader)
+                .unwrap()
+                .is_none()
+        );
+        let Event::Turn {
+            handler: 21,
+            payload,
+            ..
+        } = receive.try_recv().unwrap()
+        else {
+            panic!("expected NotAllowed answer");
+        };
+        assert_eq!(
+            payload,
+            files::save_file_err_answer(files::SaveFileError::NotAllowed)
+        );
+
+        // 3. Invalid suggested filename -> InvalidName (code 6).
+        let bad_name_req = encode_save_file_request("../evil.txt", &[], None, 1, b"x", None);
+        let mut reader = Reader::new(&bad_name_req);
+        assert!(
+            effects
+                .prepare_save_file(22, null_mut(), true, &[], &mut reader)
+                .unwrap()
+                .is_none()
+        );
+        let Event::Turn {
+            handler: 22,
+            payload,
+            ..
+        } = receive.try_recv().unwrap()
+        else {
+            panic!("expected InvalidName answer");
+        };
+        assert_eq!(
+            payload,
+            files::save_file_err_answer(files::SaveFileError::InvalidName)
+        );
+
+        // 4. Live mode queues ModalDialog::SaveFileAsk with decoded metadata.
+        let mut reader = Reader::new(&text_req);
+        let Some(ModalDialog::SaveFileAsk(req)) = effects
+            .prepare_save_file(23, null_mut(), true, &[], &mut reader)
+            .unwrap()
+        else {
+            panic!("expected queued SaveFileAsk modal dialog");
+        };
+        assert_eq!(req.id, 23);
+        let SaveFileAskRequest {
+            suggested_name,
+            filters,
+            default_extension,
+            ..
+        } = *req;
+        assert!(reader.done());
+        assert_eq!(suggested_name, "series-chart.svg");
+        assert_eq!(
+            filters,
+            vec![pickers::FileFilter {
+                label: "SVG Vector Image".into(),
+                extensions: vec!["svg".into()],
+            }]
+        );
+        assert_eq!(default_extension.as_deref(), Some("svg"));
+
+        // 5. Spec mode without scripted outcome answers Unavailable (code 7).
+        let mut spec_opts = spec_options(1);
+        let scratch = std::env::temp_dir().join(format!(
+            "roc-save-file-spec-{}-{}",
+            std::process::id(),
+            files::next_token()
+        ));
+        std::fs::create_dir_all(&scratch).unwrap();
+        spec_opts.output = scratch.clone();
+        effects.spec = Some(SpecState::new(spec_opts));
+
+        let mut reader = Reader::new(&text_req);
+        assert!(
+            effects
+                .prepare_save_file(24, null_mut(), true, &[], &mut reader)
+                .unwrap()
+                .is_none()
+        );
+        let Event::Turn {
+            handler: 24,
+            payload,
+            ..
+        } = receive.try_recv().unwrap()
+        else {
+            panic!("expected spec Unavailable answer");
+        };
+        assert_eq!(
+            payload,
+            files::save_file_err_answer(files::SaveFileError::Unavailable)
+        );
+
+        // 6. Spec mode with (cancel-save-file) answers Cancelled (tag 264, [0]).
+        effects
+            .spec_mut()
+            .unwrap()
+            .save_file_queue
+            .push_back(StubSaveFileOutcome::Cancel);
+        let mut reader = Reader::new(&text_req);
+        assert!(
+            effects
+                .prepare_save_file(25, null_mut(), true, &[], &mut reader)
+                .unwrap()
+                .is_none()
+        );
+        let Event::Turn {
+            handler: 25,
+            payload,
+            ..
+        } = receive.try_recv().unwrap()
+        else {
+            panic!("expected spec Cancelled answer");
+        };
+        assert_eq!(payload, files::save_file_cancelled_answer());
+
+        // 7. Spec mode with (save-file-at "exports/chart.svg") writes file on background thread.
+        effects
+            .spec_mut()
+            .unwrap()
+            .save_file_queue
+            .push_back(StubSaveFileOutcome::SaveAt("exports/chart.svg".into()));
+        let mut reader = Reader::new(&text_req);
+        assert!(
+            effects
+                .prepare_save_file(26, null_mut(), true, &[], &mut reader)
+                .unwrap()
+                .is_none()
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !effects.work_settled() && Instant::now() < deadline {
+            effects.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        effects.poll();
+        let Event::Turn {
+            handler: 26,
+            payload,
+            ..
+        } = receive.try_recv().unwrap()
+        else {
+            panic!("expected spec Saved answer");
+        };
+        assert_eq!(payload, files::save_file_saved_answer("chart.svg", 6));
+        assert_eq!(
+            std::fs::read(scratch.join("saved").join("exports").join("chart.svg")).unwrap(),
+            b"<svg/>"
+        );
+
+        // 8. Spec mode rejects traversal path with InvalidName.
+        effects
+            .spec_mut()
+            .unwrap()
+            .save_file_queue
+            .push_back(StubSaveFileOutcome::SaveAt("../escape.svg".into()));
+        let mut reader = Reader::new(&text_req);
+        assert!(
+            effects
+                .prepare_save_file(27, null_mut(), true, &[], &mut reader)
+                .unwrap()
+                .is_none()
+        );
+        let Event::Turn {
+            handler: 27,
+            payload,
+            ..
+        } = receive.try_recv().unwrap()
+        else {
+            panic!("expected spec traversal InvalidName answer");
+        };
+        assert_eq!(
+            payload,
+            files::save_file_err_answer(files::SaveFileError::InvalidName)
+        );
+
+        // 9. Spec mode with File payload streams held file handle to disk.
+        let src_file = scratch.join("input.dat");
+        std::fs::write(&src_file, b"hello-stream-world").unwrap();
+        let entry = files::Entry::open_picked(&src_file).unwrap();
+        let mut record = Vec::new();
+        let tokens = files::mint_entries(vec![entry], &mut record).unwrap();
+        let file_req = encode_save_file_request("streamed.dat", &[], None, 2, &[], Some((6, 6)));
+        effects
+            .spec_mut()
+            .unwrap()
+            .save_file_queue
+            .push_back(StubSaveFileOutcome::SaveAt("streamed.dat".into()));
+        let mut reader = Reader::new(&file_req);
+        assert!(
+            effects
+                .prepare_save_file(28, null_mut(), true, &tokens, &mut reader)
+                .unwrap()
+                .is_none()
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !effects.work_settled() && Instant::now() < deadline {
+            effects.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        effects.poll();
+        let Event::Turn {
+            handler: 28,
+            payload,
+            ..
+        } = receive.try_recv().unwrap()
+        else {
+            panic!("expected spec File Saved answer");
+        };
+        assert_eq!(payload, files::save_file_saved_answer("streamed.dat", 6));
+        assert_eq!(
+            std::fs::read(scratch.join("saved").join("streamed.dat")).unwrap(),
+            b"stream"
+        );
+        files::discard_entries(tokens);
+
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     #[test]
@@ -3926,6 +5446,8 @@ offset 100 60",
         assert!(!reader.string().unwrap().is_empty()); // list_separator
         assert!(!reader.string().unwrap().is_empty()); // short_date_pattern
         assert!(!reader.string().unwrap().is_empty()); // short_time_pattern
+        assert!(!reader.string().unwrap().is_empty()); // percent_symbol
+        assert!(reader.u8().unwrap() <= 6); // first_day_of_week
         assert!(reader.done());
 
         // Spec mode returns deterministic US-English conventions with the spec locale tag.
@@ -4040,5 +5562,315 @@ offset 100 60",
         assert_eq!(pairs.str().unwrap(), "APP_EMPTY");
         assert_eq!(pairs.str().unwrap(), "");
         assert!(pairs.done());
+    }
+
+    #[test]
+    fn media_subscription_emits_initial_and_only_on_boolean_edge_flips() {
+        let declarations = Declarations {
+            media_queries: vec![
+                "(min-width: 1008px)".into(),
+                "(min-width: 640px)".into(),
+                "(prefers-color-scheme: dark)".into(),
+            ],
+            ..Declarations::default()
+        };
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, declarations).unwrap();
+        effects.set_media_snapshot(MediaSnapshot {
+            width_dip: 1280.0,
+            height_dip: 800.0,
+            dark: false,
+            reduced_motion: false,
+            forced_colors: false,
+        });
+
+        let encode_query = |q: &str| {
+            let mut bytes = Vec::new();
+            crate::wire::put_str(&mut bytes, q);
+            bytes
+        };
+
+        // Undeclared query, handle-bearing, and trailing-byte requests are rejected.
+        let undeclared = encode_query("(min-width: 500px)");
+        assert!(
+            effects
+                .start(
+                    99,
+                    MEDIA_SERVICE_KIND,
+                    0,
+                    &[],
+                    &mut Reader::new(&undeclared)
+                )
+                .is_err()
+        );
+        let declared_q1 = encode_query("(min-width: 1008px)");
+        assert!(
+            effects
+                .start(
+                    98,
+                    MEDIA_SERVICE_KIND,
+                    0,
+                    &[1],
+                    &mut Reader::new(&declared_q1)
+                )
+                .is_err()
+        );
+        let mut trailing = declared_q1.clone();
+        trailing.push(0);
+        assert!(
+            effects
+                .start(97, MEDIA_SERVICE_KIND, 0, &[], &mut Reader::new(&trailing))
+                .is_err()
+        );
+
+        // Subscribe to two breakpoints; each immediately emits its initial match.
+        effects
+            .start(
+                1,
+                MEDIA_SERVICE_KIND,
+                0,
+                &[],
+                &mut Reader::new(&declared_q1),
+            )
+            .unwrap();
+        let declared_q2 = encode_query("(min-width: 640px)");
+        effects
+            .start(
+                2,
+                MEDIA_SERVICE_KIND,
+                0,
+                &[],
+                &mut Reader::new(&declared_q2),
+            )
+            .unwrap();
+        let initial = answers(&mut effects, &receive, 2);
+        assert_eq!(
+            initial.get(&1),
+            Some(&service_answer(false, MEDIA_ANSWER_TAG, 0, &[1]))
+        );
+        assert_eq!(
+            initial.get(&2),
+            Some(&service_answer(false, MEDIA_ANSWER_TAG, 0, &[1]))
+        );
+
+        // Dragging within the same breakpoint band emits zero messages (0 Roc turns).
+        for width in [1200.0_f32, 1120.0, 1040.0, 1008.0] {
+            let changed = effects.update_media_snapshot(MediaSnapshot {
+                width_dip: width,
+                height_dip: 800.0,
+                dark: false,
+                reduced_motion: false,
+                forced_colors: false,
+            });
+            assert!(!changed, "no boolean flipped at {width} DIP");
+            assert!(receive.try_recv().is_err());
+        }
+
+        // Crossing 1008 -> 996 flips only subscription 1.
+        assert!(effects.update_media_snapshot(MediaSnapshot {
+            width_dip: 996.0,
+            height_dip: 800.0,
+            dark: false,
+            reduced_motion: false,
+            forced_colors: false,
+        }));
+        let crossed_1008 = answers(&mut effects, &receive, 1);
+        assert_eq!(
+            crossed_1008.get(&1),
+            Some(&service_answer(false, MEDIA_ANSWER_TAG, 0, &[0]))
+        );
+        assert!(receive.try_recv().is_err());
+
+        // Crossing 640 -> 520 flips only subscription 2.
+        assert!(effects.update_media_snapshot(MediaSnapshot {
+            width_dip: 520.0,
+            height_dip: 800.0,
+            dark: true,
+            reduced_motion: false,
+            forced_colors: false,
+        }));
+        let crossed_640 = answers(&mut effects, &receive, 1);
+        assert_eq!(
+            crossed_640.get(&2),
+            Some(&service_answer(false, MEDIA_ANSWER_TAG, 0, &[0]))
+        );
+        assert!(receive.try_recv().is_err());
+
+        // Cancelling subscription 1 silences future flips for it while keeping 2 alive.
+        effects.cancel(1);
+        assert!(effects.update_media_snapshot(MediaSnapshot {
+            width_dip: 1280.0,
+            height_dip: 800.0,
+            dark: true,
+            reduced_motion: false,
+            forced_colors: false,
+        }));
+        let resumed = answers(&mut effects, &receive, 1);
+        assert_eq!(
+            resumed.get(&2),
+            Some(&service_answer(false, MEDIA_ANSWER_TAG, 0, &[1]))
+        );
+        assert!(!resumed.contains_key(&1));
+        assert!(receive.try_recv().is_err());
+
+        // Live environment refresh (kind 22) reflects updated Section 6 flags.
+        let mut options = spec_options(1);
+        options.live_time = false;
+        effects.configure_spec(options).unwrap();
+        effects.start(3, 22, 0, &[], &mut Reader::new(&[])).unwrap();
+        let snap_reply = answers(&mut effects, &receive, 1);
+        let bytes = snap_reply.get(&3).unwrap();
+        let mut frame = Reader::new(&bytes[12..]);
+        let mut section_6 = None;
+        while !frame.done() {
+            let tag = frame.u8().unwrap();
+            let len = frame.u32().unwrap() as usize;
+            let body = frame.raw(len).unwrap();
+            if tag == 6 {
+                section_6 = Some(body);
+            }
+        }
+        assert_eq!(section_6, Some(&[1u8, 1, 1][..]));
+    }
+
+    #[test]
+    fn clipboard_watch_and_read_services_require_grant_and_work_in_spec_mode() {
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+        effects.configure_spec(spec_options(91)).unwrap();
+
+        // Without Grants.clipboard_read, watch_changes, read_text, and read_image all return NotGranted.
+        clipboard::clear_read_for_tests();
+        for (id, kind) in [
+            (1, clipboard::KIND_WATCH_CHANGES),
+            (2, clipboard::KIND_READ_TEXT),
+            (3, clipboard::KIND_READ_IMAGE),
+        ] {
+            effects
+                .start(id, kind, 0, &[], &mut Reader::new(&[]))
+                .unwrap();
+        }
+        let denied = answers(&mut effects, &receive, 3);
+        let expected_denied = clipboard::encode_error(clipboard::ERR_NOT_GRANTED);
+        assert_eq!(denied.get(&1), Some(&expected_denied));
+        assert_eq!(denied.get(&2), Some(&expected_denied));
+        assert_eq!(denied.get(&3), Some(&expected_denied));
+
+        // Grant clipboard_read and subscribe to watch_changes.
+        clipboard::register_read_for_tests();
+        effects
+            .start(
+                10,
+                clipboard::KIND_WATCH_CHANGES,
+                0,
+                &[],
+                &mut Reader::new(&[]),
+            )
+            .unwrap();
+        assert!(receive.try_recv().is_err());
+
+        // Reading empty clipboard returns ERR_EMPTY for both text and image.
+        effects
+            .start(11, clipboard::KIND_READ_TEXT, 0, &[], &mut Reader::new(&[]))
+            .unwrap();
+        effects
+            .start(
+                12,
+                clipboard::KIND_READ_IMAGE,
+                0,
+                &[],
+                &mut Reader::new(&[]),
+            )
+            .unwrap();
+        let empty = answers(&mut effects, &receive, 2);
+        let expected_empty = clipboard::encode_error(clipboard::ERR_EMPTY);
+        assert_eq!(empty.get(&11), Some(&expected_empty));
+        assert_eq!(empty.get(&12), Some(&expected_empty));
+
+        // Simulating a text copy emits a ClipboardSummary and makes read_text succeed.
+        effects.spec_set_clipboard_text("hello clipboard").unwrap();
+        let summary_ev = answers(&mut effects, &receive, 1);
+        let expected_summary = clipboard::encode_summary(&clipboard::ClipboardSummary {
+            sequence: 1,
+            formats: vec![clipboard::ClipboardFormat::PlainText],
+            owner_app: Some("spec.exe".into()),
+        });
+        assert_eq!(summary_ev.get(&10), Some(&expected_summary));
+
+        effects
+            .start(13, clipboard::KIND_READ_TEXT, 0, &[], &mut Reader::new(&[]))
+            .unwrap();
+        let text_ans = answers(&mut effects, &receive, 1);
+        assert_eq!(
+            text_ans.get(&13),
+            Some(&clipboard::encode_text_answer("hello clipboard"))
+        );
+
+        // Simulating an image copy emits a ClipboardSummary and makes read_image return a raster handle.
+        let pixels =
+            Arc::new(crate::raster::Pixels::from_rgba(1, 1, vec![255, 0, 0, 255]).unwrap());
+        effects.spec_set_clipboard_image(pixels).unwrap();
+        let img_summary = answers(&mut effects, &receive, 1);
+        let expected_img_summary = clipboard::encode_summary(&clipboard::ClipboardSummary {
+            sequence: 2,
+            formats: vec![clipboard::ClipboardFormat::ImagePng],
+            owner_app: Some("spec.exe".into()),
+        });
+        assert_eq!(img_summary.get(&10), Some(&expected_img_summary));
+
+        effects
+            .start(
+                14,
+                clipboard::KIND_READ_IMAGE,
+                0,
+                &[],
+                &mut Reader::new(&[]),
+            )
+            .unwrap();
+        let Event::Files {
+            node,
+            handler,
+            record,
+            handles,
+        } = receive.try_recv().unwrap()
+        else {
+            panic!("expected Event::Files for clipboard read_image");
+        };
+        assert_eq!((node, handler), (EFFECT_NODE, 14));
+        assert_eq!(handles.len(), 1);
+        let mut rec = Reader::new(&record);
+        assert_eq!(rec.u8().unwrap(), 32); // service_answer opcode
+        assert_eq!(rec.u8().unwrap(), 1); // ends = true
+        assert_eq!(rec.u16().unwrap(), clipboard::TAG_READ_IMAGE_ANSWER);
+        assert_eq!(rec.u32().unwrap(), 1); // 1 handle
+        let resolved = resolve_raster(handles[0], 0, 0).unwrap();
+        assert_eq!((resolved.width, resolved.height), (1, 1));
+
+        // Cancelling the watch subscription silences further summaries.
+        effects.cancel(10);
+        effects.spec_set_clipboard_text("after cancel").unwrap();
+        assert!(receive.try_recv().is_err());
+
+        // Busy clipboard returns ERR_UNAVAILABLE; >1 MiB text returns ERR_TOO_LARGE.
+        effects.spec_mut().unwrap().clipboard_busy = true;
+        effects
+            .start(15, clipboard::KIND_READ_TEXT, 0, &[], &mut Reader::new(&[]))
+            .unwrap();
+        let busy = answers(&mut effects, &receive, 1);
+        assert_eq!(
+            busy.get(&15),
+            Some(&clipboard::encode_error(clipboard::ERR_UNAVAILABLE))
+        );
+
+        let huge = "x".repeat(clipboard::MAX_READ_TEXT_BYTES + 1);
+        effects.spec_set_clipboard_text(&huge).unwrap();
+        effects
+            .start(16, clipboard::KIND_READ_TEXT, 0, &[], &mut Reader::new(&[]))
+            .unwrap();
+        let oversized = answers(&mut effects, &receive, 1);
+        assert_eq!(
+            oversized.get(&16),
+            Some(&clipboard::encode_error(clipboard::ERR_TOO_LARGE))
+        );
     }
 }

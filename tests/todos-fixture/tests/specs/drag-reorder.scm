@@ -1,0 +1,16 @@
+(test "reorder tasks in-scene via drag-and-drop and keyboard parity controls"
+  (setup (window-size 640 760))
+  (steps
+    (fill (text-field "New to-do") "Alpha task")
+    (click (button "Add"))
+    (fill (text-field "New to-do") "Beta task")
+    (click (button "Add"))
+    (expect-visible (test-id "todo-row-1"))
+    (expect-visible (test-id "todo-row-2"))
+    (drag-drop (test-id "todo-row-2") (test-id "todo-row-1") before)
+    (expect-visible (checkbox "Beta task"))
+    (expect-visible (checkbox "Alpha task"))
+    (click (button "Move up Alpha task"))
+    (expect-visible (checkbox "Alpha task"))
+    (click (button "Move down Alpha task"))
+    (expect-visible (checkbox "Beta task"))))

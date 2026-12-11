@@ -55,9 +55,9 @@ to package for Windows ARM64.
   Win32 common controls. Each control is composed from eight primitive
   elements (`prim-box`, `prim-text`, `prim-shape`, `prim-scroll`,
   `prim-text-edit`, `prim-image`, `prim-canvas` and `prim-layer`).
-* Their look follows the specs in `docs/design/fluent/`, whose colours,
-  sizes, timings, keys and UIA properties were read from WinUI 3's own
-  theme resources, templates and automation peers.
+* Their colours, sizes, timings, keyboard interactions, and UIA properties
+  are derived directly from WinUI 3's own theme resources, templates, and
+  automation peers.
 * Controls follow the system as it changes: Light or Dark, High Contrast
   colours, the accent colour, DPI, reduced motion and the UI font. Design
   tokens are derived in `platform/FluentTokens.roc`, and semantic `@token`

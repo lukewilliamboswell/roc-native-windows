@@ -41,9 +41,9 @@ use super::overlay::{
     BackdropEnvironment, DismissReason, OVERLAY_EVENTS, OverlayBackdrop, OverlayError,
     OverlayEvent, OverlayId, OverlayKind, OverlayManager, OverlayPlacement, OverlayRect,
     OverlayRequest, OverlaySide, OverlayStack, OwnerDisableGuard, OwnerWindow, PlacementMetrics,
-    TooltipController, TooltipTiming, TooltipTrigger, TooltipUpdate, choose_backdrop, dip_to_px,
-    hooks_installed, is_overlay_window, overlay_window_styles, place_overlay_rect, route_key,
-    route_press, tooltip_key_keeps_open,
+    TooltipController, TooltipTiming, TooltipTrigger, TooltipUpdate, activates_on_show,
+    choose_backdrop, dip_to_px, hooks_installed, is_overlay_window, overlay_window_styles,
+    place_overlay_rect, route_key, route_press, tooltip_key_keeps_open,
 };
 use super::{SCENE_CHILD_EVENTS, SceneHost, SceneWireEvent, lookup_host, try_capture_hwnd};
 
@@ -809,6 +809,16 @@ fn owner_guard_reenables_on_release_drop_and_panic() {
 }
 
 #[test]
+fn light_dismiss_overlays_activate_only_in_the_foreground() {
+    // (activating, light_dismiss, thread_is_foreground)
+    assert!(activates_on_show(true, true, true));
+    assert!(!activates_on_show(true, true, false));
+    // Dialogs take activation even from the background.
+    assert!(activates_on_show(true, false, false));
+    assert!(!activates_on_show(false, false, true));
+}
+
+#[test]
 fn overlay_styles_corners_and_backdrops() {
     let (style, ex) = overlay_window_styles(OverlayKind::Tooltip, false);
     assert_eq!(style, WS_POPUP | WS_CLIPSIBLINGS);
@@ -1275,6 +1285,7 @@ fn wait_for(log: &Arc<Mutex<Vec<SceneWireEvent>>>, pred: impl Fn(&SceneWireEvent
 
 #[test]
 fn live_uia_overlay_button_invoke_and_status() {
+    let _uia_guard = super::a11y::lock_live_uia_test();
     let log: Arc<Mutex<Vec<SceneWireEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let (ready_tx, ready_rx) = mpsc::channel::<(usize, usize)>();
 
@@ -2199,6 +2210,7 @@ fn bridge_live_modal_dialog_disables_owner_and_handles_close_and_drop() {
 
 #[test]
 fn bridge_live_uia_menu_item_invoke() {
+    let _uia_guard = super::a11y::lock_live_uia_test();
     use super::overlay::bridge::OverlayBridge;
     use crate::wire::Tree as WireTree;
     use crate::wire_builder::Commands;
@@ -2311,5 +2323,1409 @@ fn bridge_live_uia_menu_item_invoke() {
     let _ = ui_thread.join();
     if let Err(payload) = result {
         std::panic::resume_unwind(payload);
+    }
+}
+
+#[test]
+fn bridge_live_uia_focus_bookmark_controller_for_and_lifecycle_events() {
+    let _uia_guard = super::a11y::lock_live_uia_test();
+    use super::SceneHandle;
+    use super::a11y::{A11yShell, handle_wm_getobject_for_hwnd, is_placeholder};
+    use super::overlay::bridge::OverlayBridge;
+    use crate::win32::SCENE_A11Y_ACTION;
+    use crate::wire::Tree as WireTree;
+    use crate::wire_builder::Commands;
+    use windows::Win32::UI::Accessibility::{
+        IUIAutomationEventHandler, IUIAutomationEventHandler_Impl, TreeScope_Subtree, UIA_EVENT_ID,
+        UIA_MenuClosedEventId, UIA_MenuOpenedEventId, UIA_Window_WindowClosedEventId,
+        UIA_Window_WindowOpenedEventId,
+    };
+    use windows::core::{Ref, Result as WinResult, implement};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_APP, WM_GETOBJECT, WM_KEYDOWN, WM_PAINT};
+
+    const WM_RUN_OVERLAY_CMD: u32 = WM_APP + 193;
+    const OWNER_SCENE_CLASS: *const u16 = w!("RocOverlayUiaContinuityOwner");
+
+    #[implement(IUIAutomationEventHandler)]
+    struct LifecycleCollector {
+        events: Arc<Mutex<Vec<UIA_EVENT_ID>>>,
+    }
+
+    #[allow(non_snake_case)]
+    impl IUIAutomationEventHandler_Impl for LifecycleCollector_Impl {
+        fn HandleAutomationEvent(
+            &self,
+            _sender: Ref<IUIAutomationElement>,
+            eventid: UIA_EVENT_ID,
+        ) -> WinResult<()> {
+            if let Ok(mut guard) = self.events.lock() {
+                guard.push(eventid);
+            }
+            Ok(())
+        }
+    }
+
+    type OverlayCmdFn = Box<dyn FnOnce(&SceneHandle, &mut OverlayBridge, &mut WireTree) + Send>;
+    type OverlayCmd = (OverlayCmdFn, mpsc::Sender<()>);
+    type OwnerTestState = (
+        SceneHandle,
+        OverlayBridge,
+        WireTree,
+        Arc<Mutex<Vec<OverlayCmd>>>,
+    );
+
+    thread_local! {
+        static TEST_OWNER_STATE: RefCell<Option<OwnerTestState>> =
+            const { RefCell::new(None) };
+    }
+
+    unsafe extern "system" fn owner_scene_wndproc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if message == WM_GETOBJECT
+            && let Some(deferred) = handle_wm_getobject_for_hwnd(hwnd, wparam, lparam)
+        {
+            return deferred.into_lresult();
+        }
+        if message == WM_PAINT
+            && let Some(host) = lookup_host(hwnd)
+        {
+            let (a11y, anns) = match host.try_borrow_mut() {
+                Ok(mut h) => {
+                    let _ = h.handle_wm_paint();
+                    if is_placeholder(hwnd) {
+                        (h.sync_a11y(), h.take_pending_announcements())
+                    } else {
+                        (None, Vec::new())
+                    }
+                }
+                Err(_) => (None, Vec::new()),
+            };
+            if let Some(ev) = a11y {
+                ev.raise();
+            }
+            A11yShell::raise_pending_announcements(anns);
+            return 0;
+        }
+        if message == SCENE_A11Y_ACTION
+            && let Some(host) = lookup_host(hwnd)
+        {
+            let (a11y, anns) = match host.try_borrow_mut() {
+                Ok(mut h) => {
+                    let (_, a11y) = h.handle_message(message, wparam, lparam);
+                    (a11y, h.take_pending_announcements())
+                }
+                Err(_) => {
+                    // SAFETY: Re-post while busy.
+                    unsafe { PostMessageW(hwnd, SCENE_A11Y_ACTION, 0, 0) };
+                    return 0;
+                }
+            };
+            if let Some(ev) = a11y {
+                ev.raise();
+            }
+            A11yShell::raise_pending_announcements(anns);
+            return 0;
+        }
+        if message == WM_RUN_OVERLAY_CMD {
+            let cmds: Vec<OverlayCmd> = TEST_OWNER_STATE.with(|slot| {
+                let borrow = slot.borrow();
+                let Some((_, _, _, queue)) = borrow.as_ref() else {
+                    return Vec::new();
+                };
+                queue
+                    .lock()
+                    .map(|mut g| g.drain(..).collect())
+                    .unwrap_or_default()
+            });
+            for (cmd, done) in cmds {
+                let mut entry = TEST_OWNER_STATE.with(|slot| slot.borrow_mut().take());
+                if let Some((ref handle, ref mut bridge, ref mut tree, _)) = entry {
+                    cmd(handle, bridge, tree);
+                }
+                TEST_OWNER_STATE.with(|slot| {
+                    *slot.borrow_mut() = entry;
+                });
+                let _ = done.send(());
+            }
+            return 0;
+        }
+        if message == WM_CLOSE {
+            TEST_OWNER_STATE.with(|slot| {
+                if let Some((_, ref mut bridge, _, _)) = *slot.borrow_mut() {
+                    bridge.dismiss_all();
+                }
+            });
+            // SAFETY: Destroy our own test owner window.
+            unsafe { DestroyWindow(hwnd) };
+            return 0;
+        }
+        if message == WM_DESTROY {
+            TEST_OWNER_STATE.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+            // SAFETY: Exit this test thread's message loop.
+            unsafe { PostQuitMessage(0) };
+            return 0;
+        }
+        // SAFETY: Standard default window procedure.
+        unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+    }
+
+    let cmds: Arc<Mutex<Vec<OverlayCmd>>> = Arc::new(Mutex::new(Vec::new()));
+    let ui_cmds = Arc::clone(&cmds);
+    let (ready_tx, ready_rx) = mpsc::channel::<(usize, usize, usize, usize, usize, usize)>();
+
+    let ui_thread = std::thread::spawn(move || {
+        // SAFETY: Create a live owner window backed by `SceneHandle` + `OverlayBridge`.
+        unsafe {
+            let instance = GetModuleHandleW(null());
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(owner_scene_wndproc),
+                hInstance: instance,
+                lpszClassName: OWNER_SCENE_CLASS,
+                ..WNDCLASSEXW::default()
+            };
+            let _ = RegisterClassExW(&wc);
+            let owner = CreateWindowExW(
+                0,
+                OWNER_SCENE_CLASS,
+                w!("Overlay UIA Continuity Owner"),
+                WS_OVERLAPPEDWINDOW,
+                60,
+                60,
+                640,
+                480,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            );
+            assert!(!owner.is_null(), "CreateWindowExW failed");
+
+            let mut tree = WireTree::new();
+            let mut c = Commands::new();
+            c.element(1, 0, 0, "prim-box")
+                .attr(1, "layout-dir", Some("column"))
+                .attr(1, "layout-w", Some("100%"))
+                .attr(1, "layout-h", Some("100%"))
+                // Opener 1: Menu button hosting a child menu overlay
+                .element(2, 1, 0, "prim-box")
+                .attr(2, "layout-w", Some("160"))
+                .attr(2, "layout-h", Some("32"))
+                .attr(2, "focusable", Some("true"))
+                .attr(2, "a11y-role", Some("button"))
+                .attr(2, "a11y-name", Some("Theme actions"))
+                .attr(2, "a11y-actions", Some("click,focus"))
+                .element(3, 2, 0, "prim-box")
+                .attr(3, "overlay-kind", Some("menu"))
+                .attr(3, "overlay-open", Some("false"))
+                .attr(3, "overlay-placement", Some("bottom-start"))
+                .attr(3, "a11y-role", Some("menu"))
+                .attr(3, "a11y-name", Some("Theme menu"))
+                .attr(3, "layout-dir", Some("column"))
+                .attr(3, "layout-w", Some("180"))
+                .attr(3, "fill", Some("#F9F9F9FF"))
+                .element(4, 3, 0, "prim-box")
+                .attr(4, "layout-w", Some("100%"))
+                .attr(4, "layout-h", Some("32"))
+                .attr(4, "focusable", Some("true"))
+                .attr(4, "a11y-role", Some("menu-item"))
+                .attr(4, "a11y-name", Some("Light mode"))
+                .attr(4, "a11y-actions", Some("click,focus"))
+                // Opener 2: Dialog opener hosting a modal dialog with an autofocus second button
+                .element(5, 1, 0, "prim-box")
+                .attr(5, "layout-w", Some("160"))
+                .attr(5, "layout-h", Some("32"))
+                .attr(5, "focusable", Some("true"))
+                .attr(5, "a11y-role", Some("button"))
+                .attr(5, "a11y-name", Some("Open dialog"))
+                .attr(5, "a11y-actions", Some("click,focus"))
+                .element(6, 5, 0, "prim-box")
+                .attr(6, "overlay-kind", Some("dialog"))
+                .attr(6, "overlay-open", Some("false"))
+                .attr(6, "overlay-placement", Some("center"))
+                .attr(6, "overlay-modal", Some("true"))
+                .attr(6, "a11y-role", Some("dialog"))
+                .attr(6, "a11y-modal", Some("true"))
+                .attr(6, "a11y-name", Some("Settings dialog"))
+                .attr(6, "layout-dir", Some("column"))
+                .attr(6, "layout-w", Some("320"))
+                .attr(6, "layout-h", Some("180"))
+                .attr(6, "fill", Some("#FFFFFFFF"))
+                .element(7, 6, 0, "prim-box")
+                .attr(7, "layout-w", Some("120"))
+                .attr(7, "layout-h", Some("32"))
+                .attr(7, "focusable", Some("true"))
+                .attr(7, "a11y-role", Some("button"))
+                .attr(7, "a11y-name", Some("Cancel"))
+                .element(8, 6, 0, "prim-box")
+                .attr(8, "layout-w", Some("120"))
+                .attr(8, "layout-h", Some("32"))
+                .attr(8, "focusable", Some("true"))
+                .attr(8, "autofocus", Some("true"))
+                .attr(8, "a11y-role", Some("button"))
+                .attr(8, "a11y-name", Some("Confirm"));
+            c.apply(&mut tree).expect("apply owner tree");
+
+            let root_key = tree.key(1).unwrap();
+            let menu_btn_key = tree.key(2).unwrap();
+            let menu_key = tree.key(3).unwrap();
+            let menu_item_key = tree.key(4).unwrap();
+            let dialog_key = tree.key(6).unwrap();
+            let confirm_key = tree.key(8).unwrap();
+
+            let handle = SceneHandle::new(owner, false, "Overlay UIA Continuity Owner".to_owned());
+            {
+                let mut host = handle.borrow_mut();
+                let _ = host.sync_wire_tree(&tree, root_key).expect("sync owner");
+                let _ = host
+                    .scene_mut()
+                    .set_focus(Some(NodeId(menu_btn_key as u64)));
+                let _ = host.present();
+            }
+            let mut bridge = OverlayBridge::new(owner);
+            bridge.set_allow_dcomp(false);
+
+            TEST_OWNER_STATE.with(|slot| {
+                *slot.borrow_mut() = Some((handle, bridge, tree, ui_cmds));
+            });
+
+            ShowWindow(owner, SW_SHOWNOACTIVATE);
+            ready_tx
+                .send((
+                    owner as usize,
+                    menu_btn_key,
+                    menu_key,
+                    menu_item_key,
+                    dialog_key,
+                    confirm_key,
+                ))
+                .expect("send ready");
+
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    });
+
+    let (owner_raw, menu_btn_key, menu_key, menu_item_key, dialog_key, confirm_key) = ready_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("UI thread ready");
+    let owner = owner_raw as HWND;
+
+    let run_ui = |f: OverlayCmdFn| {
+        let (tx, rx) = mpsc::channel();
+        if let Ok(mut guard) = cmds.lock() {
+            guard.push((f, tx));
+        }
+        // SAFETY: Post command message to live owner window.
+        unsafe { PostMessageW(owner, WM_RUN_OVERLAY_CMD, 0, 0) };
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("timed out waiting for UI command");
+    };
+
+    let lifecycle_events: Arc<Mutex<Vec<UIA_EVENT_ID>>> = Arc::new(Mutex::new(Vec::new()));
+    let _apartment = crate::win32::com::Apartment::mta().expect("MTA COM apartment");
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        let uia: IUIAutomation =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).expect("CUIAutomation");
+        let desktop_root = uia.GetRootElement().expect("GetRootElement");
+        let handler: IUIAutomationEventHandler = LifecycleCollector {
+            events: Arc::clone(&lifecycle_events),
+        }
+        .into();
+        for ev_id in [
+            UIA_MenuOpenedEventId,
+            UIA_MenuClosedEventId,
+            UIA_Window_WindowOpenedEventId,
+            UIA_Window_WindowClosedEventId,
+        ] {
+            uia.AddAutomationEventHandler(ev_id, &desktop_root, TreeScope_Subtree, None, &handler)
+                .expect("AddAutomationEventHandler");
+        }
+
+        let owner_el = uia
+            .ElementFromHandle(WinRsHwnd(owner))
+            .expect("ElementFromHandle(owner)");
+        let menu_btn = find_by_name(&uia, &owner_el, "Theme actions");
+
+        // 1. Open menu overlay -> deterministic initial focus, ControllerFor, MenuOpened.
+        let initial_menu_focus = Arc::new(Mutex::new(None));
+        let focus_capture = Arc::clone(&initial_menu_focus);
+        run_ui(Box::new(move |handle, bridge, tree| {
+            let mut c = Commands::new();
+            c.attr(3, "overlay-open", Some("true"));
+            c.apply(tree).unwrap();
+            let rect = handle
+                .borrow_mut()
+                .node_screen_rect(NodeId(menu_btn_key as u64));
+            bridge
+                .sync_from_wire(tree, &[menu_key, dialog_key], |_| rect, 1.0)
+                .expect("open menu");
+            let focused = bridge
+                .active_overlay_host(menu_key)
+                .and_then(|h| h.scene().focused());
+            *focus_capture.lock().unwrap() = focused;
+        }));
+        assert_eq!(
+            *initial_menu_focus.lock().unwrap(),
+            Some(NodeId(menu_item_key as u64)),
+            "opening menu overlay must deterministically focus first focusable item"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut saw_controller = false;
+        while Instant::now() < deadline {
+            if let Ok(ctrl) = menu_btn.CurrentControllerFor()
+                && ctrl.Length().unwrap_or(0) == 1
+            {
+                saw_controller = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            saw_controller,
+            "open menu anchor button must expose ControllerFor pointing to menu HWND"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if lifecycle_events
+                .lock()
+                .is_ok_and(|g| g.contains(&UIA_MenuOpenedEventId))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            lifecycle_events
+                .lock()
+                .unwrap()
+                .contains(&UIA_MenuOpenedEventId),
+            "opening Menu overlay must raise UIA_MenuOpenedEventId"
+        );
+
+        // 2. Dismiss menu via Escape -> MenuClosed, ControllerFor cleared, FocusBookmark restored!
+        let restored_focus = Arc::new(Mutex::new(None));
+        let restored_capture = Arc::clone(&restored_focus);
+        run_ui(Box::new(move |handle, bridge, _tree| {
+            // Mutate owner scene focus away while menu is open to verify FocusBookmark restores exact node.
+            {
+                let mut host = handle.borrow_mut();
+                let _ = host.scene_mut().set_focus(None);
+            }
+            assert!(bridge.handle_owner_message(WM_KEYDOWN, VK_ESCAPE as WPARAM, 0));
+            *restored_capture.lock().unwrap() = handle.borrow_mut().scene().focused();
+        }));
+        assert_eq!(
+            *restored_focus.lock().unwrap(),
+            Some(NodeId(menu_btn_key as u64)),
+            "dismissing menu via Escape must restore FocusBookmark to exact opener node"
+        );
+        let ctrl_after = menu_btn
+            .CurrentControllerFor()
+            .map(|a| a.Length().unwrap_or(0))
+            .unwrap_or(0);
+        assert_eq!(
+            ctrl_after, 0,
+            "ControllerFor must be cleared when menu closes"
+        );
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if lifecycle_events
+                .lock()
+                .is_ok_and(|g| g.contains(&UIA_MenuClosedEventId))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            lifecycle_events
+                .lock()
+                .unwrap()
+                .contains(&UIA_MenuClosedEventId),
+            "closing Menu overlay must raise UIA_MenuClosedEventId"
+        );
+
+        // 3. Open modal Dialog -> autofocus="true" picks Confirm button, WindowOpened & WindowClosed fire.
+        let dialog_focus = Arc::new(Mutex::new(None));
+        let df_capture = Arc::clone(&dialog_focus);
+        run_ui(Box::new(move |_handle, bridge, tree| {
+            let mut c = Commands::new();
+            c.attr(3, "overlay-open", Some("false"))
+                .attr(6, "overlay-open", Some("true"));
+            c.apply(tree).unwrap();
+            bridge
+                .sync_from_wire(tree, &[menu_key, dialog_key], |_| None, 1.0)
+                .expect("open dialog");
+            let focused = bridge
+                .active_overlay_host(dialog_key)
+                .and_then(|h| h.scene().focused());
+            *df_capture.lock().unwrap() = focused;
+        }));
+        assert_eq!(
+            *dialog_focus.lock().unwrap(),
+            Some(NodeId(confirm_key as u64)),
+            "opening dialog must honor autofocus=\"true\" before ShowWindow"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if lifecycle_events
+                .lock()
+                .is_ok_and(|g| g.contains(&UIA_Window_WindowOpenedEventId))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            lifecycle_events
+                .lock()
+                .unwrap()
+                .contains(&UIA_Window_WindowOpenedEventId),
+            "opening Dialog overlay must raise UIA_Window_WindowOpenedEventId"
+        );
+
+        let dialog_restored = Arc::new(Mutex::new(None));
+        let dr_capture = Arc::clone(&dialog_restored);
+        run_ui(Box::new(move |handle, bridge, tree| {
+            let mut c = Commands::new();
+            c.attr(6, "overlay-open", Some("false"));
+            c.apply(tree).unwrap();
+            bridge
+                .sync_from_wire(tree, &[menu_key, dialog_key], |_| None, 1.0)
+                .expect("close dialog");
+            *dr_capture.lock().unwrap() = handle.borrow_mut().scene().focused();
+        }));
+        assert_eq!(
+            *dialog_restored.lock().unwrap(),
+            Some(NodeId(menu_btn_key as u64)),
+            "closing modal dialog must restore FocusBookmark on owner"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if lifecycle_events
+                .lock()
+                .is_ok_and(|g| g.contains(&UIA_Window_WindowClosedEventId))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            lifecycle_events
+                .lock()
+                .unwrap()
+                .contains(&UIA_Window_WindowClosedEventId),
+            "closing Dialog overlay must raise UIA_Window_WindowClosedEventId"
+        );
+
+        for ev_id in [
+            UIA_MenuOpenedEventId,
+            UIA_MenuClosedEventId,
+            UIA_Window_WindowOpenedEventId,
+            UIA_Window_WindowClosedEventId,
+        ] {
+            let _ = uia.RemoveAutomationEventHandler(ev_id, &desktop_root, &handler);
+        }
+    }));
+
+    // SAFETY: Ask the UI thread to close its owner window and exit.
+    unsafe {
+        PostMessageW(owner, WM_CLOSE, 0, 0);
+    }
+    let _ = ui_thread.join();
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+#[test]
+fn bridge_hosted_menu_with_in_scene_fallback_insets_renders_visible_items_and_text() {
+    use super::overlay::bridge::OverlayBridge;
+    use super::tokens::SceneTokens;
+    use crate::wire::Tree as WireTree;
+    use crate::wire_builder::Commands;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDOWN, WM_LBUTTONUP};
+
+    let owner = create_owner(w!("OverlayBridge Hosted Menu Regression"));
+    let owner_rect = window_rect(owner);
+    let mut bridge = OverlayBridge::new(owner);
+
+    // Exact wire shape emitted by `FluentOverlays.hosted_menu_surface` (`BottomStart`)
+    // for `examples/fluent` -> "Theme actions", including in-scene fallback
+    // `layout-pos="absolute"` + `layout-inset="100%,,,0"`, `@menu.*` tokens,
+    // `hosted_menu_tree` -> `hosted_menu_panel` -> `MenuAction` + `MenuSeparator`.
+    let mut tree = WireTree::new();
+    let mut c = Commands::new();
+    c.element(1, 0, 0, "prim-box")
+        .attr(1, "layout-dir", Some("column"))
+        .attr(1, "layout-pos", Some("absolute"))
+        .attr(1, "layout-inset", Some("100%,,,0"))
+        .attr(1, "layout-pad", Some("2,0,2,0"))
+        .attr(1, "layout-min-w", Some("96"))
+        .attr(1, "layout-min-h", Some("32"))
+        .attr(1, "fill", Some("@menu.fill"))
+        .attr(1, "border-color", Some("@menu.border"))
+        .attr(1, "border-width", Some("1"))
+        .attr(1, "radius", Some("8"))
+        .attr(1, "a11y-role", Some("menu"))
+        .attr(1, "overlay-kind", Some("menu"))
+        .attr(1, "overlay-open", Some("true"))
+        .attr(1, "overlay-placement", Some("bottom-start"))
+        .attr(1, "overlay-backdrop", Some("acrylic"))
+        .attr(1, "overlay-dismiss-on-outside", Some("true"))
+        .attr(1, "overlay-modal", Some("false"))
+        .attr(1, "spec-kind", Some("menu"))
+        .attr(1, "a11y-name", Some("Theme actions"))
+        // `hosted_menu_tree` outer box -> `hosted_menu_panel` box
+        .element(2, 1, 0, "prim-box")
+        .element(3, 2, 0, "prim-box")
+        .attr(3, "focusable", Some("true"))
+        // Item 1: "Switch to Iris" + "Ctrl+1"
+        .element(10, 3, 0, "prim-box")
+        .attr(10, "layout-dir", Some("row"))
+        .attr(10, "layout-align", Some("center"))
+        .attr(10, "layout-margin", Some("2,4,2,4"))
+        .attr(10, "layout-pad", Some("2,9,3,9"))
+        .attr(10, "layout-min-h", Some("29"))
+        .attr(10, "border-width", Some("2"))
+        .attr(10, "radius", Some("4"))
+        .attr(10, "hover-fill", Some("@menu.item.hover"))
+        .attr(10, "pressed-fill", Some("@menu.item.pressed"))
+        .attr(10, "focus-fill", Some("@menu.item.hover"))
+        .attr(10, "focus-border", Some("@stroke.focus.outer"))
+        .attr(10, "a11y-role", Some("menu-item"))
+        .attr(10, "a11y-name", Some("Switch to Iris"))
+        .attr(10, "focusable", Some("true"))
+        .attr(10, "capture-pointer", Some("on-press"))
+        .element(11, 10, 0, "prim-text")
+        .attr(11, "layout-grow", Some("1"))
+        .attr(11, "text-style", Some("body"))
+        .attr(11, "text-tone", Some("primary"))
+        .attr(11, "text-wrap", Some("nowrap"))
+        .text(12, 11, 0, "Switch to Iris")
+        .element(13, 10, 0, "prim-text")
+        .attr(13, "layout-shrink", Some("0"))
+        .attr(13, "layout-margin", Some("4,0,0,24"))
+        .attr(13, "text-style", Some("caption"))
+        .attr(13, "text-tone", Some("secondary"))
+        .attr(13, "text-align", Some("end"))
+        .attr(13, "text-wrap", Some("nowrap"))
+        .text(14, 13, 0, "Ctrl+1")
+        // Separator
+        .element(20, 3, 0, "prim-box")
+        .attr(20, "layout-h", Some("1"))
+        .attr(20, "layout-min-h", Some("1"))
+        .attr(20, "layout-shrink", Some("0"))
+        .attr(20, "layout-margin", Some("1,0,1,0"))
+        .attr(20, "fill", Some("@menu.separator"))
+        .attr(20, "a11y-role", Some("separator"))
+        // Item 2: "Reset to Windows 11 Default"
+        .element(30, 3, 0, "prim-box")
+        .attr(30, "layout-dir", Some("row"))
+        .attr(30, "layout-align", Some("center"))
+        .attr(30, "layout-margin", Some("2,4,2,4"))
+        .attr(30, "layout-pad", Some("2,9,3,9"))
+        .attr(30, "layout-min-h", Some("29"))
+        .attr(30, "border-width", Some("2"))
+        .attr(30, "radius", Some("4"))
+        .attr(30, "hover-fill", Some("@menu.item.hover"))
+        .attr(30, "a11y-role", Some("menu-item"))
+        .attr(30, "a11y-name", Some("Reset to Windows 11 Default"))
+        .attr(30, "focusable", Some("true"))
+        .attr(30, "capture-pointer", Some("on-press"))
+        .element(31, 30, 0, "prim-text")
+        .attr(31, "layout-grow", Some("1"))
+        .attr(31, "text-style", Some("body"))
+        .attr(31, "text-tone", Some("primary"))
+        .attr(31, "text-wrap", Some("nowrap"))
+        .text(32, 31, 0, "Reset to Windows 11 Default");
+    c.apply(&mut tree).expect("apply hosted menu wire tree");
+
+    let menu_key = tree.key(1).unwrap();
+    let item1_key = tree.key(10).unwrap();
+    let anchor = RECT {
+        left: owner_rect.left + 40,
+        top: owner_rect.top + 80,
+        right: owner_rect.left + 180,
+        bottom: owner_rect.top + 112,
+    };
+
+    // Light mode
+    bridge.set_tokens(SceneTokens::default_light());
+    bridge
+        .sync_from_wire(&tree, &[menu_key], |_| Some(anchor), 1.0)
+        .expect("open hosted menu in light mode");
+    let menu_hwnd = bridge.active_overlay_hwnd(menu_key).expect("menu hwnd");
+
+    // Verify root is laid out at origin (0, 0), NOT pushed off-screen by `layout-inset="100%,,,0"`.
+    {
+        let host = bridge.active_overlay_host(menu_key).expect("overlay host");
+        let root_rect = host
+            .scene()
+            .node(NodeId(menu_key as u64))
+            .expect("menu root node")
+            .abs_rect;
+        assert!(
+            root_rect.x0.abs() < 1.0 && root_rect.y0.abs() < 1.0,
+            "overlay root must sit at (0, 0) inside its popup viewport, got {root_rect:?}"
+        );
+    }
+
+    let (w, h, bgra) = try_capture_hwnd(menu_hwnd)
+        .expect("overlay registered as SceneHost")
+        .expect("vello_cpu capture");
+    assert!(w >= 160 && h >= 64, "measured menu size {w}x{h}");
+
+    // Surface background must be opaque `#F9F9F9FF` (not blank transparent `0x00`),
+    // and menu item text must produce dark-ink pixels (`R,G,B < 140`, `A == 255`).
+    let mut light_surface_px = 0usize;
+    let mut dark_ink_px = 0usize;
+    for px in bgra.as_chunks::<4>().0 {
+        if px[3] >= 240 && px[0] >= 235 && px[1] >= 235 && px[2] >= 235 {
+            light_surface_px += 1;
+        }
+        if px[3] >= 240 && px[0] < 140 && px[1] < 140 && px[2] < 140 {
+            dark_ink_px += 1;
+        }
+    }
+    assert!(
+        light_surface_px > (w as usize * h as usize) / 2,
+        "expected opaque light menu surface, got {light_surface_px} light pixels out of {} ({w}x{h})",
+        w as usize * h as usize
+    );
+    assert!(
+        dark_ink_px >= 60,
+        "expected visible dark text ink pixels inside Light menu popup, got {dark_ink_px}"
+    );
+
+    // Re-syncing the already-open menu must reuse the HWND and keep the same snug size.
+    bridge
+        .sync_from_wire(&tree, &[menu_key], |_| Some(anchor), 1.0)
+        .expect("resync hosted menu");
+    let (w2, h2, _) = try_capture_hwnd(menu_hwnd)
+        .expect("overlay registered as SceneHost")
+        .expect("resync capture");
+    assert_eq!(
+        (w2, h2),
+        (w, h),
+        "re-syncing an already-open overlay must keep snug measured dimensions"
+    );
+
+    // Click item 1 at its rendered coordinates inside the popup.
+    let item1_center = {
+        let host = bridge.active_overlay_host(menu_key).expect("overlay host");
+        let rect = host
+            .scene()
+            .node(NodeId(item1_key as u64))
+            .expect("item1 node")
+            .abs_rect;
+        assert!(
+            rect.y0 >= 0.0 && rect.y1 <= f64::from(h),
+            "item1 must lie inside visible popup height {h}, got {rect:?}"
+        );
+        (
+            ((rect.x0 + rect.x1) * 0.5).round() as u32,
+            ((rect.y0 + rect.y1) * 0.5).round() as u32,
+        )
+    };
+    let lparam = ((item1_center.1 << 16) | (item1_center.0 & 0xFFFF)) as LPARAM;
+    // SAFETY: Synchronous pointer messages to our own overlay window on this UI thread.
+    unsafe {
+        SendMessageW(menu_hwnd, WM_LBUTTONDOWN, 1, lparam);
+        SendMessageW(menu_hwnd, WM_LBUTTONUP, 0, lparam);
+    }
+    let events = bridge.drain_events();
+    assert!(
+        events
+            .iter()
+            .any(|ev| ev.node == item1_key && ev.event == "click"),
+        "expected click on hosted menu item1 ({item1_key}), got {events:?}"
+    );
+
+    // Switch live to Dark mode -> dark surface (`#2C2C2CFF`) with bright white text pixels!
+    bridge.set_tokens(SceneTokens::default_dark());
+    let (dw, dh, dark_bgra) = try_capture_hwnd(menu_hwnd)
+        .expect("overlay registered as SceneHost")
+        .expect("dark vello_cpu capture");
+    let mut dark_surface_px = 0usize;
+    let mut bright_ink_px = 0usize;
+    for px in dark_bgra.as_chunks::<4>().0 {
+        if px[3] >= 240 && px[0] <= 64 && px[1] <= 64 && px[2] <= 64 {
+            dark_surface_px += 1;
+        }
+        if px[3] >= 240 && px[0] >= 180 && px[1] >= 180 && px[2] >= 180 {
+            bright_ink_px += 1;
+        }
+    }
+    assert!(
+        dark_surface_px > (dw as usize * dh as usize) / 2,
+        "expected opaque dark menu surface, got {dark_surface_px} dark pixels"
+    );
+    assert!(
+        bright_ink_px >= 60,
+        "expected visible bright text ink pixels inside Dark menu popup, got {bright_ink_px}"
+    );
+
+    drop(bridge);
+    // SAFETY: Destroying our own owner window.
+    unsafe {
+        DestroyWindow(owner);
+    }
+}
+
+#[test]
+fn bridge_hosted_flyout_tooltip_submenu_and_context_menu_with_fallback_insets_render_visible_text()
+{
+    use super::overlay::bridge::OverlayBridge;
+    use super::tokens::SceneTokens;
+    use crate::wire::Tree as WireTree;
+    use crate::wire_builder::Commands;
+
+    fn count_light_surface_and_dark_ink(bgra: &[u8]) -> (usize, usize) {
+        let mut surface = 0usize;
+        let mut ink = 0usize;
+        for px in bgra.as_chunks::<4>().0 {
+            if px[3] >= 240 && px[0] >= 235 && px[1] >= 235 && px[2] >= 235 {
+                surface += 1;
+            }
+            if px[3] >= 240 && px[0] < 140 && px[1] < 140 && px[2] < 140 {
+                ink += 1;
+            }
+        }
+        (surface, ink)
+    }
+
+    let owner = create_owner(w!("OverlayBridge All Placements Regression"));
+    let owner_rect = window_rect(owner);
+    let mut bridge = OverlayBridge::new(owner);
+    bridge.set_tokens(SceneTokens::default_light());
+
+    let anchor = RECT {
+        left: owner_rect.left + 80,
+        top: owner_rect.top + 160,
+        right: owner_rect.left + 220,
+        bottom: owner_rect.top + 192,
+    };
+
+    // 1. `Top`-placed Flyout (`layout-inset=",,100%,0"` -> bottom: 100%)
+    {
+        let mut tree = WireTree::new();
+        let mut c = Commands::new();
+        c.element(1, 0, 0, "prim-box")
+            .attr(1, "layout-dir", Some("column"))
+            .attr(1, "layout-pos", Some("absolute"))
+            .attr(1, "layout-inset", Some(",,100%,0"))
+            .attr(1, "layout-pad", Some("15,16,17,16"))
+            .attr(1, "layout-min-w", Some("96"))
+            .attr(1, "layout-min-h", Some("40"))
+            .attr(1, "layout-max-w", Some("456"))
+            .attr(1, "layout-max-h", Some("758"))
+            .attr(1, "fill", Some("@menu.fill"))
+            .attr(1, "border-color", Some("@menu.border"))
+            .attr(1, "border-width", Some("1"))
+            .attr(1, "radius", Some("8"))
+            .attr(1, "clip", Some("true"))
+            .attr(1, "overlay-kind", Some("flyout"))
+            .attr(1, "overlay-open", Some("true"))
+            .attr(1, "overlay-placement", Some("top"))
+            .attr(1, "overlay-backdrop", Some("acrylic"))
+            .attr(1, "a11y-name", Some("Details Flyout"))
+            .element(2, 1, 0, "prim-text")
+            .attr(2, "text-style", Some("body"))
+            .attr(2, "text-tone", Some("primary"))
+            .text(3, 2, 0, "Flyout details content");
+        c.apply(&mut tree).expect("apply flyout tree");
+
+        let key = tree.key(1).unwrap();
+        bridge
+            .sync_from_wire(&tree, &[key], |_| Some(anchor), 1.0)
+            .expect("open top flyout");
+        let hwnd = bridge.active_overlay_hwnd(key).expect("flyout hwnd");
+        let root_rect = bridge
+            .active_overlay_host(key)
+            .expect("flyout host")
+            .scene()
+            .node(NodeId(key as u64))
+            .expect("flyout root")
+            .abs_rect;
+        assert!(
+            root_rect.x0.abs() < 1.0 && root_rect.y0.abs() < 1.0,
+            "top flyout root must sit at (0, 0), got {root_rect:?}"
+        );
+        let (w, h, bgra) = try_capture_hwnd(hwnd)
+            .expect("flyout host")
+            .expect("flyout capture");
+        let (surface, ink) = count_light_surface_and_dark_ink(&bgra);
+        assert!(
+            surface > (w as usize * h as usize) / 2 && ink >= 40,
+            "top flyout must render visible surface ({surface}) and dark ink ({ink}) in {w}x{h}"
+        );
+        bridge.dismiss_all();
+    }
+
+    // 2. `Top`-placed Tooltip (`layout-inset=",,100%,0"`, `layout-max-w="320"`)
+    {
+        let mut tree = WireTree::new();
+        let mut c = Commands::new();
+        c.element(1, 0, 0, "prim-box")
+            .attr(1, "layout-dir", Some("column"))
+            .attr(1, "layout-pos", Some("absolute"))
+            .attr(1, "layout-inset", Some(",,100%,0"))
+            .attr(1, "layout-pad", Some("6,9,8,9"))
+            .attr(1, "layout-max-w", Some("320"))
+            .attr(1, "fill", Some("@tooltip.fill"))
+            .attr(1, "border-color", Some("@tooltip.border"))
+            .attr(1, "border-width", Some("1"))
+            .attr(1, "radius", Some("4"))
+            .attr(1, "overlay-kind", Some("tooltip"))
+            .attr(1, "overlay-open", Some("true"))
+            .attr(1, "overlay-placement", Some("top"))
+            .attr(1, "overlay-backdrop", Some("acrylic"))
+            .attr(1, "tooltip-trigger", Some("controlled"))
+            .attr(1, "a11y-name", Some("Save"))
+            .element(2, 1, 0, "prim-text")
+            .attr(2, "text-style", Some("caption"))
+            .attr(2, "color", Some("@tooltip.text"))
+            .text(3, 2, 0, "Save");
+        c.apply(&mut tree).expect("apply tooltip tree");
+
+        let key = tree.key(1).unwrap();
+        bridge
+            .sync_from_wire(&tree, &[key], |_| Some(anchor), 1.0)
+            .expect("open top tooltip");
+        let hwnd = bridge.active_overlay_hwnd(key).expect("tooltip hwnd");
+        let (w, h, bgra) = try_capture_hwnd(hwnd)
+            .expect("tooltip host")
+            .expect("tooltip capture");
+        assert!(
+            w < 160,
+            "short tooltip 'Save' must shrink-wrap snugly instead of stretching to 320px, got {w}x{h}"
+        );
+        let (surface, ink) = count_light_surface_and_dark_ink(&bgra);
+        assert!(
+            surface > (w as usize * h as usize) / 2 && ink >= 15,
+            "top tooltip must render visible surface ({surface}) and dark ink ({ink}) in {w}x{h}"
+        );
+        bridge.dismiss_all();
+    }
+
+    // 3. `RightStart` nested submenu (`layout-inset="0,,,100%"` -> left: 100%)
+    {
+        let mut tree = WireTree::new();
+        let mut c = Commands::new();
+        c.element(1, 0, 0, "prim-box")
+            .attr(1, "layout-dir", Some("column"))
+            .attr(1, "layout-pos", Some("absolute"))
+            .attr(1, "layout-inset", Some("100%,,,0"))
+            .attr(1, "layout-pad", Some("2,0,2,0"))
+            .attr(1, "layout-min-w", Some("96"))
+            .attr(1, "layout-min-h", Some("32"))
+            .attr(1, "fill", Some("@menu.fill"))
+            .attr(1, "border-color", Some("@menu.border"))
+            .attr(1, "border-width", Some("1"))
+            .attr(1, "radius", Some("8"))
+            .attr(1, "overlay-kind", Some("menu"))
+            .attr(1, "overlay-open", Some("true"))
+            .attr(1, "overlay-placement", Some("bottom-start"))
+            .attr(1, "a11y-name", Some("Root Menu"))
+            .element(2, 1, 0, "prim-box")
+            .attr(2, "layout-dir", Some("row"))
+            .attr(2, "layout-pad", Some("4,12,4,12"))
+            .attr(2, "layout-min-h", Some("29"))
+            .element(3, 2, 0, "prim-text")
+            .attr(3, "text-style", Some("body"))
+            .attr(3, "text-tone", Some("primary"))
+            .text(4, 3, 0, "Export")
+            .element(5, 2, 0, "prim-box")
+            .attr(5, "layout-dir", Some("column"))
+            .attr(5, "layout-pos", Some("absolute"))
+            .attr(5, "layout-inset", Some("0,,,100%"))
+            .attr(5, "layout-pad", Some("2,0,2,0"))
+            .attr(5, "layout-min-w", Some("96"))
+            .attr(5, "layout-min-h", Some("32"))
+            .attr(5, "fill", Some("@menu.fill"))
+            .attr(5, "border-color", Some("@menu.border"))
+            .attr(5, "border-width", Some("1"))
+            .attr(5, "radius", Some("8"))
+            .attr(5, "overlay-kind", Some("menu"))
+            .attr(5, "overlay-open", Some("true"))
+            .attr(5, "overlay-placement", Some("right-start"))
+            .attr(5, "a11y-name", Some("Export Submenu"))
+            .element(6, 5, 0, "prim-box")
+            .attr(6, "layout-dir", Some("row"))
+            .attr(6, "layout-pad", Some("4,12,4,12"))
+            .attr(6, "layout-min-h", Some("29"))
+            .element(7, 6, 0, "prim-text")
+            .attr(7, "text-style", Some("body"))
+            .attr(7, "text-tone", Some("primary"))
+            .text(8, 7, 0, "Export as PNG");
+        c.apply(&mut tree).expect("apply submenu tree");
+
+        let root_key = tree.key(1).unwrap();
+        let sub_key = tree.key(5).unwrap();
+        bridge
+            .sync_from_wire(
+                &tree,
+                &[root_key, sub_key],
+                |k| (k == root_key).then_some(anchor),
+                1.0,
+            )
+            .expect("open root + right-start submenu");
+        let sub_hwnd = bridge.active_overlay_hwnd(sub_key).expect("submenu hwnd");
+        let sub_root_rect = bridge
+            .active_overlay_host(sub_key)
+            .expect("submenu host")
+            .scene()
+            .node(NodeId(sub_key as u64))
+            .expect("submenu root")
+            .abs_rect;
+        assert!(
+            sub_root_rect.x0.abs() < 1.0 && sub_root_rect.y0.abs() < 1.0,
+            "right-start submenu root must sit at (0, 0), got {sub_root_rect:?}"
+        );
+        let (w, h, bgra) = try_capture_hwnd(sub_hwnd)
+            .expect("submenu host")
+            .expect("submenu capture");
+        let (surface, ink) = count_light_surface_and_dark_ink(&bgra);
+        assert!(
+            surface > (w as usize * h as usize) / 2 && ink >= 30,
+            "right-start submenu must render visible surface ({surface}) and dark ink ({ink}) in {w}x{h}"
+        );
+        bridge.dismiss_all();
+    }
+
+    // 4. `Cursor`-placed Context Menu (`layout-inset="0,,,0"`)
+    {
+        let mut tree = WireTree::new();
+        let mut c = Commands::new();
+        c.element(1, 0, 0, "prim-box")
+            .attr(1, "layout-dir", Some("column"))
+            .attr(1, "layout-pos", Some("absolute"))
+            .attr(1, "layout-inset", Some("0,,,0"))
+            .attr(1, "layout-pad", Some("2,0,2,0"))
+            .attr(1, "layout-min-w", Some("96"))
+            .attr(1, "layout-min-h", Some("32"))
+            .attr(1, "fill", Some("@menu.fill"))
+            .attr(1, "border-color", Some("@menu.border"))
+            .attr(1, "border-width", Some("1"))
+            .attr(1, "radius", Some("8"))
+            .attr(1, "overlay-kind", Some("menu"))
+            .attr(1, "overlay-open", Some("true"))
+            .attr(1, "overlay-placement", Some("cursor"))
+            .attr(1, "a11y-name", Some("Context Menu"))
+            .element(2, 1, 0, "prim-box")
+            .attr(2, "layout-dir", Some("row"))
+            .attr(2, "layout-pad", Some("4,12,4,12"))
+            .attr(2, "layout-min-h", Some("29"))
+            .element(3, 2, 0, "prim-text")
+            .attr(3, "text-style", Some("body"))
+            .attr(3, "text-tone", Some("primary"))
+            .text(4, 3, 0, "Light mode");
+        c.apply(&mut tree).expect("apply context menu tree");
+
+        let key = tree.key(1).unwrap();
+        bridge
+            .sync_from_wire(&tree, &[key], |_| None, 1.0)
+            .expect("open cursor context menu");
+        let hwnd = bridge.active_overlay_hwnd(key).expect("ctx hwnd");
+        let (w, h, bgra) = try_capture_hwnd(hwnd)
+            .expect("ctx host")
+            .expect("ctx capture");
+        let (surface, ink) = count_light_surface_and_dark_ink(&bgra);
+        assert!(
+            surface > (w as usize * h as usize) / 2 && ink >= 25,
+            "cursor context menu must render visible surface ({surface}) and dark ink ({ink}) in {w}x{h}"
+        );
+        bridge.dismiss_all();
+    }
+
+    drop(bridge);
+    // SAFETY: Destroying our own owner window.
+    unsafe {
+        DestroyWindow(owner);
+    }
+}
+
+#[test]
+fn place_all_twelve_canonical_placements_and_point_anchors() {
+    let anchor = OverlayRect::new(400, 400, 520, 440);
+    let mut metrics = PlacementMetrics::flyout(96);
+    metrics.gap_dip = 8;
+
+    let top_start = place_overlay_rect(
+        anchor,
+        (200, 80),
+        OverlayPlacement::TopStart,
+        MONITOR,
+        metrics,
+    );
+    assert_eq!(
+        top_start.rect,
+        OverlayRect::from_origin_size(400, 312, 200, 80)
+    );
+    assert_eq!(top_start.side, OverlaySide::Above);
+
+    let top_end = place_overlay_rect(
+        anchor,
+        (200, 80),
+        OverlayPlacement::TopEnd,
+        MONITOR,
+        metrics,
+    );
+    assert_eq!(
+        top_end.rect,
+        OverlayRect::from_origin_size(320, 312, 200, 80)
+    );
+    assert_eq!(top_end.side, OverlaySide::Above);
+
+    let bottom_end = place_overlay_rect(
+        anchor,
+        (200, 80),
+        OverlayPlacement::BottomEnd,
+        MONITOR,
+        metrics,
+    );
+    assert_eq!(
+        bottom_end.rect,
+        OverlayRect::from_origin_size(320, 448, 200, 80)
+    );
+    assert_eq!(bottom_end.side, OverlaySide::Below);
+
+    let left_start = place_overlay_rect(
+        anchor,
+        (160, 80),
+        OverlayPlacement::LeftStart,
+        MONITOR,
+        metrics,
+    );
+    assert_eq!(
+        left_start.rect,
+        OverlayRect::from_origin_size(232, 400, 160, 80)
+    );
+    assert_eq!(left_start.side, OverlaySide::Left);
+    assert!(!left_start.flipped);
+
+    // LeftStart flips to Right near the left monitor edge.
+    let near_left = OverlayRect::new(20, 400, 80, 440);
+    let flipped_left = place_overlay_rect(
+        near_left,
+        (160, 80),
+        OverlayPlacement::LeftStart,
+        MONITOR,
+        metrics,
+    );
+    assert_eq!(
+        flipped_left.rect,
+        OverlayRect::from_origin_size(88, 400, 160, 80)
+    );
+    assert_eq!(flipped_left.side, OverlaySide::Right);
+    assert!(flipped_left.flipped);
+
+    // Vertically centred Left and Right placements.
+    let left_mid = place_overlay_rect(anchor, (160, 80), OverlayPlacement::Left, MONITOR, metrics);
+    assert_eq!(
+        left_mid.rect,
+        OverlayRect::from_origin_size(232, 380, 160, 80)
+    );
+    assert_eq!(left_mid.side, OverlaySide::Left);
+
+    let right_mid =
+        place_overlay_rect(anchor, (160, 80), OverlayPlacement::Right, MONITOR, metrics);
+    assert_eq!(
+        right_mid.rect,
+        OverlayRect::from_origin_size(528, 380, 160, 80)
+    );
+    assert_eq!(right_mid.side, OverlaySide::Right);
+
+    // Point anchor (0x0 rect, e.g. canvas crosshair) places cleanly around the point.
+    let pt = OverlayRect::point(600, 500);
+    let tip = place_overlay_rect(pt, (120, 40), OverlayPlacement::Top, MONITOR, metrics);
+    assert_eq!(tip.rect, OverlayRect::from_origin_size(540, 452, 120, 40));
+    assert_eq!(tip.side, OverlaySide::Above);
+}
+
+#[test]
+fn manager_dialog_honors_opt_in_dismiss_on_outside() {
+    let mut manager = OverlayManager::new();
+    let (dialog, _) = manager
+        .open_with_dismiss(
+            OverlayKind::Dialog,
+            None,
+            OverlayRect::new(200, 200, 600, 500),
+            None,
+            true,
+        )
+        .unwrap();
+
+    // Deactivation (Alt-Tab) keeps the dialog open even with opt-in outside click.
+    assert!(manager.deactivate(DismissReason::Deactivated).is_empty());
+    assert!(manager.contains(dialog));
+
+    // Clicking inside the dialog does not dismiss it.
+    let inside = manager.outside_press(300, 300);
+    assert!(inside.events.is_empty());
+    assert!(!inside.consume);
+    assert!(manager.contains(dialog));
+
+    // An inner popup above the dialog closes first on outside click without closing the dialog.
+    let (menu, _) = manager
+        .open(
+            OverlayKind::Menu,
+            Some(dialog),
+            OverlayRect::new(250, 260, 450, 400),
+            None,
+        )
+        .unwrap();
+    let first_click = manager.outside_press(50, 50);
+    assert_eq!(
+        dismissed(&first_click.events),
+        vec![(menu.get(), DismissReason::OutsideClick)]
+    );
+    assert!(first_click.consume);
+    assert!(manager.contains(dialog));
+
+    // A second click outside the dialog now dismisses the dialog itself and consumes the press.
+    let second_click = manager.outside_press(50, 50);
+    assert_eq!(
+        dismissed(&second_click.events),
+        vec![(dialog.get(), DismissReason::OutsideClick)]
+    );
+    assert!(second_click.consume);
+    assert!(manager.is_empty());
+}
+
+#[test]
+fn bridge_parses_extended_placements_gap_override_and_dialog_bounds() {
+    use super::overlay::bridge::{parse_overlay_placement, parse_overlay_spec};
+    use crate::wire::Tree as WireTree;
+    use crate::wire_builder::Commands;
+
+    // Canonical 12-anchor set maps 1:1; non-canonical aliases fall back to kind default.
+    assert_eq!(
+        parse_overlay_placement(Some("top-start"), OverlayKind::Flyout),
+        OverlayPlacement::TopStart
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("top"), OverlayKind::Flyout),
+        OverlayPlacement::Top
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("top-end"), OverlayKind::Flyout),
+        OverlayPlacement::TopEnd
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("bottom-start"), OverlayKind::Flyout),
+        OverlayPlacement::BottomStart
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("bottom"), OverlayKind::Flyout),
+        OverlayPlacement::Bottom
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("bottom-end"), OverlayKind::Flyout),
+        OverlayPlacement::BottomEnd
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("left-start"), OverlayKind::Flyout),
+        OverlayPlacement::LeftStart
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("left"), OverlayKind::Flyout),
+        OverlayPlacement::Left
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("right-start"), OverlayKind::Flyout),
+        OverlayPlacement::RightStart
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("right"), OverlayKind::Flyout),
+        OverlayPlacement::Right
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("cursor"), OverlayKind::Flyout),
+        OverlayPlacement::Cursor
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("center"), OverlayKind::Flyout),
+        OverlayPlacement::CenterInOwner
+    );
+    // Reject non-canonical aliases: fall back to kind default (Menu => BottomStart).
+    assert_eq!(
+        parse_overlay_placement(Some("top-center"), OverlayKind::Menu),
+        OverlayPlacement::BottomStart
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("bottom-center"), OverlayKind::Menu),
+        OverlayPlacement::BottomStart
+    );
+
+    let mut tree = WireTree::new();
+    let mut c = Commands::new();
+    c.element(1, 0, 0, "prim-box")
+        .attr(1, "overlay-kind", Some("dialog"))
+        .attr(1, "overlay-open", Some("true"))
+        .attr(1, "overlay-placement", Some("center"))
+        .attr(1, "overlay-dismiss-on-outside", Some("true"))
+        .attr(1, "overlay-min-w", Some("480"))
+        .attr(1, "overlay-max-w", Some("760"))
+        .attr(1, "overlay-gap-dip", Some("8"));
+    c.apply(&mut tree).unwrap();
+    let spec = parse_overlay_spec(&tree, tree.key(1).unwrap()).unwrap();
+    assert!(spec.dismiss_on_outside);
+    assert_eq!(spec.min_w_dip, Some(480.0));
+    assert_eq!(spec.max_w_dip, Some(760.0));
+    assert_eq!(spec.gap_dip_override, Some(8));
+}
+
+#[test]
+fn bridge_dialog_clamps_to_owner_inset_traps_modal_tab_and_restores_focus() {
+    use super::overlay::bridge::OverlayBridge;
+    use super::overlay::owner_client_screen_rect;
+    use crate::wire::Tree as WireTree;
+    use crate::wire_builder::Commands;
+
+    let owner = create_owner(w!("OverlayBridge Dialog Clamp And Focus Trap"));
+    let owner_client = owner_client_screen_rect(owner).expect("owner client rect");
+
+    let mut tree = WireTree::new();
+    let mut c = Commands::new();
+    // Wide dialog (min 480, max 1200) with two focusable buttons and opt-in outside dismiss.
+    c.element(1, 0, 0, "prim-box")
+        .attr(1, "overlay-kind", Some("dialog"))
+        .attr(1, "overlay-open", Some("true"))
+        .attr(1, "overlay-placement", Some("center"))
+        .attr(1, "overlay-dismiss-on-outside", Some("true"))
+        .attr(1, "overlay-modal", Some("true"))
+        .attr(1, "overlay-min-w", Some("480"))
+        .attr(1, "overlay-max-w", Some("1200"))
+        .attr(1, "layout-dir", Some("column"))
+        .attr(1, "layout-w", Some("1200"))
+        .attr(1, "layout-h", Some("900"))
+        .attr(1, "fill", Some("#F3F3F3FF"))
+        .element(2, 1, 0, "prim-box")
+        .attr(2, "spec-kind", Some("dialog-body"))
+        .attr(2, "layout-dir", Some("column"))
+        .element(3, 2, 0, "prim-box")
+        .attr(3, "focusable", Some("true"))
+        .attr(3, "layout-w", Some("100"))
+        .attr(3, "layout-h", Some("32"))
+        .element(4, 1, 0, "prim-box")
+        .attr(4, "spec-kind", Some("dialog-footer"))
+        .attr(4, "layout-dir", Some("row"))
+        .element(5, 4, 0, "prim-box")
+        .attr(5, "focusable", Some("true"))
+        .attr(5, "layout-w", Some("100"))
+        .attr(5, "layout-h", Some("32"));
+    c.apply(&mut tree).expect("apply dialog tree");
+    let dialog_key = tree.key(1).unwrap();
+    let body_btn = NodeId(tree.key(3).unwrap() as u64);
+    let footer_btn = NodeId(tree.key(5).unwrap() as u64);
+
+    let mut bridge = OverlayBridge::new(owner);
+    bridge.set_allow_dcomp(false);
+    bridge
+        .sync_from_wire(&tree, &[dialog_key], |_| None, 1.0)
+        .expect("open clamped modal dialog");
+    assert!(bridge.is_open(dialog_key));
+    assert!(!owner_enabled(owner));
+
+    // Dialog must be clamped strictly inside owner_client_rect inset by 12 DIP.
+    let placed = bridge
+        .active_overlay_placed(dialog_key)
+        .expect("placed dialog");
+    assert!(
+        placed.rect.width() <= owner_client.width() - 24 + 1,
+        "dialog width {} must clamp to owner client {} - 24",
+        placed.rect.width(),
+        owner_client.width()
+    );
+    assert!(
+        placed.rect.height() <= owner_client.height() - 24 + 1,
+        "dialog height {} must clamp to owner client {} - 24",
+        placed.rect.height(),
+        owner_client.height()
+    );
+
+    // Initial focus lands on the body button (not the footer).
+    {
+        let host = bridge.active_overlay_host(dialog_key).expect("dialog host");
+        assert_eq!(host.scene().focused(), Some(body_btn));
+    }
+
+    // Modal Tab cycles body -> footer -> wraps back to body; Shift+Tab wraps body -> footer.
+    assert!(bridge.trap_modal_tab(false));
+    assert_eq!(
+        bridge
+            .active_overlay_host(dialog_key)
+            .unwrap()
+            .scene()
+            .focused(),
+        Some(footer_btn)
+    );
+    assert!(bridge.trap_modal_tab(false));
+    assert_eq!(
+        bridge
+            .active_overlay_host(dialog_key)
+            .unwrap()
+            .scene()
+            .focused(),
+        Some(body_btn)
+    );
+    assert!(bridge.trap_modal_tab(true));
+    assert_eq!(
+        bridge
+            .active_overlay_host(dialog_key)
+            .unwrap()
+            .scene()
+            .focused(),
+        Some(footer_btn)
+    );
+
+    // Programmatic focus targeting a wire key inside the open overlay succeeds.
+    assert!(bridge.focus_node_in_open_overlay(tree.key(3).unwrap()));
+    assert_eq!(
+        bridge
+            .active_overlay_host(dialog_key)
+            .unwrap()
+            .scene()
+            .focused(),
+        Some(body_btn)
+    );
+
+    // Drain focus/blur events generated during Tab cycling, then verify outside click dismisses.
+    let _ = bridge.drain_events();
+    let consumed = bridge
+        .stack()
+        .outside_press(owner_client.left + 2, owner_client.top + 2);
+    assert!(consumed);
+    assert!(owner_enabled(owner));
+    let events = bridge.drain_events();
+    assert_eq!(
+        events,
+        vec![SceneWireEvent {
+            node: dialog_key,
+            event: "overlay-dismiss",
+            payload: "outside-click".to_owned(),
+        }]
+    );
+
+    drop(bridge);
+    // SAFETY: Destroying our own owner window.
+    unsafe {
+        DestroyWindow(owner);
     }
 }

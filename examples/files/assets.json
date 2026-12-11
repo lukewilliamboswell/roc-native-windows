@@ -1,5 +1,6 @@
 {
   "app-art": "files.png",
+  "app-icon": "files.ico",
   "image-compare": "image-compare.cso",
   "scan-contrast": "scan-contrast.cso"
 }

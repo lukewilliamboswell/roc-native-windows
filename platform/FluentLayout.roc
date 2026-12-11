@@ -5,12 +5,10 @@ import SystemFacts
 
 ## Pure-Roc Fluent 2 layout containers, scroll view, split pane, media views,
 ## file drop target, and typography composed from `Primitive` `prim-*` elements
-## and host-owned semantic `@token`s / [FluentTokens], aligned with
-## `docs/design/fluent/split-pane.md`, `docs/design/fluent/scroll-view.md` and
-## `docs/design/fluent/tokens.json`. Hosted builders emit flat zero-hole
-## `Primitive.static_*` nodes with `@token`, `text-style`, and `text-tone`
-## attributes resolved directly by `SceneHost` with zero `roc-system-facts`
-## subscriptions. Decoupled from `Ui` to avoid circular imports.
+## and host-owned semantic `@token`s / [FluentTokens]. Hosted builders emit flat
+## zero-hole `Primitive.static_*` nodes with `@token`, `text-style`, and
+## `text-tone` attributes resolved directly by `SceneHost` with zero
+## `roc-system-facts` subscriptions. Decoupled from `Ui` to avoid circular imports.
 FluentLayout := [].{
 
 	## Straight-alpha sRGB color (`#RRGGBBAA` on the wire).
@@ -104,7 +102,7 @@ FluentLayout := [].{
 		max_height : U32 ?? 0,
 	}
 
-	## Resolved Fluent 2 overlay scroll bar colors (`scroll-view.md` §2 and §4).
+	## Resolved Fluent 2 overlay scroll bar colors across Light, Dark, and High Contrast themes.
 	ScrollBarTokens : {
 		thumb : Rgba,
 		thumb_hover : Rgba,
@@ -139,13 +137,13 @@ FluentLayout := [].{
 	## Which pane, if any, is collapsed. A collapsed pane unmounts together with the splitter.
 	SplitCollapse : [Expanded, FirstCollapsed, SecondCollapsed]
 
-	## Visual state of the splitter strip (`split-pane.md` §2).
+	## Visual state of the splitter strip (`Rest`, `Hover`, `Pressed`, `Dragging`, `Disabled`).
 	SplitterState : [Rest, Hover, Pressed, Dragging, Disabled]
 
 	## Pointer phase of the splitter: idle, pressed without movement, or dragging.
 	SplitterPhase : [Idle, Pressed, Dragging]
 
-	## Resolved Fluent 2 splitter colors (`split-pane.md` §2 and §4).
+	## Resolved Fluent 2 splitter colors across Light, Dark, and High Contrast themes.
 	SplitterTokens : {
 		rest : Rgba,
 		hover : Rgba,
@@ -182,7 +180,7 @@ FluentLayout := [].{
 		height : SizeSpec ?? Fill,
 	}
 
-	## Named entries of the Fluent 2 type ramp (`tokens.json` `typography.ramp`).
+	## Named entries of the Fluent 2 optical typography ramp.
 	TypeRamp : [Caption, Body, BodyStrong, BodyLarge, BodyLargeStrong, Subtitle, Title, TitleLarge, Display]
 
 	## A resolved type ramp entry: DirectWrite family, size, weight and design line height in DIPs.
@@ -220,8 +218,48 @@ FluentLayout := [].{
 		width : [Natural, Fill] ?? Natural,
 	}
 
-	## Persistent feedback that announces a changed message politely, or stays quiet.
-	StatusTextProps := { announcement : [Polite, Quiet] ?? Polite, text : TextProps ?? {} }
+	## Live-region announcement politeness for persistent status text.
+	Announcement : [Quiet, Polite, Assertive]
+
+	## Persistent feedback that announces a changed message politely, assertively, or stays quiet.
+	StatusTextProps := { announcement : Announcement ?? Polite, text : TextProps ?? {} }
+
+	## Interruption priority of an imperative accessibility announcement (`NotificationProcessing`).
+	AnnouncementPoliteness : [Polite, Assertive]
+
+	## Semantic category of an imperative accessibility announcement (`NotificationKind`).
+	AnnouncementKind : [ActionCompleted, ActionAborted, ItemAdded, ItemRemoved, Other]
+
+	## One imperative screen-reader announcement (`UiaRaiseNotificationEvent`).
+	## Increment `seq` to trigger a new announcement even when `text` repeats;
+	## an empty `text` suppresses emission.
+	AnnouncementEvent := {
+		seq : U64,
+		text : Str,
+		politeness : AnnouncementPoliteness ?? Polite,
+		kind : AnnouncementKind ?? Other,
+		activity : Str ?? "app",
+	}.{
+		is_eq : _
+	}
+
+	## Desired imperative announcement payload before monotonic sequence assignment.
+	AnnouncementInput := {
+		text : Str,
+		politeness : AnnouncementPoliteness ?? Polite,
+		kind : AnnouncementKind ?? Other,
+		activity : Str ?? "app",
+	}.{
+		is_eq : _
+	}
+
+	## Monotonic sequence state for deriving [AnnouncementEvent]s from reactive inputs.
+	AnnouncementTracker := {
+		seq : U64,
+		current : AnnouncementEvent,
+	}.{
+		is_eq : _
+	}
 
 	## Accessible label and optional details for an informative graphic.
 	GraphicDescriptionProps(ctx) := {
@@ -289,15 +327,15 @@ FluentLayout := [].{
 
 	# --- Geometry and motion constants ---
 
-	## Splitter strip thickness: hit target and hover plate (`split-pane.md` §1).
+	## Splitter strip thickness in DIPs (hit target and hover plate).
 	splitter_strip_dip : F64
 	splitter_strip_dip = 16.0
 
-	## Splitter keyboard and accessibility step (`KeyboardIncrement`, `split-pane.md` §3).
+	## Splitter keyboard and accessibility step in DIPs (`KeyboardIncrement`).
 	splitter_step_dip : F64
 	splitter_step_dip = 8.0
 
-	## Opacity of the splitter grip while disabled (`split-pane.md` §2).
+	## Opacity of the splitter grip while disabled.
 	splitter_disabled_grip_opacity : F32
 	splitter_disabled_grip_opacity = 0.45
 
@@ -305,7 +343,7 @@ FluentLayout := [].{
 	scroll_bar_dip : U32
 	scroll_bar_dip = 12
 
-	## Visible thumb thickness while collapsed (2) and expanded (6) (`scroll-view.md` §1).
+	## Visible thumb thickness in DIPs while collapsed (2) and expanded (6).
 	scroll_thumb_rest_dip : U32
 	scroll_thumb_rest_dip = 2
 
@@ -421,9 +459,9 @@ FluentLayout := [].{
 		[content],
 	)
 
-	## A Fluent 2 scroll view (`scroll-view.md`): a `prim-scroll` viewport
-	## carrying the overlay scroll bar colors, geometry and timings as `sv-*`
-	## attributes with `spec-kind="scroll-view"`.
+	## A Fluent 2 scroll view: a `prim-scroll` viewport carrying the overlay
+	## scroll bar colors, geometry, and timings as `sv-*` attributes with
+	## `spec-kind="scroll-view"`.
 	scroll_view : ScrollViewProps, Elem(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
 	scroll_view = |props, content, tokens| Primitive.scroll(
 		{
@@ -446,11 +484,11 @@ FluentLayout := [].{
 		[content],
 	)
 
-	## A Fluent 2 resizable two-pane container (`split-pane.md`): a 16 DIP
-	## splitter strip with a centred 4 x 24 grip pill, transparent at rest,
-	## `controlAlt` hover/press/drag plates, resize cursor, pointer capture,
-	## 8 DIP keyboard steps, Home/End limits, Escape to cancel a drag and a
-	## `RangeValue` accessibility value of the first pane's size.
+	## A Fluent 2 resizable two-pane container: a 16 DIP splitter strip with a
+	## centered 4 x 24 grip pill, transparent at rest, `controlAlt`
+	## hover/press/drag plates, resize cursor, pointer capture, 8 DIP keyboard
+	## steps, Home/End limits, Escape to cancel a drag, and a `RangeValue`
+	## accessibility value of the first pane's size.
 	split_pane : SplitPaneProps(ctx), Elem(ctx), Elem(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
 	split_pane = |props, first, second, tokens| {
 		strip = splitter_view({
@@ -666,7 +704,8 @@ FluentLayout := [].{
 	)
 
 	## A `Role::Status` label that announces a changed message without moving
-	## focus: `a11y-live="polite"` for `Polite`, no live region for `Quiet`.
+	## focus: `a11y-live="polite"` for `Polite`, `a11y-live="assertive"` for
+	## `Assertive`, and no live region for `Quiet`.
 	status_text : Signal(ctx, Str), StatusTextProps, Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
 	status_text = |message, props, tokens| Primitive.text(
 		message,
@@ -707,11 +746,61 @@ FluentLayout := [].{
 			a11y: FluentLayout.status_a11y(props.announcement),
 			extra_attrs: [
 				Engine.attr("spec-kind", "status-text"),
-				Engine.attr("announcement", if (props.announcement == Polite) "polite" else "quiet"),
+				Engine.attr("announcement", FluentLayout.announcement_word(props.announcement)),
 			]
 				.concat(text_width_attrs(props.text))
 				.concat(text_font_attrs(props.text.font)),
 		},
+	)
+
+	## Reactive `a11y-announce` attribute that stays absent when `event.text` is empty
+	## and encodes `<seq>|<politeness>|<kind>|<activity_id>|<display_text>` otherwise.
+	announce_attr : Signal(ctx, AnnouncementEvent) -> Attr(ctx)
+	announce_attr = |event| Engine.attr_presence(
+		"a11y-announce",
+		event.map(
+			|ev| {
+				encoded = FluentLayout.encode_a11y_announce(ev)
+				if (encoded.is_empty()) Absent else Present(encoded)
+			},
+		),
+	)
+
+	## Invisible zero-footprint announcement anchor for imperative notifications
+	## (async worker completions, transient toasts, and background confirmations).
+	hosted_announce : Signal(ctx, AnnouncementEvent) -> Elem(ctx)
+	hosted_announce = |event| Primitive.static_box(
+		{
+			layout: Primitive.Layout.{ pos: Absolute, w: Px(0.0), h: Px(0.0), shrink: 0.0 },
+			extra_attrs: [
+				Engine.attr("spec-kind", "announce"),
+				FluentLayout.announce_attr(event),
+			],
+		},
+		[],
+	)
+
+	## Track a reactive [AnnouncementInput] with a strictly monotonic `seq` (`>= 1`)
+	## synchronously in the same turn and pass the resulting [AnnouncementEvent]
+	## signal to `body`.
+	with_tracked_announcement : Signal(ctx, AnnouncementInput), (Signal(Engine.In(ctx, AnnouncementTracker), AnnouncementEvent) -> Elem(Engine.In(ctx, AnnouncementTracker))) -> Elem(ctx)
+	with_tracked_announcement = |input, body| Engine.resource(
+		input,
+		{
+			init: FluentLayout.initial_announcement_tracker,
+			pending: FluentLayout.step_announcement_tracker,
+			plan: no_announcement_asks,
+			resolve: |tracker, _, _| tracker,
+		},
+		|tracker_sig| body(tracker_sig.map(|t| t.current)),
+	)
+
+	## Invisible zero-footprint announcement anchor that automatically increments `seq`
+	## whenever `input` becomes non-empty or changes.
+	hosted_announce_tracked : Signal(ctx, AnnouncementInput) -> Elem(ctx)
+	hosted_announce_tracked = |input| FluentLayout.with_tracked_announcement(
+		input,
+		|event| FluentLayout.hosted_announce(event),
 	)
 
 	# --- Pure helpers (exported for unit testing) ---
@@ -763,9 +852,9 @@ FluentLayout := [].{
 	## Map grid props onto a `prim-box` CSS Grid layout with equal-height rows.
 	grid_layout : GridProps -> Primitive.Layout
 	grid_layout = |props| Primitive.Layout.{
-		grid_columns: match props.columns {
-			FixedColumns(count) => FixedColumns(count.max(1))
-			AutoFill({ min_width }) => AutoFill(min_width.max(1).to_f32())
+		grid_tracks: match props.columns {
+			FixedColumns(count) => [RepeatFixed(count.max(1).min(128).to_u16_wrap(), SimpleMinMax(MinPx(0.0), MaxFr(1.0)))]
+			AutoFill({ min_width }) => [RepeatAutoFill(SimpleMinMax(MinPx(min_width.max(1).to_f32()), MaxFr(1.0)))]
 		},
 		col_gap: props.column_gap.to_f32(),
 		row_gap: props.row_gap.to_f32(),
@@ -1026,10 +1115,10 @@ FluentLayout := [].{
 		}
 	}
 
-	## Apply a key press to a focused splitter (`split-pane.md` §3): Left/Right
-	## (`Horizontal`) or Up/Down (`Vertical`) move by 8 DIP, Shift or Ctrl add no
-	## larger step, Home/End jump to the first pane's minimum/maximum, and other
-	## keys or Alt/Win chords are ignored.
+	## Apply a key press to a focused splitter: Left/Right (`Horizontal`) or
+	## Up/Down (`Vertical`) move by 8 DIP, Shift or Ctrl add no larger step,
+	## Home/End jump to the first pane's minimum/maximum, and other keys or
+	## Alt/Win chords are ignored.
 	step_split_key : SplitValue, Primitive.KeyEvent, SplitOrientation, U32, U32 -> Try(SplitValue, [Ignored])
 	step_split_key = |value, key_ev, orientation, min_first, min_second| {
 		if key_ev.mods.alt or key_ev.mods.meta {
@@ -1065,7 +1154,7 @@ FluentLayout := [].{
 			Increment => { ..value, offset: value.offset + step }
 			Decrement => { ..value, offset: value.offset - step }
 			SetValue(dip) => { ..value, ratio: 0.0, offset: dip }
-			Click | Expand | Collapse | MarkClick(_) | MarkFocus(_) => return Err(Ignored)
+			Click | Expand | Collapse | Select | AddToSelection | RemoveFromSelection | MarkClick(_) | MarkFocus(_) => return Err(Ignored)
 		}
 		Ok(FluentLayout.clamp_split_value(target, min_first, min_second))
 	}
@@ -1105,8 +1194,8 @@ FluentLayout := [].{
 		}
 	}
 
-	## Resolve a type ramp entry from `tokens.json`. Families follow the optical
-	## size: `Small` (caption), `Text` (body sizes) and `Display` (subtitle and up),
+	## Resolve a Fluent 2 type ramp entry. Families follow the optical size:
+	## `Small` (caption), `Text` (body sizes), and `Display` (subtitle and up),
 	## taken from the derived typography so non-Segoe UI fonts carry through.
 	type_ramp_style : TypeRamp, FluentTokens.Typography -> RampStyle
 	type_ramp_style = |ramp, typography| {
@@ -1163,14 +1252,14 @@ FluentLayout := [].{
 	text_paint : TextProps, FluentTokens.Tokens -> Primitive.TextPaint
 	text_paint = |props, tokens| {
 		ramp = FluentLayout.text_style_ramp(props.style, tokens.typography)
-		(family, weight, italic) = match props.font {
-			SystemFont => (ramp.font_family, ramp.font_weight, Bool.False)
+		(family, weight, slant) = match props.font {
+			SystemFont => (ramp.font_family, ramp.font_weight, Normal)
 			PackagedFont(font) =>
 				match font.face {
-					Regular => (font.family, ramp.font_weight, Bool.False)
-					Bold => (font.family, 700, Bool.False)
-					Italic => (font.family, ramp.font_weight, Bool.True)
-					BoldItalic => (font.family, 700, Bool.True)
+					Regular => (font.family, ramp.font_weight, Normal)
+					Bold => (font.family, 700, Normal)
+					Italic => (font.family, ramp.font_weight, Italic)
+					BoldItalic => (font.family, 700, Italic)
 				}
 		}
 		Primitive.TextPaint.{
@@ -1184,8 +1273,8 @@ FluentLayout := [].{
 				EllipsizeEnd => Ellipsis
 			},
 			line_height: ramp.line_height,
-			italic,
-			tabular: props.numerals == Tabular,
+			slant,
+			numerals: props.numerals,
 		}
 	}
 
@@ -1217,14 +1306,14 @@ FluentLayout := [].{
 	## `text-style` and `text-tone` attributes (0 signal holes).
 	static_text_paint : TextProps -> Primitive.TextPaint
 	static_text_paint = |props| {
-		(weight, italic) = match props.font {
-			SystemFont => (400, Bool.False)
+		(weight, slant) = match props.font {
+			SystemFont => (400, Normal)
 			PackagedFont(font) =>
 				match font.face {
-					Regular => (400, Bool.False)
-					Bold => (700, Bool.False)
-					Italic => (400, Bool.True)
-					BoldItalic => (700, Bool.True)
+					Regular => (400, Normal)
+					Bold => (700, Normal)
+					Italic => (400, Italic)
+					BoldItalic => (700, Italic)
 				}
 		}
 		Primitive.TextPaint.{
@@ -1236,19 +1325,101 @@ FluentLayout := [].{
 				Wrap => Wrap
 				EllipsizeEnd => Ellipsis
 			},
-			italic,
-			tabular: props.numerals == Tabular,
+			slant,
+			numerals: props.numerals,
 		}
 	}
 
-	## Accessibility of a status label: `Role::Status`, polite or no live region.
-	status_a11y : [Polite, Quiet] -> Primitive.A11y
+	## Map a status-text [Announcement] politeness to its spec attribute word.
+	announcement_word : Announcement -> Str
+	announcement_word = |announcement| match announcement {
+		Quiet => "quiet"
+		Polite => "polite"
+		Assertive => "assertive"
+	}
+
+	## Accessibility of a status label: `Role::Status` with quiet, polite, or assertive live-region politeness.
+	status_a11y : Announcement -> Primitive.A11y
 	status_a11y = |announcement| Primitive.A11y.{
 		role: Role(Status),
 		live: match announcement {
-			Polite => Polite
 			Quiet => Off
+			Polite => Polite
+			Assertive => Assertive
 		},
+	}
+
+	## Encode an [AnnouncementEvent] into the `a11y-announce` wire format:
+	## `"<seq>|<politeness>|<kind>|<activity_id>|<display_text>"`, or `""` when
+	## `text` is empty/whitespace. Any `|` or line breaks in `activity` are sanitized.
+	encode_a11y_announce : AnnouncementEvent -> Str
+	encode_a11y_announce = |event| {
+		display_text = sanitize_announce_text(event.text)
+		if display_text.is_empty() {
+			return ""
+		}
+		politeness = match event.politeness {
+			Polite => "polite"
+			Assertive => "assertive"
+		}
+		kind = match event.kind {
+			ActionCompleted => "action-completed"
+			ActionAborted => "action-aborted"
+			ItemAdded => "item-added"
+			ItemRemoved => "item-removed"
+			Other => "other"
+		}
+		activity_id = sanitize_activity_id(event.activity)
+		"${event.seq.to_str()}|${politeness}|${kind}|${activity_id}|${display_text}"
+	}
+
+	## Initial silent [AnnouncementTracker] (`seq: 0`, empty text).
+	initial_announcement_tracker : AnnouncementTracker
+	initial_announcement_tracker = AnnouncementTracker.{
+		seq: 0,
+		current: AnnouncementEvent.{ seq: 0, text: "" },
+	}
+
+	## Advance an [AnnouncementTracker] when the desired [AnnouncementInput] changes.
+	## Preserves `seq` monotonically across clears and increments `seq` whenever
+	## a non-empty announcement enters or changes.
+	step_announcement_tracker : AnnouncementTracker, AnnouncementInput -> AnnouncementTracker
+	step_announcement_tracker = |prev, next| {
+		cleaned = sanitize_announce_text(next.text)
+		if cleaned.is_empty() {
+			AnnouncementTracker.{
+				seq: prev.seq,
+				current: AnnouncementEvent.{
+					seq: prev.seq,
+					text: "",
+					politeness: next.politeness,
+					kind: next.kind,
+					activity: next.activity,
+				},
+			}
+		} else {
+			activity = sanitize_activity_id(next.activity)
+			same_active = !prev.current.text.is_empty()
+				and prev.current.text == cleaned
+				and prev.current.politeness == next.politeness
+				and prev.current.kind == next.kind
+				and prev.current.activity == activity
+			if same_active {
+				prev
+			} else {
+				seq = prev.seq + 1
+				AnnouncementTracker.{
+					seq,
+					current: AnnouncementEvent.{
+						seq,
+						text: cleaned,
+						politeness: next.politeness,
+						kind: next.kind,
+						activity,
+					},
+				}
+			}
+		}
 	}
 
 	## A zero-inset, absolutely positioned layer that fills its parent's padding box.
@@ -1258,6 +1429,27 @@ FluentLayout := [].{
 		inset: Primitive.Insets.{ top: Px(0.0), right: Px(0.0), bottom: Px(0.0), left: Px(0.0) },
 	}
 }
+
+sanitize_activity_id : Str -> Str
+sanitize_activity_id = |raw| {
+	cleaned = raw
+		.replace_each("|", "-")
+		.replace_each("\r", " ")
+		.replace_each("\n", " ")
+		.trim()
+	if (cleaned.is_empty()) "app" else cleaned
+}
+
+sanitize_announce_text : Str -> Str
+sanitize_announce_text = |raw|
+	raw
+		.replace_each("\r\n", " ")
+		.replace_each("\r", " ")
+		.replace_each("\n", " ")
+		.trim()
+
+no_announcement_asks : FluentLayout.AnnouncementInput -> List(Engine.Ask({}, []))
+no_announcement_asks = |_| []
 
 unit_clamp : F64 -> F64
 unit_clamp = |value| if (value >= 0.0) value.min(1.0) else 0.0
@@ -1878,7 +2070,7 @@ aquatic_tokens = FluentTokens.derive({ ..SystemFacts.default_dark, high_contrast
 hex : SystemFacts.Rgba -> Str
 hex = FluentTokens.format_rgba
 
-## The type ramp matches `tokens.json` sizes, weights, line heights and optical families.
+## The type ramp matches Fluent 2 sizes, weights, line heights, and optical families.
 expect {
 	typography = FluentTokens.default_light.typography
 	ramp = [Caption, Body, BodyStrong, BodyLarge, BodyLargeStrong, Subtitle, Title, TitleLarge, Display].map(|entry| FluentLayout.type_ramp_style(entry, typography))
@@ -1921,7 +2113,7 @@ expect {
 		and FluentLayout.text_style_ramp(Monospace, tahoma).font_family == "Consolas"
 }
 
-## Text tones resolve to exact Light, Dark and contrast-theme colors from `tokens.json`.
+## Text tones resolve to exact Light, Dark, and High Contrast Fluent 2 colors.
 expect {
 	tones = [PrimaryText, SecondaryText, AccentText, PositiveText, WarningText, CriticalText]
 	light = tones.map(|tone| hex(FluentLayout.text_tone_color(tone, FluentTokens.default_light)))
@@ -1945,17 +2137,17 @@ expect {
 	quiet = FluentLayout.status_a11y(Quiet)
 	plain == Primitive.TextPaint.{ font_family: "Segoe UI Variable Text", font_size: 14.0, font_weight: 400, color: light.text_primary, align: Start, wrap: Wrap, line_height: 20.0 }
 		and caption == Primitive.TextPaint.{ font_family: "Segoe UI Variable Small", font_size: 12.0, font_weight: 400, color: light.text_secondary, align: End, wrap: Ellipsis, line_height: 16.0 }
-		and (packaged.font_family, packaged.font_size, packaged.font_weight, packaged.line_height, packaged.italic) == ("Inter", 28.0, 700, 36.0, Bool.False)
-		and (regular.font_family, regular.font_weight, regular.line_height, regular.italic) == ("Inter", 600, 28.0, Bool.False)
-		and (italic.font_family, italic.font_weight, italic.line_height, italic.italic) == ("Inter", 400, 20.0, Bool.True)
-		and (bold_italic.font_family, bold_italic.font_weight, bold_italic.line_height, bold_italic.italic) == ("Inter", 700, 36.0, Bool.True)
+		and (packaged.font_family, packaged.font_size, packaged.font_weight, packaged.line_height, packaged.slant) == ("Inter", 28.0, 700, 36.0, Normal)
+		and (regular.font_family, regular.font_weight, regular.line_height, regular.slant) == ("Inter", 600, 28.0, Normal)
+		and (italic.font_family, italic.font_weight, italic.line_height, italic.slant) == ("Inter", 400, 20.0, Italic)
+		and (bold_italic.font_family, bold_italic.font_weight, bold_italic.line_height, bold_italic.slant) == ("Inter", 700, 36.0, Italic)
 		and polite.role == Role(Status)
 		and polite.live == Polite
 		and quiet.role == Role(Status)
 		and quiet.live == Off
 }
 
-## Panel surfaces and borders resolve to `tokens.json` fills and strokes in Light, Dark and Aquatic contrast.
+## Panel surfaces and borders resolve to Fluent 2 fills and strokes in Light, Dark, and Aquatic contrast.
 expect {
 	paint = |surface, border, tokens| FluentLayout.panel_paint(surface, border, 8, tokens)
 	fill_hex = |p| match p.fill {
@@ -1983,7 +2175,7 @@ expect {
 		and paint(Inset, Subtle, light).radius == 8.0
 }
 
-## Splitter and scroll bar colors follow `split-pane.md` and `scroll-view.md` in Light, Dark and Aquatic contrast.
+## Splitter and scroll bar colors resolve to Fluent 2 tokens in Light, Dark, and Aquatic contrast.
 expect {
 	states = [Rest, Hover, Pressed, Dragging, Disabled]
 	fills = |tokens| {
@@ -2254,14 +2446,14 @@ expect {
 			),
 		),
 	)
-	grid_fixed == Primitive.Layout.{ grid_columns: FixedColumns(3), col_gap: 16.0, row_gap: 8.0, pad: Primitive.edges_xy(12.0, 6.0), align: Stretch, fill_w: Bool.True }
-		and grid_clamped.grid_columns == FixedColumns(1)
-		and grid_auto == Primitive.Layout.{ grid_columns: AutoFill(140.0), col_gap: 10.0, row_gap: 14.0, align: Stretch, fill_w: Bool.True }
-		and grid_auto_clamped.grid_columns == AutoFill(1.0)
+	grid_fixed == Primitive.Layout.{ grid_tracks: [RepeatFixed(3, SimpleMinMax(MinPx(0.0), MaxFr(1.0)))], col_gap: 16.0, row_gap: 8.0, pad: Primitive.edges_xy(12.0, 6.0), align: Stretch, fill_w: Bool.True }
+		and grid_clamped.grid_tracks == [RepeatFixed(1, SimpleMinMax(MinPx(0.0), MaxFr(1.0)))]
+		and grid_auto == Primitive.Layout.{ grid_tracks: [RepeatAutoFill(SimpleMinMax(MinPx(140.0), MaxFr(1.0)))], col_gap: 10.0, row_gap: 14.0, align: Stretch, fill_w: Bool.True }
+		and grid_auto_clamped.grid_tracks == [RepeatAutoFill(SimpleMinMax(MinPx(1.0), MaxFr(1.0)))]
 		and wrap == Primitive.Layout.{ dir: Row, col_gap: 14.0, row_gap: 6.0, pad: Primitive.edges_all(4.0), align: Start, fill_w: Bool.True, wrap: Bool.True }
 		and wrap.gap == 0.0
-		and proportional.tabular == Bool.False
-		and tabular.tabular == Bool.True
+		and proportional.numerals == Proportional
+		and tabular.numerals == Tabular
 		and bytes > 0
 }
 
@@ -2328,7 +2520,7 @@ expect {
 		and actual_status == expected_status
 		and styles == ["body", "body-strong", "caption", "heading", "subtitle", "title", "display", "monospace"]
 		and tones == ["primary", "secondary", "accent", "success", "warning", "critical"]
-		and (packaged.text_style, packaged.font_weight, packaged.italic) == ("title", 700, Bool.True)
+		and (packaged.text_style, packaged.font_weight, packaged.slant) == ("title", 700, Italic)
 }
 
 ## Hosted panel, scroll view, uncontrolled split pane, containers, media views, and
@@ -2437,4 +2629,94 @@ expect {
 		and actual_spacer == expected_spacer
 		and actual_flex == expected_flex
 		and single_surface_bytes > 0
+}
+
+## Status labels support `Assertive` live-region politeness (`a11y-live="assertive"` and
+## `announcement="assertive"`) alongside `Polite` and `Quiet`.
+expect {
+	mount_bytes = |build| Engine.mounts(Engine.program(build))
+	assertive = FluentLayout.status_a11y(Assertive)
+	actual_assertive = mount_bytes(
+		|| FluentLayout.hosted_status_text(Engine.const("Connection lost"), { announcement: Assertive, text: { tone: CriticalText } }),
+	)
+	expected_assertive = mount_bytes(
+		|| Engine.element(
+			"prim-text",
+			[
+				Engine.attr("text-style", "body"),
+				Engine.attr("text-tone", "critical"),
+				Engine.attr("a11y-role", "status"),
+				Engine.attr("a11y-live", "assertive"),
+				Engine.attr("spec-kind", "status-text"),
+				Engine.attr("announcement", "assertive"),
+			],
+			[Engine.text_s(Engine.const("Connection lost"))],
+		),
+	)
+	assertive.role == Role(Status)
+		and assertive.live == Assertive
+		and [Quiet, Polite, Assertive].map(FluentLayout.announcement_word) == ["quiet", "polite", "assertive"]
+		and actual_assertive == expected_assertive
+}
+
+## `encode_a11y_announce` formats the UIA `Notification` wire payload, sanitizes `|` and
+## newlines in `activity`, returns empty string for blank text, and `step_announcement_tracker`
+## advances `seq` monotonically across changes and clears.
+expect {
+	default_ev = FluentLayout.AnnouncementEvent.{ seq: 1, text: "Saved changes" }
+	assertive_ev = FluentLayout.AnnouncementEvent.{
+		seq: 7,
+		text: "Invalid date\nTry again",
+		politeness: Assertive,
+		kind: ActionAborted,
+		activity: "roc|validation|due-date",
+	}
+	completed_ev = FluentLayout.AnnouncementEvent.{
+		seq: 2,
+		text: "Reconciled 12 rows",
+		politeness: Polite,
+		kind: ActionCompleted,
+		activity: "  ",
+	}
+	added_ev = FluentLayout.AnnouncementEvent.{ seq: 3, text: "Added", kind: ItemAdded, activity: "roc.list" }
+	removed_ev = FluentLayout.AnnouncementEvent.{ seq: 4, text: "Removed", kind: ItemRemoved, activity: "roc.list" }
+	blank_ev = FluentLayout.AnnouncementEvent.{ seq: 5, text: "   \n  " }
+
+	t0 = FluentLayout.initial_announcement_tracker
+	t1 = FluentLayout.step_announcement_tracker(t0, FluentLayout.AnnouncementInput.{ text: "First error", politeness: Assertive, kind: ActionAborted, activity: "roc.validation.name" })
+	t1_same = FluentLayout.step_announcement_tracker(t1, FluentLayout.AnnouncementInput.{ text: "First error", politeness: Assertive, kind: ActionAborted, activity: "roc.validation.name" })
+	t2 = FluentLayout.step_announcement_tracker(t1_same, FluentLayout.AnnouncementInput.{ text: "Second error", politeness: Assertive, kind: ActionAborted, activity: "roc.validation.name" })
+	t_clear = FluentLayout.step_announcement_tracker(t2, FluentLayout.AnnouncementInput.{ text: "", politeness: Assertive, kind: ActionAborted, activity: "roc.validation.name" })
+	t3 = FluentLayout.step_announcement_tracker(t_clear, FluentLayout.AnnouncementInput.{ text: "Second error", politeness: Assertive, kind: ActionAborted, activity: "roc.validation.name" })
+
+	announce_bytes = Engine.mounts(
+		Engine.program(
+			|| FluentLayout.hosted_vstack(
+				{},
+				[
+					FluentLayout.hosted_announce(Engine.const(default_ev)),
+					FluentLayout.hosted_announce(Engine.const(blank_ev)),
+					FluentLayout.hosted_announce_tracked(Engine.const(FluentLayout.AnnouncementInput.{ text: "Loaded", kind: ActionCompleted, activity: "roc.worker" })),
+				],
+			),
+		),
+	)
+
+	FluentLayout.encode_a11y_announce(default_ev) == "1|polite|other|app|Saved changes"
+		and FluentLayout.encode_a11y_announce(assertive_ev) == "7|assertive|action-aborted|roc-validation-due-date|Invalid date Try again"
+		and FluentLayout.encode_a11y_announce(completed_ev) == "2|polite|action-completed|app|Reconciled 12 rows"
+		and FluentLayout.encode_a11y_announce(added_ev) == "3|polite|item-added|roc.list|Added"
+		and FluentLayout.encode_a11y_announce(removed_ev) == "4|polite|item-removed|roc.list|Removed"
+		and FluentLayout.encode_a11y_announce(blank_ev) == ""
+		and t0.seq == 0
+		and t1.seq == 1
+		and FluentLayout.encode_a11y_announce(t1.current) == "1|assertive|action-aborted|roc.validation.name|First error"
+		and t1_same == t1
+		and t2.seq == 2
+		and FluentLayout.encode_a11y_announce(t2.current) == "2|assertive|action-aborted|roc.validation.name|Second error"
+		and t_clear.seq == 2
+		and FluentLayout.encode_a11y_announce(t_clear.current) == ""
+		and t3.seq == 3
+		and FluentLayout.encode_a11y_announce(t3.current) == "3|assertive|action-aborted|roc.validation.name|Second error"
+		and announce_bytes > 0
 }

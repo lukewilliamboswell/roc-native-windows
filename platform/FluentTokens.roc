@@ -1,13 +1,111 @@
 import SystemFacts
 
 ## Pure Fluent 2 design token derivation from reactive [SystemFacts],
-## aligned 1:1 with `docs/design/fluent/tokens.json` and WinUI 3 control specs.
+## matching WinUI 3 Light, Dark, and High Contrast control palettes.
 FluentTokens := [].{
 
 	## Straight-alpha sRGB color (`#RRGGBBAA` on the wire).
 	Rgba : SystemFacts.Rgba
 
-	## WinUI 3 motion durations (milliseconds) from `docs/design/fluent/tokens.json`.
+	## Visual density scale for controls, spacing, rows, and typography.
+	Density : [Compact, Standard, Comfortable]
+
+	## Density-scaled DIP metrics matching `host/src/scene/tokens.rs::DensityMetrics`.
+	DensityMetrics : {
+		size_control_h : F32,
+		size_control_sm_h : F32,
+		size_row_h : F32,
+		size_nav_item_h : F32,
+		size_header_h : F32,
+		size_toolbar_h : F32,
+		size_tab_h : F32,
+		size_status_bar_h : F32,
+		size_icon : F32,
+		space_pad_x : F32,
+		space_pad_y : F32,
+		space_card_pad : F32,
+		space_page_pad : F32,
+		space_gap : F32,
+		space_gap_sm : F32,
+		space_gap_lg : F32,
+		text_body_size : F32,
+		text_body_lh : F32,
+		text_caption_size : F32,
+		text_caption_lh : F32,
+	}
+
+	## Constant DIP metric table for a [Density] preset.
+	density_metrics : Density -> DensityMetrics
+	density_metrics = |density| match density {
+		Compact => {
+			size_control_h: 24.0,
+			size_control_sm_h: 22.0,
+			size_row_h: 28.0,
+			size_nav_item_h: 32.0,
+			size_header_h: 36.0,
+			size_toolbar_h: 36.0,
+			size_tab_h: 32.0,
+			size_status_bar_h: 24.0,
+			size_icon: 14.0,
+			space_pad_x: 8.0,
+			space_pad_y: 3.0,
+			space_card_pad: 12.0,
+			space_page_pad: 12.0,
+			space_gap: 6.0,
+			space_gap_sm: 4.0,
+			space_gap_lg: 10.0,
+			text_body_size: 13.0,
+			text_body_lh: 18.0,
+			text_caption_size: 11.0,
+			text_caption_lh: 14.0,
+		}
+		Standard => {
+			size_control_h: 32.0,
+			size_control_sm_h: 28.0,
+			size_row_h: 32.0,
+			size_nav_item_h: 40.0,
+			size_header_h: 44.0,
+			size_toolbar_h: 44.0,
+			size_tab_h: 40.0,
+			size_status_bar_h: 28.0,
+			size_icon: 16.0,
+			space_pad_x: 12.0,
+			space_pad_y: 5.0,
+			space_card_pad: 16.0,
+			space_page_pad: 20.0,
+			space_gap: 8.0,
+			space_gap_sm: 6.0,
+			space_gap_lg: 16.0,
+			text_body_size: 14.0,
+			text_body_lh: 20.0,
+			text_caption_size: 12.0,
+			text_caption_lh: 16.0,
+		}
+		Comfortable => {
+			size_control_h: 38.0,
+			size_control_sm_h: 34.0,
+			size_row_h: 40.0,
+			size_nav_item_h: 44.0,
+			size_header_h: 52.0,
+			size_toolbar_h: 52.0,
+			size_tab_h: 44.0,
+			size_status_bar_h: 32.0,
+			size_icon: 18.0,
+			space_pad_x: 16.0,
+			space_pad_y: 8.0,
+			space_card_pad: 20.0,
+			space_page_pad: 24.0,
+			space_gap: 12.0,
+			space_gap_sm: 8.0,
+			space_gap_lg: 20.0,
+			text_body_size: 14.0,
+			text_body_lh: 22.0,
+			text_caption_size: 12.0,
+			text_caption_lh: 16.0,
+		}
+	}
+
+	## WinUI 3 motion durations in milliseconds.
 	control_faster_ms : U32
 	control_faster_ms = 83
 
@@ -138,7 +236,7 @@ FluentTokens := [].{
 
 	## Derive the WinUI 7-shade accent palette from a base system accent color.
 	## When `accent` is the Windows 11 default blue (`#0078D4FF`), returns the exact
-	## WinUI default blue shades from `docs/design/fluent/tokens.json`.
+	## WinUI default blue shades.
 	derive_accent_palette : Rgba -> AccentPalette
 	derive_accent_palette = |accent| {
 		base = with_alpha(accent, 255)
@@ -172,7 +270,7 @@ FluentTokens := [].{
 		font_weight : U16,
 	}
 
-	## Fluent 2 optical typography ramp (`docs/design/fluent/tokens.json`).
+	## Fluent 2 optical typography ramp.
 	Typography : {
 		badge : TextStyle,
 		caption : TextStyle,
@@ -247,7 +345,7 @@ FluentTokens := [].{
 		error_text : Rgba,
 	}
 
-	## Resolved Fluent 2 slider and histogram tokens (`range-slider.md`).
+	## Resolved Fluent 2 slider and histogram tokens.
 	SliderTokens : {
 		track : Rgba,
 		active : Rgba,
@@ -267,7 +365,7 @@ FluentTokens := [].{
 		disabled_thumb : Rgba,
 	}
 
-	## Resolved Fluent 2 expander card tokens (`expander.md`).
+	## Resolved Fluent 2 expander card tokens.
 	ExpanderTokens : {
 		fill : Rgba,
 		content_fill : Rgba,
@@ -290,7 +388,7 @@ FluentTokens := [].{
 		disabled_text : Rgba,
 	}
 
-	## Resolved Fluent 2 hyperlink tokens (`link.md`).
+	## Resolved Fluent 2 hyperlink tokens.
 	LinkTokens : {
 		text : Rgba,
 		hover : Rgba,
@@ -300,7 +398,7 @@ FluentTokens := [].{
 		pressed_fill : Rgba,
 	}
 
-	## Resolved Fluent 2 progress bar tokens (`progress.md`).
+	## Resolved Fluent 2 progress bar tokens.
 	ProgressTokens : {
 		track : Rgba,
 		border : Rgba,
@@ -312,13 +410,13 @@ FluentTokens := [].{
 		critical : Rgba,
 	}
 
-	## Fill and foreground pair for one Badge tone (`badge.md`).
+	## Fill and foreground pair for one Badge tone.
 	BadgeToneTokens : {
 		fill : Rgba,
 		text : Rgba,
 	}
 
-	## Resolved Fluent 2 InfoBadge tokens across semantic tones (`badge.md`).
+	## Resolved Fluent 2 InfoBadge tokens across semantic tones.
 	BadgeTokens : {
 		accent : BadgeToneTokens,
 		primary : BadgeToneTokens,
@@ -328,7 +426,7 @@ FluentTokens := [].{
 		critical : BadgeToneTokens,
 	}
 
-	## Visual tokens for one CheckBox interaction state (`checkbox.md`).
+	## Visual tokens for one CheckBox interaction state.
 	CheckBoxStateTokens : {
 		fill : Rgba,
 		border : Rgba,
@@ -344,14 +442,14 @@ FluentTokens := [].{
 		disabled : CheckBoxStateTokens,
 	}
 
-	## Resolved Fluent 2 CheckBox tokens across Unchecked, Checked, and Indeterminate (`checkbox.md`).
+	## Resolved Fluent 2 CheckBox tokens across Unchecked, Checked, and Indeterminate.
 	CheckBoxTokens : {
 		unchecked : CheckBoxVariantTokens,
 		checked : CheckBoxVariantTokens,
 		indeterminate : CheckBoxVariantTokens,
 	}
 
-	## Visual tokens for one ToggleSwitch interaction state (`toggle-switch.md`).
+	## Visual tokens for one ToggleSwitch interaction state.
 	ToggleSwitchStateTokens : {
 		track_fill : Rgba,
 		track_border : Rgba,
@@ -367,13 +465,13 @@ FluentTokens := [].{
 		disabled : ToggleSwitchStateTokens,
 	}
 
-	## Resolved Fluent 2 ToggleSwitch tokens for Off and On states (`toggle-switch.md`).
+	## Resolved Fluent 2 ToggleSwitch tokens for Off and On states.
 	ToggleSwitchTokens : {
 		off : ToggleSwitchVariantTokens,
 		on : ToggleSwitchVariantTokens,
 	}
 
-	## Visual tokens for one RadioButton interaction state (`radio-group.md`).
+	## Visual tokens for one RadioButton interaction state.
 	RadioStateTokens : {
 		outer_fill : Rgba,
 		outer_border : Rgba,
@@ -390,7 +488,7 @@ FluentTokens := [].{
 		disabled : RadioStateTokens,
 	}
 
-	## Resolved Fluent 2 RadioButton and RadioButtons tokens (`radio-group.md`).
+	## Resolved Fluent 2 RadioButton and RadioButtons tokens.
 	RadioTokens : {
 		unchecked : RadioVariantTokens,
 		checked : RadioVariantTokens,
@@ -398,7 +496,7 @@ FluentTokens := [].{
 		header_disabled : Rgba,
 	}
 
-	## Resolved Fluent 2 tab strip tokens (`tabs.md` SelectorBar + Segmented track).
+	## Resolved Fluent 2 tab strip tokens (SelectorBar underline and Segmented track).
 	TabTokens : {
 		text : Rgba,
 		hover_text : Rgba,
@@ -419,7 +517,7 @@ FluentTokens := [].{
 		header : Rgba,
 	}
 
-	## Resolved Fluent 2 ListBox and ComboBox tokens (`list-view.md`, `combo-box.md`).
+	## Resolved Fluent 2 ListBox and ComboBox tokens.
 	ChoiceListTokens : {
 		list_bg : Rgba,
 		list_border : Rgba,
@@ -462,6 +560,62 @@ FluentTokens := [].{
 		categorical_8 : Rgba,
 		sequential : List(Rgba),
 		diverging : List(Rgba),
+		paper : Rgba,
+		gridline : Rgba,
+		axis : Rgba,
+		label : Rgba,
+		title : Rgba,
+		crosshair : Rgba,
+		positive : Rgba,
+		negative : Rgba,
+		brush_fill : Rgba,
+		brush_stroke : Rgba,
+	}
+
+	## Resolved virtual grid scene tokens (`@grid.*`).
+	GridSceneTokens : {
+		bg : Rgba,
+		border : Rgba,
+		header_bg : Rgba,
+		header_text : Rgba,
+		header_hover : Rgba,
+		header_pressed : Rgba,
+		line : Rgba,
+		row_bg : Rgba,
+		row_alt : Rgba,
+		row_hover : Rgba,
+		row_selected : Rgba,
+		cell_selected : Rgba,
+		cell_focus : Rgba,
+		sticky_shadow : Rgba,
+	}
+
+	## Resolved drag-and-drop indicator tokens (`@dnd.*`).
+	DndTokens : {
+		indicator : Rgba,
+		target_fill : Rgba,
+		ghost_border : Rgba,
+	}
+
+	## Resolved scrollbar thumb and track tokens (`@scroll.*`).
+	ScrollBarTokens : {
+		thumb : Rgba,
+		thumb_hover : Rgba,
+		thumb_pressed : Rgba,
+		track : Rgba,
+	}
+
+	## Resolved geographic map canvas chrome tokens (`@map.*`).
+	MapTokens : {
+		water : Rgba,
+		land : Rgba,
+		land_stroke : Rgba,
+		separator : Rgba,
+		label : Rgba,
+		label_halo : Rgba,
+		selection : Rgba,
+		scalebar_bg : Rgba,
+		scalebar_ink : Rgba,
 	}
 
 	## The eight categorical hues in order.
@@ -481,7 +635,7 @@ FluentTokens := [].{
 	categorical : DataVizTokens, U64 -> Rgba
 	categorical = |dv, index| categorical_hues(dv).get(index % 8) ?? dv.categorical_1
 
-	## Resolved Fluent 2 ListView tokens (`list-view.md`, `data-grid.md` headers).
+	## Resolved Fluent 2 ListView and column header tokens.
 	ListViewTokens : {
 		bg : Rgba,
 		border : Rgba,
@@ -512,7 +666,7 @@ FluentTokens := [].{
 		sort_glyph : Rgba,
 	}
 
-	## Resolved Fluent 2 TreeView tokens (`tree-view.md`).
+	## Resolved Fluent 2 TreeView tokens.
 	TreeViewTokens : {
 		bg : Rgba,
 		border : Rgba,
@@ -541,7 +695,7 @@ FluentTokens := [].{
 		disabled_text : Rgba,
 	}
 
-	## Resolved Fluent 2 DataGrid tokens (`data-grid.md`).
+	## Resolved Fluent 2 DataGrid tokens.
 	DataGridTokens : {
 		bg : Rgba,
 		border : Rgba,
@@ -567,7 +721,7 @@ FluentTokens := [].{
 		disabled_text : Rgba,
 	}
 
-	## Colors for one menu item interaction state (`menu.md` §2).
+	## Colors for one menu item interaction state.
 	MenuItemStateTokens : {
 		fill : Rgba,
 		label : Rgba,
@@ -576,7 +730,7 @@ FluentTokens := [].{
 		chevron : Rgba,
 	}
 
-	## Chevron colors of a menu (drop-down) button (`menu.md` §2 DropDownButton chevron).
+	## Chevron colors of a DropDownButton.
 	MenuButtonChevronTokens : {
 		rest : Rgba,
 		hover : Rgba,
@@ -584,7 +738,7 @@ FluentTokens := [].{
 		disabled : Rgba,
 	}
 
-	## Resolved MenuFlyout presenter, item, separator and menu-button chevron tokens (`menu.md`).
+	## Resolved MenuFlyout presenter, item, separator, and menu-button chevron tokens.
 	MenuTokens : {
 		fill : Rgba,
 		border : Rgba,
@@ -598,14 +752,14 @@ FluentTokens := [].{
 		button_chevron : MenuButtonChevronTokens,
 	}
 
-	## Resolved FlyoutPresenter surface tokens (`flyout.md`).
+	## Resolved FlyoutPresenter surface tokens.
 	FlyoutTokens : {
 		fill : Rgba,
 		border : Rgba,
 		border_width : F32,
 	}
 
-	## Resolved ToolTip surface and text tokens (`tooltip.md`).
+	## Resolved ToolTip surface and text tokens.
 	TooltipTokens : {
 		fill : Rgba,
 		border : Rgba,
@@ -613,7 +767,7 @@ FluentTokens := [].{
 		text : Rgba,
 	}
 
-	## Resolved ContentDialog smoke, surface, area and text tokens (`dialog.md`).
+	## Resolved ContentDialog smoke, surface, area, and text tokens.
 	DialogTokens : {
 		smoke : Rgba,
 		fill : Rgba,
@@ -625,7 +779,7 @@ FluentTokens := [].{
 		subtitle : Rgba,
 	}
 
-	## Resolved Fluent 2 overlay surface tokens (`menu.md`, `flyout.md`, `tooltip.md`, `dialog.md`).
+	## Resolved Fluent 2 overlay surface tokens (menu, flyout, tooltip, and dialog).
 	OverlayTokens : {
 		menu : MenuTokens,
 		flyout : FlyoutTokens,
@@ -633,7 +787,7 @@ FluentTokens := [].{
 		dialog : DialogTokens,
 	}
 
-	## Resolved Fluent 2 overlay scroll bar tokens (`scroll-view.md`).
+	## Resolved Fluent 2 overlay scroll bar tokens.
 	ScrollViewTokens : {
 		thumb : Rgba,
 		thumb_hover : Rgba,
@@ -646,7 +800,7 @@ FluentTokens := [].{
 		arrow_disabled : Rgba,
 	}
 
-	## Resolved Fluent 2 split-pane splitter tokens (`split-pane.md`).
+	## Resolved Fluent 2 split-pane splitter tokens.
 	SplitPaneTokens : {
 		rest : Rgba,
 		hover : Rgba,
@@ -656,7 +810,7 @@ FluentTokens := [].{
 		grip : Rgba,
 	}
 
-	## Day-cell colors (`date-picker.md` §2 "Day cell", §4 high contrast).
+	## Calendar day-cell colors across Light, Dark, and High Contrast themes.
 	PickerDayTokens : {
 		text : Rgba,
 		pressed_text : Rgba,
@@ -675,7 +829,7 @@ FluentTokens := [].{
 		disabled_text : Rgba,
 	}
 
-	## Looping-selector item colors (`date-picker.md` §2 "DatePicker spinner", `time-picker.md` §2).
+	## Looping-selector item colors for date and time spinners.
 	PickerItemTokens : {
 		text : Rgba,
 		pressed_text : Rgba,
@@ -693,7 +847,7 @@ FluentTokens := [].{
 		divider : Rgba,
 	}
 
-	## Resolved Fluent 2 DatePicker and TimePicker tokens (`date-picker.md`, `time-picker.md`).
+	## Resolved Fluent 2 DatePicker and TimePicker tokens.
 	PickerTokens : {
 		calendar : PickerSurfaceTokens,
 		nav : ButtonVariantTokens,
@@ -760,6 +914,10 @@ FluentTokens := [].{
 		scroll_view : ScrollViewTokens,
 		split_pane : SplitPaneTokens,
 		picker : PickerTokens,
+		grid_scene : GridSceneTokens,
+		dnd : DndTokens,
+		scrollbar : ScrollBarTokens,
+		map : MapTokens,
 	}
 
 	## Derive the full Fluent 2 token set from a [SystemFacts] snapshot.
@@ -865,8 +1023,8 @@ derive_typography = |ui_font| {
 ## Okabe-Ito hues darkened (light) or lightened (dark) just enough to reach
 ## 3:1 on the scheme's window and card surfaces, with ColorBrewer-style
 ## Blues and RdBu ramps ordered by distance from the surface.
-data_viz_standard : Bool -> FluentTokens.DataVizTokens
-data_viz_standard = |dark|
+data_viz_standard : Bool, SystemFacts.Rgba, SystemFacts.Rgba, SystemFacts.Rgba, SystemFacts.Rgba, SystemFacts.Rgba -> FluentTokens.DataVizTokens
+data_viz_standard = |dark, accent_default, text_primary, text_secondary, system_success, system_critical|
 	if dark {
 		{
 			categorical_1: SystemFacts.rgb(0xE6, 0x9F, 0x00),
@@ -891,6 +1049,16 @@ data_viz_standard = |dark|
 				SystemFacts.rgb(0x3F, 0x7F, 0xAF),
 				SystemFacts.rgb(0x92, 0xC5, 0xDE),
 			],
+			paper: transparent_white,
+			gridline: SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x14),
+			axis: SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x38),
+			label: text_secondary,
+			title: text_primary,
+			crosshair: SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x59),
+			positive: system_success,
+			negative: system_critical,
+			brush_fill: FluentTokens.with_alpha(accent_default, 0x38),
+			brush_stroke: accent_default,
 		}
 	} else {
 		{
@@ -916,6 +1084,16 @@ data_viz_standard = |dark|
 				SystemFacts.rgb(0x92, 0xC5, 0xDE),
 				SystemFacts.rgb(0x05, 0x71, 0xB0),
 			],
+			paper: transparent_white,
+			gridline: SystemFacts.rgba(0x00, 0x00, 0x00, 0x14),
+			axis: SystemFacts.rgba(0x00, 0x00, 0x00, 0x38),
+			label: text_secondary,
+			title: text_primary,
+			crosshair: SystemFacts.rgba(0x00, 0x00, 0x00, 0x4D),
+			positive: system_success,
+			negative: system_critical,
+			brush_fill: FluentTokens.with_alpha(accent_default, 0x2E),
+			brush_stroke: accent_default,
 		}
 	}
 
@@ -943,12 +1121,22 @@ data_viz_high_contrast = |hc| {
 			toward(hc.hotlight, 50),
 			on_window(hc.hotlight),
 		],
+		paper: hc.window,
+		gridline: hc.gray_text,
+		axis: hc.window_text,
+		label: hc.window_text,
+		title: hc.window_text,
+		crosshair: hc.highlight,
+		positive: hc.hotlight,
+		negative: hc.highlight,
+		brush_fill: FluentTokens.with_alpha(hc.highlight, 0x40),
+		brush_stroke: hc.highlight,
 	}
 }
 
 derive_high_contrast : SystemFacts.ContrastPalette, Bool, FluentTokens.Typography -> FluentTokens.Tokens
 derive_high_contrast = |hc, reduced_motion, typography| {
-	# InfoBar HC (`info-bar.md` §4): window fill, 2 DIP buttonText border, highlight circle + highlightText glyph, windowText copy.
+	# InfoBar HC: window fill, 2 DIP buttonText border, highlight circle + highlightText glyph, windowText copy.
 	hc_info : FluentTokens.InfoBarSeverityTokens
 	hc_info = {
 		fill: hc.window,
@@ -958,7 +1146,7 @@ derive_high_contrast = |hc, reduced_motion, typography| {
 		title: hc.window_text,
 		message: hc.window_text,
 	}
-	# InfoBar close button HC (`info-bar.md` §4): rest transparent/buttonText, hover & pressed highlight/highlightText, disabled grayText.
+	# InfoBar close button HC: rest transparent/buttonText, hover & pressed highlight/highlightText, disabled grayText.
 	hc_info_close : FluentTokens.ButtonVariantTokens
 	hc_info_close = {
 		rest: { fill: transparent, border: transparent, bottom_border: transparent, text: hc.button_text },
@@ -967,7 +1155,7 @@ derive_high_contrast = |hc, reduced_motion, typography| {
 		disabled: { fill: transparent, border: transparent, bottom_border: transparent, text: hc.gray_text },
 	}
 
-	# Button HC (`button.md` §4 exact WinUI HighContrast table — inverted Hover/Pressed!).
+	# Button HC (WinUI HighContrast palette with inverted Hover/Pressed).
 	btn_disabled : FluentTokens.ButtonStateTokens
 	btn_disabled = {
 		fill: hc.button,
@@ -990,7 +1178,7 @@ derive_high_contrast = |hc, reduced_motion, typography| {
 		disabled: btn_disabled,
 	}
 
-	# TextField HC (`text-field.md` §4): button fill, 1 DIP rest/hover, 2 DIP all sides highlight focused, windowText placeholder.
+	# TextField HC: button fill, 1 DIP rest/hover, 2 DIP all sides highlight focused, windowText placeholder.
 	field_rest : FluentTokens.FieldStateTokens
 	field_rest = {
 		fill: hc.button,
@@ -1032,7 +1220,7 @@ derive_high_contrast = |hc, reduced_motion, typography| {
 		caret: hc.gray_text,
 	}
 
-	# SearchBox / TextField inline Delete & Query button HC (`search-box.md` §4).
+	# SearchBox / TextField inline Delete & Query button HC.
 	hc_inline_btn : FluentTokens.ButtonVariantTokens
 	hc_inline_btn = {
 		rest: { fill: transparent, border: transparent, bottom_border: transparent, text: hc.button_text },
@@ -1041,7 +1229,7 @@ derive_high_contrast = |hc, reduced_motion, typography| {
 		disabled: { fill: transparent, border: transparent, bottom_border: transparent, text: hc.gray_text },
 	}
 
-	# CheckBox HC (`checkbox.md` §4 exact WinUI HighContrast table).
+	# CheckBox HC (WinUI HighContrast palette).
 	hc_checkbox : FluentTokens.CheckBoxTokens
 	hc_checkbox = {
 		unchecked: {
@@ -1064,7 +1252,7 @@ derive_high_contrast = |hc, reduced_motion, typography| {
 		},
 	}
 
-	# ToggleSwitch HC (`toggle-switch.md` §4 exact WinUI HighContrast table).
+	# ToggleSwitch HC (WinUI HighContrast palette).
 	hc_toggle_switch : FluentTokens.ToggleSwitchTokens
 	hc_toggle_switch = {
 		off: {
@@ -1081,7 +1269,7 @@ derive_high_contrast = |hc, reduced_motion, typography| {
 		},
 	}
 
-	# RadioButton HC (`radio-group.md` §4 exact WinUI HighContrast table).
+	# RadioButton HC (WinUI HighContrast palette).
 	hc_radio : FluentTokens.RadioTokens
 	hc_radio = {
 		unchecked: {
@@ -1100,12 +1288,12 @@ derive_high_contrast = |hc, reduced_motion, typography| {
 		header_disabled: hc.gray_text,
 	}
 
-	# Badge HC (`badge.md` §4): default highlight/highlightText; severity windowText with contrast-checked highlightText/window text.
+	# Badge HC: default highlight/highlightText; severity windowText with contrast-checked highlightText/window text.
 	badge_sev_text = if (FluentTokens.contrast_ratio(hc.highlight_text, hc.window_text) >= 4.5) hc.highlight_text else hc.window
 	badge_sev : FluentTokens.BadgeToneTokens
 	badge_sev = { fill: hc.window_text, text: badge_sev_text }
 
-	# Tabs HC (`tabs.md` §4): transparent fill, buttonText rest, grayText hover/pressed/disabled, highlight indicator; segmented track button/buttonText + highlight pill.
+	# Tabs HC: transparent fill, buttonText rest, grayText hover/pressed/disabled, highlight indicator; segmented track button/buttonText + highlight pill.
 	hc_tab : FluentTokens.TabTokens
 	hc_tab = {
 		text: hc.button_text,
@@ -1127,7 +1315,7 @@ derive_high_contrast = |hc, reduced_motion, typography| {
 		header: hc.window_text,
 	}
 
-	# ListBox & ComboBox HC (`list-view.md` §4, `combo-box.md` §4): solid button/window surfaces, buttonText/highlight borders, highlight/highlightText selection.
+	# ListBox & ComboBox HC: solid button/window surfaces, buttonText/highlight borders, highlight/highlightText selection.
 	hc_choice_list : FluentTokens.ChoiceListTokens
 	hc_choice_list = {
 		list_bg: hc.window,
@@ -1186,7 +1374,7 @@ derive_high_contrast = |hc, reduced_motion, typography| {
 			critical: acc_btn,
 		},
 		inline_button: hc_inline_btn,
-		# Toolbar AppBarButton HC (`toolbar.md` §4): rest transparent/buttonText, hover & pressed highlight/highlightText, disabled grayText.
+		# Toolbar AppBarButton HC: rest transparent/buttonText, hover & pressed highlight/highlightText, disabled grayText.
 		toolbar_button: hc_info_close,
 		field: {
 			rest: field_rest,
@@ -1202,7 +1390,7 @@ derive_high_contrast = |hc, reduced_motion, typography| {
 		radio: hc_radio,
 		tab: hc_tab,
 		choice_list: hc_choice_list,
-		# Slider HC (`range-slider.md` §4): 2 DIP buttonText rail, highlight track, buttonText outer/rest thumb, highlight hover, hotlight pressed.
+		# Slider HC: 2 DIP buttonText rail, highlight track, buttonText outer/rest thumb, highlight hover, hotlight pressed.
 		slider: {
 			track: hc.button_text,
 			active: hc.highlight,
@@ -1221,7 +1409,7 @@ derive_high_contrast = |hc, reduced_motion, typography| {
 			disabled_active: hc.gray_text,
 			disabled_thumb: hc.gray_text,
 		},
-		# Expander HC (`expander.md` §4): button header + window content, 2 DIP buttonText/highlight borders.
+		# Expander HC: button header + window content, 2 DIP buttonText/highlight borders.
 		expander: {
 			fill: hc.button,
 			content_fill: hc.window,
@@ -1243,7 +1431,7 @@ derive_high_contrast = |hc, reduced_motion, typography| {
 			hover_chevron: hc.highlight,
 			disabled_text: hc.gray_text,
 		},
-		# Link HC (`link.md` §4): hotlight / windowText / highlight / grayText, transparent fills.
+		# Link HC: hotlight / windowText / highlight / grayText, transparent fills.
 		link: {
 			text: hc.hotlight,
 			hover: hc.window_text,
@@ -1252,7 +1440,7 @@ derive_high_contrast = |hc, reduced_motion, typography| {
 			hover_fill: transparent,
 			pressed_fill: transparent,
 		},
-		# ProgressBar HC (`progress.md` §4): highlight indicator, window track, 1 DIP windowText border, windowText paused, hotlight error.
+		# ProgressBar HC: highlight indicator, window track, 1 DIP windowText border, windowText paused, hotlight error.
 		progress: {
 			track: hc.window,
 			border: hc.window_text,
@@ -1284,7 +1472,7 @@ derive_high_contrast = |hc, reduced_motion, typography| {
 		smoke_default: hc.window,
 		solid_base: hc.window,
 		solid_tertiary: hc.window,
-		# ListView HC (`list-view.md` §4, `data-grid.md` §4): window rows/headers, button sortable/group headers, highlight hover/selected, grayText gridlines/borders.
+		# ListView HC: window rows/headers, button sortable/group headers, highlight hover/selected, grayText gridlines/borders.
 		list_view: {
 			bg: hc.window,
 			border: hc.gray_text,
@@ -1314,7 +1502,7 @@ derive_high_contrast = |hc, reduced_motion, typography| {
 			divider: hc.gray_text,
 			sort_glyph: hc.window_text,
 		},
-		# TreeView HC (`tree-view.md` §4): window/button surfaces, highlight border/text/pill, buttonText rest & selected-hover.
+		# TreeView HC: window/button surfaces, highlight border/text/pill, buttonText rest & selected-hover.
 		tree_view: {
 			bg: hc.window,
 			border: hc.window,
@@ -1342,7 +1530,7 @@ derive_high_contrast = |hc, reduced_motion, typography| {
 			chevron: hc.button_text,
 			disabled_text: hc.gray_text,
 		},
-		# DataGrid HC (`data-grid.md` §4): window rows/headers, grayText gridlines, highlight selection, button/highlight focused editor, windowText validation.
+		# DataGrid HC: window rows/headers, grayText gridlines, highlight selection, button/highlight focused editor, windowText validation.
 		data_grid: {
 			bg: hc.window,
 			border: hc.gray_text,
@@ -1367,7 +1555,7 @@ derive_high_contrast = |hc, reduced_motion, typography| {
 			text: hc.window_text,
 			disabled_text: hc.gray_text,
 		},
-		# Overlay surfaces HC (`menu.md` §4, `flyout.md` §2, `tooltip.md` §2, `dialog.md` §4).
+		# Overlay surfaces HC (menu, flyout, tooltip, and dialog).
 		overlay: {
 			menu: {
 				fill: hc.window,
@@ -1394,7 +1582,7 @@ derive_high_contrast = |hc, reduced_motion, typography| {
 				subtitle: hc.window_text,
 			},
 		},
-		# ScrollBar HC (`scroll-view.md` §4): buttonText thumb/arrows, highlight hovered/pressed, grayText disabled, window track.
+		# ScrollBar HC: buttonText thumb/arrows, highlight hovered/pressed, grayText disabled, window track.
 		scroll_view: {
 			thumb: hc.button_text,
 			thumb_hover: hc.highlight,
@@ -1406,7 +1594,7 @@ derive_high_contrast = |hc, reduced_motion, typography| {
 			arrow_pressed: hc.highlight,
 			arrow_disabled: hc.gray_text,
 		},
-		# SplitPane HC (`split-pane.md` §4): transparent rest, highlightText hover, highlight pressed/dragging, window disabled, buttonText grip.
+		# SplitPane HC: transparent rest, highlightText hover, highlight pressed/dragging, window disabled, buttonText grip.
 		split_pane: {
 			rest: transparent_white,
 			hover: hc.highlight_text,
@@ -1415,7 +1603,7 @@ derive_high_contrast = |hc, reduced_motion, typography| {
 			disabled: hc.window,
 			grip: hc.button_text,
 		},
-		# DatePicker & TimePicker HC (`date-picker.md` §4, `time-picker.md` §4).
+		# DatePicker & TimePicker HC.
 		picker: {
 			calendar: { fill: hc.button, border: hc.button_text, text: hc.hotlight, divider: hc.button_text },
 			nav: std_btn,
@@ -1459,12 +1647,50 @@ derive_high_contrast = |hc, reduced_motion, typography| {
 				disabled: { fill: hc.window, border: hc.gray_text, bottom_border: hc.gray_text, text: hc.gray_text },
 			},
 		},
+		grid_scene: {
+			bg: hc.window,
+			border: hc.button_text,
+			header_bg: hc.window,
+			header_text: hc.window_text,
+			header_hover: hc.highlight,
+			header_pressed: hc.highlight,
+			line: hc.button_text,
+			row_bg: hc.window,
+			row_alt: hc.window,
+			row_hover: hc.highlight,
+			row_selected: hc.highlight,
+			cell_selected: hc.highlight,
+			cell_focus: hc.window_text,
+			sticky_shadow: hc.button_text,
+		},
+		dnd: {
+			indicator: hc.highlight,
+			target_fill: hc.highlight,
+			ghost_border: hc.window_text,
+		},
+		scrollbar: {
+			thumb: hc.button_text,
+			thumb_hover: hc.highlight,
+			thumb_pressed: hc.highlight,
+			track: hc.window,
+		},
+		map: {
+			water: hc.window,
+			land: hc.button,
+			land_stroke: hc.window_text,
+			separator: hc.window,
+			label: hc.window_text,
+			label_halo: hc.window,
+			selection: hc.highlight,
+			scalebar_bg: hc.window,
+			scalebar_ink: hc.window_text,
+		},
 	}
 }
 
 derive_standard : Bool, SystemFacts.Rgba, Bool, FluentTokens.Typography -> FluentTokens.Tokens
 derive_standard = |dark, accent, reduced_motion, typography| {
-	# Static WinUI 3 colors from `docs/design/fluent/tokens.json` (`color.light` / `color.dark`).
+	# Static WinUI 3 Light and Dark surface/text colors.
 	window = if (dark) SystemFacts.rgb(0x20, 0x20, 0x20) else SystemFacts.rgb(0xF3, 0xF3, 0xF3)
 	card_default = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x0D) else SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0xB3)
 	card_secondary = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x08) else SystemFacts.rgba(0xF6, 0xF6, 0xF6, 0x80)
@@ -1511,7 +1737,7 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 	focus_outer = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0xFF) else SystemFacts.rgba(0x00, 0x00, 0x00, 0xE4)
 	focus_inner = if (dark) SystemFacts.rgba(0x00, 0x00, 0x00, 0xB3) else SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0xB3)
 
-	# WinUI 7-shade accent palette derivation (`tokens.json` `color.$accent`).
+	# WinUI 7-shade accent palette derivation.
 	pal = FluentTokens.derive_accent_palette(accent)
 	is_default_accent = FluentTokens.with_alpha(accent, 255) == default_winui_accent
 
@@ -1553,7 +1779,7 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 	}
 	text_on_accent_disabled = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x87) else white
 
-	# Static semantic system colors (`tokens.json`).
+	# Static semantic system colors.
 	system_critical = if (dark) SystemFacts.rgb(0xFF, 0x99, 0xA4) else SystemFacts.rgb(0xC4, 0x2B, 0x1C)
 	system_success = if (dark) SystemFacts.rgb(0x6C, 0xCB, 0x5F) else SystemFacts.rgb(0x0F, 0x7B, 0x0F)
 	system_caution = if (dark) SystemFacts.rgb(0xFC, 0xE1, 0x00) else SystemFacts.rgb(0x9D, 0x5D, 0x00)
@@ -1567,7 +1793,7 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 	system_attention_bg = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x08) else SystemFacts.rgba(0xF6, 0xF6, 0xF6, 0x80)
 	system_caution_bg = if (dark) SystemFacts.rgb(0x43, 0x35, 0x19) else SystemFacts.rgb(0xFF, 0xF4, 0xCE)
 
-	# Button tokens (`button.md` §2).
+	# Button tokens.
 	subtle_btn : FluentTokens.ButtonVariantTokens
 	subtle_btn = {
 		rest: { fill: transparent_white, border: transparent_white, bottom_border: transparent_white, text: text_primary },
@@ -1600,7 +1826,7 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 		},
 	}
 
-	# InfoBar tokens (`info-bar.md` §2).
+	# InfoBar tokens.
 	make_info = |fill, icon_bg| {
 		fill,
 		border: stroke_card_default,
@@ -1618,7 +1844,7 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 		close: subtle_btn,
 	}
 
-	# Field tokens (`text-field.md` §2).
+	# Field tokens.
 	field : FluentTokens.FieldTokens
 	field = {
 		rest: {
@@ -1670,7 +1896,7 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 		error_text: system_critical,
 	}
 
-	# SearchBox / TextField inline Delete & Query button tokens (`search-box.md` §2).
+	# SearchBox / TextField inline Delete & Query button tokens.
 	inline_button : FluentTokens.ButtonVariantTokens
 	inline_button = {
 		rest: { fill: transparent_white, border: transparent, bottom_border: transparent, text: text_secondary },
@@ -1679,7 +1905,7 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 		disabled: { fill: transparent_white, border: transparent, bottom_border: transparent, text: text_disabled },
 	}
 
-	# CheckBox tokens (`checkbox.md` §2).
+	# CheckBox tokens.
 	checkbox_checked : FluentTokens.CheckBoxVariantTokens
 	checkbox_checked = {
 		rest: { fill: accent_default, border: accent_default, glyph: text_on_accent_primary, label: text_primary },
@@ -1699,7 +1925,7 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 		indeterminate: checkbox_checked,
 	}
 
-	# ToggleSwitch tokens (`toggle-switch.md` §2).
+	# ToggleSwitch tokens.
 	toggle_switch : FluentTokens.ToggleSwitchTokens
 	toggle_switch = {
 		off: {
@@ -1716,7 +1942,7 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 		},
 	}
 
-	# RadioButton / RadioButtons tokens (`radio-group.md` §2).
+	# RadioButton / RadioButtons tokens.
 	radio : FluentTokens.RadioTokens
 	radio = {
 		unchecked: {
@@ -1735,7 +1961,7 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 		header_disabled: text_disabled,
 	}
 
-	# Tab strip tokens (`tabs.md` §2 SelectorBar + Segmented track).
+	# Tab strip tokens (SelectorBar underline and Segmented track).
 	tab : FluentTokens.TabTokens
 	tab = {
 		text: text_secondary,
@@ -1757,7 +1983,7 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 		header: text_primary,
 	}
 
-	# ListBox & ComboBox tokens (`list-view.md` §2, `combo-box.md` §2, `tokens.json`).
+	# ListBox & ComboBox tokens.
 	choice_list : FluentTokens.ChoiceListTokens
 	choice_list = {
 		list_bg: card_default,
@@ -1783,7 +2009,7 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 		label: text_primary,
 	}
 
-	# Slider tokens (`range-slider.md` §2).
+	# Slider tokens.
 	slider : FluentTokens.SliderTokens
 	slider = {
 		track: control_strong_default,
@@ -1804,7 +2030,7 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 		disabled_thumb: control_solid_default,
 	}
 
-	# Expander tokens (`expander.md` §2).
+	# Expander tokens.
 	expander : FluentTokens.ExpanderTokens
 	expander = {
 		fill: card_default,
@@ -1828,7 +2054,7 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 		disabled_text: text_disabled,
 	}
 
-	# Link tokens (`link.md` §2 HyperlinkButton).
+	# Link tokens (HyperlinkButton).
 	link : FluentTokens.LinkTokens
 	link = {
 		text: accent_text_primary,
@@ -1839,7 +2065,7 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 		pressed_fill: subtle_tertiary,
 	}
 
-	# ProgressBar tokens (`progress.md` §2).
+	# ProgressBar tokens.
 	progress : FluentTokens.ProgressTokens
 	progress = {
 		track: stroke_control_strong_default,
@@ -1905,7 +2131,7 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 		progress,
 		badge,
 		typography,
-		data_viz: data_viz_standard(dark),
+		data_viz: data_viz_standard(dark, accent_default, text_primary, text_secondary, system_success, system_critical),
 		control_alt_secondary,
 		control_alt_tertiary,
 		control_strong_default,
@@ -1917,11 +2143,11 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 		smoke_default,
 		solid_base,
 		solid_tertiary,
-		# ListView tokens (`list-view.md` §2, `data-grid.md` §2 headers).
+		# ListView and column header tokens.
 		list_view: {
 			bg: card_default,
 			border: stroke_divider_default,
-			header_bg: transparent_white,
+			header_bg: if (dark) SystemFacts.rgb(0x2D, 0x2D, 0x2D) else SystemFacts.rgb(0xF9, 0xF9, 0xF9),
 			header_text: text_secondary,
 			header_sortable_bg: transparent_white,
 			header_sortable_text: text_secondary,
@@ -1942,12 +2168,12 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 			selected_text: text_primary,
 			secondary_text: text_secondary,
 			disabled_text: text_disabled,
-			group_header_bg: transparent_white,
+			group_header_bg: if (dark) SystemFacts.rgb(0x2D, 0x2D, 0x2D) else SystemFacts.rgb(0xF9, 0xF9, 0xF9),
 			group_header_text: text_primary,
 			divider: stroke_divider_default,
 			sort_glyph: text_primary,
 		},
-		# TreeView tokens (`tree-view.md` §2).
+		# TreeView tokens.
 		tree_view: {
 			bg: transparent_white,
 			border: transparent_white,
@@ -1975,11 +2201,11 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 			chevron: text_primary,
 			disabled_text: text_disabled,
 		},
-		# DataGrid tokens (`data-grid.md` §2).
+		# DataGrid tokens.
 		data_grid: {
 			bg: transparent_white,
 			border: stroke_divider_default,
-			header_bg: transparent_white,
+			header_bg: if (dark) SystemFacts.rgb(0x2D, 0x2D, 0x2D) else SystemFacts.rgb(0xF9, 0xF9, 0xF9),
 			header_text: text_secondary,
 			header_hover: subtle_secondary,
 			header_hover_text: text_secondary,
@@ -2000,7 +2226,7 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 			text: text_primary,
 			disabled_text: text_disabled,
 		},
-		# Overlay tokens (`menu.md` §2, `flyout.md` §2, `tooltip.md` §2, `dialog.md` §2).
+		# Overlay tokens (menu, flyout, tooltip, and dialog).
 		overlay: {
 			menu: {
 				fill: acrylic_default_fallback,
@@ -2027,7 +2253,7 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 				subtitle: text_secondary,
 			},
 		},
-		# ScrollBar tokens (`scroll-view.md` §2).
+		# ScrollBar tokens.
 		scroll_view: {
 			thumb: control_strong_default,
 			thumb_hover: control_strong_default,
@@ -2039,7 +2265,7 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 			arrow_pressed: text_secondary,
 			arrow_disabled: control_strong_disabled,
 		},
-		# SplitPane tokens (`split-pane.md` §2).
+		# SplitPane tokens.
 		split_pane: {
 			rest: transparent_white,
 			hover: control_alt_tertiary,
@@ -2048,7 +2274,7 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 			disabled: transparent_white,
 			grip: control_strong_default,
 		},
-		# DatePicker & TimePicker tokens (`date-picker.md` §2, `time-picker.md` §2).
+		# DatePicker & TimePicker tokens.
 		picker: {
 			calendar: { fill: control_input_active, border: stroke_control_default, text: text_primary, divider: stroke_control_default },
 			nav: {
@@ -2092,6 +2318,44 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 			},
 			command: subtle_btn,
 		},
+		grid_scene: {
+			bg: card_default,
+			border: stroke_divider_default,
+			header_bg: if (dark) SystemFacts.rgb(0x2D, 0x2D, 0x2D) else SystemFacts.rgb(0xF9, 0xF9, 0xF9),
+			header_text: text_secondary,
+			header_hover: subtle_secondary,
+			header_pressed: subtle_tertiary,
+			line: stroke_divider_default,
+			row_bg: transparent_white,
+			row_alt: subtle_tertiary,
+			row_hover: subtle_secondary,
+			row_selected: subtle_secondary,
+			cell_selected: FluentTokens.with_alpha(accent_default, if (dark) 0x2E else 0x1F),
+			cell_focus: focus_outer,
+			sticky_shadow: if (dark) SystemFacts.rgba(0x00, 0x00, 0x00, 0x40) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x18),
+		},
+		dnd: {
+			indicator: accent_default,
+			target_fill: FluentTokens.with_alpha(accent_default, if (dark) 0x29 else 0x1A),
+			ghost_border: stroke_surface_flyout,
+		},
+		scrollbar: {
+			thumb: control_strong_default,
+			thumb_hover: if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0xB3) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x99),
+			thumb_pressed: if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0xD9) else SystemFacts.rgba(0x00, 0x00, 0x00, 0xBD),
+			track: if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x0D) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x0A),
+		},
+		map: {
+			water: if (dark) SystemFacts.rgb(0x14, 0x19, 0x23) else SystemFacts.rgb(0xF4, 0xF7, 0xFB),
+			land: if (dark) SystemFacts.rgb(0x23, 0x2A, 0x38) else SystemFacts.rgb(0xE8, 0xED, 0xF5),
+			land_stroke: if (dark) SystemFacts.rgb(0x46, 0x53, 0x68) else SystemFacts.rgb(0xB4, 0xC0, 0xD2),
+			separator: if (dark) SystemFacts.rgba(0x18, 0x1A, 0x1F, 0xB3) else SystemFacts.rgba(0xF8, 0xF9, 0xFB, 0xB3),
+			label: if (dark) SystemFacts.rgb(0xE2, 0xE8, 0xF0) else SystemFacts.rgb(0x1E, 0x29, 0x3B),
+			label_halo: if (dark) SystemFacts.rgba(0x18, 0x1A, 0x1F, 0xE6) else SystemFacts.rgba(0xF8, 0xF9, 0xFB, 0xE6),
+			selection: accent_default,
+			scalebar_bg: if (dark) SystemFacts.rgba(0x1E, 0x24, 0x30, 0xCC) else SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0xCC),
+			scalebar_ink: if (dark) SystemFacts.rgb(0xE2, 0xE8, 0xF0) else SystemFacts.rgb(0x1E, 0x29, 0x3B),
+		},
 	}
 }
 
@@ -2122,7 +2386,7 @@ expect {
 		and mid_lum > 0.215 and mid_lum < 0.217
 }
 
-## Exact #RRGGBBAA Light tokens match docs/design/fluent/tokens.json 1:1.
+## Exact #RRGGBBAA Light tokens match the Fluent 2 Light palette.
 expect {
 	l = FluentTokens.default_light
 	fmt = FluentTokens.format_rgba
@@ -2214,7 +2478,7 @@ expect {
 		and fmt(l.choice_list.pill) == "#005FB8FF"
 }
 
-## Exact #RRGGBBAA Dark tokens match docs/design/fluent/tokens.json 1:1.
+## Exact #RRGGBBAA Dark tokens match the Fluent 2 Dark palette.
 expect {
 	d = FluentTokens.default_dark
 	fmt = FluentTokens.format_rgba
@@ -2507,7 +2771,7 @@ expect {
 		and t.choice_list.disabled_text == aquatic.gray_text
 }
 
-## Motion durations and typography presets match docs/design/fluent/tokens.json.
+## Motion durations and typography presets match the Fluent 2 scale.
 expect {
 	segoe = FluentTokens.default_light.typography
 	custom = FluentTokens.derive({ ..SystemFacts.default_light, ui_font: "Inter" }).typography
@@ -2595,7 +2859,7 @@ expect {
 	check(aquatic) and check(desert)
 }
 
-## Consolidated shared tokens and control groups match docs/design/fluent/tokens.json color.light 1:1.
+## Consolidated shared tokens and control groups match the Fluent 2 Light palette.
 expect {
 	l = FluentTokens.default_light
 	fmt = FluentTokens.format_rgba
@@ -2659,7 +2923,7 @@ expect {
 		and fmt(l.picker.item.highlight_fill) == "#005FB8FF"
 }
 
-## Consolidated shared tokens and control groups match docs/design/fluent/tokens.json color.dark 1:1.
+## Consolidated shared tokens and control groups match the Fluent 2 Dark palette.
 expect {
 	d = FluentTokens.default_dark
 	fmt = FluentTokens.format_rgba
@@ -2871,4 +3135,106 @@ expect {
 	cases.all(|facts| FluentTokens.derive(facts) == derive_uncached(facts))
 		and FluentTokens.default_light == derive_uncached(SystemFacts.default_light)
 		and FluentTokens.default_dark == derive_uncached(SystemFacts.default_dark)
+}
+
+## 0.4.0 density metrics, grid/dnd/scrollbar, chart chrome, and map tokens match host/src/scene/tokens.rs byte-for-byte.
+expect {
+	c = FluentTokens.density_metrics(Compact)
+	s = FluentTokens.density_metrics(Standard)
+	f = FluentTokens.density_metrics(Comfortable)
+	l = FluentTokens.default_light
+	d = FluentTokens.default_dark
+	fmt = FluentTokens.format_rgba
+
+	aquatic = SystemFacts.ContrastPalette.{
+		window: SystemFacts.rgb(0x20, 0x20, 0x20),
+		window_text: SystemFacts.rgb(0xFF, 0xFF, 0xFF),
+		highlight: SystemFacts.rgb(0x8E, 0xE3, 0xF0),
+		highlight_text: SystemFacts.rgb(0x26, 0x3B, 0x50),
+		button: SystemFacts.rgb(0x20, 0x20, 0x20),
+		button_text: SystemFacts.rgb(0xFF, 0xFF, 0xFF),
+		hotlight: SystemFacts.rgb(0x75, 0xE9, 0xFC),
+		gray_text: SystemFacts.rgb(0xA6, 0xA6, 0xA6),
+	}
+	hc = FluentTokens.derive({ ..SystemFacts.default_dark, high_contrast: HighContrast(aquatic) })
+
+	density_ok =
+		c.size_control_h == 24.0
+			and s.size_control_h == 32.0
+			and f.size_control_h == 38.0
+			and c.size_row_h == 28.0
+			and s.size_row_h == 32.0
+			and f.size_row_h == 40.0
+			and c.space_pad_x == 8.0
+			and c.space_pad_y == 3.0
+			and s.space_pad_x == 12.0
+			and s.space_pad_y == 5.0
+			and f.space_pad_x == 16.0
+			and f.space_pad_y == 8.0
+			and c.text_body_size == 13.0
+			and s.text_body_size == 14.0
+			and f.text_body_size == 14.0
+			and c.text_body_lh == 18.0
+			and s.text_body_lh == 20.0
+			and f.text_body_lh == 22.0
+
+	grid_ok =
+		fmt(l.grid_scene.bg) == "#FFFFFFB3"
+			and fmt(l.grid_scene.header_bg) == "#F9F9F9FF"
+			and fmt(l.list_view.header_bg) == "#F9F9F9FF"
+			and fmt(l.list_view.group_header_bg) == "#F9F9F9FF"
+			and fmt(l.data_grid.header_bg) == "#F9F9F9FF"
+			and fmt(l.grid_scene.cell_selected) == "#005FB81F"
+			and fmt(l.grid_scene.sticky_shadow) == "#00000018"
+			and fmt(d.grid_scene.header_bg) == "#2D2D2DFF"
+			and fmt(d.list_view.header_bg) == "#2D2D2DFF"
+			and fmt(d.list_view.group_header_bg) == "#2D2D2DFF"
+			and fmt(d.data_grid.header_bg) == "#2D2D2DFF"
+			and fmt(d.grid_scene.cell_selected) == "#60CDFF2E"
+			and fmt(d.grid_scene.sticky_shadow) == "#00000040"
+			and fmt(l.dnd.target_fill) == "#005FB81A"
+			and fmt(d.dnd.target_fill) == "#60CDFF29"
+			and fmt(l.scrollbar.thumb_hover) == "#00000099"
+			and fmt(d.scrollbar.thumb_hover) == "#FFFFFFB3"
+			and hc.grid_scene.bg == aquatic.window
+			and hc.grid_scene.cell_selected == aquatic.highlight
+
+	viz_ok =
+		fmt(l.data_viz.paper) == "#FFFFFF00"
+			and fmt(l.data_viz.gridline) == "#00000014"
+			and fmt(l.data_viz.axis) == "#00000038"
+			and fmt(l.data_viz.crosshair) == "#0000004D"
+			and fmt(l.data_viz.brush_fill) == "#005FB82E"
+			and fmt(d.data_viz.gridline) == "#FFFFFF14"
+			and fmt(d.data_viz.axis) == "#FFFFFF38"
+			and fmt(d.data_viz.crosshair) == "#FFFFFF59"
+			and fmt(d.data_viz.brush_fill) == "#60CDFF38"
+			and hc.data_viz.paper == aquatic.window
+			and hc.data_viz.gridline == aquatic.gray_text
+			and hc.data_viz.brush_fill == FluentTokens.with_alpha(aquatic.highlight, 0x40)
+
+	map_ok =
+		fmt(l.map.water) == "#F4F7FBFF"
+			and fmt(l.map.land) == "#E8EDF5FF"
+			and fmt(l.map.land_stroke) == "#B4C0D2FF"
+			and fmt(l.map.separator) == "#F8F9FBB3"
+			and fmt(l.map.label) == "#1E293BFF"
+			and fmt(l.map.label_halo) == "#F8F9FBE6"
+			and fmt(l.map.selection) == "#005FB8FF"
+			and fmt(l.map.scalebar_bg) == "#FFFFFFCC"
+			and fmt(l.map.scalebar_ink) == "#1E293BFF"
+			and fmt(d.map.water) == "#141923FF"
+			and fmt(d.map.land) == "#232A38FF"
+			and fmt(d.map.land_stroke) == "#465368FF"
+			and fmt(d.map.separator) == "#181A1FB3"
+			and fmt(d.map.label) == "#E2E8F0FF"
+			and fmt(d.map.label_halo) == "#181A1FE6"
+			and fmt(d.map.selection) == "#60CDFFFF"
+			and fmt(d.map.scalebar_bg) == "#1E2430CC"
+			and fmt(d.map.scalebar_ink) == "#E2E8F0FF"
+			and hc.map.water == aquatic.window
+			and hc.map.land == aquatic.button
+			and hc.map.selection == aquatic.highlight
+
+	density_ok and grid_ok and viz_ok and map_ok
 }

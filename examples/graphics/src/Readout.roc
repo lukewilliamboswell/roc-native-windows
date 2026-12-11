@@ -1,11 +1,11 @@
-import pf.Win
+import pf.Canvas
 
 ## Text for the readouts beside each canvas.
 Readout := [].{
 
 	## A viewport as its zoom and its pan in whole DIPs.
-	viewport : Win.Ui.Viewport -> Str
-	viewport = |v| "Zoom ${Readout.fixed2(v.scale.to_f64())}x, pan ${whole(v.tx.to_f64())}, ${whole(v.ty.to_f64())}"
+	viewport : Canvas.Viewport -> Str
+	viewport = |v| "Zoom ${Readout.fixed2(v.scale_x.to_f64())}x, pan ${whole(v.tx.to_f64())}, ${whole(v.ty.to_f64())}"
 
 	## A number with two decimal places.
 	fixed2 : F64 -> Str
@@ -30,4 +30,4 @@ expect Readout.fixed2(1.0) == "1.00" and Readout.fixed2(1.2214) == "1.22" and Re
 
 expect whole(-0.2) == "0" and whole(-119.6) == "-120" and whole(48.0) == "48"
 
-expect Readout.viewport(Win.Ui.viewport_rest) == "Zoom 1.00x, pan 0, 0"
+expect Readout.viewport(Canvas.viewport_rest) == "Zoom 1.00x, pan 0, 0"

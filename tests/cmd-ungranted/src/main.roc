@@ -1,22 +1,23 @@
-app [main, native] { pf: platform "../../../platform/main.roc" }
+app [grants, main] { pf: platform "../../../platform/main.roc" }
 
+import pf.Cmd
 import pf.Engine
+import pf.Grants
 import pf.Ui
-import pf.Win
 import pf.Worker
 
-## An app that uses `Win.Cmd` without the grant: it registers workers but
-## not `Win.Features.cmd`, so every launch answers `NotPermitted`, even one
+## An app that uses `Cmd` without the grant: it registers workers but
+## not `Grants.cmd`, so every launch answers `NotGranted`, even one
 ## a spec scripts with a process fixture.
 main = Engine.program_store({}, |_| store, |_| view()).with_workers([run.registration()])
 
-native = Win.Features.use([Win.Features.workers])
+grants = Grants.use([Grants.workers])
 
 run : Worker.Task({}, Str, Worker.Never)
 run = Worker.task({
 	name: "roc-native-windows.test/cmd-ungranted/run",
 	run!: |{}| Ok(
-		match Win.Cmd.new("tool").output!() {
+		match Cmd.new("tool").output!() {
 			Ok({ exit_code, .. }) => "Ran, exit ${exit_code.to_str()}"
 			Err(problem) => Str.inspect(problem)
 		},
@@ -27,7 +28,7 @@ store = Engine.store(
 	Ungranted,
 	{
 		running: Engine.cell(Bool.False),
-		note: Engine.cell("This app does not register Win.Features.cmd."),
+		note: Engine.cell("This app does not register Grants.cmd."),
 	}.Engine.Cells,
 )
 

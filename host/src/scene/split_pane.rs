@@ -24,17 +24,17 @@ use super::tokens::SceneTokens;
 /// `split-pane` synthetic subnodes.
 const SYNTH_SPLIT_TAG: u64 = 1 << 60;
 
-/// Splitter bar thickness in DIPs (`FluentLayout.splitter_strip_dip`, `split-pane.md` §1).
+/// Splitter bar thickness in DIPs (`FluentLayout.splitter_strip_dip`).
 pub(crate) const SPLITTER_BAR_DIP: f32 = 16.0;
-/// Keyboard and UIA `RangeValue` increment in DIPs (`FluentLayout.splitter_step_dip`, `split-pane.md` §3).
+/// Keyboard and UIA `RangeValue` increment in DIPs (`FluentLayout.splitter_step_dip`).
 pub(crate) const SPLITTER_STEP_DIP: f32 = 8.0;
-/// Centred grip pill thickness in DIPs (`split-pane.md` §1).
+/// Centered grip pill thickness in DIPs.
 const GRIP_THICK_DIP: f32 = 4.0;
-/// Centred grip pill length in DIPs (`split-pane.md` §1).
+/// Centered grip pill length in DIPs.
 const GRIP_LEN_DIP: f32 = 24.0;
-/// Centred grip pill corner radius in DIPs (`split-pane.md` §1).
+/// Centered grip pill corner radius in DIPs.
 const GRIP_RADIUS_DIP: f32 = 2.0;
-/// Disabled grip pill opacity (`FluentLayout.splitter_disabled_grip_opacity`, `split-pane.md` §2).
+/// Disabled grip pill opacity (`FluentLayout.splitter_disabled_grip_opacity`).
 const DISABLED_GRIP_OPACITY: f32 = 0.45;
 /// Fluent 2 brush transition duration in milliseconds (`FluentTokens.brush_transition_ms`).
 const FILL_TRANSITION_MS: u32 = 83;
@@ -45,7 +45,7 @@ const DEFAULT_INITIAL_PRIMARY_DIP: f32 = 260.0;
 const DEFAULT_MIN_PRIMARY_DIP: f32 = 140.0;
 /// Default minimum secondary pane size in DIPs.
 const DEFAULT_MIN_SECONDARY_DIP: f32 = 180.0;
-/// Default accessible name for the splitter thumb (`split-pane.md` §4).
+/// Default accessible name for the splitter thumb.
 const DEFAULT_A11Y_NAME: &str = "Splitter";
 
 /// Synthetic slot constants under an owning split-pane `WireKey`.
@@ -127,7 +127,7 @@ impl SplitHeight {
     }
 }
 
-/// Visual state of the splitter bar (`split-pane.md` §2).
+/// Visual state of the splitter bar.
 /// Precedence: `Disabled > Dragging > Pressed > Hover > Rest`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SplitterVisualState {
@@ -528,7 +528,7 @@ impl SplitPaneWidget {
     }
 
     /// Update the primary pane size while dragging the splitter bar.
-    /// Movement snaps to whole DIPs truncated toward zero (`split-pane.md` §3).
+    /// Movement snaps to whole DIPs truncated toward zero.
     pub(crate) fn handle_pointer_move(
         &mut self,
         x_dip: f32,
@@ -1153,12 +1153,11 @@ mod tests {
     }
 
     #[test]
-    fn synth_tag_is_distinct_from_choice_collection_and_text_run_tags() {
+    fn synth_tag_is_distinct_from_choice_and_text_run_tags() {
         let bar = split_synth_id(42, SLOT_BAR);
         assert!(is_synth_split_node(bar));
         assert!(!is_synth_split_node(NodeId(42)));
         assert!(!crate::scene::choice::is_synth_choice_node(bar));
-        assert!(!crate::scene::collections::is_synth_collection_node(bar));
         assert_eq!(bar.0 & (1 << 63), 0);
         assert_eq!(bar.0 & (1 << 62), 0);
         assert_eq!(bar.0 & (1 << 61), 0);

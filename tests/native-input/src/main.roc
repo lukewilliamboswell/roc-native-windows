@@ -1,17 +1,19 @@
-app [main, native] { pf: platform "../../../platform/main.roc" }
+app [grants, main] { pf: platform "../../../platform/main.roc" }
 
+import pf.Cmd
 import pf.Engine
+import pf.Grants
 import pf.System
+import pf.Tcp
 import pf.Ui
-import pf.Win
 import pf.Worker
 
 main = Engine.program_store({}, |_| store, |_| view()).with_workers([draw.registration(), nap.registration(), count.registration(), run.registration(), ticks.registration(), dial.registration(), follow.registration(), missing.registration(), stop.registration()])
 
-native = Win.Features.use([
-	Win.Features.workers,
-	Win.Features.cmd,
-	Win.Features.tcp({ endpoints: [Exact("echo.test", 7), Exact("unscripted.test", 636)] }),
+grants = Grants.use([
+	Grants.workers,
+	Grants.cmd,
+	Grants.tcp({ endpoints: [Exact("echo.test", 7), Exact("unscripted.test", 636)] }),
 ])
 
 ## A job that reads its clocks and random bytes, which a spec makes
@@ -57,11 +59,11 @@ run : Worker.Task({}, Str, Worker.Never)
 run = Worker.task({
 	name: "roc-native-windows.test/native-input/run",
 	run!: |{}| {
-		ran = match Win.Cmd.new("cmd.exe").args(["/d", "/c", "echo ran& exit 7"]).output!() {
+		ran = match Cmd.new("cmd.exe").args(["/d", "/c", "echo ran& exit 7"]).output!() {
 			Ok({ exit_code, stdout, stderr: _ }) => "Exited ${exit_code.to_str()} saying ${Str.from_utf8_lossy(stdout).trim()}"
 			Err(problem) => return Ok(Str.inspect(problem))
 		}
-		lines = match Win.Cmd.new("cmd.exe").args(["/d", "/c", "echo one& echo two"]).spawn!() {
+		lines = match Cmd.new("cmd.exe").args(["/d", "/c", "echo one& echo two"]).spawn!() {
 			Ok(process) => {
 				read = drain!(process.stdout_lines(), [])
 				waited = match process.wait!() {
@@ -76,7 +78,7 @@ run = Worker.task({
 	},
 })
 
-FollowError : [Run(Win.Cmd.RunError), Line(Win.Cmd.LineError)]
+FollowError : [Run(Cmd.RunError), Line(Cmd.LineError)]
 
 ## A streaming task that follows a program's output line by line: each
 ## line is an update as it arrives. In a spec, a fixture paces the lines on
@@ -84,7 +86,7 @@ FollowError : [Run(Win.Cmd.RunError), Line(Win.Cmd.LineError)]
 follow : Worker.StreamTask({}, Str, FollowError)
 follow = Worker.stream({
 	name: "roc-native-windows.test/native-input/follow",
-	run!: |{}| match Win.Cmd.new("tool").args(["--paced"]).spawn!() {
+	run!: |{}| match Cmd.new("tool").args(["--paced"]).spawn!() {
 		Ok(process) => Ok(process.stdout_lines().map(|line| line.map_err(|problem| Line(problem))))
 		Err(problem) => Err(Run(problem))
 	},
@@ -95,7 +97,7 @@ missing : Worker.Task({}, Str, Worker.Never)
 missing = Worker.task({
 	name: "roc-native-windows.test/native-input/missing",
 	run!: |{}| Ok(
-		match Win.Cmd.new("missing-tool").output!() {
+		match Cmd.new("missing-tool").output!() {
 			Ok({ exit_code, .. }) => "Ran, exit ${exit_code.to_str()}"
 			Err(problem) => Str.inspect(problem)
 		},
@@ -107,7 +109,7 @@ missing = Worker.task({
 stop : Worker.Task({}, Str, Worker.Never)
 stop = Worker.task({
 	name: "roc-native-windows.test/native-input/stop",
-	run!: |{}| match Win.Cmd.new("looper").spawn!() {
+	run!: |{}| match Cmd.new("looper").spawn!() {
 		Ok(process) => {
 			first = match Stream.next!(process.stdout_lines()) {
 				One({ item: Ok(line), rest: _ }) => line
@@ -222,11 +224,11 @@ dial : Worker.Task({}, Str, Worker.Never)
 dial = Worker.task({
 	name: "roc-native-windows.test/native-input/dial",
 	run!: |{}| {
-		granted = match Win.Tcp.connect_tls!({ host: "unscripted.test", port: 636 }) {
+		granted = match Tcp.connect_tls!({ host: "unscripted.test", port: 636 }) {
 			Ok(_) => "connected"
 			Err(problem) => Str.inspect(problem)
 		}
-		denied = match Win.Tcp.connect!({ host: "denied.test", port: 7 }) {
+		denied = match Tcp.connect!({ host: "denied.test", port: 7 }) {
 			Ok(_) => "connected"
 			Err(problem) => Str.inspect(problem)
 		}
@@ -342,7 +344,7 @@ view = || {
 					|remote| Ui.text(remote.map(|r| r.answered() ?? "Not killed")),
 				),
 				Ui.button("Open modal", { on_press: Engine.handle(|_| [cells.open.set(Bool.True)]) }),
-				Engine.each(cells.row.signal().map(|row| [row]), U64.to_str, |_| pointer_view()),
+				Engine.each(cells.row.signal().map(|row| Engine.Rows.distinct([row], U64.to_str)), |_| pointer_view()),
 				Engine.when(cells.uncaptured.signal(), || uncaptured_view(), || Ui.vstack({}, [])),
 				Ui.dialog(
 					{

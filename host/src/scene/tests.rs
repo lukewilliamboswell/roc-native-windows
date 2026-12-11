@@ -131,6 +131,7 @@ fn system_facts_wire_encoding_matches_roc_contract() {
         dark: false,
         high_contrast: None,
         accent: Rgba::rgb(0x00, 0x67, 0xC0),
+        custom_palette: None,
         dpi_scale: 1.0,
         reduced_motion: false,
         ui_font: "Segoe UI Variable Text".to_owned(),
@@ -158,6 +159,7 @@ fn system_facts_wire_encoding_matches_roc_contract() {
             b: 0x56,
             a: 0xEE,
         },
+        custom_palette: None,
         dpi_scale: 1.5,
         reduced_motion: true,
         ui_font: "Custom;100% Font".to_owned(),
@@ -609,6 +611,7 @@ fn wait_for_event(
 
 #[test]
 fn live_uia_status_button_slider_and_cjk_text_input() {
+    let _uia_guard = super::a11y::lock_live_uia_test();
     let events_log: Arc<Mutex<Vec<SceneWireEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let sel_reply: Arc<Mutex<Option<(usize, usize)>>> = Arc::new(Mutex::new(None));
     let (ready_tx, ready_rx) = mpsc::channel::<usize>();
@@ -783,7 +786,7 @@ fn live_uia_status_button_slider_and_cjk_text_input() {
                 s.set_attr(icon_img, "a11y-role", "image");
                 s.set_attr(icon_img, "a11y-name", "Status Icon");
 
-                // Wave 2C: TabList + Tab items (ControlType.Tab + ControlType.TabItem + ISelectionItemProvider).
+                // TabList + Tab items (ControlType.Tab + ControlType.TabItem + ISelectionItemProvider).
                 let tab_list = NodeId(100);
                 s.create_node(tab_list, NodeKind::Box);
                 s.set_attr(tab_list, "layout-h", "36");
@@ -805,14 +808,14 @@ fn live_uia_status_button_slider_and_cjk_text_input() {
                 s.set_attr(tab_settings, "a11y-selected", "false");
                 s.set_children(tab_list, &[tab_files, tab_settings]);
 
-                // Wave 2C: ComboBox (ControlType.ComboBox).
+                // ComboBox (ControlType.ComboBox).
                 let combo = NodeId(110);
                 s.create_node(combo, NodeKind::Box);
                 s.set_attr(combo, "layout-h", "32");
                 s.set_attr(combo, "a11y-role", "combo-box");
                 s.set_attr(combo, "a11y-name", "Region Picker");
 
-                // Wave 2C: ListBox + ListBoxOption (ControlType.List + ControlType.ListItem + ISelectionItemProvider).
+                // ListBox + ListBoxOption (ControlType.List + ControlType.ListItem + ISelectionItemProvider).
                 let list_box = NodeId(120);
                 s.create_node(list_box, NodeKind::Box);
                 s.set_attr(list_box, "layout-h", "64");
@@ -832,7 +835,7 @@ fn live_uia_status_button_slider_and_cjk_text_input() {
                 s.set_attr(opt_low, "a11y-selected", "false");
                 s.set_children(list_box, &[opt_high, opt_low]);
 
-                // Wave 2C: Toolbar (ControlType.ToolBar).
+                // Toolbar (ControlType.ToolBar).
                 let toolbar = NodeId(130);
                 s.create_node(toolbar, NodeKind::Box);
                 s.set_attr(toolbar, "layout-h", "36");
@@ -1802,11 +1805,11 @@ fn canvas_drags_report_viewport_changes_on_the_wire() {
         .collect();
     assert_eq!(
         changes.first().map(String::as_str),
-        Some("begin,0,0,1,pointer,false")
+        Some("begin,0,0,1,1,pointer,false")
     );
     assert_eq!(
         changes.last().map(String::as_str),
-        Some("end,30,0,1,pointer,false")
+        Some("end,30,0,1,1,pointer,false")
     );
 }
 
@@ -1833,7 +1836,7 @@ fn uia_mark_actions_reach_the_wire() {
     assert_eq!(actions, ["mark:q:4:click"]);
 }
 
-/// `viewport-change` payloads of canvas 1, as `(phase, tx, ty, scale, source)`.
+/// `viewport-change` payloads of canvas 1, as `(phase, tx, ty, scale_x, source)`.
 fn viewport_changes(host: &mut SceneHost) -> Vec<(String, f64, f64, f64, String)> {
     host.drain_wire_events()
         .into_iter()
@@ -1845,7 +1848,7 @@ fn viewport_changes(host: &mut SceneHost) -> Vec<(String, f64, f64, f64, String)
                 f[1].parse().unwrap(),
                 f[2].parse().unwrap(),
                 f[3].parse().unwrap(),
-                f[4].to_owned(),
+                f[5].to_owned(),
             )
         })
         .collect()

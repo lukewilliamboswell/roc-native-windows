@@ -26,6 +26,12 @@ module scene_input {
   /// Abstract controlled text values (`0..2`).
   pure val TEXT_VALS: Set[int] = Set(0, 1, 2)
 
+  /// Abstract `max-length` caps (`-1` = unlimited, `2` / `4` = scalar caps).
+  pure val MAX_LENGTH_VALS: Set[int] = Set(-1, 2, 4)
+
+  /// Abstract selection scalar index inputs (including out-of-bounds `5` to exercise clamping).
+  pure val SEL_IDX_VALS: Set[int] = Set(0, 2, 5)
+
   /// Abstract property values for transitions (`0..2`).
   pure val PROP_VALS: Set[int] = Set(0, 1, 2)
 
@@ -67,7 +73,14 @@ module scene_input {
     composing: bool,
     hasPreedit: bool,
     committedText: int,
-    pendingSync: int, // -1 = none, >= 0 = deferred controlled value
+    committedLen: int,
+    preeditLen: int,
+    maxLength: int,        // -1 = unlimited, >= 0 = Unicode scalar cap
+    selAnchor: int,        // 0..=committedLen
+    selFocus: int,         // 0..=committedLen
+    pendingSync: int,      // -1 = none, >= 0 = deferred controlled value
+    pendingSelAnchor: int, // -1 = none, >= 0 = deferred controlled selection anchor
+    pendingSelFocus: int,  // -1 = none, >= 0 = deferred controlled selection focus
     // Property transition fields (`NodeTransitions`).
     hasTransitionSpec: bool,
     targetVal: int,
@@ -128,6 +141,14 @@ module scene_input {
   /// True iff `ime_end_composition` finished with an unresolved `pendingSync`.
   var imeDroppedPending: bool
 
+  /// True iff `sync_controlled_selection` ever clobbered selection during IME
+  /// composition or `ime_end_composition` dropped a deferred selection.
+  var selectionImeViolated: bool
+
+  /// True iff user insert / `ime_commit` ever exceeded `maxLength` or active IME
+  /// preedit was truncated by `maxLength`.
+  var maxLengthViolated: bool
+
   /// True iff `step_transitions` ever stepped an active transition without
   /// marking `damageDirty`.
   var transitionMissedDamage: bool
@@ -138,11 +159,21 @@ module scene_input {
   var moveCoalescedCount: int
   var imeDeferredCount: int
   var imeSettledCount: int
+  var selDeferredCount: int
+  var selSettledCount: int
   var transitionStepCount: int
 
   // =========================================================================
   // 3. Pure Helpers
   // =========================================================================
+
+  pure def minInt(a: int, b: int): int = if (a <= b) a else b
+  pure def maxInt(a: int, b: int): int = if (a >= b) a else b
+  pure def absDiff(a: int, b: int): int = if (a >= b) a - b else b - a
+  pure def clampInt(v: int, lo: int, hi: int): int = maxInt(lo, minInt(v, hi))
+
+  /// Scalar length of abstract controlled text value `v`.
+  pure def textValLen(v: int): int = if (v == 0) 0 else if (v == 1) 2 else 4
 
   /// `Scene::input_open`
   pure def inputOpen(active: bool, blocked: bool): bool =
@@ -237,7 +268,14 @@ module scene_input {
         composing: false,
         hasPreedit: false,
         committedText: 0,
+        committedLen: 0,
+        preeditLen: 0,
+        maxLength: -1,
+        selAnchor: 0,
+        selFocus: 0,
         pendingSync: -1,
+        pendingSelAnchor: -1,
+        pendingSelFocus: -1,
         hasTransitionSpec: true,
         targetVal: 0,
         animActive: false,
@@ -252,7 +290,14 @@ module scene_input {
         composing: false,
         hasPreedit: false,
         committedText: 0,
+        committedLen: 0,
+        preeditLen: 0,
+        maxLength: -1,
+        selAnchor: 0,
+        selFocus: 0,
         pendingSync: -1,
+        pendingSelAnchor: -1,
+        pendingSelFocus: -1,
         hasTransitionSpec: true,
         targetVal: 0,
         animActive: false,
@@ -267,7 +312,14 @@ module scene_input {
         composing: false,
         hasPreedit: false,
         committedText: 0,
+        committedLen: 0,
+        preeditLen: 0,
+        maxLength: -1,
+        selAnchor: 0,
+        selFocus: 0,
         pendingSync: -1,
+        pendingSelAnchor: -1,
+        pendingSelFocus: -1,
         hasTransitionSpec: false,
         targetVal: 0,
         animActive: false,
@@ -286,12 +338,16 @@ module scene_input {
     terminalBeforeMoveFlush' = false,
     imeClobbered' = false,
     imeDroppedPending' = false,
+    selectionImeViolated' = false,
+    maxLengthViolated' = false,
     transitionMissedDamage' = false,
     pointerUpCount' = 0,
     pointerCancelCount' = 0,
     moveCoalescedCount' = 0,
     imeDeferredCount' = 0,
     imeSettledCount' = 0,
+    selDeferredCount' = 0,
+    selSettledCount' = 0,
     transitionStepCount' = 0,
   }
 
@@ -332,12 +388,16 @@ module scene_input {
         terminalBeforeMoveFlush' = terminalBeforeMoveFlush,
         imeClobbered' = imeClobbered,
         imeDroppedPending' = imeDroppedPending,
+        selectionImeViolated' = selectionImeViolated,
+        maxLengthViolated' = maxLengthViolated,
         transitionMissedDamage' = transitionMissedDamage,
         pointerUpCount' = pointerUpCount,
         pointerCancelCount' = cancelled.pointerCancelCount,
         moveCoalescedCount' = moveCoalescedCount,
         imeDeferredCount' = imeDeferredCount,
         imeSettledCount' = imeSettledCount,
+        selDeferredCount' = selDeferredCount,
+        selSettledCount' = selSettledCount,
         transitionStepCount' = transitionStepCount,
       }
     }
@@ -376,12 +436,16 @@ module scene_input {
         terminalBeforeMoveFlush' = terminalBeforeMoveFlush,
         imeClobbered' = imeClobbered,
         imeDroppedPending' = imeDroppedPending,
+        selectionImeViolated' = selectionImeViolated,
+        maxLengthViolated' = maxLengthViolated,
         transitionMissedDamage' = transitionMissedDamage,
         pointerUpCount' = pointerUpCount,
         pointerCancelCount' = pointerCancelCount,
         moveCoalescedCount' = if (coalesced) moveCoalescedCount + 1 else moveCoalescedCount,
         imeDeferredCount' = imeDeferredCount,
         imeSettledCount' = imeSettledCount,
+        selDeferredCount' = selDeferredCount,
+        selSettledCount' = selSettledCount,
         transitionStepCount' = transitionStepCount,
       }
     }
@@ -412,12 +476,16 @@ module scene_input {
       terminalBeforeMoveFlush' = terminalBeforeMoveFlush,
       imeClobbered' = imeClobbered,
       imeDroppedPending' = imeDroppedPending,
+      selectionImeViolated' = selectionImeViolated,
+      maxLengthViolated' = maxLengthViolated,
       transitionMissedDamage' = transitionMissedDamage,
       pointerUpCount' = pointerUpCount + 1,
       pointerCancelCount' = pointerCancelCount,
       moveCoalescedCount' = moveCoalescedCount,
       imeDeferredCount' = imeDeferredCount,
       imeSettledCount' = imeSettledCount,
+      selDeferredCount' = selDeferredCount,
+      selSettledCount' = selSettledCount,
       transitionStepCount' = transitionStepCount,
     }
   }
@@ -444,12 +512,16 @@ module scene_input {
       terminalBeforeMoveFlush' = terminalBeforeMoveFlush,
       imeClobbered' = imeClobbered,
       imeDroppedPending' = imeDroppedPending,
+      selectionImeViolated' = selectionImeViolated,
+      maxLengthViolated' = maxLengthViolated,
       transitionMissedDamage' = transitionMissedDamage,
       pointerUpCount' = pointerUpCount,
       pointerCancelCount' = cancelled.pointerCancelCount,
       moveCoalescedCount' = moveCoalescedCount,
       imeDeferredCount' = imeDeferredCount,
       imeSettledCount' = imeSettledCount,
+      selDeferredCount' = selDeferredCount,
+      selSettledCount' = selSettledCount,
       transitionStepCount' = transitionStepCount,
     }
   }
@@ -484,12 +556,16 @@ module scene_input {
       terminalBeforeMoveFlush' = terminalBeforeMoveFlush,
       imeClobbered' = imeClobbered,
       imeDroppedPending' = imeDroppedPending,
+      selectionImeViolated' = selectionImeViolated,
+      maxLengthViolated' = maxLengthViolated,
       transitionMissedDamage' = transitionMissedDamage,
       pointerUpCount' = pointerUpCount,
       pointerCancelCount' = cancelled.pointerCancelCount,
       moveCoalescedCount' = moveCoalescedCount,
       imeDeferredCount' = imeDeferredCount,
       imeSettledCount' = imeSettledCount,
+      selDeferredCount' = selDeferredCount,
+      selSettledCount' = selSettledCount,
       transitionStepCount' = transitionStepCount,
     }
   }
@@ -516,12 +592,16 @@ module scene_input {
       terminalBeforeMoveFlush' = terminalBeforeMoveFlush,
       imeClobbered' = imeClobbered,
       imeDroppedPending' = imeDroppedPending,
+      selectionImeViolated' = selectionImeViolated,
+      maxLengthViolated' = maxLengthViolated,
       transitionMissedDamage' = transitionMissedDamage,
       pointerUpCount' = pointerUpCount,
       pointerCancelCount' = pointerCancelCount,
       moveCoalescedCount' = moveCoalescedCount,
       imeDeferredCount' = imeDeferredCount,
       imeSettledCount' = imeSettledCount,
+      selDeferredCount' = selDeferredCount,
+      selSettledCount' = selSettledCount,
       transitionStepCount' = transitionStepCount,
     }
   }
@@ -536,7 +616,10 @@ module scene_input {
       live: nextLive,
       composing: if (nextLive) cur.composing else false,
       hasPreedit: if (nextLive) cur.hasPreedit else false,
+      preeditLen: if (nextLive) cur.preeditLen else 0,
       pendingSync: if (nextLive) cur.pendingSync else -1,
+      pendingSelAnchor: if (nextLive) cur.pendingSelAnchor else -1,
+      pendingSelFocus: if (nextLive) cur.pendingSelFocus else -1,
       animActive: if (nextLive) cur.animActive else false,
     }
     val nextNodes = nodes.put(id, updatedNode)
@@ -574,12 +657,16 @@ module scene_input {
       terminalBeforeMoveFlush' = terminalBeforeMoveFlush,
       imeClobbered' = imeClobbered,
       imeDroppedPending' = imeDroppedPending,
+      selectionImeViolated' = selectionImeViolated,
+      maxLengthViolated' = maxLengthViolated,
       transitionMissedDamage' = transitionMissedDamage,
       pointerUpCount' = pointerUpCount,
       pointerCancelCount' = cancelled.pointerCancelCount,
       moveCoalescedCount' = moveCoalescedCount,
       imeDeferredCount' = imeDeferredCount,
       imeSettledCount' = imeSettledCount,
+      selDeferredCount' = selDeferredCount,
+      selSettledCount' = selSettledCount,
       transitionStepCount' = transitionStepCount,
     }
   }
@@ -622,20 +709,124 @@ module scene_input {
         terminalBeforeMoveFlush' = terminalBeforeMoveFlush,
         imeClobbered' = imeClobbered,
         imeDroppedPending' = imeDroppedPending,
+        selectionImeViolated' = selectionImeViolated,
+        maxLengthViolated' = maxLengthViolated,
         transitionMissedDamage' = transitionMissedDamage,
         pointerUpCount' = pointerUpCount,
         pointerCancelCount' = cancelled.pointerCancelCount,
         moveCoalescedCount' = moveCoalescedCount,
         imeDeferredCount' = imeDeferredCount,
         imeSettledCount' = imeSettledCount,
+        selDeferredCount' = selDeferredCount,
+        selSettledCount' = selSettledCount,
         transitionStepCount' = transitionStepCount,
       }
     }
   }
 
-  // --- 4c. IME Preedit vs Controlled Sync Actions --------------------------
+  // --- 4c. IME Preedit, Max-Length & Controlled Sync Actions ---------------
+
+  /// `Scene::set_attr("max-length", ...)` on a live edit node.
+  action setMaxLength(id: int, cap: int): bool = all {
+    id.in(EDIT_IDS),
+    cap.in(MAX_LENGTH_VALS),
+    val cur = nodes.get(id)
+    all {
+      cur.live,
+      val updated = { ...cur, maxLength: cap }
+      all {
+        windowActive' = windowActive,
+        modalBlocked' = modalBlocked,
+        nodes' = nodes.put(id, updated),
+        focused' = focused,
+        captured' = captured,
+        pendingMove' = pendingMove,
+        nowMs' = nowMs,
+        damageDirty' = damageDirty,
+        nextSeq' = nextSeq,
+        nextDragId' = nextDragId,
+        dragLedger' = dragLedger,
+        duplicateTerminal' = duplicateTerminal,
+        terminalBeforeMoveFlush' = terminalBeforeMoveFlush,
+        imeClobbered' = imeClobbered,
+        imeDroppedPending' = imeDroppedPending,
+        selectionImeViolated' = selectionImeViolated,
+        maxLengthViolated' = maxLengthViolated,
+        transitionMissedDamage' = transitionMissedDamage,
+        pointerUpCount' = pointerUpCount,
+        pointerCancelCount' = pointerCancelCount,
+        moveCoalescedCount' = moveCoalescedCount,
+        imeDeferredCount' = imeDeferredCount,
+        imeSettledCount' = imeSettledCount,
+        selDeferredCount' = selDeferredCount,
+        selSettledCount' = selSettledCount,
+        transitionStepCount' = transitionStepCount,
+      }
+    }
+  }
+
+  /// `Scene::text_input` / `paste_text` -> `TextEditState::insert_str` enforcing
+  /// `max_length` (Unicode scalar cap) cleanly when not composing.
+  action userInsertText(id: int, insertLen: int): bool = all {
+    id.in(EDIT_IDS),
+    insertLen.in(Set(1, 3)),
+    focused == Focused(id),
+    inputOpen(windowActive, modalBlocked),
+    val cur = nodes.get(id)
+    all {
+      cur.live,
+      cur.enabled,
+      not(cur.composing),
+      val selected = absDiff(cur.selAnchor, cur.selFocus)
+      val remaining = maxInt(0, cur.committedLen - selected)
+      val allowed =
+        if (cur.maxLength == -1) insertLen
+        else maxInt(0, cur.maxLength - remaining)
+      val added = minInt(insertLen, allowed)
+      val nextLen = if (added > 0) remaining + added else cur.committedLen
+      val selStart = minInt(cur.selAnchor, cur.selFocus)
+      val nextCaret = if (added > 0) clampInt(selStart + added, 0, nextLen) else cur.selFocus
+      val nextAnchor = if (added > 0) nextCaret else cur.selAnchor
+      val violated = (cur.maxLength != -1 and cur.committedLen <= cur.maxLength and nextLen > cur.maxLength)
+      val updated = {
+        ...cur,
+        committedLen: nextLen,
+        selAnchor: nextAnchor,
+        selFocus: nextCaret,
+      }
+      all {
+        windowActive' = windowActive,
+        modalBlocked' = modalBlocked,
+        nodes' = nodes.put(id, updated),
+        focused' = focused,
+        captured' = captured,
+        pendingMove' = pendingMove,
+        nowMs' = nowMs,
+        damageDirty' = (damageDirty or added > 0),
+        nextSeq' = nextSeq,
+        nextDragId' = nextDragId,
+        dragLedger' = dragLedger,
+        duplicateTerminal' = duplicateTerminal,
+        terminalBeforeMoveFlush' = terminalBeforeMoveFlush,
+        imeClobbered' = imeClobbered,
+        imeDroppedPending' = imeDroppedPending,
+        selectionImeViolated' = selectionImeViolated,
+        maxLengthViolated' = (maxLengthViolated or violated),
+        transitionMissedDamage' = transitionMissedDamage,
+        pointerUpCount' = pointerUpCount,
+        pointerCancelCount' = pointerCancelCount,
+        moveCoalescedCount' = moveCoalescedCount,
+        imeDeferredCount' = imeDeferredCount,
+        imeSettledCount' = imeSettledCount,
+        selDeferredCount' = selDeferredCount,
+        selSettledCount' = selSettledCount,
+        transitionStepCount' = transitionStepCount,
+      }
+    }
+  }
 
   /// `Scene::ime_start_composition` + `ime_preedit` on a focused live edit node.
+  /// Active IME preedit is NEVER truncated by `maxLength`.
   action imeStartOrPreedit(id: int, nonEmptyPreedit: bool): bool = all {
     id.in(EDIT_IDS),
     focused == Focused(id),
@@ -643,10 +834,12 @@ module scene_input {
     all {
       cur.live,
       cur.enabled,
+      val nextPreeditLen = if (nonEmptyPreedit) 5 else 0
       val updated = {
         ...cur,
         composing: true,
         hasPreedit: nonEmptyPreedit,
+        preeditLen: nextPreeditLen,
       }
       all {
         windowActive' = windowActive,
@@ -664,12 +857,16 @@ module scene_input {
         terminalBeforeMoveFlush' = terminalBeforeMoveFlush,
         imeClobbered' = imeClobbered,
         imeDroppedPending' = imeDroppedPending,
+        selectionImeViolated' = selectionImeViolated,
+        maxLengthViolated' = (maxLengthViolated or (nonEmptyPreedit and updated.preeditLen != 5)),
         transitionMissedDamage' = transitionMissedDamage,
         pointerUpCount' = pointerUpCount,
         pointerCancelCount' = pointerCancelCount,
         moveCoalescedCount' = moveCoalescedCount,
         imeDeferredCount' = imeDeferredCount,
         imeSettledCount' = imeSettledCount,
+        selDeferredCount' = selDeferredCount,
+        selSettledCount' = selSettledCount,
         transitionStepCount' = transitionStepCount,
       }
     }
@@ -684,11 +881,18 @@ module scene_input {
     all {
       cur.live,
       val deferred = cur.composing
+      val nextLen = textValLen(newVal)
       val updated =
         if (deferred) {
           { ...cur, pendingSync: newVal }
         } else {
-          { ...cur, committedText: newVal }
+          {
+            ...cur,
+            committedText: newVal,
+            committedLen: nextLen,
+            selAnchor: clampInt(cur.selAnchor, 0, nextLen),
+            selFocus: clampInt(cur.selFocus, 0, nextLen),
+          }
         }
       all {
         windowActive' = windowActive,
@@ -706,18 +910,73 @@ module scene_input {
         terminalBeforeMoveFlush' = terminalBeforeMoveFlush,
         imeClobbered' = imeClobbered,
         imeDroppedPending' = imeDroppedPending,
+        selectionImeViolated' = selectionImeViolated,
+        maxLengthViolated' = maxLengthViolated,
         transitionMissedDamage' = transitionMissedDamage,
         pointerUpCount' = pointerUpCount,
         pointerCancelCount' = pointerCancelCount,
         moveCoalescedCount' = moveCoalescedCount,
         imeDeferredCount' = if (deferred) imeDeferredCount + 1 else imeDeferredCount,
         imeSettledCount' = imeSettledCount,
+        selDeferredCount' = selDeferredCount,
+        selSettledCount' = selSettledCount,
         transitionStepCount' = transitionStepCount,
       }
     }
   }
 
-  /// `Scene::ime_commit`: commits user result and supersedes stale `pendingSync`.
+  /// `Scene::set_attr("selection-range", ...)` -> `TextEditState::sync_controlled_selection`.
+  /// Defers when `composing` is true so active IME composition is never clobbered;
+  /// clamps scalar indices to `0..=committedLen` when applied immediately.
+  action syncControlledSelection(id: int, anchor: int, focus: int): bool = all {
+    id.in(EDIT_IDS),
+    anchor.in(SEL_IDX_VALS),
+    focus.in(SEL_IDX_VALS),
+    val cur = nodes.get(id)
+    all {
+      cur.live,
+      val deferred = cur.composing
+      val clampedA = clampInt(anchor, 0, cur.committedLen)
+      val clampedF = clampInt(focus, 0, cur.committedLen)
+      val updated =
+        if (deferred) {
+          { ...cur, pendingSelAnchor: anchor, pendingSelFocus: focus }
+        } else {
+          { ...cur, selAnchor: clampedA, selFocus: clampedF }
+        }
+      all {
+        windowActive' = windowActive,
+        modalBlocked' = modalBlocked,
+        nodes' = nodes.put(id, updated),
+        focused' = focused,
+        captured' = captured,
+        pendingMove' = pendingMove,
+        nowMs' = nowMs,
+        damageDirty' = if (deferred) damageDirty else (damageDirty or cur.selAnchor != clampedA or cur.selFocus != clampedF),
+        nextSeq' = nextSeq,
+        nextDragId' = nextDragId,
+        dragLedger' = dragLedger,
+        duplicateTerminal' = duplicateTerminal,
+        terminalBeforeMoveFlush' = terminalBeforeMoveFlush,
+        imeClobbered' = imeClobbered,
+        imeDroppedPending' = imeDroppedPending,
+        selectionImeViolated' = selectionImeViolated,
+        maxLengthViolated' = maxLengthViolated,
+        transitionMissedDamage' = transitionMissedDamage,
+        pointerUpCount' = pointerUpCount,
+        pointerCancelCount' = pointerCancelCount,
+        moveCoalescedCount' = moveCoalescedCount,
+        imeDeferredCount' = imeDeferredCount,
+        imeSettledCount' = imeSettledCount,
+        selDeferredCount' = if (deferred) selDeferredCount + 1 else selDeferredCount,
+        selSettledCount' = selSettledCount,
+        transitionStepCount' = transitionStepCount,
+      }
+    }
+  }
+
+  /// `Scene::ime_commit`: clears preedit, enforces `maxLength` on committed text,
+  /// and supersedes stale `pendingSync` and `pendingSel`.
   action imeCommit(id: int, commitVal: int): bool = all {
     id.in(EDIT_IDS),
     commitVal.in(TEXT_VALS),
@@ -727,11 +986,30 @@ module scene_input {
       cur.enabled,
       cur.composing,
       val hadPending = cur.pendingSync != -1
+      val hadPendingSel = cur.pendingSelAnchor != -1
+      val commitChars = textValLen(commitVal)
+      val selected = absDiff(cur.selAnchor, cur.selFocus)
+      val remaining = maxInt(0, cur.committedLen - selected)
+      val allowed =
+        if (cur.maxLength == -1) commitChars
+        else maxInt(0, cur.maxLength - remaining)
+      val added = minInt(commitChars, allowed)
+      val nextLen = if (added > 0) remaining + added else cur.committedLen
+      val selStart = minInt(cur.selAnchor, cur.selFocus)
+      val nextCaret = if (added > 0) clampInt(selStart + added, 0, nextLen) else clampInt(cur.selFocus, 0, nextLen)
+      val nextAnchor = if (added > 0) nextCaret else clampInt(cur.selAnchor, 0, nextLen)
+      val violated = (cur.maxLength != -1 and cur.committedLen <= cur.maxLength and nextLen > cur.maxLength)
       val updated = {
         ...cur,
         hasPreedit: false,
+        preeditLen: 0,
         committedText: commitVal,
+        committedLen: nextLen,
+        selAnchor: nextAnchor,
+        selFocus: nextCaret,
         pendingSync: -1,
+        pendingSelAnchor: -1,
+        pendingSelFocus: -1,
       }
       all {
         windowActive' = windowActive,
@@ -749,18 +1027,23 @@ module scene_input {
         terminalBeforeMoveFlush' = terminalBeforeMoveFlush,
         imeClobbered' = imeClobbered,
         imeDroppedPending' = imeDroppedPending,
+        selectionImeViolated' = selectionImeViolated,
+        maxLengthViolated' = (maxLengthViolated or violated),
         transitionMissedDamage' = transitionMissedDamage,
         pointerUpCount' = pointerUpCount,
         pointerCancelCount' = pointerCancelCount,
         moveCoalescedCount' = moveCoalescedCount,
         imeDeferredCount' = imeDeferredCount,
         imeSettledCount' = if (hadPending) imeSettledCount + 1 else imeSettledCount,
+        selDeferredCount' = selDeferredCount,
+        selSettledCount' = if (hadPendingSel) selSettledCount + 1 else selSettledCount,
         transitionStepCount' = transitionStepCount,
       }
     }
   }
 
-  /// `Scene::ime_end_composition`: clears preedit and settles any deferred sync.
+  /// `Scene::ime_end_composition`: clears preedit and settles any deferred value
+  /// sync and deferred controlled selection.
   action imeEndComposition(id: int): bool = all {
     id.in(EDIT_IDS),
     val cur = nodes.get(id)
@@ -768,13 +1051,27 @@ module scene_input {
       cur.live,
       cur.composing,
       val hadPending = cur.pendingSync != -1
+      val hadPendingSel = cur.pendingSelAnchor != -1
       val nextCommitted = if (hadPending) cur.pendingSync else cur.committedText
+      val nextLen = if (hadPending) textValLen(cur.pendingSync) else cur.committedLen
+      val nextAnchor =
+        if (hadPendingSel) clampInt(cur.pendingSelAnchor, 0, nextLen)
+        else clampInt(cur.selAnchor, 0, nextLen)
+      val nextFocus =
+        if (hadPendingSel) clampInt(cur.pendingSelFocus, 0, nextLen)
+        else clampInt(cur.selFocus, 0, nextLen)
       val updated = {
         ...cur,
         composing: false,
         hasPreedit: false,
+        preeditLen: 0,
         committedText: nextCommitted,
+        committedLen: nextLen,
+        selAnchor: nextAnchor,
+        selFocus: nextFocus,
         pendingSync: -1,
+        pendingSelAnchor: -1,
+        pendingSelFocus: -1,
       }
       all {
         windowActive' = windowActive,
@@ -784,7 +1081,7 @@ module scene_input {
         captured' = captured,
         pendingMove' = pendingMove,
         nowMs' = nowMs,
-        damageDirty' = (damageDirty or hadPending or cur.hasPreedit),
+        damageDirty' = (damageDirty or hadPending or hadPendingSel or cur.hasPreedit),
         nextSeq' = nextSeq,
         nextDragId' = nextDragId,
         dragLedger' = dragLedger,
@@ -792,12 +1089,16 @@ module scene_input {
         terminalBeforeMoveFlush' = terminalBeforeMoveFlush,
         imeClobbered' = imeClobbered,
         imeDroppedPending' = imeDroppedPending,
+        selectionImeViolated' = selectionImeViolated,
+        maxLengthViolated' = maxLengthViolated,
         transitionMissedDamage' = transitionMissedDamage,
         pointerUpCount' = pointerUpCount,
         pointerCancelCount' = pointerCancelCount,
         moveCoalescedCount' = moveCoalescedCount,
         imeDeferredCount' = imeDeferredCount,
         imeSettledCount' = if (hadPending) imeSettledCount + 1 else imeSettledCount,
+        selDeferredCount' = selDeferredCount,
+        selSettledCount' = if (hadPendingSel) selSettledCount + 1 else selSettledCount,
         transitionStepCount' = transitionStepCount,
       }
     }
@@ -837,12 +1138,16 @@ module scene_input {
         terminalBeforeMoveFlush' = terminalBeforeMoveFlush,
         imeClobbered' = imeClobbered,
         imeDroppedPending' = imeDroppedPending,
+        selectionImeViolated' = selectionImeViolated,
+        maxLengthViolated' = maxLengthViolated,
         transitionMissedDamage' = transitionMissedDamage,
         pointerUpCount' = pointerUpCount,
         pointerCancelCount' = pointerCancelCount,
         moveCoalescedCount' = moveCoalescedCount,
         imeDeferredCount' = imeDeferredCount,
         imeSettledCount' = imeSettledCount,
+        selDeferredCount' = selDeferredCount,
+        selSettledCount' = selSettledCount,
         transitionStepCount' = transitionStepCount,
       }
     }
@@ -883,12 +1188,16 @@ module scene_input {
       terminalBeforeMoveFlush' = terminalBeforeMoveFlush,
       imeClobbered' = imeClobbered,
       imeDroppedPending' = imeDroppedPending,
+      selectionImeViolated' = selectionImeViolated,
+      maxLengthViolated' = maxLengthViolated,
       transitionMissedDamage' = (transitionMissedDamage or (hadActive and not(nextDirty))),
       pointerUpCount' = pointerUpCount,
       pointerCancelCount' = pointerCancelCount,
       moveCoalescedCount' = moveCoalescedCount,
       imeDeferredCount' = imeDeferredCount,
       imeSettledCount' = imeSettledCount,
+      selDeferredCount' = selDeferredCount,
+      selSettledCount' = selSettledCount,
       transitionStepCount' = if (hadActive) transitionStepCount + 1 else transitionStepCount,
     }
   }
@@ -911,12 +1220,16 @@ module scene_input {
     terminalBeforeMoveFlush' = terminalBeforeMoveFlush,
     imeClobbered' = imeClobbered,
     imeDroppedPending' = imeDroppedPending,
+    selectionImeViolated' = selectionImeViolated,
+    maxLengthViolated' = maxLengthViolated,
     transitionMissedDamage' = transitionMissedDamage,
     pointerUpCount' = pointerUpCount,
     pointerCancelCount' = pointerCancelCount,
     moveCoalescedCount' = moveCoalescedCount,
     imeDeferredCount' = imeDeferredCount,
     imeSettledCount' = imeSettledCount,
+    selDeferredCount' = selDeferredCount,
+    selSettledCount' = selSettledCount,
     transitionStepCount' = transitionStepCount,
   }
 
@@ -942,14 +1255,24 @@ module scene_input {
       nondet id = NODE_IDS.oneOf()
       toggleEnabled(id),
     },
-    // IME preedit vs controlled sync
+    // IME preedit, max-length & controlled sync
     any {
+      nondet id = EDIT_IDS.oneOf()
+      nondet cap = MAX_LENGTH_VALS.oneOf()
+      setMaxLength(id, cap),
+      nondet id = EDIT_IDS.oneOf()
+      nondet n = Set(1, 3).oneOf()
+      userInsertText(id, n),
       nondet id = EDIT_IDS.oneOf()
       nondet nonEmpty = Set(true, false).oneOf()
       imeStartOrPreedit(id, nonEmpty),
       nondet id = EDIT_IDS.oneOf()
       nondet v = TEXT_VALS.oneOf()
       syncControlledValue(id, v),
+      nondet id = EDIT_IDS.oneOf()
+      nondet a = SEL_IDX_VALS.oneOf()
+      nondet f = SEL_IDX_VALS.oneOf()
+      syncControlledSelection(id, a, f),
       nondet id = EDIT_IDS.oneOf()
       nondet v = TEXT_VALS.oneOf()
       imeCommit(id, v),
@@ -994,15 +1317,40 @@ module scene_input {
       | Focused(id) => id.in(NODE_IDS) and isFocusEligible(nodes.get(id))
     }
 
-  /// Controlled sync never clobbers active IME preedit, and ending composition
-  /// never leaves a stale deferred sync behind.
+  /// Controlled value and selection syncs never clobber active IME preedit, and
+  /// ending composition never leaves a stale deferred value or selection behind.
   val invImeCompositionSafe: bool =
     not(imeClobbered)
       and not(imeDroppedPending)
+      and not(selectionImeViolated)
       and EDIT_IDS.forall(id => {
         val n = nodes.get(id)
-        (not(n.composing) implies (not(n.hasPreedit) and n.pendingSync == -1))
-          and (not(n.live) implies (not(n.composing) and n.pendingSync == -1))
+        (not(n.composing) implies (
+          not(n.hasPreedit)
+            and n.preeditLen == 0
+            and n.pendingSync == -1
+            and n.pendingSelAnchor == -1
+            and n.pendingSelFocus == -1
+        ))
+          and (not(n.live) implies (
+            not(n.composing)
+              and n.pendingSync == -1
+              and n.pendingSelAnchor == -1
+              and n.pendingSelFocus == -1
+          ))
+      })
+
+  /// `max-length` never truncates active IME preedit, user inserts / commits
+  /// respect `max-length`, and selection endpoints always stay clamped to
+  /// `0..=committedLen`.
+  val invTextEditBoundsSafe: bool =
+    not(maxLengthViolated)
+      and EDIT_IDS.forall(id => {
+        val n = nodes.get(id)
+        n.committedLen >= 0
+          and n.preeditLen >= 0
+          and n.selAnchor >= 0 and n.selAnchor <= n.committedLen
+          and n.selFocus >= 0 and n.selFocus <= n.committedLen
       })
 
   /// Active transitions only exist on live nodes with `animEndMs > nowMs`, and
@@ -1020,6 +1368,7 @@ module scene_input {
     invCaptureTerminalProtocol,
     invFocusValid,
     invImeCompositionSafe,
+    invTextEditBoundsSafe,
     invTransitionAndDamageValid,
   }
 
@@ -1098,6 +1447,59 @@ module scene_input {
         damageDirty
           and not(nodes.get(1).animActive)
           and transitionStepCount == 2
+          and allInvariants
+      )
+
+  /// IME preedit is NOT truncated by `max-length`, while `imeCommit` enforces the cap.
+  run imePreeditNotTruncatedAndCommitCappedByMaxLengthTest =
+    init
+      .then(setMaxLength(3, 2))
+      .then(pointerDown(3))
+      .then(imeStartOrPreedit(3, true))
+      .expect(
+        nodes.get(3).composing
+          and nodes.get(3).preeditLen == 5
+          and nodes.get(3).committedLen == 0
+          and allInvariants
+      )
+      .then(imeCommit(3, 2))
+      .expect(
+        nodes.get(3).preeditLen == 0
+          and nodes.get(3).committedLen == 2
+          and allInvariants
+      )
+      .then(imeEndComposition(3))
+      .expect(
+        not(nodes.get(3).composing)
+          and nodes.get(3).committedLen == 2
+          and allInvariants
+      )
+
+  /// Controlled `selection-range` pushed during IME composition defers and settles clamped on end.
+  run selectionRangeDeferredDuringImeAndSettledOnEndTest =
+    init
+      .then(syncControlledValue(3, 2))
+      .then(syncControlledSelection(3, 0, 2))
+      .then(pointerDown(3))
+      .then(imeStartOrPreedit(3, true))
+      .then(syncControlledSelection(3, 2, 5))
+      .expect(
+        nodes.get(3).composing
+          and nodes.get(3).selAnchor == 0
+          and nodes.get(3).selFocus == 2
+          and nodes.get(3).pendingSelAnchor == 2
+          and nodes.get(3).pendingSelFocus == 5
+          and selDeferredCount == 1
+          and allInvariants
+      )
+      .then(imeEndComposition(3))
+      .expect(
+        not(nodes.get(3).composing)
+          and nodes.get(3).selAnchor == 2
+          and nodes.get(3).selFocus == 4
+          and nodes.get(3).pendingSelAnchor == -1
+          and nodes.get(3).pendingSelFocus == -1
+          and selSettledCount == 1
           and allInvariants
       )
 }
