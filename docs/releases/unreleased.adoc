@@ -25,7 +25,10 @@ See link:0.4.0.adoc[the 0.4.0 release notes] for changes in that version.
   databases with `Grants.sqlite`. `Sqlite.Db` supports typed parameters,
   bounded queries and transactions. Cancelling a job interrupts its SQL.
   Use `Files.open_asset` or a file picker with `Sqlite.open_readonly_file!`
-  to inspect a database without changing it.
+  to inspect a database without changing it. Use a trusted local directory
+  for writable databases because SQLite opens journal and WAL files by path.
+  Run `blueprint run example -- database-browser` to explore a 50,000-row
+  sample, run parameterized SQL, save queries and export a page as CSV.
 
 * `Pty.spawn!` starts an interactive Windows pseudoconsole in a worker.
   Split off a `Pty.Control` to send keystrokes and resize the terminal
