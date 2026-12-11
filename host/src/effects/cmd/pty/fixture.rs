@@ -76,6 +76,9 @@ impl Terminal {
                             state.output.extend(b"^C");
                         }
                         state.output.extend(b"\r\n");
+                        if byte == b'\r' && state.line == b"cls" {
+                            state.output.extend(b"\x1b[2J\x1b[H");
+                        }
                         if byte == b'\r' && state.line == b"exit" {
                             state.exit = Some(0);
                             break;
@@ -118,7 +121,9 @@ fn await_ready(token: u64, ready: fn(&State) -> bool) -> Result<(), u8> {
     while !inspect(token, |state| ready(state))? {
         let registration = preempt::wait_register().map_err(|_| WRONG_CONTEXT)?;
         let seq = registration.seq;
-        let mut waiter = Some(Waiter::of(registration));
+        let registration = Waiter::of(registration);
+        crate::effects::waits::waiting_for_input(&registration);
+        let mut waiter = Some(registration);
         let _ = inspect(token, |state| {
             if !ready(state) {
                 state.waiter = waiter.take();
