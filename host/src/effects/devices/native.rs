@@ -305,24 +305,11 @@ fn serial_open(path: &str, bytes: &[u8]) -> Result<Port> {
 
 fn serial_control(port: &Port, op: u8, bytes: &[u8]) -> Result<Vec<u8>> {
     let handle = port.io.file.as_raw_handle();
-    if op == 6 && bytes.is_empty() {
-        if unsafe { FlushFileBuffers(handle) } == 0 {
-            return Err(error(unsafe { GetLastError() }));
-        }
-    } else if let [dtr, rts] = bytes {
-        for (value, on, off) in [(dtr, SETDTR, CLRDTR), (rts, SETRTS, CLRRTS)] {
-            let action = match value {
-                0 => continue,
-                1 => on,
-                2 => off,
-                _ => return Err(INVALID),
-            };
-            if unsafe { EscapeCommFunction(handle, action) } == 0 {
-                return Err(error(unsafe { GetLastError() }));
-            }
-        }
-    } else {
+    if op != 6 || !bytes.is_empty() {
         return Err(INVALID);
+    }
+    if unsafe { FlushFileBuffers(handle) } == 0 {
+        return Err(error(unsafe { GetLastError() }));
     }
     Ok(vec![])
 }

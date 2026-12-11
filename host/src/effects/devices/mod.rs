@@ -31,7 +31,7 @@ pub(super) use watch::{Watches, failed};
 use windows_sys::Win32::{
     Foundation::*,
     Storage::FileSystem::{ReadFile, WriteFile},
-    System::IO::CancelIoEx,
+    System::IO::{CancelIoEx, DeviceIoControl},
 };
 
 pub(super) const SERIAL_WATCH: u16 = 320;
@@ -240,18 +240,19 @@ impl Io {
         // SAFETY: The operation keeps this file alive until its packet arrives.
         unsafe { CancelIoEx(self.file.as_raw_handle(), null()) };
     }
-    fn start(self: &Arc<Self>, op: u8, buffer: Vec<u8>) -> Result<()> {
+    fn start(self: &Arc<Self>, op: u32, buffer: Vec<u8>) -> Result<()> {
         let size = buffer.len() as u32;
         self.cell.reset();
-        let ptr = IoOp::new(u32::from(op), buffer, self.clone()).into_raw();
+        let ptr = IoOp::new(op, buffer, self.clone()).into_raw();
         // SAFETY: Both the OVERLAPPED and the buffer belong to the IoOp.
         // Even immediate success delivers a packet through IOCP.
         unsafe {
             let bytes = IoOp::buffer_of(ptr);
-            let ok = if op == 2 {
-                ReadFile(self.file.as_raw_handle(), bytes, size, null_mut(), ptr)
-            } else {
-                WriteFile(self.file.as_raw_handle(), bytes, size, null_mut(), ptr)
+            let file = self.file.as_raw_handle();
+            let ok = match op {
+                2 => ReadFile(file, bytes, size, null_mut(), ptr),
+                3 => WriteFile(file, bytes, size, null_mut(), ptr),
+                ioctl => DeviceIoControl(file, ioctl, null(), 0, null_mut(), 0, null_mut(), ptr),
             };
             if ok == 0 {
                 let code = GetLastError();
@@ -315,27 +316,54 @@ impl Device {
         Ok(cause)
     }
 
+    fn wait(self, deadline: Instant) -> Result<usize> {
+        if self.park(Some(deadline))? != WakeCause::Ready && self.io()?.cell.done().is_none() {
+            self.io()?.cancel();
+            // Drain the cancelled packet before the next use of the cell.
+            while self.io()?.cell.done().is_none() {
+                self.park(None)?;
+            }
+            if self.io()?.cell.done() == Some(Err(ERROR_OPERATION_ABORTED)) {
+                return Err(TIMEOUT);
+            }
+        }
+        self.io()?.cell.done().ok_or(UNAVAILABLE)?.map_err(error)
+    }
+    fn lines(self, data: &[u8], timeout: u32) -> Result<Vec<u8>> {
+        use windows_sys::Win32::Devices::SerialCommunication::*;
+        // The COM handle belongs to IOCP, so use a reactor-owned OVERLAPPED
+        // even for control requests that have no payload.
+        let deadline = Instant::now() + Duration::from_millis(u64::from(timeout));
+        for (value, on, off) in [
+            (data[0], IOCTL_SERIAL_SET_DTR, IOCTL_SERIAL_CLR_DTR),
+            (data[1], IOCTL_SERIAL_SET_RTS, IOCTL_SERIAL_CLR_RTS),
+        ] {
+            let ioctl = match value {
+                0 => continue,
+                1 => on,
+                2 => off,
+                _ => return Err(INVALID),
+            };
+            self.io()?.start(ioctl, vec![])?;
+            self.wait(deadline)?;
+        }
+        Ok(vec![])
+    }
+
     fn transfer(self, op: u8, bytes: &[u8], size: usize, timeout: u32) -> Result<Vec<u8>> {
         let deadline = Instant::now() + Duration::from_millis(u64::from(timeout));
         let mut offset = 0;
         loop {
             self.io()?.start(
-                op,
+                u32::from(op),
                 if op == 2 {
                     vec![0; size]
                 } else {
                     bytes[offset..].to_vec()
                 },
             )?;
-            if self.park(Some(deadline))? != WakeCause::Ready && self.io()?.cell.done().is_none() {
-                self.io()?.cancel();
-                while self.io()?.cell.done().is_none() {
-                    self.park(None)?;
-                }
-                return Err(TIMEOUT);
-            }
+            let count = self.wait(deadline)?;
             let io = self.io()?;
-            let count = io.cell.done().ok_or(UNAVAILABLE)?.map_err(error)?;
             if count == 0 {
                 return Err(TIMEOUT);
             }
@@ -385,6 +413,12 @@ impl Device {
                 };
                 return script.run(op, data);
             };
+            if self.class == Serial && op == 5 {
+                let timeout = port.timeout;
+                drop(session);
+                drop(shared);
+                return self.lines(data, timeout);
+            }
             if op == 5 || op == 6 {
                 let io = Arc::clone(&port.io);
                 return preempt::interruptible(
@@ -540,6 +574,57 @@ extern "C" fn roc_device_box(token: u64) -> RocBox {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn overlapped_reads_writes_and_cancel_complete_through_the_reactor() {
+        use std::io::{Read, Write};
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::{Storage::FileSystem::*, System::Pipes::*};
+
+        let name = format!(r"\\.\pipe\roc-device-test-{}", std::process::id());
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: The local pipe is unique to this process. The File takes
+        // ownership of its server handle and the test opens the other end.
+        let server = unsafe {
+            let handle = CreateNamedPipeW(
+                wide.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                4096,
+                4096,
+                0,
+                null(),
+            );
+            assert_ne!(handle, INVALID_HANDLE_VALUE);
+            File::from_raw_handle(handle)
+        };
+        let mut client = File::options().read(true).write(true).open(name).unwrap();
+        let io = Io::new(server).unwrap();
+        let completed = || {
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(done) = io.cell.done() {
+                    return done;
+                }
+                assert!(Instant::now() < until, "completion never arrived");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        io.start(2, vec![0; 64]).unwrap();
+        assert_eq!(io.cell.done(), None);
+        client.write_all(b"abc").unwrap();
+        assert_eq!(completed(), Ok(3));
+        assert_eq!(&*io.bytes.lock().unwrap(), b"abc");
+        io.start(3, b"hi".to_vec()).unwrap();
+        assert_eq!(completed(), Ok(2));
+        let mut output = [0; 2];
+        client.read_exact(&mut output).unwrap();
+        assert_eq!(&output, b"hi");
+        io.start(2, vec![0; 64]).unwrap();
+        io.cancel();
+        assert_eq!(completed(), Err(ERROR_OPERATION_ABORTED));
+    }
+
     #[test]
     fn worker_context_is_required_before_querying_a_driver() {
         assert_eq!(serve(Serial, 0, &[0]), Err(WRONG_CONTEXT));
