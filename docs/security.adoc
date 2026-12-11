@@ -116,7 +116,8 @@ A `Grants.none` app (such as `examples/starter`, `examples/counter`, or `tests/v
 
 | `Grants.audio`
 | Enumerate output devices, play packaged assets or granted file bytes, and send PCM from tasks. Dependencies can make sound. No microphone access.
-| Opening tracks or PCM streams and listing devices return `NotGranted`. Registration is the only link to the WASAPI and Media Foundation backend.
+| Opening tracks or PCM streams and listing devices return `NotGranted`. Only apps that register audio link the WASAPI and audio decoder entry points.
+
 | `Grants.serial`
 | Worker tasks can open and configure the named COM ports, or every port with `AnyPort`. Subscriptions disclose when those ports come and go.
 | Discovery, opening and notifications return `NotGranted`.
