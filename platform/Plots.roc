@@ -7,6 +7,7 @@ import PlotMarket
 import PlotDistribution
 import PlotTrend
 import PlotFlow
+import Scorecards
 
 ## Quantitative plans for Viz.view, table inspection and vector export.
 ## Pass each constructor a frame and keyed observations. All dimensions use DIPs.
@@ -216,4 +217,46 @@ Plots := [].{
 	## Plot a directed supply or transfer network at projected coordinates.
 	flow_map : FlowMapProps -> Try(Viz.Plan, Error)
 	flow_map = PlotFlow.flow_map
+
+	## Options used by scorecard.
+	ScorecardProps : Scorecards.ScorecardProps
+
+	## Options used by kpi_strip.
+	KpiProps : Scorecards.KpiProps
+
+	## Options used by small_multiples.
+	MultipleProps : Scorecards.MultipleProps
+
+	## A measurement, reason for absence or a suppressed value.
+	Amount : Scorecards.Amount
+
+	## Whether a higher or lower value is preferable.
+	Direction : Scorecards.Direction
+
+	## Each independently scaled column has a unit and display convention.
+	Measure : Scorecards.Measure
+
+	## One value or ordered history identified by measure key.
+	Reading : Scorecards.Reading
+
+	## A peer or benchmark with one reading for each column.
+	Participant : Scorecards.Participant
+
+	## An indicator and its reference value.
+	Kpi : Scorecards.Kpi
+
+	## Series with explicit dimension and calendar identifiers.
+	Panel : Scorecards.Panel
+
+	## Align magnitudes, peer ranks, ratings and gaps in trends with fixed benchmark rows.
+	scorecard : ScorecardProps -> Try(Viz.Plan, Error)
+	scorecard = Scorecards.scorecard
+
+	## Compare current values with targets using each measure’s direction and units.
+	kpi_strip : KpiProps -> Try(Viz.Plan, Error)
+	kpi_strip = Scorecards.kpi_strip
+
+	## Validate unit and calendar compatibility before sharing domains across panels.
+	small_multiples : MultipleProps -> Try(Viz.Plan, Error)
+	small_multiples = Scorecards.small_multiples
 }

@@ -16,6 +16,10 @@ PlotFrame := [].{
 		InvalidGeometry(Str),
 		Unbalanced(Str),
 		InvalidStage(Str),
+		InvalidRating(Str),
+		InvalidMeasure(Str),
+		IncompatibleCalendar(Str),
+		IncompatibleUnit(Str),
 		NoIntersection,
 	]
 
