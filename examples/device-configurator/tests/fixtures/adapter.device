@@ -1,0 +1,8 @@
+serial COM7
+lines 0102
+write 50494E47
+read 504F4E47
+flush
+timeout
+read 414243
+disconnect

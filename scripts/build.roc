@@ -19,9 +19,9 @@ zig_version = "0.17.1"
 
 zig_probe_cache = "build/link-inputs/zig-cache"
 
-examples = ["starter", "counter", "files", "http", "appearance", "tcp", "graphics", "fluent", "clipboard-history", "database-browser", "shaders", "system-monitor", "terminal-workspace", "music-player"]
+examples = ["starter", "counter", "files", "http", "appearance", "tcp", "graphics", "fluent", "clipboard-history", "database-browser", "shaders", "system-monitor", "terminal-workspace", "music-player", "device-configurator"]
 
-star_examples = ["starter", "database-browser", "shaders", "system-monitor", "terminal-workspace", "music-player"]
+star_examples = ["starter", "database-browser", "shaders", "system-monitor", "terminal-workspace", "music-player", "device-configurator"]
 
 # The host benchmark app (scripts/bench.roc). It is checked and built for x64
 # alongside the examples, never shipped, and its scenarios run only through the
@@ -113,6 +113,7 @@ BuildError : [
 	UnexpectedWinHttpImports(Str),
 	UnexpectedD3dImports(Str),
 	UnexpectedTcpImports({ dll : Str, path : Str }),
+	UnexpectedDeviceImports({ name : Str, path : Str }),
 	UnexpectedProcessImports({ name : Str, path : Str }),
 	UnexpectedDesktopImports({ name : Str, path : Str }),
 	ZigVersionReadFailed(Str),
@@ -158,6 +159,7 @@ format_build_error = |err| match err {
 	UnexpectedWinHttpImports(path) => "Unexpected WinHTTP import configuration: ${path}"
 	UnexpectedD3dImports(path) => "Unexpected Direct3D import configuration: ${path}"
 	UnexpectedTcpImports({ dll, path }) => "Unexpected TCP import configuration (${dll}): ${path}"
+	UnexpectedDeviceImports({ name, path }) => "Unexpected device import ${name} in ${path}"
 	UnexpectedProcessImports({ name, path }) => "Unexpected process launcher configuration (${name}): ${path}"
 	UnexpectedDesktopImports({ name, path }) => "Unexpected desktop integration import configuration (${name}): ${path}"
 	ZigVersionReadFailed(detail) => "Could not determine the Zig version: ${detail}"
@@ -901,7 +903,7 @@ build! = |roc| {
 	}
 	# The dev backend links every host feature. Audit optional imports in
 	# optimized apps, including a fixture that calls both launch APIs without grants.
-	for example in ["starter", "http", "files", "tcp", "system-monitor", "terminal-workspace", "music-player", "shaders", "database-browser"] {
+	for example in ["starter", "http", "files", "tcp", "system-monitor", "terminal-workspace", "music-player", "shaders", "database-browser", "device-configurator"] {
 		app_tool!(roc, "examples/${example}", ["build", "--target", "x64mingw", "--profile", "size"])?
 		check_linked_features!("examples/${example}/build/x64mingw/${example}.exe", example)?
 	}
@@ -965,6 +967,13 @@ check_linked_features! = |path, example| {
 	# Every app imports kernel32. Check individual functions to distinguish
 	# shared process support from the ConPTY entry points.
 	text = Str.from_utf8_lossy(bytes)
+	# SetupAPI and HID resolve at run time. Check their export names as
+	# well as the serial and notification imports retained by the linker.
+	for name in ["SetupDiGetClassDevsW", "HidD_GetAttributes", "HidD_GetFeature", "SetCommState", "RegisterDeviceNotificationW", "UnregisterDeviceNotification"] {
+		if text.contains(name) != (example == "device-configurator") {
+			return Err(UnexpectedDeviceImports({ name, path }))
+		}
+	}
 	# Both media backends load System32 exports dynamically. An optimized
 	# binary includes only the entry points for the grants it requested.
 	for (name, granted) in [

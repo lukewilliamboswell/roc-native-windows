@@ -58,6 +58,9 @@ See link:0.4.0.adoc[the 0.4.0 release notes] for changes in that version.
   reports with HID collections under `Grants.hid`. Both grants limit
   discovery, connection notifications and I/O to the devices you specify.
   Specs can replay device traffic and disconnections without hardware.
+  Run `blueprint run example -- device-configurator` to configure a port,
+  exchange hex or text messages and inspect HID reports. Start with the
+  virtual echo device before connecting hardware.
 
 * Use `Audio.open` with `Grants.audio` to play an asset or a file through
   Media Foundation. You can seek, select an output device and subscribe
