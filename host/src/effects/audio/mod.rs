@@ -3,9 +3,8 @@
 mod decode;
 mod native;
 mod pcm;
-mod stream;
 
-use super::{Effects, Outcome, WorkOptions, files, handles};
+use super::{Effects, FileSlice, Outcome, WorkOptions, handles};
 use crate::wire::{EFFECT_NODE, Reader, put_str, service_answer};
 use host_handles::slot::{Destroy, KindSpec, Owner, Sharing};
 use host_handles::table::KindTable;
@@ -28,7 +27,7 @@ const MAX_OUTPUTS: u32 = 32;
 
 struct AudioVtable {
     devices: fn() -> Result<Vec<u8>, u8>,
-    track: fn(Input) -> Result<Lease, u8>,
+    track: fn(FileSlice) -> Result<Lease, u8>,
     pcm: fn(Format, String) -> Result<Lease, u8>,
 }
 static API: OnceLock<AudioVtable> = OnceLock::new();
@@ -306,37 +305,20 @@ fn track_handle(handles: &[u64]) -> Option<Arc<Lease>> {
         .ok()
 }
 
-#[derive(Clone)]
-struct Input {
-    entry: files::Entry,
-    start: u64,
-    len: u64,
-}
-
 enum Source {
     Asset(String),
-    File(Input),
+    File(FileSlice),
 }
 
 impl Source {
-    fn open(self) -> Result<Input, u8> {
+    fn open(self) -> Result<FileSlice, u8> {
         let input = match self {
             Self::Asset(alias) => {
-                let entry = files::Entry::open_asset(&format!("asset-ref:{alias}"))
-                    .map_err(|_| UNREADABLE)?;
-                Input {
-                    start: 0,
-                    len: entry.size,
-                    entry,
-                }
+                FileSlice::asset(&format!("asset-ref:{alias}")).ok_or(UNREADABLE)?
             }
             Self::File(input) => input,
         };
-        if input.len == 0
-            || input.start > input.entry.size
-            || input.len > input.entry.size - input.start
-            || input.entry.folder.is_some()
-        {
+        if input.len() == 0 {
             return Err(UNREADABLE);
         }
         Ok(input)
@@ -383,11 +365,11 @@ impl Effects {
             (OPEN, [token]) => {
                 let start = reader.u64()?;
                 let len = reader.u64()?;
-                let Ok(entry) = files::resolve(*token) else {
+                let Some(input) = FileSlice::media(*token, start, len) else {
                     self.answer(id, error(UNREADABLE));
                     return Ok(());
                 };
-                Some(Source::File(Input { entry, start, len }))
+                Some(Source::File(input))
             }
             (WATCH, [_]) | (DEVICES, []) => None,
             _ => return Err("unexpected audio handles".into()),

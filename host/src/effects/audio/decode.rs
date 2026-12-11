@@ -1,6 +1,6 @@
 //! Media Foundation, confined to the decoder thread. Only the four
 //! factory functions and startup/shutdown need entrypoints, the rest is COM.
-use super::{Format, Input, Shared, Status, native::library, stream::Stream};
+use super::{FileSlice, Format, Shared, Status, native::library};
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::{Arc, OnceLock, atomic::Ordering};
@@ -88,10 +88,10 @@ pub(super) struct Decoder {
 }
 
 impl Decoder {
-    pub(super) fn open(input: Input) -> Result<Self> {
+    pub(super) fn open(input: FileSlice) -> Result<Self> {
         let runtime = Runtime::start()?;
         let api = runtime.0;
-        let stream = Stream::wrap(input);
+        let stream = input.into_media_stream();
         // SAFETY: each factory initializes an owned COM reference on success.
         // All objects are dropped before the matching MFShutdown.
         unsafe {
@@ -271,7 +271,7 @@ mod tests {
                 .join("../examples/music-player/assets/tracks")
                 .join(name);
             let entry = Entry::open_picked(&path).unwrap();
-            let mut reader = Decoder::open(Input {
+            let mut reader = Decoder::open(FileSlice {
                 start: 0,
                 len: entry.size,
                 entry,

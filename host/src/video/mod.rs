@@ -2,7 +2,6 @@
 mod bridge;
 pub(crate) use bridge::{Bridge, View};
 mod native;
-mod stream;
 
 use crate::effects::FileSlice;
 use windows_core::{IUnknown, Result};

@@ -1,6 +1,6 @@
 //! Windowless Media Engine playback. Only the grant registration points at
 //! this constructor. Neither the dispatcher nor the compositor links MF.
-use super::{Controls, Driver, Fit, Seek, Status, stream};
+use super::{Controls, Driver, Fit, Seek, Status};
 use crate::effects::FileSlice;
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -123,7 +123,7 @@ pub(super) fn open(input: FileSlice) -> Result<Box<dyn Driver>> {
     }
     .into();
     let name = BSTR::from(format!("clip.{}", input.extension()));
-    let stream = stream::open(input);
+    let stream = input.into_media_stream();
     // SAFETY: The UI thread owns the COM interfaces and uses the same
     // protected D3D11 device as DirectComposition. Successful MFCreate calls
     // transfer one owned reference into the corresponding interface.

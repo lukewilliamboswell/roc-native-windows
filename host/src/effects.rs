@@ -16,6 +16,7 @@ pub(crate) mod heap;
 mod http;
 mod images;
 mod job_input;
+mod media_stream;
 mod pickers;
 mod pool;
 pub(crate) mod preempt;
@@ -3895,6 +3896,7 @@ pub(crate) fn resolve_raster(
 /// A byte range of a file capability, checked on the window thread and
 /// read later on a worker (`buffer_bridge`). It holds the file open, so
 /// Roc may drop its handle once the command is sent.
+#[derive(Clone)]
 pub(crate) struct FileSlice {
     entry: files::Entry,
     start: u64,
@@ -3913,7 +3915,7 @@ impl FileSlice {
     }
 }
 
-/// A video decoder requests bounded blocks, so the file itself can exceed
+/// Media decoders request bounded blocks, so the file itself can exceed
 /// the limit for a single in-memory read. Keep the original open file.
 impl FileSlice {
     #[cfg(test)]
@@ -3928,7 +3930,7 @@ impl FileSlice {
         }
     }
 
-    pub(crate) fn video(token: u64, start: u64, len: u64) -> Option<Self> {
+    pub(crate) fn media(token: u64, start: u64, len: u64) -> Option<Self> {
         let entry = files::resolve(token).ok()?;
         if entry.folder.is_some() || entry.image.is_some() || start.checked_add(len)? > entry.size {
             return None;
@@ -3952,12 +3954,6 @@ impl FileSlice {
             .and_then(|s| s.to_str())
             .filter(|ext| ext.len() <= 12 && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
             .unwrap_or("mp4")
-    }
-
-    pub(crate) fn read_block(&self, offset: u64, size: u32) -> std::io::Result<Vec<u8>> {
-        let amount = u64::from(size).min(self.len.saturating_sub(offset));
-        self.entry
-            .read_range(self.start + offset.min(self.len), amount)
     }
 }
 

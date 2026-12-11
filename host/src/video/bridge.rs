@@ -246,7 +246,7 @@ impl Bridge {
         let source = match (body.u8()?, handles) {
             (0, []) => Source::Empty,
             (1, []) => Source::Asset(body.str()?),
-            (2, [token]) => Source::File(FileSlice::video(*token, body.u64()?, body.u64()?)),
+            (2, [token]) => Source::File(FileSlice::media(*token, body.u64()?, body.u64()?)),
             _ => return Err("invalid video binding".into()),
         };
         if let Some(view) = self.views.get(&key) {

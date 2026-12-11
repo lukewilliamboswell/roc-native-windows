@@ -1,7 +1,7 @@
 //! WASAPI shared-mode output. Each client, endpoint watcher and render
 //! callback stays in its originating COM apartment.
 use super::{
-    Format, Input, Lease, REFUSED, Shared, Status, UNAVAILABLE, UNSUPPORTED, decode::Decoder,
+    FileSlice, Format, Lease, REFUSED, Shared, Status, UNAVAILABLE, UNSUPPORTED, decode::Decoder,
 };
 use std::sync::{
     Arc, OnceLock,
@@ -98,7 +98,7 @@ pub(super) fn devices() -> Result<Vec<u8>, u8> {
     enumerate().map_err(|_| UNAVAILABLE)
 }
 
-pub(super) fn track(input: Input) -> Result<Lease, u8> {
+pub(super) fn track(input: FileSlice) -> Result<Lease, u8> {
     let (send, ready) = mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("audio decoder".into())
