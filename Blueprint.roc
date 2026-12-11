@@ -2,7 +2,12 @@ app [config] { pf: platform "https://github.com/lukewilliamboswell/roc-blueprint
 
 import pf.Recipes
 
-tooling = { compiler: "nightly-2026-12-09-43f9ac8" }
+# TODO(roc-lang/roc#13736): nightlies from 2026-11-27 (f79ae91) through at
+# least 2026-12-09 (43f9ac8) miscompile the files, http, programs, starter and
+# tcp examples ("ARC field take consumed an absent committed field place" in the
+# -safe builds; an access violation in release builds) and the fluent and
+# graphics dev builds crash at startup. Move past 890d6c8 once a nightly fixes it.
+tooling = { compiler: "nightly-2026-11-26-890d6c8" }
 
 docs_tool = |system|
 	if (system == "x86_64-windows") Unavailable else Recipes.file("https://github.com/lukewilliamboswell/roc-automation/releases/download/tools-0.12.1/roc-docs-{system}")(system)
