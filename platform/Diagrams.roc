@@ -3,6 +3,7 @@ import DiagramStrategy
 import DiagramSchedule
 import DiagramGraph
 import Viz
+import Charts
 
 ## Diagrams turn business keys and relationships into a shared vector plan.
 ##
@@ -102,6 +103,23 @@ Diagrams := [].{
 				columns: ["Parent", "Relationship", "Detail", "Branch"],
 			},
 		)
+	}
+
+	## Follow the primary organisation tree, then place dashed reporting
+	## relationships on the same cards. Reserve the reports-to/ key prefix
+	## for primary relationships. Data rows list people first, then links.
+	OrganisationProps := { title : Str, root : Str, nodes : List(DiagramLayout.Node), secondary : List(DiagramGraph.ReportingLink) ?? [], collapsed : List(Str) ?? [], direction : DiagramLayout.Direction ?? TopDown, revision : U64 ?? 0 }
+	organisation : OrganisationProps -> Try(Viz.Plan, Error)
+	organisation = |props| {
+		layout = DiagramGraph.reporting({ root: props.root, nodes: props.nodes, direction: props.direction, collapsed: props.collapsed }, props.secondary)?
+		graph = drawing(layout, { title: props.title, revision: props.revision })
+		rows = graph.rows.map_with_index(
+			|row, index| match layout.cards.get(index) {
+				Ok(card) => { ..row, cells: ["Employee", card.vertex.owner, card.vertex.detail] }
+				Err(_) => row
+			},
+		)
+		Ok({ ..graph, rows, description: "${layout.cards.len().to_str()} visible people. Dashed lines show secondary reporting relationships.", columns: ["Role", "Manager", "Detail"] })
 	}
 
 	## A threshold belongs to the upper interval. The range is closed at
@@ -313,6 +331,7 @@ Diagrams := [].{
 			}
 			$rows = $rows.append(Viz.Row.{ key: vertex.key, label: vertex.label, cells: [role, vertex.owner, vertex.detail] })
 		}
+		names = placed.cards.fold(Dict.empty(), |dict, item| dict.insert(item.vertex.key, item.vertex.label))
 		for link in placed.links {
 			edge = link.edge
 			marked_link = marked.contains(edge.key) or (marked.contains(edge.source) and marked.contains(edge.target))
@@ -337,7 +356,9 @@ Diagrams := [].{
 			} else {
 				"Flow"
 			}
-			description = Str.join_with([relation, edge.source, "→", edge.target, edge.label].drop_if(Str.is_empty), " ")
+			source = names.get(edge.source) ?? edge.source
+			target = names.get(edge.target) ?? edge.target
+			description = Str.join_with([relation, source, "→", target, edge.label].drop_if(Str.is_empty), " ")
 			if link.points.len() > 1 {
 				route = path_mark(link.points, { token, stroke: if (marked_link) 3.0 else 1.6, dash })
 				$marks = $marks.append({ ..route, key: edge.key, label: description })
@@ -353,7 +374,7 @@ Diagrams := [].{
 				}
 				_ => {}
 			}
-			$rows = $rows.append(Viz.Row.{ key: edge.key, label: "${edge.source} → ${edge.target}", cells: [relation, "", edge.label] })
+			$rows = $rows.append(Viz.Row.{ key: edge.key, label: "${source} → ${target}", cells: [relation, "", edge.label] })
 		}
 		issues = placed.warnings.map(
 			|warning| match warning {
@@ -446,7 +467,7 @@ Diagrams := [].{
 			)
 		}
 		{ x, y, w, h } = props.visible
-		border = Viz.Mark.{ shape: Line([{ x, y }, { x: x + w, y }, { x: x + w, y: y + h }, { x, y: y + h }, { x, y }]), token: "@viz.negative", stroke: 2.0 }
+		border = Viz.Mark.{ foreground: Bool.True, shape: Line([{ x, y }, { x: x + w, y }, { x: x + w, y: y + h }, { x, y: y + h }, { x, y }]), token: "@viz.negative", stroke: 2.0 }
 		Viz.Plan.{ title: props.title, width: placed.width.to_f32_wrap(), height: placed.height.to_f32_wrap(), marks: $marks.append(border), columns: ["Owner"], rows: placed.cards.map(|c| Viz.Row.{ key: c.vertex.key, label: c.vertex.label, cells: [c.vertex.owner] }) }
 	}
 
@@ -491,7 +512,7 @@ Diagrams := [].{
 			$locations = $locations.insert(actor.key, $x)
 			x = $x
 			$marks = $marks.append(Viz.Mark.{ shape: Line([{ x, y: 40.0 }, { x, y: height - 10.0 }]), token: "@viz.axis", dash: [4.0, 4.0] })
-				.append(Viz.Mark.{ shape: Box({ x: x - $width * 0.5 + 4.0, y: 6.0, w: $width - 8.0, h: 34.0 }), key: actor.key, label: actor.label, token: "@viz.1*0.16" })
+				.append(Viz.Mark.{ shape: Box({ x: x - $width * 0.5 + 4.0, y: 6.0, w: $width - 8.0, h: 34.0 }), token: "@viz.1*0.16" })
 				.append(Viz.Mark.{ shape: Text({ x, y: 23.0, text: actor.label, size: 13.0 }), token: "@viz.label" })
 			$x = $x + $width
 		}
@@ -531,8 +552,10 @@ Diagrams := [].{
 				"Reply"
 			}
 			path = path_mark(points, { token, dash: if (msg.style == Call) [] else [5.0, 3.0] })
+			caption_width = Viz.measure(msg.label, 12.0) + 8.0
 			$marks = $marks.append({ ..path, key: msg.key, label: "${stamp} ${msg.source} → ${msg.target} ${msg.label}" })
 				.append(Viz.Mark.{ shape: Text({ x: 8.0, y: y - 4.0, anchor: Left, text: stamp, size: 11.0 }), token: "@viz.label" })
+				.append(Viz.Mark.{ shape: Box({ x: (left + right - caption_width) * 0.5, y: y - 21.0, w: caption_width, h: 18.0 }), token: "@viz.paper" })
 				.append(Viz.Mark.{ shape: Text({ x: (left + right) * 0.5, y: y - 12.0, text: msg.label }), token: "@viz.label" })
 			$marks = arrow($marks, { points, token })
 			$rows = $rows.append(Viz.Row.{ key: msg.key, label: msg.label, cells: [stamp, msg.source, msg.target, style] })
@@ -540,6 +563,42 @@ Diagrams := [].{
 		Ok(
 			Viz.Plan.{ title: props.title, width: $x - $width * 0.5 + 10.0, height, revision: props.revision, marks: $marks, description: "Ordered hand-offs. Replies use dashed arrows.", columns: ["When", "From", "To", "Message"], rows: $rows },
 		)
+	}
+
+	## Reuse Gantt task identifiers as decimal business keys. Group numbers
+	## become lane owners. The schedule uses the original UTC timestamps.
+	GanttInput := { title : Str, tasks : List(Charts.GanttTask), dependencies : List(Charts.GanttDependency) ?? [], calendar : DiagramSchedule.Calendar ?? Elapsed }
+
+	from_gantt : GanttInput -> DiagramSchedule.Props
+	from_gantt = |props| {
+		tasks = props.tasks.map(
+			|task| DiagramSchedule.Task.{
+				key: task.id.to_str(),
+				label: task.label,
+				owner: "Group ${task.group.to_str()}",
+				start_ms: task.start_ms,
+				end_ms: task.end_ms,
+				kind: if (task.milestone) Milestone else Task,
+				progress: if (task.milestone) Unknown else Fraction(task.progress),
+			},
+		)
+		dependencies = props.dependencies.map(
+			|dep| {
+				source = dep.from_id.to_str()
+				target = dep.to_id.to_str()
+				{ key: "${source}->${target}", source, target }
+			},
+		)
+		DiagramSchedule.Props.{ title: props.title, tasks, dependencies, calendar: props.calendar }
+	}
+
+	## Project the same schedule onto a dependency graph. Use Graph.loops
+	## and Graph.trace before placing it to inspect a blocking hand-off.
+	dependency_graph : DiagramSchedule.Props -> DiagramGraph.Input
+	dependency_graph = |props| {
+		nodes = props.tasks.map(|task| DiagramGraph.Vertex.{ key: task.key, label: task.label, owner: task.owner, role: if (task.kind == Milestone) End else Step })
+		edges = props.dependencies.map(|link| DiagramGraph.Edge.{ key: link.key, source: link.source, target: link.target })
+		{ nodes, edges }
 	}
 
 	## Workday arithmetic and typed milestone or task inputs.
@@ -700,6 +759,41 @@ expect {
 				_ => Bool.False
 			},
 		)
+		Err(_) => Bool.False
+	}
+}
+
+## One Gantt source can drive both a timeline and an impact trace.
+expect {
+	input = Diagrams.from_gantt({
+		title: "Cutover",
+		tasks: [
+			{ id: 4, label: "Check", start_ms: 0, end_ms: 1000, progress: 0.25 },
+			{ id: 7, label: "Ship", start_ms: 1000, end_ms: 1000, milestone: Bool.True },
+		],
+		dependencies: [{ from_id: 4, to_id: 7 }],
+	})
+	graph = Diagrams.dependency_graph(input)
+	DiagramGraph.trace(graph, { key: "7", direction: Upstream }) == Ok(["7", "4"])
+		and match Diagrams.roadmap(input) {
+			Ok(plan) => plan.rows.map(|r| r.key) == ["4", "7", "4->7"] and plan.rows.first().map_ok(|row| row.cells.last()) == Ok(Ok("0.25"))
+			Err(_) => Bool.False
+		}
+}
+
+## Employee rows remain unique when the same manager receives a cross-link.
+expect {
+	match Diagrams.organisation({
+		title: "Organisation",
+		root: "hq",
+		nodes: [
+			{ key: "hq", label: "HQ" },
+			{ key: "sales", label: "Sales", parent: Parent("hq") },
+			{ key: "ops", label: "Ops", parent: Parent("hq") },
+		],
+		secondary: [{ key: "support", employee: "sales", manager: "ops", label: "Field" }],
+	}) {
+		Ok(plan) => plan.rows.count_if(|row| row.cells.first() == Ok("Employee")) == 3 and plan.rows.any(|row| row.cells.last() == Ok("Field"))
 		Err(_) => Bool.False
 	}
 }

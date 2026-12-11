@@ -110,9 +110,13 @@ Order := [].{
 		} else {
 			full
 		}
+		key = match visible.edges.find_first(|edge| edge.key == props.key) {
+			Ok(edge) => if (props.upstream) edge.target else edge.source
+			Err(_) => props.key
+		}
 		Diagrams.Graph.trace(
 			visible,
-			{ key: props.key, direction: if (props.upstream) Upstream else Downstream },
+			{ key, direction: if (props.upstream) Upstream else Downstream },
 		) ?? [props.key]
 	}
 

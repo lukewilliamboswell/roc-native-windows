@@ -159,6 +159,79 @@ DiagramGraph := [].{
 		}
 	}
 
+	## Keep all supplied card centres fixed and route the relationships.
+	## The drawing origin maps local plan coordinates back to world DIPs.
+	manual : Input -> Try(Drawing, Error)
+	manual = |graph| {
+		indexed = index_graph(graph)?
+		var $points = []
+		for node in graph.nodes {
+			match node.position {
+				Pinned(point) => {
+					$points = $points.append(point)
+				}
+				_ => return Err(Unsatisfiable([node.key]))
+			}
+		}
+		routed = route(indexed, $points)?
+		assemble(indexed, { layout: routed.layout, labels: routed.label_anchors, backwards: [], groups: [], warnings: [] })
+	}
+
+	ReportingLink : { key : Str, employee : Str, manager : Str, label : Str }
+
+	## Place one card per employee by their primary reporting line. Then route
+	## additional relationships without changing the headcount or hierarchy.
+	reporting : DiagramLayout.TreeProps, List(ReportingLink) -> Try(Drawing, Error)
+	reporting = |props, additional| {
+		tree = DiagramLayout.tree(props)?
+		members = props.nodes.fold(Set.empty(), |keys, node| keys.insert(node.key))
+		var $keys = members
+		var $cards = []
+		var $edges = []
+		var $visible = Set.empty()
+		for branch in tree.branches {
+			node = branch.node
+			$visible = $visible.insert(node.key)
+			rect = branch.rect
+			owner = match node.parent {
+				Root => ""
+				Parent(manager) => manager
+			}
+			label = if (branch.disclosure == Closed) "+ ${node.label}" else node.label
+			$cards = $cards.append(Vertex.{ key: node.key, label, detail: node.detail, owner, metrics: Measured({ width: rect.w - 36, height: rect.h - 20 }), position: Pinned({ x: rect.x + rect.w * 0.5, y: rect.y + rect.h * 0.5 }) })
+			if !owner.is_empty() {
+				key = "reports-to/${node.key}"
+				if $keys.contains(key) {
+					return Err(DuplicateKey(key))
+				}
+				$keys = $keys.insert(key)
+				$edges = $edges.append(Edge.{ key, source: node.key, target: owner })
+			}
+		}
+		for link in additional {
+			if link.key.is_empty() {
+				return Err(EmptyKey)
+			}
+			if $keys.contains(link.key) {
+				return Err(DuplicateKey(link.key))
+			}
+			$keys = $keys.insert(link.key)
+			if !members.contains(link.employee) {
+				return Err(MissingNode(link.employee))
+			}
+			if !members.contains(link.manager) {
+				return Err(MissingNode(link.manager))
+			}
+			if link.employee == link.manager {
+				return Err(Cycle([link.employee, link.employee]))
+			}
+			if $visible.contains(link.employee) and $visible.contains(link.manager) {
+				$edges = $edges.append({ key: link.key, source: link.employee, target: link.manager, label: link.label, kind: Secondary })
+			}
+		}
+		manual({ nodes: $cards, edges: $edges })
+	}
+
 	## The first occurrence of each owner determines lane order. Place
 	## hand-offs left to right. Declare a retry or other backward edge as
 	## Feedback, or point it to an earlier step in source order.
@@ -307,11 +380,11 @@ DiagramGraph := [].{
 
 	## Coordinate a layered drawing across nested group boundaries. Owner
 	## names refer to container keys. Grouped placement allocates automatic
-	## ports, so reject incompatible pins and manual attachments up front.
+	## ports. Pins anchor the nested layout as one unit.
 	architecture : Input, { groups : List(Container), direction : DiagramLayout.Direction } -> Try(Drawing, Error)
 	architecture = |graph, props| {
 		indexed = index_graph(graph)?
-		if !indexed.constraints.is_empty() {
+		if !indexed.attachments.is_empty() {
 			return Err(Unsatisfiable(indexed.constraints))
 		}
 		var $groups = Dict.empty()
@@ -416,7 +489,25 @@ DiagramGraph := [].{
 			box = result.groups.get($regions.len() + 1) ? |_| MissingOwner(key)
 			$regions = $regions.append({ key, label: group.label, rect: { x: box.x, y: box.y, w: box.width, h: box.height } })
 		}
-		assemble(indexed, { layout: result.layout, labels: result.label_anchors, backwards: result.backward_edges, groups: $regions, warnings: [] })
+		drawing = assemble(indexed, { layout: result.layout, labels: result.label_anchors, backwards: result.backward_edges, groups: $regions, warnings: [] })?
+		# Move the nested layout as a unit. Several anchors can agree, but a
+		# conflicting pin must never push a card outside its containing team.
+		var $offset = None
+		for pin in indexed.pins {
+			position = result.layout.positions.get(pin.node) ? |_| Unsatisfiable(indexed.constraints)
+			delta = { x: pin.x - position.x, y: pin.y - position.y }
+			match $offset {
+				None => {
+					$offset = At(delta)
+				}
+				At(previous) if (previous.x - delta.x).abs() > 0.00001 or (previous.y - delta.y).abs() > 0.00001 => return Err(Unsatisfiable(indexed.constraints))
+				_ => {}
+			}
+		}
+		match $offset {
+			None => Ok(drawing)
+			At(offset) => Ok({ ..drawing, origin: { x: drawing.origin.x + offset.x, y: drawing.origin.y + offset.y } })
+		}
 	}
 
 }
@@ -742,5 +833,33 @@ expect {
 				and result.cards.all(|card| card.rect.y >= outer.rect.y and card.rect.y + card.rect.h <= outer.rect.y + outer.rect.h)
 			_ => Bool.False
 		}
+	}
+}
+
+## A dotted reporting line does not create another employee.
+expect {
+	props = DiagramLayout.TreeProps.{
+		root: "hq",
+		direction: TopDown,
+		nodes: [
+			{ key: "hq", label: "HQ" },
+			{ key: "sales", label: "Sales", parent: Parent("hq") },
+			{ key: "rep", label: "Rep", parent: Parent("sales") },
+			{ key: "ops", label: "Ops", parent: Parent("hq") },
+		],
+	}
+	links = [{ key: "field", employee: "rep", manager: "ops", label: "Field" }]
+	match (DiagramGraph.reporting(props, links), DiagramGraph.reporting({ ..props, collapsed: ["sales"] }, links)) {
+		(Ok(full), Ok(folded)) => full.cards.len() == 4 and full.links.len() == 4 and full.links.any(|l| l.edge.kind == Secondary and l.edge.label == "Field") and folded.cards.len() == 3 and folded.links.len() == 2
+		_ => Bool.False
+	}
+}
+
+## A grouped pin anchors the complete architecture in world coordinates.
+expect {
+	graph = { nodes: [DiagramGraph.Vertex.{ key: "a", label: "Store", owner: "site", position: Pinned({ x: 125, y: 25 }) }], edges: [] }
+	match DiagramGraph.architecture(graph, { groups: [{ key: "site", label: "Site" }], direction: TopDown }) {
+		Ok(result) => result.cards.all(|card| card.rect.x + card.rect.w * 0.5 + result.origin.x == 125 and card.rect.y + card.rect.h * 0.5 + result.origin.y == 25)
+		Err(_) => Bool.False
 	}
 }

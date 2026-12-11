@@ -26,6 +26,11 @@ term	api	Canvas.Geometry	Canvas/#Canvas.Geometry	svg path vector shapes polygons
 term	api	Canvas.data_table	Canvas/#Canvas.data_table	accessible companion table screen reader data
 term	api	Charts	Charts/	statistical chart line area bar histogram scatter bubble donut pie heatmap waterfall box gantt sparkline bullet legend
 term	api	Charts.Core	Charts/#Charts.Core	scales ticks decimation svg export vector scene custom plot
+term	api	Viz	Viz/	mark annotation plan revision selection keyboard business key SVG label measurement accessibility
+term	api	Plots	Plots/	forecast tornado sensitivity cohort distribution portfolio funnel Sankey beeswarm treemap scorecard KPI violin mosaic choropleth
+term	api	Diagrams	Diagrams/	drivers organization hierarchy swimlane process dependency graph layout roadmap network topology schedule milestone
+term	api	Evidence	Evidence/	calculation formula sum difference ratio units estimate provenance source assumptions
+term	api	Reports	Reports/	snapshot workbook spreadsheet Excel Word CSV report XLSX DOCX PDF export editable drawing
 term	api	Dashboard	Dashboard/	adaptive shell navigation view command bar command palette drawer toast kpi gauge status bar breakpoints density
 term	api	Format	Format/	locale number currency compact si percent delta bytes duration date csv tsv
 term	api	Forms	Forms/	form layout validation check number_box masked_text_field tag_picker date_range_picker date_time_picker undo stack wizard

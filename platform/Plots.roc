@@ -10,7 +10,10 @@ import PlotFlow
 import Scorecards
 
 ## Quantitative plans for Viz.view, table inspection and vector export.
-## Pass each constructor a frame and keyed observations. All dimensions use DIPs.
+##
+## **When to use:** Compare scenarios, distributions, time series or market shares.
+## **Where to start:** Choose a constructor such as `Plots.tornado` and pass a
+## frame and keyed observations. All dimensions use DIPs.
 ## The plan contains semantic rows even when labels do not fit.
 Plots := [].{
 
