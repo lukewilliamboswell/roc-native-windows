@@ -75,3 +75,7 @@ See link:0.4.0.adoc[the 0.4.0 release notes] for changes in that version.
   Windows codecs determine which files play.
   Run `blueprint run example -- video-player` for a ten-second sync test
   with a tone and flash on each second. The clip starts with sound.
+
+* The CLI's `speed` profile now passes `--specialize=no` with `--opt=speed`.
+  This avoids a Roc 0.1.0 compiler crash when building apps such as
+  Counter and Music Player. The `size` and `dev` profiles are unchanged.

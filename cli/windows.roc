@@ -1975,6 +1975,25 @@ build_in! = |target, settings, profile, variant, parent| {
 	Ok({ dir, name, target, variant })
 }
 
+# Roc 0.1.0 crashes in lambda_solve with the default speed flags even
+# when building Counter. Keep LLVM speed optimizations and use the same
+# lowering as the size profile until the compiler can specialize this app.
+compiler_flags : BuildProfile -> List(Str)
+compiler_flags = |profile| match profile {
+	Shipping(Speed) | ScenarioRunner(Speed) => ["--opt=speed", "--specialize=no"]
+	Shipping(Size) | ScenarioRunner(Size) => ["--opt=size"]
+	Shipping(Dev) | ScenarioRunner(Dev) | Development => ["--opt=dev"]
+}
+
+## A speed scenario uses the same lowering as a shipping executable.
+expect {
+	flags = compiler_flags(Shipping(Speed))
+	flags == ["--opt=speed", "--specialize=no"] and flags == compiler_flags(ScenarioRunner(Speed))
+}
+
+## Size and development builds keep their compiler defaults.
+expect compiler_flags(Shipping(Size)) == ["--opt=size"] and compiler_flags(Development) == ["--opt=dev"]
+
 stage_build! : Str, Str, Str, Str, Str, AppMetadata, BuildProfile, Variant => Try({}, _)
 stage_build! = |entry, name, target, stage, dir, settings, profile, variant| {
 	fresh = "${stage}/candidate"
@@ -1988,16 +2007,11 @@ stage_build! = |entry, name, target, stage, dir, settings, profile, variant| {
 		Ok(asset) => icon_resource_types(read_icon!(fresh, catalog.get(asset) ?? asset)?)
 	}
 	program = "${fresh}/${name}.exe"
-	optimization = match profile {
-		Shipping(Speed) | ScenarioRunner(Speed) => "speed"
-		Shipping(Size) | ScenarioRunner(Size) => "size"
-		Shipping(Dev) | ScenarioRunner(Dev) | Development => "dev"
-	}
 	# The variant is copied after the assets, just before Roc reads it, and
 	# checked again afterwards: another build in this folder may have
 	# replaced config/selected/ while Roc was reading it.
 	selection = select_variant!(variant, stage)?
-	compiled = roc!(["build", entry, "--target=${target}", "--opt=${optimization}", "--output=${program}"], "build")
+	compiled = roc!(["build", entry, "--target=${target}"].concat(compiler_flags(profile)).append("--output=${program}"), "build")
 	verify_variant!(selection)?
 	compiled?
 	image = Path.utf8(program)

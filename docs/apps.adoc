@@ -57,18 +57,14 @@ a custom platform, pass `init --platform <platform/main.roc-or-bundle-URL>`.
 == Choose a build profile
 
 `build` and `package` accept `--profile dev`, `--profile size` and
-`--profile speed`. `speed` is the default and passes `--opt=speed` to Roc.
-`size` passes `--opt=size`, and `dev` uses the Roc dev backend, which builds
-in about a second but makes a larger, slower executable. `test` builds its
-scenario executable with `dev` unless you pass `--profile`. With the tested
-compiler, `speed` can miscompile `List.map`
-over a list of UI elements or signals
-(https://github.com/roc-lang/roc/issues/13391[roc-lang/roc#13391]), and on
-larger applications (roughly 10k LOC and above) `--profile speed` can also
-hit high compiler memory usage or out-of-memory failures. Prefer
-`--profile size` for shipping large applications, or when an app crashes
-while mounting under `speed` but not under `size` (building lists with a
-fold also avoids `#13391`).
+`--profile speed`. The default `speed` profile passes `--opt=speed` and
+`--specialize=no` to Roc. This keeps LLVM speed optimizations and avoids a
+crash in Roc 0.1.0's lambda-set solver. If you invoke `roc build` directly,
+include both flags. Specialization can also miscompile `List.map` over UI
+elements or signals (https://github.com/roc-lang/roc/issues/13391[roc-lang/roc#13391]).
+
+Use `size` for smaller executables and `dev` for fast builds during
+development. `test` uses `dev` unless you specify another profile.
 
 [WARNING]
 ====
