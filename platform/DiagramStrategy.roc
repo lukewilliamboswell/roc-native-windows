@@ -157,7 +157,7 @@ DiagramStrategy := [].{
 			mask = $membership.get(key) ? |_| MissingNode(key)
 			$counts = $counts.insert(mask, ($counts.get(mask) ?? 0.U64) + 1)
 			label = $names.get(key) ? |_| MissingNode(key)
-			names = props.segments.keep_if(|segment| segment.members.any(|member| member.key == key)).map(|s| s.label)
+			names = props.segments.map_with_index(|segment, i| (segment.label, [1.U64, 2, 4].get(i) ?? 1)).keep_if(|(_, bit)| (mask // bit) % 2 == 1).map(|(title, _)| title)
 			$rows = $rows.append(Viz.Row.{ key, label, cells: [Str.join_with(names, ", ")] })
 		}
 		triple = props.segments.len() == 3

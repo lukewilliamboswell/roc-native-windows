@@ -2,6 +2,7 @@ import DiagramLayout
 import DiagramStrategy
 import DiagramSchedule
 import DiagramGraph
+import DiagramState
 import Viz
 import Charts
 
@@ -471,6 +472,47 @@ Diagrams := [].{
 		Viz.Plan.{ title: props.title, width: placed.width.to_f32_wrap(), height: placed.height.to_f32_wrap(), marks: $marks.append(border), columns: ["Owner"], rows: placed.cards.map(|c| Viz.Row.{ key: c.vertex.key, label: c.vertex.label, cells: [c.vertex.owner] }) }
 	}
 
+	## Replay accepted transitions to drive an event list or an inspector.
+	Machine : DiagramState
+	TransitionProps := {
+		title : Str,
+		model : DiagramState.Model,
+		history : List(Str) ?? [],
+		direction : DiagramLayout.Direction ?? LeftToRight,
+		revision : U64 ?? 0,
+	}
+
+	## Highlight the current state after replaying transition keys. Event
+	## captions include guard descriptions. Unreachable states stay in the
+	## diagram with a keyed diagnostic. Use Machine.replay to drive navigation.
+	transitions : TransitionProps -> Try(Viz.Plan, Error)
+	transitions = |props| {
+		run = DiagramState.replay(props.model, props.history)?
+		placed = DiagramGraph.directed(run.graph, props.direction)?
+		plan = drawing(placed, { title: props.title, revision: props.revision, highlight: [run.current] })
+		unreachable = run.unreachable.fold(Set.empty(), |keys, key| keys.insert(key))
+		available = run.available.fold(Set.empty(), |keys, key| keys.insert(key))
+		rows = plan.rows.map_with_index(
+			|row, i| {
+				status = if row.key == run.current {
+					"Current"
+				} else if unreachable.contains(row.key) {
+					"Unreachable"
+				} else if available.contains(row.key) {
+					"Next transition"
+				} else if i >= props.model.states.len() {
+					"Transition"
+				} else {
+					"State"
+				}
+				{ ..row, cells: row.cells.append(status) }
+			},
+		)
+		issues = run.unreachable.map(|key| Viz.Issue.{ key, code: "unreachable-state", message: "No sequence of transitions reaches this state from the initial state." })
+		current = rows.find_first(|row| row.key == run.current).map_ok(|row| row.label) ?? run.current
+		Ok({ ..plan, rows, columns: plan.columns.append("Status"), issues: plan.issues.concat(issues), description: "Current state ${current}. ${run.available.len().to_str()} possible transitions. Dashed arrows indicate return paths." })
+	}
+
 	## A sequence is already in chronological order. Set a time string to
 	## show local timestamps or leave it blank for ordinal event numbers.
 	Participant : { key : Str, label : Str }
@@ -794,6 +836,26 @@ expect {
 		secondary: [{ key: "support", employee: "sales", manager: "ops", label: "Field" }],
 	}) {
 		Ok(plan) => plan.rows.count_if(|row| row.cells.first() == Ok("Employee")) == 3 and plan.rows.any(|row| row.cells.last() == Ok("Field"))
+		Err(_) => Bool.False
+	}
+}
+
+## The diagram and accessible rows agree on the result of an event trace.
+expect {
+	match Diagrams.transitions({
+		title: "Fulfilment",
+		model: {
+			initial: "held",
+			states: [{ key: "held", label: "Held" }, { key: "ready", label: "Ready" }, { key: "sent", label: "Sent", terminal: Bool.True }, { key: "unknown", label: "Unknown" }],
+			transitions: [{ key: "retry", source: "held", target: "held", event: "Recount" }, { key: "release", source: "held", target: "ready", event: "Release", guard: "Count matches" }, { key: "dispatch", source: "ready", target: "sent", event: "Dispatch" }],
+		},
+		history: ["retry", "release"],
+	}) {
+		Ok(plan) => plan.description.contains("Ready") and plan.rows.len() == 7
+			and plan.issues.any(|issue| issue.key == "unknown" and issue.code == "unreachable-state")
+			and plan.rows.any(|row| row.key == "release" and row.cells.contains("Release [Count matches]"))
+			and plan.rows.any(|row| row.key == "ready" and row.cells.last() == Ok("Current"))
+			and plan.rows.any(|row| row.key == "dispatch" and row.cells.last() == Ok("Next transition"))
 		Err(_) => Bool.False
 	}
 }

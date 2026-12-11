@@ -48,6 +48,7 @@ DiagramLayout := [].{
 		EmptySchedule,
 		InvalidInterval(Str),
 		DependencyLoop(List(Str)),
+		InvalidTransition({ key : Str, current : Str }),
 		OutOfRange(Str),
 		InvalidPort(Str),
 		MissingOwner(Str),
