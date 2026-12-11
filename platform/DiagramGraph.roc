@@ -18,6 +18,8 @@ DiagramGraph := [].{
 		position : [Automatic, Pinned(DiagramLayout.Point), Hint(DiagramLayout.Point)] ?? Automatic,
 	}.{
 		is_eq : _
+		encoder_for : _
+		parser_for : _
 	}
 
 	Port : [Automatic, On([Top, Right, Bottom, Left]), Fixed({ side : [Top, Right, Bottom, Left], offset : F64 })]
@@ -31,6 +33,8 @@ DiagramGraph := [].{
 		kind : [Flow, Feedback, Secondary] ?? Flow,
 	}.{
 		is_eq : _
+		encoder_for : _
+		parser_for : _
 	}
 	Input : { nodes : List(Vertex), edges : List(Edge) }
 	Connection : { edge : Edge, points : List(DiagramLayout.Point), caption : [Unlabelled, At(DiagramLayout.Point), InTable], feedback : Bool }
@@ -570,11 +574,10 @@ assemble = |indexed, raw| {
 		$rects = $rects.append(rect)
 	}
 	var $warnings = raw.warnings
-	var $links = []
-	var $captions = $rects
-	var $label_index = 0.U64
+	var $routes = []
+	var $obstacles = $rects
 	for edge in indexed.model.edges {
-		idx = $links.len()
+		idx = $routes.len()
 		wire = raw.layout.routes.get(idx) ? |_| InvalidPort(edge.key)
 		# All layout calls request rectilinear routes.
 		pts = match wire {
@@ -591,27 +594,49 @@ assemble = |indexed, raw| {
 			if $cards.any(|other| other.vertex.key != edge.source and other.vertex.key != edge.target and overlap({ a: segment, b: other.rect })) {
 				$blocked = Bool.True
 			}
+			if !indexed.labels.is_empty() {
+				$obstacles = $obstacles.append({ x: segment.x - 2, y: segment.y - 2, w: segment.w + 4, h: segment.h + 4 })
+			}
 			$step = $step + 1
 		}
 		if $blocked {
 			$warnings = $warnings.append(Reroute(edge.key))
 		}
+
+		$routes = $routes.append({ edge, points: if ($blocked) [] else pts, feedback: edge.kind == Feedback or raw.backwards.contains(idx) })
+	}
+	# Reserve captions only after all routes are known. Test above and below
+	# the line, then on either side. Keep unplaceable text in the table.
+	var $label_index = 0.U64
+	var $links = []
+	for route_row in $routes {
+		edge = route_row.edge
 		caption = if edge.label.is_empty() {
 			Unlabelled
 		} else {
 			anchor = local(raw.labels.get($label_index) ? |_| InvalidPort(edge.key))
 			label = indexed.labels.get($label_index) ? |_| InvalidPort(edge.key)
 			$label_index = $label_index + 1
-			box = { x: anchor.x - label.width * 0.5, y: anchor.y - label.height * 0.5, w: label.width, h: label.height }
-			if $blocked or $captions.any(|other| overlap({ a: box, b: other })) {
-				$warnings = $warnings.append(LabelInTable(edge.key))
-				InTable
-			} else {
-				$captions = $captions.append(box)
-				At(anchor)
+			dx = label.width * 0.5 + 4
+			dy = label.height * 0.5 + 4
+			candidates = [{ x: anchor.x, y: anchor.y - dy }, { x: anchor.x, y: anchor.y + dy }, { x: anchor.x - dx, y: anchor.y }, { x: anchor.x + dx, y: anchor.y }, anchor]
+			var $placed = InTable
+			if !route_row.points.is_empty() {
+				for pos in candidates {
+					box = { x: pos.x - label.width * 0.5, y: pos.y - label.height * 0.5, w: label.width, h: label.height }
+					if box.x >= 0 and box.y >= 0 and box.x + box.w <= bounds.width + 24 and box.y + box.h <= bounds.height + 24 and !$obstacles.any(|other| overlap({ a: box, b: other })) {
+						$placed = At(pos)
+						$obstacles = $obstacles.append(box)
+						break
+					}
+				}
 			}
+			if $placed == InTable {
+				$warnings = $warnings.append(LabelInTable(edge.key))
+			}
+			$placed
 		}
-		$links = $links.append({ edge, points: if ($blocked) [] else pts, caption, feedback: edge.kind == Feedback or raw.backwards.contains(idx) })
+		$links = $links.append({ edge, points: route_row.points, feedback: route_row.feedback, caption })
 	}
 	groups = raw.groups.map(
 		|group| {
