@@ -24,6 +24,7 @@ store = Engine.store(
 	ReviewDesk,
 	{
 		model: Engine.cell(initial),
+		compact: Engine.cell(Bool.False),
 		pick: Engine.cell(initial_pick),
 		export: Engine.cell(""),
 		status: Engine.cell(""),
@@ -58,6 +59,7 @@ view = || {
 		{
 			title: Engine.const(Title("Portfolio Review")),
 			appearance: Engine.const({ scheme: FollowSystem, backdrop: Mica }),
+			on_placement_change: Handle(Engine.handle(|place| [cells.compact.set(place.width < 660)])),
 			startup: { size: Size({ width: 1210, height: 790 }) },
 		},
 		Ui.vstack(
@@ -93,26 +95,7 @@ view = || {
 				),
 				Ui.flex(
 					1,
-					Ui.tabs(
-						{
-							label: "Review sections",
-							label_visibility: AccessibleOnly,
-							selected: category,
-							on_select: Engine.handle(
-								|key| [
-									cells.model.update(|s| { ..s, category: key, report: Review.first_report(key), revision: s.revision + 1 }),
-									cells.pick.set(Cleared),
-									cells.status.set(""),
-								],
-							),
-						},
-						[
-							Ui.tab("committee", "Priorities"),
-							Ui.tab("budget", "Investment"),
-							Ui.tab("customers", "Customer demand"),
-							Ui.tab("delivery", "Pilot outcomes"),
-							Ui.tab("network", "Network"),
-						],
+					sections(
 						Ui.scroll_view(
 							{},
 							Ui.vstack(
@@ -254,6 +237,48 @@ view = || {
 				),
 			],
 		),
+	)
+}
+
+sections : Elem(Engine.StoreRoot(_)) -> Elem(Engine.StoreRoot(_))
+sections = |page| {
+	category = cells.model.signal().map(|m| m.category)
+	choices : List(Ui.Choice)
+	choices = [
+		{ key: "committee", label: "Priorities" },
+		{ key: "budget", label: "Investment" },
+		{ key: "customers", label: "Customer demand" },
+		{ key: "delivery", label: "Pilot outcomes" },
+		{ key: "network", label: "Network" },
+	]
+	switch_page = |key| [
+		cells.model.update(|s| { ..s, category: key, report: Review.first_report(key), revision: s.revision + 1 }),
+		cells.pick.set(Cleared),
+		cells.status.set(""),
+	]
+	Engine.when(
+		cells.compact.signal(),
+		|| Ui.vstack(
+			{ align: Stretch, spacing: 8 },
+			[
+				Ui.combo_box(
+					{
+						label: "Review sections",
+						selected: category.map(|key| Selected(key)),
+						width: Fill,
+						on_select: Engine.handle(
+							|choice| match choice {
+								Selected(key) => switch_page(key)
+								NoSelection => []
+							},
+						),
+					},
+					Ui.options(choices),
+				),
+				Ui.flex(1, page),
+			],
+		),
+		|| Ui.tabs({ label: "Review sections", label_visibility: AccessibleOnly, selected: category, on_select: Engine.handle(switch_page) }, choices.map(|choice| Ui.tab(choice.key, Engine.const(choice.label))), page),
 	)
 }
 
