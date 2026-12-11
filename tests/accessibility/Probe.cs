@@ -951,7 +951,9 @@ public static class RocWindowsAccessibility
         // Valid leap day enables the time field.
         SetValue(date, "2000-02-29");
         PostKey(date, 0x0d, root);
-        WaitFor("valid date enables the time field", () => time.Current.IsEnabled ? time : null);
+        WaitFor("valid date enables the time field", () => time.Current.IsEnabled ? time : null,
+            () => String.Format("date value '{0}', date help '{1}', feedback '{2}', time enabled {3}",
+                Value(date), date.Current.HelpText, ValidationFeedbackText(uia, comRoot, date), time.Current.IsEnabled));
 
         if (interactive)
         {
