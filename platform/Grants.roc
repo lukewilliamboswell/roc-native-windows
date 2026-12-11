@@ -83,6 +83,12 @@ Grants := [].{
 	cmd : Grant
 	cmd = GrantHost.grant(GrantHost.cmd!)
 
+	## Run interactive programs in a Windows pseudoconsole from worker tasks.
+	## Every package the app uses can run arbitrary programs as the current
+	## user. Grant this only to apps whose dependencies you trust.
+	pty : Grant
+	pty = GrantHost.grant(GrantHost.pty!)
+
 	## Let worker tasks use SQLite in memory and in the app's database
 	## directory. Other databases need a file or folder handle.
 	sqlite : Grant

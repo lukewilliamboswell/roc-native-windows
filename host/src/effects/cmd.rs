@@ -21,6 +21,7 @@
 
 mod launch;
 mod process;
+mod pty;
 mod simulated;
 
 use super::handles;
@@ -296,10 +297,17 @@ fn done() -> Answer {
 /// make room (H7). Returns the cap that refused when genuinely full. Call with
 /// no owned host values on the fiber stack (Rule R2).
 fn mint_or_wait() -> Result<Token, u32> {
+    mint_slot(&process::TABLE, process::Process::empty)
+}
+
+fn mint_slot<T: host_handles::slot::Destroy + Send + 'static>(
+    table: &host_handles::table::KindTable<T>,
+    empty: fn() -> T,
+) -> Result<Token, u32> {
     loop {
         let attempt = with_job_run(|run| {
             run.publish();
-            match process::TABLE.mint(run.owner(), process::Process::empty()) {
+            match table.mint(run.owner(), empty()) {
                 Ok(token) => {
                     run.minted(token);
                     Ok(token)
@@ -311,9 +319,7 @@ fn mint_or_wait() -> Result<Token, u32> {
             Ok(token) => return Ok(token),
             Err((false, limit, _)) => return Err(limit),
             Err((true, limit, owner)) => {
-                if waits::wait_for_slot(process::KIND, || !process::TABLE.has_room(owner, 1))
-                    .is_err()
-                {
+                if waits::wait_for_slot(table.spec().kind, || !table.has_room(owner, 1)).is_err() {
                     return Err(limit);
                 }
             }
@@ -343,16 +349,20 @@ extern "C" fn roc_cmd_mint() -> RocBox {
         } else {
             None
         };
-        preempt::gate_reserve(reserve_bytes_for_handles(1));
-        match minted {
-            Some(Ok(token)) => return handles::slot_box(token),
-            Some(Err(limit)) => try_box_worker_handle(cap_sentinel(limit)),
-            None => try_box_worker_handle(0),
-        }
-        .unwrap_or_else(|| {
-            preempt::set_pending_fate(StopCause::OutOfMemory);
-            null_mut()
-        })
+        slot_box(minted)
+    })
+}
+
+fn slot_box(minted: Option<Result<Token, u32>>) -> RocBox {
+    preempt::gate_reserve(reserve_bytes_for_handles(1));
+    match minted {
+        Some(Ok(token)) => return handles::slot_box(token),
+        Some(Err(limit)) => try_box_worker_handle(cap_sentinel(limit)),
+        None => try_box_worker_handle(0),
+    }
+    .unwrap_or_else(|| {
+        preempt::set_pending_fate(StopCause::OutOfMemory);
+        null_mut()
     })
 }
 
@@ -491,21 +501,23 @@ fn read(token: u64, stream: u64, max: u64) -> Result<Answer, Failure> {
             }
             simulated::Read::End => Answer::Small(Small::of(&[1])),
         }),
-        ChildKind::Real => Ok(match process::read(token, stream, max, reserve)? {
-            process::Read::Bytes(bytes) => {
-                let mut out = Vec::with_capacity(1 + bytes.len());
-                out.push(0);
-                out.extend(bytes);
-                Answer::Reserved(out)
-            }
-            process::Read::End => Answer::Small(Small::of(&[1])),
-            process::Read::Failed(error) => {
-                return Err(Failure {
-                    code: UNAVAILABLE,
-                    detail: Detail::U32(error),
-                });
-            }
-        }),
+        ChildKind::Real => Ok(
+            match process::read(process::lookup, token, stream, max, reserve)? {
+                process::Read::Bytes(bytes) => {
+                    let mut out = Vec::with_capacity(1 + bytes.len());
+                    out.push(0);
+                    out.extend(bytes);
+                    Answer::Reserved(out)
+                }
+                process::Read::End => Answer::Small(Small::of(&[1])),
+                process::Read::Failed(error) => {
+                    return Err(Failure {
+                        code: UNAVAILABLE,
+                        detail: Detail::U32(error),
+                    });
+                }
+            },
+        ),
     }
 }
 
@@ -526,7 +538,7 @@ fn write(token: u64, copy: Vec<u8>) -> Result<Answer, Failure> {
     preempt::mark_active_run();
     match process::child_kind(token)? {
         ChildKind::Simulated => simulated::write(token, copy)?,
-        ChildKind::Real => process::write(token, copy)?,
+        ChildKind::Real => process::write(process::lookup, token, copy)?,
     }
     Ok(done())
 }
@@ -571,7 +583,7 @@ fn wait(token: u64) -> Result<u32, Failure> {
     preempt::mark_active_run();
     match process::child_kind(token)? {
         ChildKind::Simulated => simulated::wait(token),
-        ChildKind::Real => process::wait(token).map_err(Failure::from),
+        ChildKind::Real => process::wait(process::lookup, token).map_err(Failure::from),
     }
 }
 

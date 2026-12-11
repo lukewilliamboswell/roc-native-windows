@@ -24,3 +24,8 @@ See link:0.4.0.adoc[the 0.4.0 release notes] for changes in that version.
   bounded queries and transactions. Cancelling a job interrupts its SQL.
   Use `Files.open_asset` or a file picker with `Sqlite.open_readonly_file!`
   to inspect a database without changing it.
+
+* `Pty.spawn!` starts an interactive Windows pseudoconsole in a worker.
+  Split off a `Pty.Control` to send keystrokes and resize the terminal
+  while `Worker.stream` reads output. Grant `Grants.pty` only to trusted
+  code. It can run arbitrary programs as the current user.

@@ -19,6 +19,7 @@ for its subsystem.
 | Host-owned handles | `roc_handle_` | Typed heap operations and the test-only probe resource.
 | TCP, TLS, and job inputs | `roc_tcp_`, `roc_tls_`, `roc_job_clock_`, `roc_job_random_` | Connections, TLS, and job-side clocks and random bytes.
 | SQLite | `roc_sqlite_` | Open, transfer and use worker databases.
+| Interactive consoles (`Pty`) | `roc_pty_` | Console launch, control, output and waits.
 | External programs (`Cmd`) | `roc_cmd_` | Process launch, pipes, and waits.
 | Streaming tasks | `roc_stream_` | Streaming task delivery.
 | Spec simulation | `roc_spec_` | Reserved for spec forms that need a hosted call.
@@ -45,9 +46,10 @@ the sealed grant table.
 | Build-time values | Reserved | 40–43
 | Desktop capabilities (`0.4.0`) | `tray` 44, `notifications` 45, `print` 46, `single_instance` 47 | 44–47
 | SQLite | `sqlite` 52 | 52
+| Interactive consoles | `pty` 53 | 53
 | Resource usage | `telemetry` 54 | 54
 | Clipboard watch & read | `clipboard_read` 55 | 55
-| Unassigned | | 48–51, 53, 56–255
+| Unassigned | | 48–51, 56–255
 |===
 
 == Handle kind numbers
@@ -67,7 +69,8 @@ so it is a byte.
 | Spec simulation | 64–71 | Simulated resources that need a kind of their own.
 | Build-time values | 72–79 | Reserved.
 | SQLite | 84 | Movable database connections.
-| Unassigned | 80–83, 85–255 |
+| Interactive consoles (`Pty`) | 85 | Sessions and split controls.
+| Unassigned | 80–83, 86–255 |
 |===
 
 == Result and fault code bytes
@@ -97,7 +100,7 @@ Each subsystem answers from its own range, plus the shared codes above.
 | Workers and waits | 32–47 | Waits, `sleep!`, and their outcomes.
 | Host-owned handles | 48–63 | Dead handle (`Closed`), cap reached, and handle contract violations.
 | TCP, TLS, and job inputs | 64–111 | Connect, I/O, and TLS failures (`ConnectError`, `IoError`, `TlsError`), and job inputs.
-| External programs (`Cmd`) | 112–143 | Launch, I/O, and wait failures.
+| External programs (`Cmd`, `Pty`) | 112–143 | Launch, I/O, and wait failures. `Pty` uses 122 for invalid dimensions.
 | Streaming tasks | 144–159 | Stream delivery.
 | Spec simulation | 160–175 | Simulation-only failures (`host_spec_io::codes`), such as 160 `NO_FIXTURE`, 161 `FIXTURE_EXHAUSTED`, 162 `MISMATCH`, 163 `INPUTS_EXHAUSTED`.
 | Build-time values | 176–191 | Reserved.

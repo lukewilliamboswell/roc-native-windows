@@ -15,7 +15,7 @@
 ##   validation, `number_box`, searchable choice, `date_range_picker`,
 ##   `masked_text_field`, `UndoStack`, and `wizard`), and `GeoMap` (accessible
 ##   thematic maps).
-## - **Tier 3 (Opt-in OS & Workers):** `Files`, `Clipboard`, `Cmd`, `Sqlite`, `Tcp`,
+## - **Tier 3 (Opt-in OS & Workers):** `Files`, `Clipboard`, `Cmd`, `Pty`, `Sqlite`, `Tcp`,
 ##   `Tray`, `Notifications`, `Print`, `SingleInstance`, `System`, `Telemetry`, and `Worker`.
 ## - **Low-Level Extensibility:** `Advanced` (`Primitives`, `Tokens`,
 ##   `Overlay`, `Layout`, `Wire`) for custom controls and handwritten codecs.
@@ -24,7 +24,7 @@ platform ""
 		[Store : st] for main : Engine.Program(st),
 		grants : Grants.Config
 	}
-	exposes [Advanced, Canvas, Charts, Clipboard, Cmd, Dashboard, Engine, Files, Format, Forms, GeoMap, Grants, Notifications, Print, SingleInstance, Sqlite, System, Tcp, Telemetry, Tray, Ui, Worker]
+	exposes [Advanced, Canvas, Charts, Clipboard, Cmd, Dashboard, Engine, Files, Format, Forms, GeoMap, Grants, Notifications, Print, Pty, SingleInstance, Sqlite, System, Tcp, Telemetry, Tray, Ui, Worker]
 	packages { engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.10.0/engine-DEgjeYswFwzf74NtPnnwgoTVc2rToDkrsjxUhHRS5nAF.tar.zst" }
 	provides {
 		"roc_engine_ask": ask_for_host!,
@@ -51,6 +51,14 @@ platform ""
 		"roc_job_clock_monotonic": JobInputHost.monotonic!,
 		"roc_job_clock_now": JobInputHost.now!,
 		"roc_job_random_bytes": JobInputHost.random!,
+		"roc_pty_kill": PtyHost.kill!,
+		"roc_pty_mint": PtyHost.mint!,
+		"roc_pty_read": PtyHost.read!,
+		"roc_pty_resize": PtyHost.resize!,
+		"roc_pty_spawn": PtyHost.spawn!,
+		"roc_pty_wait": PtyHost.wait!,
+		"roc_pty_write": PtyHost.write!,
+		"roc_pty_writer": PtyHost.writer!,
 		"roc_sqlite_box": SqliteHost.boxed!,
 		"roc_sqlite_open": SqliteHost.open!,
 		"roc_sqlite_run": SqliteHost.run!,
@@ -79,6 +87,7 @@ platform ""
 		"roc_windows_register_image_codecs": GrantHost.image_codecs!,
 		"roc_windows_register_notifications": GrantHost.notifications!,
 		"roc_windows_register_print": GrantHost.print!,
+		"roc_windows_register_pty": GrantHost.pty!,
 		"roc_windows_register_single_instance": GrantHost.single_instance!,
 		"roc_windows_register_sqlite": GrantHost.sqlite!,
 		"roc_windows_register_taskbar": GrantHost.taskbar!,
@@ -120,6 +129,8 @@ import JobInputHost
 import Notifications
 import Print
 import ProgramCore
+import Pty
+import PtyHost
 import SingleInstance
 import StreamHost
 import System
