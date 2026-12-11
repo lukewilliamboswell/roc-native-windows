@@ -37,7 +37,7 @@ ROC_DEPENDENCIES = {
     "roc-zip": ("lukewilliamboswell", "0.3.0-rc4", "302ff68787c69a0b5b2913436687fc77686e434c", "Apache-2.0"),
     "roc-crc32": ("niclas-ahden", "2.0.1", "4c358f787ad3ba5fdb85f312a77f12ed26ed7076", "Apache-2.0"),
     "roc-deflate": ("lukewilliamboswell", "0.6.0-rc1", "8a2d340925b81844e446088b4be83a75a0b7d554", "Apache-2.0"),
-    "roc-signals": ("lukewilliamboswell", "0.9.0", "cf37d9a9ccca39a8c6a421d71f2536072b7d8a7f", "UPL-1.0"),
+    "roc-signals": ("lukewilliamboswell", "0.10.0", "7c3d662a84f5608df64a3dc34a526e0515595037", "UPL-1.0"),
     "roc-ansi": ("lukewilliamboswell", "0.13.3", "31a6c97b1647c7785eb71d1f2bd6e6096c7b714e", "UPL-1.0"),
     "path": ("roc-lang", "4.0.0", "87577de0197ccb1bcf52df79723010fa53021382", "UPL-1.0"),
     "roc-fuzz": ("lukewilliamboswell", "0.7.0", "df47430d5bb06f6155019569d251fcea59d625d7", "UPL-1.0"),
