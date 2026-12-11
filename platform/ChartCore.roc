@@ -1592,6 +1592,10 @@ ChartCore := [].{
 		description : Str,
 		background : [NoBg, SolidBg(Canvas.Rgba)] ?? NoBg,
 		items : List(VectorItem),
+
+		## Optional semantic table. Only include values intended for export.
+		columns : List(Str) ?? [],
+		metadata : List({ key : Str, label : Str, cells : List(Str) }) ?? [],
 	}.{
 		is_eq : _
 	}
@@ -1601,6 +1605,9 @@ ChartCore := [].{
 		xml_declaration : Bool ?? Bool.True,
 		include_aria : Bool ?? Bool.True,
 		precision : U8 ?? 2,
+
+		## Scale the SVG viewport, leaving the geometry, typography and viewBox unchanged.
+		output_scale : F32 ?? 1.0,
 	}.{
 		is_eq : _
 	}
@@ -1614,6 +1621,11 @@ ChartCore := [].{
 		prec = opts.precision.min(6)
 		w_str = svg_num(scene.width, prec)
 		h_str = svg_num(scene.height, prec)
+		w = scene.width * opts.output_scale
+		h = scene.height * opts.output_scale
+		valid = w > 0 and h > 0 and w.is_finite() and h.is_finite()
+		viewport_width = if (valid) svg_num(w, prec) else w_str
+		viewport_height = if (valid) svg_num(h, prec) else h_str
 		header = if (opts.xml_declaration) "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" else ""
 		aria_attrs =
 			if opts.include_aria {
@@ -1622,7 +1634,7 @@ ChartCore := [].{
 			} else {
 				""
 			}
-		open_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${w_str}\" height=\"${h_str}\" viewBox=\"0 0 ${w_str} ${h_str}\"${aria_attrs}>"
+		open_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${viewport_width}\" height=\"${viewport_height}\" viewBox=\"0 0 ${w_str} ${h_str}\"${aria_attrs}>"
 		var $defs = []
 		var $next_id = 1.U64
 		var $body = []
@@ -1631,6 +1643,17 @@ ChartCore := [].{
 		}
 		if opts.include_aria and !scene.description.is_empty() {
 			$body = $body.append("  <desc>${xml_escape(scene.description)}</desc>")
+		}
+		if !scene.metadata.is_empty() {
+			$body = $body.append("  <metadata><table xmlns=\"urn:roc:chart-table:1\">")
+			for name in scene.columns {
+				$body = $body.append("    <column>${xml_escape(name)}</column>")
+			}
+			for row in scene.metadata {
+				cells = Str.join_with(row.cells.map(|cell| "<cell>${xml_escape(cell)}</cell>"), "")
+				$body = $body.append("    <row key=\"${xml_escape(row.key)}\" label=\"${xml_escape(row.label)}\">${cells}</row>")
+			}
+			$body = $body.append("  </table></metadata>")
 		}
 		match scene.background {
 			NoBg => {}
@@ -3000,4 +3023,11 @@ expect {
 				and !ch8.dash.is_empty()
 		_ => Bool.False
 	}
+}
+
+## A larger viewport preserves the logical frame and XML-escapes semantic rows.
+expect {
+	scene = ChartCore.VectorScene.{ width: 160, height: 90, title: "Plan", description: "", items: [], columns: ["A & B"], metadata: [{ key: "a<1", label: "A\"B", cells: ["<item>"] }] }
+	svg = ChartCore.emit_svg(scene, { output_scale: 2 })
+	svg.contains("width=\"320\" height=\"180\" viewBox=\"0 0 160 90\"") and svg.contains("<column>A &amp; B</column>") and svg.contains("<row key=\"a&lt;1\" label=\"A&quot;B\"><cell>&lt;item&gt;</cell></row>")
 }
