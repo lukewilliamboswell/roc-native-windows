@@ -1,3 +1,4 @@
+import Radix
 import PlotFrame as Frame
 import PlotTrend
 import Viz
@@ -36,9 +37,13 @@ Scorecards := [].{
 			if row.readings.len() != props.measures.len() {
 				return Err(InvalidCount(row.key))
 			}
+			var $readings = Dict.empty()
+			for reading in row.readings {
+				$readings = $readings.insert(reading.metric, reading)
+			}
 			var $values = Dict.empty()
 			for metric in props.measures {
-				reading = row.readings.find_first(|r| r.metric == metric.key) ? |_| MissingKey(metric.key)
+				reading = $readings.get(metric.key) ? |_| MissingKey(metric.key)
 				value = validate(reading, metric)?
 				match reading.value {
 					History(samples) => {
@@ -52,7 +57,7 @@ Scorecards := [].{
 				}
 				$values = $values.insert(metric.key, value)
 			}
-			entry = { key: row.key, label: row.label, values: $values, benchmark: row.role == Benchmark, position: $peers.len() }
+			entry = { key: row.key, label: row.label, values: $values, benchmark: row.role == Benchmark }
 			if row.role == Benchmark {
 				$benchmarks = $benchmarks.append(entry)
 			}
@@ -203,7 +208,7 @@ Scorecards := [].{
 
 Value : { latest : Scorecards.Amount, history : List(Scorecards.Amount) }
 
-Row : { key : Str, label : Str, benchmark : Bool, position : U64, values : Dict(Str, Value) }
+Row : { key : Str, label : Str, benchmark : Bool, values : Dict(Str, Value) }
 
 Column : { measure : Scorecards.Measure, ranks : Dict(Str, U64), count : U64, bounds : Frame.Domain, caption : Str, suffix : Str }
 
@@ -246,20 +251,16 @@ lookup : Row, Str -> Value
 lookup = |row, key| row.values.get(key) ?? crash "lookup: scorecard measures were checked"
 
 ranked : List(Row), { by : Scorecards.Measure, reverse : Bool } -> List(Row)
-ranked = |peers, p| peers.sort_with(
-	|a, b| {
-		left = lookup(a, p.by.key).latest
-		right = lookup(b, p.by.key).latest
-		descending = (p.by.direction == HigherBetter) != p.reverse
-		match (left, right) {
-			(Value(x), Value(y)) if x != y => if ((x > y) == descending) Before else After
-			(Value(_), Value(_)) => a.position.order_relative_to(b.position)
-			(Value(_), _) => Before
-			(_, Value(_)) => After
-			_ => a.position.order_relative_to(b.position)
-		}
-	},
-)
+ranked = |peers, p| {
+	descending = (p.by.direction == HigherBetter) != p.reverse
+	Radix.order(
+		peers,
+		|row| match lookup(row, p.by.key).latest {
+			Value(amount) => if (descending) U64.highest - Radix.float(amount) else Radix.float(amount)
+			_ => U64.highest
+		},
+	)
+}
 
 prepare : Scorecards.Measure, List(Row) -> Try(Column, Frame.Error)
 prepare = |metric, peers| {

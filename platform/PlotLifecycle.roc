@@ -1,3 +1,4 @@
+import Radix
 import PlotFrame as Frame
 import Viz
 
@@ -187,7 +188,7 @@ PlotLifecycle := [].{
 	pareto = |props| {
 		frame = props.frame
 		Frame.validate(frame, props.causes.map(|row| row.key))?
-		sorted = props.causes.sort_with(|a, b| b.count.order_relative_to(a.count))
+		sorted = Radix.order(props.causes, |cause| U64.highest - cause.count)
 		total = sorted.fold(0.0.F64, |s, c| s + c.count.to_f64())
 		if total == 0 {
 			return Err(InvalidBase("total"))

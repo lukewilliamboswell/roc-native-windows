@@ -1,3 +1,4 @@
+import Radix
 import PlotFrame as Frame
 import Viz
 
@@ -26,8 +27,10 @@ PlotMap := [].{
 		frame = props.frame
 		keys = props.regions.map(|region| region.key)
 		Frame.validate(frame, keys)?
+		key_set = Set.from_list(keys)
+		emphasis = Set.from_list(props.emphasis)
 		for key in props.emphasis.concat(props.insets.keys()) {
-			if !keys.contains(key) {
+			if !key_set.contains(key) {
 				return Err(MissingKey(key))
 			}
 		}
@@ -100,7 +103,7 @@ PlotMap := [].{
 			label = "${sample.region.label} · ${sample.display}"
 			token = if (sample.known) "@viz.seq.${sample.class.to_str()}" else "@map.land"
 			$marks = $marks.append(Viz.Mark.{ shape: Polygon(projected.outline), token, key, label })
-			highlighted = props.emphasis.contains(key)
+			highlighted = emphasis.contains(key)
 			$marks = $marks.append(Viz.Mark.{ shape: Line(projected.outline), token: if (highlighted) "@map.selection" else "@map.separator", stroke: if (highlighted) 3.0 else 1.0 })
 			midpoint = projected.center
 			$centers = $centers.append({ midpoint, label })
@@ -130,7 +133,7 @@ PlotMap := [].{
 				if spacing < 17 {
 					$issues = $issues.append(Viz.Issue.{ code: "rail-density", message: "Increase map height to show all callouts. Values remain in the table." })
 				} else {
-					ordered = $centers.sort_with(|a, b| if (a.midpoint.y < b.midpoint.y) Before else if (a.midpoint.y > b.midpoint.y) After else Same)
+					ordered = Radix.order($centers, |point| Radix.float(point.midpoint.y.to_f64()))
 					var $y = rect.y + spacing * 0.5
 					for point in ordered {
 						x = rect.x + rect.w + 6.0
@@ -161,14 +164,7 @@ PlotMap := [].{
 			$i = $i + 1
 		}
 		$marks = $marks.append(Frame.text(basis, { x: 10, y: frame.height - 35, align: Start }))
-		ranked = $samples.sort_with(
-			|a, b| {
-				if a.known != b.known {
-					if (a.known) Before else After
-				}
-				else if (!a.known or a.amount == b.amount) Same else if (a.amount > b.amount) Before else After
-			},
-		)
+		ranked = Radix.order($samples, |sample| if (sample.known) U64.highest - Radix.float(sample.amount) else U64.highest)
 		rows = ranked.map(|s| Viz.Row.{ key: s.region.key, label: s.region.label, cells: [s.display, s.population, if (s.known) s.class.to_str() else "—"] })
 		result = Frame.finish(frame, { description: "${basis} by territory, ordered by descending value", marks: $marks, columns: [basis, "Population", "Class"], rows })
 		Ok({ ..result, issues: $issues })
