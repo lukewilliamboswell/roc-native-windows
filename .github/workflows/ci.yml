@@ -94,6 +94,24 @@ jobs:
           cache-workload: windows-platform
       - name: Check linear growth with roc-star
         run: blueprint run bench-viz -- ${{ matrix.family }}
+      - name: Require a verdict for every linear growth limit
+        shell: python
+        env:
+          FAMILY: ${{ matrix.family }}
+        run: |
+          import json, os, pathlib
+          family = os.environ["FAMILY"]
+          report = pathlib.Path(f"build/star/viz-{family}/results/bench.json")
+          workloads = json.loads(report.read_bytes())["workloads"]
+          minimum, sizes = {"charts": (15, 6), "plots": (28, 5), "diagrams": (13, 5)}[family]
+          if len({w["name"] for w in workloads}) < minimum:
+              raise SystemExit(f"Expected at least {minimum} distinct {family} workloads")
+          for w in workloads:
+              limit = w["max_growth"]
+              if limit["declared"] != "Linear" or not limit["judged"] or limit["over"]:
+                  raise SystemExit(f"{w['name']} needs a passing linear verdict. Got {limit}")
+              if len({c["size"] for c in w["cases"] if c["failed"] is None}) < sizes:
+                  raise SystemExit(f"{w['name']} needs at least {sizes} successful input sizes")
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
