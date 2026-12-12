@@ -39,8 +39,13 @@ def check_comparison(book):
 
 def check_chart(book, last_row):
     table = ET.fromstring(book.read("xl/worksheets/sheet1.xml"))
+    styles = ET.fromstring(book.read("xl/styles.xml"))
+    formats = {fmt.get("numFmtId"): fmt.get("formatCode") for fmt in styles.find("{*}numFmts")}
     for row in table.findall(".//{*}row")[1:]:
-        assert all(cell.get("t", "n") == "n" for cell in list(row)[2:])
+        for cell in list(row)[2:]:
+            assert cell.get("t", "n") == "n"
+            style = styles.find("{*}cellXfs")[int(cell.get("s"))]
+            assert formats[style.get("numFmtId")] == "0.0"
     chart = ET.fromstring(book.read("xl/charts/chart1.xml"))
     series = chart.findall(".//{*}barChart/{*}ser")
     assert len(series) == 3

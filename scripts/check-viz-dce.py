@@ -111,7 +111,7 @@ HELPERS = """
 SHEETS = """
     sheet : Signal(ctx, I64) -> Elem(ctx)
     sheet = |count| Ui.text(count.map(|value| {
-        bytes = Workbook.create_tables([{ name: "Review", table: Probe.freeze(value).table() }])
+        bytes = Xlsx.create_tables([{ name: "Review", table: Probe.freeze(value).table() }])
             ?? crash "Probe.sheet: expected a valid worksheet"
         bytes.len().to_str()
     }))
@@ -123,16 +123,16 @@ SHEETS = """
     }))
 
     chart_bytes : Reports.Snapshot -> List(U8)
-    chart_bytes = |snapshot| Workbook.create_tables([{
+    chart_bytes = |snapshot| Xlsx.create_tables([{
         name: "Review",
         table: snapshot.table(),
-        drawings: [Workbook.chart({ series: ["output"] })],
+        drawings: [Xlsx.chart({ series: ["output"] })],
     }]) ?? crash "Probe.chart_bytes: expected an editable chart"
 
     diagram : Signal(ctx, I64) -> Elem(ctx)
     diagram = |count| Ui.text(count.map(|value| {
         snapshot = Probe.freeze(value)
-        drawing = Workbook.diagram({
+        drawing = Xlsx.diagram({
             page: snapshot.page(),
             cards: [
                 { key: "plant", label: "Plant", x: 10, y: 10, width: 110, height: 40 },
@@ -140,7 +140,7 @@ SHEETS = """
             ],
             links: [{ from: "plant", to: "units" }],
         })
-        bytes = Workbook.create_tables([{ name: "Review", table: snapshot.table(), drawings: [drawing] }])
+        bytes = Xlsx.create_tables([{ name: "Review", table: snapshot.table(), drawings: [drawing] }])
             ?? crash "Probe.diagram: expected connected shapes"
         bytes.len().to_str()
     }))
@@ -149,7 +149,7 @@ SHEETS = """
     preview = |count| Ui.text(count.map(|value| {
         # One opaque pixel in both formats. The SVG literal keeps the
         # worksheet image encoder independent from the chart serializer.
-        drawing = Workbook.preview({
+        drawing = Xlsx.preview({
             description: "Black square",
             svg: "<svg xmlns='http://www.w3.org/2000/svg' width='1' height='1'><rect width='1' height='1'/></svg>",
             png: [
@@ -159,7 +159,7 @@ SHEETS = """
                 72, 175, 164, 113, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
             ],
         })
-        bytes = Workbook.create_tables([{ name: "Review", table: Probe.freeze(value).table(), drawings: [drawing] }])
+        bytes = Xlsx.create_tables([{ name: "Review", table: Probe.freeze(value).table(), drawings: [drawing] }])
             ?? crash "Probe.preview: expected an embedded image"
         bytes.len().to_str()
     }))
@@ -189,8 +189,8 @@ def writer_packages():
         if re.search(r"/roc-(?:xlsx|docx|pdf|zip)/releases/", path.read_text(encoding="utf-8")):
             raise ValueError(f"{path} must not import document writers or ZIP")
     source = (REVIEW / "main.roc").read_text(encoding="utf-8")
-    pins = dict(re.findall(r'(xlsx|docx|pdf|xml|zip):\s*"([^"]+)"', source))
-    for name in ("xlsx", "docx", "pdf", "xml", "zip"):
+    pins = dict(re.findall(r'(xlsx|docx|pdf):\s*"([^"]+)"', source))
+    for name in ("xlsx", "docx", "pdf"):
         if f"/roc-{name}/releases/download/" not in pins.get(name, ""):
             raise ValueError(f"Operating Review must pin roc-{name}")
     return pins
@@ -215,10 +215,8 @@ def fixture(path, variant):
         helper += HELPERS
     if variant == "unused" or "xlsx" in EXPECTED[variant]:
         pins = writer_packages()
-        packages = ["xlsx", "xml", "zip"]
-        imports += "import Workbook\n"
-        for module in ("Workbook.roc", "TableDrawing.roc"):
-            shutil.copy2(REVIEW / module, src / module)
+        packages = ["xlsx"]
+        imports += "import xlsx.Xlsx\n"
         helper += SHEETS
         if variant in ("unused", "report"):
             packages.extend(["docx", "pdf"])
@@ -230,7 +228,7 @@ def fixture(path, variant):
         # Measure the effect of changing only the manifest. Keep this
         # separate from the original Counter versus unused-code check.
         pins = writer_packages()
-        packages = ["xlsx", "xml", "zip", "docx", "pdf"]
+        packages = ["xlsx", "docx", "pdf"]
     if variant in ("pinned", "unused") or "xlsx" in EXPECTED[variant]:
         declarations = "".join(f'{name}: "{pins[name]}", ' for name in packages)
         main = main.replace("pf: platform", declarations + "pf: platform", 1)
