@@ -12,7 +12,7 @@ PlotMarket := [].{
 	marimekko : MixProps -> Try(Viz.Plan, Frame.Error)
 	marimekko = |props| mix(props, Columns)
 
-	## Split the longest available dimension at an approximately balanced volume.
+	## Join neighboring volumes in input order, then divide the longest side by their shares.
 	treemap : MixProps -> Try(Viz.Plan, Frame.Error)
 	treemap = |props| mix(props, Tiles)
 
