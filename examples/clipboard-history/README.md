@@ -1,50 +1,60 @@
 # Clipboard History
 
-A Fluent 2 Windows clipboard history manager built with `Grants.clipboard`, `Grants.clipboard_read`, and `Grants.tray`.
+Run `blueprint run example -- clipboard-history` from the repository root on Windows.
+The app keeps up to 50 entries in memory. Minimizing it to the tray leaves
+capture running. Choose **Pause Capture** before copying anything sensitive.
 
-## Features
+## Try it
 
-- **Live clipboard watching** via `Clipboard.watch_changes`, automatically skipping entries excluded by Windows privacy formats (`ExcludeClipboardContentFromMonitorProcessing` and `CanIncludeInClipboardHistory = 0`) such as password managers.
-- **Text & image capture** via `Clipboard.read_text` (bounded to 1 MiB UTF-8) and `Clipboard.read_image` (decodes `"PNG"`, `CF_DIBV5`, and `CF_DIB` into bounded `Ui.Raster` previews, max 32 MiB).
-- **Split-pane Fluent 2 UI** (`Ui.split_pane` + virtualized `Ui.list_view`): search by text/format/source app, filter by `All` / `Text` / `Images`, **Pause / Resume Capture** (disposes and re-registers the native listener), **Pin / Unpin**, **Clear unpinned**, and **Copy** back to the clipboard without creating duplicate loops.
-- **System tray support**: minimizes to the Windows notification area while continuing to capture clipboard history.
+1. Copy a line of sample text from Notepad. Select it in the history to see
+   the full text and the source app, when available.
+2. Take a screenshot with Win+Shift+S. Choose **Images** to see the preview.
+   Switch back to **All** and search by text, format or app name.
+3. Pin the text entry and choose **Clear unpinned**. The screenshot should
+   disappear. Click **Copy** on the text entry and paste into Notepad. The
+   history should still contain just one entry.
+4. Choose **Pause Capture**, copy another sample and check that the list
+   stays unchanged. Choose **Resume Capture** to start watching again.
 
-## Structure
+## What the app can read
 
-- `logic/History.roc` — pure-Roc bounded history model (deduplication by sequence & content, pinning, search/format filtering, self-copy suppression, and `expect` unit tests).
-- `src/main.roc` — Fluent 2 split-pane view, `Clipboard.watch_changes` / `read_text` / `read_image` subscriptions, and tray integration.
-- `src/HistoryStyle.roc` — Fluent 2 Mica appearance and layout styles.
-- `tests/specs/clipboard-history.scm` — deterministic `--test` spec exercising `(set-clipboard-text ...)` and `(set-clipboard-image ...)`.
+`Grants.clipboard_read` lets the app and its dependencies monitor and read
+the clipboard. Windows apps can request exclusion with
+`ExcludeClipboardContentFromMonitorProcessing` or
+`CanIncludeInClipboardHistory = 0`. The watcher skips those updates. To
+test this behavior, copy a dummy value from an app that sets either flag.
 
-## Build, Run, and Test
+[`src/main.roc`](src/main.roc) subscribes to `Clipboard.watch_changes`.
+It prefers text when both text and an image are available.
 
-From the repository root:
+| Operation | Limit |
+| --- | --- |
+| `Clipboard.read_text` | 1 MiB of UTF-8 text |
+| `Clipboard.read_image` | 32 MiB encoded. PNG, `CF_DIBV5` and `CF_DIB` decode to `Ui.Raster`. |
+| **Copy** | Text only, up to 64 KiB. Requires `Grants.clipboard`. |
+
+The tray uses `Grants.tray`. [`logic/History.roc`](logic/History.roc)
+handles pinning, search and duplicate suppression. [`src/HistoryStyle.roc`](src/HistoryStyle.roc)
+sets the window appearance and layout.
+
+## Test
+
+Run the Roc checks from the repository root.
 
 ```sh
-# Run pure-Roc and app expect tests
 roc test examples/clipboard-history/logic/History.roc
 roc check examples/clipboard-history/src/main.roc
 roc test examples/clipboard-history/src/main.roc
-
-# Build and launch on Windows
-roc-stable scripts/build.roc -- run clipboard-history
 ```
 
-From `examples/clipboard-history/`:
+From `examples/clipboard-history`, run the Windows scenario with a
+simulated clipboard. [The spec](tests/specs/clipboard-history.scm)
+uses `set-clipboard-text` and `set-clipboard-image` to supply the samples.
 
 ```sh
 # Validate spec syntax
 roc ../../cli/windows.roc -- test --check
 
 # Run deterministic native behavior tests on Windows
-roc ../../cli/windows.roc -- test
+roc ../../cli/windows.roc -- test --target x64mingw
 ```
-
-## Manual QA Checklist
-
-1. Launch the app and copy text from Notepad or a browser; confirm the entry appears with source app name and full detail preview.
-2. Take a screenshot (`Win+Shift+S`); confirm an `Image` item appears and renders in the right detail pane.
-3. Copy a password from a password manager that sets `ExcludeClipboardContentFromMonitorProcessing` or `CanIncludeInClipboardHistory = 0`; confirm nothing is recorded.
-4. Pin an item, click **Clear unpinned**, and confirm only pinned items remain.
-5. Click **Copy** on a text item and confirm it copies cleanly without duplicating the entry or looping.
-6. Click **Pause Capture**, copy new text, confirm nothing is added, then click **Resume Capture**.

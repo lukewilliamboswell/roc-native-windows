@@ -6,17 +6,19 @@ The same change *reduces* forecast profit by $1.5 million.
 An analyst needs to see both signs and follow the number back to the invoice.
 
 Run `blueprint run example -- operating-review` from the repository root.
-Select *Freight*, sort by impact and move *Freight recovery* nine steps to the right.
-Forecast freight falls to $6.6 million.
-Profit rises to $10.9 million, still $1.1 million below plan.
-Freeze the selected driver, reset the screen and save the CSV to check that the snapshot kept the revised figures.
 
-Import charts, diagrams, evidence and snapshots from `pf`.
-An app that creates Excel, Word or PDF files imports the corresponding Roc writers directly.
-Operating Review shows how to compose all three in one app.
-Rendering and generating report bytes need no grant.
-The examples request `Grants.files` for saving files or `Grants.workers` for background layout.
+. Select *Freight* and check *Largest impact first*.
+. Move *Freight recovery* nine steps to the right. Freight falls to $6.6 million. Profit rises to $10.9 million, still $1.1 million below plan.
+. Check *Selected driver only*, choose *Freeze for export* and click *Reset*.
+. Save the *CSV*. The freight row still shows 6.0 for plan, 6.6 for forecast and −0.6 for the impact on profit.
 
+Use the `pf` platform import for charts, diagrams, evidence, snapshots, CSV
+and SVG. For Excel, Word or PDF, add the corresponding writer to the app.
+Rendering and generating report bytes need no grant. Operating Review
+uses `Grants.files` to save files. Service Operations uses `Grants.workers`
+to lay out diagrams in the background.
+
+[#review-compare]
 == Compare two numbers
 
 Import `pf.Charts` and `pf.Viz`.
@@ -41,13 +43,22 @@ A missing invoice can be `Missing("Invoice")`. A withheld figure can be `Suppres
 Neither contributes a fabricated zero to a change.
 Apply disclosure rules to aggregates, titles, notes and keys upstream.
 
-Use `Charts.slope` for movement between dates, `Charts.lollipop` for distance from zero, `Charts.ranking` for the second value in descending order or `Charts.variance` for a signed gap.
+[cols="2,4",options="header"]
+|===
+| Function | What it shows
+| `Charts.slope` | Movement between dates
+| `Charts.lollipop` | Distance from zero
+| `Charts.ranking` | Rows in descending order of their second value
+| `Charts.variance` | Signed gap between the two values
+|===
+
 Set `target` for a common reference.
 Use `Charts.bridge` for reconciled changes.
 Pass signed integer amounts with a common decimal scale, starting with `Opening` and ending with `Closing`.
 A `Mismatch` identifies the first incorrect balance with its key, expected amount and actual amount.
 The full ledger, including the missing invoice and unbalanced close, lives in `examples/operating-review`.
 
+[#review-plots]
 == Choose an analytical plot
 
 Import `pf.Plots`.
@@ -108,6 +119,7 @@ sensitivity = Plots.tornado({
 | Transfer nodes must balance. Declare gain, loss or residual explicitly in a Sankey. Use an alluvial view for adjacent stages of a conserved population. Provide the ordered edges as a table.
 |===
 
+[#review-diagrams]
 == Follow a relationship
 
 Import `pf.Diagrams`.
@@ -144,13 +156,28 @@ Run `blueprint run example -- service-operations` to inspect a late order.
 | How can I inspect a large network? | `network`, `drawing`, `minimap` | Pin stable nodes and expand clusters on demand. Compute expensive layout in a worker and discard superseded results.
 |===
 
+[#review-selection]
 == Keep the view, table and export together
 
 . Derive each plan from one validated model. Increase its revision when a change can alter the meaning of an activation. Keep the revision constant for a selection-only update.
-. Share a `Viz.Pick` cell with `selection: Controlled({ value: selected.signal(), on_change: Engine.handle(|pick| [selected.set(pick)]) })`. Use `Viz.key` for row lookup. A `Part` retains series and part. A `Group` names a query at a revision, so resolve it against that revision only.
-. Pass complete and visible key sets to `Viz.reconcile` after a refresh. A filtered selection can return when the filter clears. A removed entity or expired query clears once. See xref:chart-activation.adoc#chart-activation[chart activation] for dense charts.
-. Use `Viz.annotate` for a keyed label, benchmark, band, brace, bracket, outline, event or numbered note. A missing anchor produces a warning and omits the note. Read issue codes and keys before exporting.
-. Provide a table or outline. Pair it with the chart using `Canvas.with_table` for F6 navigation. In Service Operations, use arrows and Enter to inspect a step, then F6 to reach the list. On narrow screens show the full details there.
+. Store the selection in a `Viz.Pick` cell. Use `Viz.key` to find the matching row. A `Part` identifies the series and part within the row. A `Group` names a query at a revision, so resolve it against that revision only.
+. After a refresh, pass all known keys and the visible subset to `Viz.reconcile`. Keep its returned `value`. A filtered selection can reappear when the filter clears. A removed entity or expired query clears once. See xref:chart-activation.adoc#chart-activation[chart activation] for dense charts.
+. Use `Viz.annotate` for a keyed label, benchmark, band, brace, bracket, outline, event or numbered note. A missing anchor produces a warning and omits the note. Check the issue codes and keys before exporting.
+. Pair a table or outline with the chart using `Canvas.with_table`. In Service Operations, use the arrow keys and Enter to inspect a step, then F6 to reach the list. On narrow screens the list shows the full details.
+
+This view shares the `selected` cell with a table. Set the same cell to
+`Entity(key)` when a user selects a row and to `Cleared` when they clear it.
+
+[source,roc]
+----
+Viz.view({
+    plan,
+    selection: Controlled({
+        value: selected.signal(),
+        on_change: Engine.handle(|pick| [selected.set(pick)]),
+    }),
+})
+----
 
 === Fit labels and choose an output size
 
@@ -178,6 +205,7 @@ Pass only public values.
 Replan for different page proportions.
 For a bitmap of the mounted view give it a reference and call `Canvas.export_png`.
 
+[#review-export]
 == Explain and freeze the figures
 
 `Evidence.evaluate` resolves fixed-point measures by key, checks units and derived inputs and propagates estimates.
@@ -211,15 +239,35 @@ snapshot = Reports.freeze({
 ----
 
 Use a stable key for each row and column, even when labels repeat.
-Supply one cell per column. Use `Missing(reason)` for a gap and `Suppressed` for a withheld value.
-Check keys, labels, free text and totals for sensitive information before freezing.
-Source metadata is redacted by default.
-Only set `provenance: IncludeSources` for observations approved for disclosure.
+Supply one cell per column. Use `Missing(reason)` for a gap and
+`Suppressed` for a withheld value. Omitting a cell returns `MissingCell`.
+Decimal scales range from 0 to 18.
 
-Each call to `snapshot.table()` gives the writer a fresh iterator over the same ordered rows.
-Read settings from `snapshot.context()` and match `snapshot.evidence()` on `NoEvidence` or `Evidence(table)`.
-To add a table to a longer document, use `Reports.header` and `Reports.cell_text` to format its contents.
-The snapshot retains the reviewed data in memory. A writer may allocate an additional document model.
+To link a number to its calculation, pass a `sources` entry with the row
+key, column key and observation from `Evidence.evaluate`. The observation
+must match the cell's unscaled amount, scale and column unit exactly.
+A discrepancy returns `SourceMismatch`.
+
+Check keys, labels, free text and totals for sensitive information before
+freezing. By default, `Redacted` omits source references, owners and dates.
+Set `provenance: IncludeSources` only for approved observations. Even then,
+inputs outside the visible observations stay hidden.
+
+=== Choose a writer
+
+Each call to `snapshot.table()` gives the writer a fresh iterator over the
+same ordered rows. Read settings from `snapshot.context()` and match
+`snapshot.evidence()` on `NoEvidence` or `Evidence(table)`. For a table in
+a longer document, use `Reports.header` and `Reports.cell_text` to format
+its contents. The snapshot retains the reviewed data in memory. A writer
+may allocate an additional document model.
+
+In `examples/operating-review/src/main.roc`, the app declares `xlsx`
+(roc-xlsx), `docx` (roc-docx) and `pdf` (roc-pdf). The modules
+`Spreadsheet.roc`, `Word.roc` and `PrintReview.roc` belong to that app.
+For example, `Spreadsheet.roc` imports `xlsx.Xlsx` and passes the snapshot
+tables to `Xlsx.create_tables`. An app that exports only CSV needs just
+`pf.Reports` to generate the text.
 
 [cols="2,3,4",options="header"]
 |===

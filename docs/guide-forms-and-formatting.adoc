@@ -1,34 +1,38 @@
 [#forms-and-formatting]
 = Build validated forms and localized formatting
 
-Data-entry screens need consistent labels, validation that reports every problem at once, specialized inputs for numbers and dates, and formatting that matches the user's Windows regional settings without async round-trips. Import `pf.Forms` for form layout, validation pipelines, rich inputs, wizards, and undo history; import `pf.Format` and `pf.System` for synchronous locale-aware formatting and CSV export.
+Run `blueprint run example -- fluent` from the repository root and try
+the *Owner email* and *Support phone* fields. Use `pf.Forms` for the fields and validation.
+Read the user's Windows regional settings with `pf.System` and reuse them
+with `pf.Format` for display and CSV export.
 
 [#form-structure]
-== Structure forms with Fields, Sections, and Feedback
+== Label fields and show feedback
 
-`Forms.field` wraps any control in standard Fluent 2 chrome: a label, an optional required `*` marker (`a11y-required`), an `optional_hint` caption, a `help` tooltip button, a `description` line, and unified 4-tone `Forms.Feedback`.
+Wrap the input in `Forms.field`. Set `label_placement` to `Top` (the
+default) to stack the label above the control. For a row of aligned
+labels, choose `Left(width_dip)` and set `label_align: End`.
+`AccessibleOnly` hides the visible label but preserves the name for
+Windows UI Automation (UIA).
 
-Choose label placement per field or per form via `label_placement`:
+`Forms.text_field`, `Forms.number_box` and `Forms.masked_text_field`
+already draw labels. When wrapping one in `Forms.field`, pass
+`label_visibility: AccessibleOnly` on the inner control. The user sees
+one label and the screen reader can still name the input.
 
-* `Top` (default) stacks the label above the control.
-* `Left(width_dip)` renders a two-column horizontal row with a fixed label column; set `label_align: End` to right-align labels against their inputs.
-* `AccessibleOnly` hides the visible label while keeping the field named for Windows UI Automation.
+Use `required` for the required marker and UIA state. Add an
+`optional_hint`, `help` tooltip or `description` when the user needs
+instructions. `Forms.Feedback` and `Ui.Feedback` accept `Clear`,
+`Info(Str)`, `Warning(Str)`, `Invalid(Str)` and `Success(Str)`. The field
+updates its icon and message, marks invalid input and announces changes
+to screen readers without moving keyboard focus.
 
-`Forms.Feedback` is the same 4-tone type as `Ui.Feedback`: `Clear`, `Info(Str)`, `Warning(Str)`, `Invalid(Str)`, and `Success(Str)`. When feedback changes, `Forms.field` updates the inline icon and message, sets `a11y-invalid` for `Invalid(_)`, and emits tracked UIA live announcements so screen readers hear errors without stealing keyboard focus.
+`Forms.section`:: Give a region a title and optional subtitle. For a collapsible section set `collapsible: Bool.True` and supply `expanded` and `on_toggle`.
+`Forms.field_group`:: Put related fields such as City, State and Postcode side by side in an accessible group.
+`Forms.form_grid`:: Align fields in equal columns. The defaults are two columns, a 16-DIP gap and 12 DIPs between rows. A short final row keeps the same column widths.
 
-[NOTE]
-====
-*Avoid duplicate visible labels.*
-Controls such as `Forms.text_field`, `Forms.number_box`, and `Forms.masked_text_field` draw their own label by default. When you place one inside `Forms.field`, pass `label_visibility: AccessibleOnly` on the inner control so sighted users see one label while UIA still names the input directly.
-====
-
-Group fields with three structural builders:
-
-* `Forms.section` frames a titled `Region` landmark (`title`, optional `subtitle`, divider hairline) that can collapse when `collapsible: Bool.True` is paired with `expanded` and `on_toggle`.
-* `Forms.field_group` lays out sibling fields horizontally inside an accessible `Group` (for example, City, State, and Postcode).
-* `Forms.form_grid` arranges children into equal-width multi-column rows (`columns`, default 2; `gap`, default 16 DIP; `row_gap`, default 12 DIP) and pads short trailing rows so columns stay aligned.
-
-Pass `density: Compact` on `Forms.field` or `Forms.section` to tighten vertical gaps and margins in dense inspector forms.
+For tighter spacing, pass `density: Compact` to `Forms.field` or
+`Forms.section`. This billing form aligns the labels in a 112-DIP column.
 
 [source,roc]
 ----
@@ -89,13 +93,27 @@ Forms.section(
 ----
 
 [#form-validation]
-== Validate with declarative Check pipelines
+== Report all field errors on submit
 
-`Forms.Check(a)` is an applicative validator built for Roc record builders (`{ ... }.Forms.Check`). Unlike `Try`, which stops at the first `Err`, `Check.map2` runs every field validator and collects every `Forms.FieldError` (`field`, `reference`, `code : Forms.ValidationCode`, `message`) in a single pass.
+Build a record with `{ ... }.Forms.Check`. The builder uses
+`Forms.Check.map2` to collect the errors from independent fields.
+Each `Forms.FieldError` identifies the `field`, its focus `reference`,
+a `code` of type `Forms.ValidationCode` and a `message` for the user.
 
-Built-in validators on `Forms.Check` cover `required`, `min_len`, `max_len`, `email`, `host`, `port`, `pattern`, `range_i64`, `range_f64`, `field`, and `custom`. Module-level combinators add `Forms.required_selection`, `Forms.required_decimal`, `Forms.in_range_dec`, `Forms.required_date`, `Forms.required_date_range`, `Forms.date_on_or_after`, `Forms.date_on_or_before`, `Forms.matches_mask`, `Forms.min_items`, `Forms.max_items`, `Forms.optional`, and `Forms.all_checks`.
+[cols="2,4",options="header"]
+|===
+| Check | Functions
+| Text and endpoints | `Forms.Check.required`, `min_len`, `max_len`, `email`, `host`, `port`, `pattern`
+| Numbers | `Forms.Check.range_i64`, `Forms.Check.range_f64`, `Forms.required_decimal`, `Forms.in_range_dec`
+| Dates | `Forms.required_date`, `Forms.required_date_range`, `Forms.date_on_or_after`, `Forms.date_on_or_before`
+| Choices, masks and lists | `Forms.required_selection`, `Forms.matches_mask`, `Forms.min_items`, `Forms.max_items`
+| Custom and combined rules | `Forms.Check.field`, `Forms.Check.custom`, `Forms.optional`, `Forms.all_checks`
+|===
 
-Chain cross-field rules onto the record builder with `.and_then(...)` so dependent checks run only after individual fields pass, then convert at the submit boundary with `.run()` (or `.to_try()`):
+Use `.and_then(...)` on the whole record for a rule that depends on
+several fields. It runs after the individual fields pass. Here a task
+with a due time must also have a due date. At submit time, call
+`.run()` or `.to_try()` to get the validated record or the list of errors.
 
 [source,roc]
 ----
@@ -120,19 +138,37 @@ validate_task = |raw_title, due_date, due_time|
 	)
 ----
 
-=== Timing errors, focusing failures, and guarding unsaved edits
+=== Choose when to show an error
 
-Showing errors before a user finishes typing feels noisy; hiding them until submit feels slow. Track per-field lifecycle (`Pristine`, `Dirty`, `Touched`) and submit attempts in a `Forms.FormMeta` cell:
+Keep a `Forms.FormMeta` cell. Each field starts `Pristine`. Call
+`meta.mark_dirty("email")` on input and `meta.mark_touched("email")` on
+blur. Derive the field's feedback with
+`Forms.visible_feedback(meta, mode, check, "email")`.
 
-* Call `meta.mark_dirty("email")` on input and `meta.mark_touched("email")` on blur.
-* Derive each field's `Feedback` signal with `Forms.visible_feedback(meta, mode, check, "email")`. Supported `ValidationMode` policies are `OnBlurThenLive` (alias `OnBlur`), `OnSubmitThenLive` (alias `OnSubmit`), `OnDirty` (alias `OnChange`), `Touched`, and `Immediate`.
-* On a failed submit, call `meta.record_submit_failure(errs, ["title", "email", "port"])` and mount `Forms.focus_first_invalid(meta_sig.map(|m| m.focus_target_state()))` once in the form. It scrolls to and focuses the first invalid control matching `field_order` by its `reference`, bumping a sequence counter so repeated submits re-focus it.
-* Mount `Forms.dirty_guard(meta_sig.map(|m| m.is_dirty()))` to arm `Engine.guard_leave` whenever edits are unsaved, and pair it with `Forms.unsaved_changes_dialog` for a standard Save / Don't save / Cancel prompt.
+[cols="2,4",options="header"]
+|===
+| Mode | Show feedback
+| `OnBlurThenLive`, `OnBlur`, `Touched` | Once the field has lost focus or the user submits the form
+| `OnSubmitThenLive`, `OnSubmit` | After the first submit
+| `OnDirty`, `OnChange` | Once the field is dirty or touched, or after submit
+| `Immediate` | Even before the first edit
+|===
+
+On a failed submit, call
+`meta.record_submit_failure(errs, ["title", "email", "port"])`.
+Mount `Forms.focus_first_invalid(meta_sig.map(|m| m.focus_target_state()))`
+once in the form. Each failed submit scrolls to the first invalid field
+in that order and focuses its `reference`, even if the same error recurs.
+
+Mount `Forms.dirty_guard(meta_sig.map(|m| m.is_dirty()))` to activate
+`Engine.guard_leave` while edits are unsaved. Use
+`Forms.unsaved_changes_dialog` to let the user save, discard the edits
+or cancel.
 
 [#rich-form-controls]
 == Choose specialized inputs, wizards, and undo history
 
-`pf.Forms` includes pure-Roc Fluent 2 inputs for structured values that `Ui.text_field` cannot validate or format on its own:
+Choose the input that accepts the value you need to store.
 
 [cols="2,4",options="header"]
 |===
@@ -148,13 +184,21 @@ Showing errors before a user finishes typing feels noisy; hiding them until subm
 
 === Multi-step wizards and steppers
 
-`Forms.wizard` combines a step header rail, the active step body, and a Back / Next / Finish / Cancel footer. Each `WizardStep` carries a `key`, `title`, reactive `status` (`Upcoming`, `Active`, `Completed`, `Error`, `Skipped`), and `body : () -> Elem(ctx)`. Control jumping with `navigation` (`Linear`, `FreeJumpVisited`, or `FreeJumpAll`), gate advancement with `can_advance : Signal(ctx, Bool)`, and handle blocked clicks via `on_step_blocked` (for example, marking the current step's fields touched so inline errors appear). If you want the progress header alone above custom content, use `Forms.stepper`.
+Use `Forms.wizard` for a step header, an active step and Back, Next, Finish
+and Cancel buttons. Use `Forms.stepper` for the header alone. Give each
+`WizardStep` a `key`, `title`, a `body : () -> Elem(ctx)` and a reactive
+`status` (`Upcoming`, `Active`, `Completed`, `Error` or `Skipped`).
+
+Choose `Linear`, `FreeJumpVisited` or `FreeJumpAll` for `navigation`.
+Pass `can_advance : Signal(ctx, Bool)` to control when the user can move
+ahead. In `on_step_blocked`, mark the current fields touched to reveal
+their errors.
 
 === Bounded undo/redo history
 
 Store form or document snapshots in an opaque `Forms.UndoStack(s)` cell. `UndoStack.init(initial)` defaults to `limit: 100` checkpoints and `coalesce_ms: 750` (override with `UndoStack.with_config`). Use `push(label, next)` for discrete edits and `push_coalesced({ group, label, at_ms }, next)` to fold rapid edits on the same field into one undo step. `mark_saved` records the saved revision so `is_dirty()` clears automatically if the user undoes back to the last saved state.
 
-Mount `Forms.undo_accelerators` once in the view to listen for `Ctrl+Z`, `Ctrl+Y`, and `Ctrl+Shift+Z`. Set `outside_text: Bool.True` so native text inputs keep their own per-field undo while focus is inside an editor, and document-level undo runs everywhere else:
+Mount `Forms.undo_accelerators` once in the view to listen for `Ctrl+Z`, `Ctrl+Y`, and `Ctrl+Shift+Z`. Set `outside_text: Bool.True` so native text inputs keep their own per-field undo while focus is inside an editor, and document-level undo runs elsewhere.
 
 [source,roc]
 ----
@@ -180,9 +224,17 @@ Forms.undo_accelerators({
 [#localized-formatting]
 == Format numbers, units, and CSV synchronously
 
-Calling Windows formatting APIs on every cell or chart tick would require async host turns. Instead, query `System.locale_info({})` once at startup (no grant required). It calls `GetLocaleInfoEx` off the UI thread and returns a `System.LocaleInfo` record holding the user's decimal and grouping separators, grouping pattern, currency symbol and decimals, negative sign, list separator, short date/time patterns, percent symbol, and `first_day_of_week` (`0` = Monday .. `6` = Sunday).
+Call `System.locale_info({})` once at startup. It reads Windows settings
+off the UI thread and needs no grant. Store the result in a cell and use
+`Format.en_us` until the request succeeds. The `System.LocaleInfo` record
+includes decimal and grouping separators, the grouping pattern, currency
+symbol and decimals, negative sign, list separator, short date and time
+patterns, percent symbol and `first_day_of_week` (Monday is 0, Sunday is 6).
 
-Keep that `LocaleInfo` in a store cell, defaulting to `Format.en_us` until the ask resolves (presets `en_us`, `en_gb`, `en_au`, `de_de`, `fr_fr`, `ja_jp`, and `iso` are also built in for tests and explicit locale pickers). Every function in `pf.Format` is pure and synchronous, and `Forms.LocaleNumberSpec.from_locale_info(info)` passes the same settings directly into `Forms.number_box`.
+`pf.Format` formats values synchronously. To parse user input with the
+same conventions, pass `Forms.LocaleNumberSpec.from_locale_info(info)` to
+`Forms.number_box`. For tests and locale pickers, use the presets
+`en_us`, `en_gb`, `en_au`, `de_de`, `fr_fr`, `ja_jp` or `iso`.
 
 [cols="2,4",options="header"]
 |===
@@ -197,9 +249,19 @@ Keep that `LocaleInfo` in a store cell, defaulting to `Format.en_us` until the a
 | `Format.csv_table`, `csv_row`, `csv_field`, `tsv_table` | RFC 4180 CSV and TSV serialization with configurable delimiter, line endings (`CrLf` default or `Lf`), and spreadsheet formula neutralization.
 |===
 
-=== Excel-compatible and formula-safe CSV export
+[#format-csv]
+=== Export CSV for Excel
 
-European versions of Excel split CSV columns on `;` when `,` is the decimal separator. Pass `delimiter: LocaleListSep(locale)` to `Format.csv_table` (or `Ui.export_grid_csv`) to match the user's Windows `list_separator` automatically, keep `line_ending: CrLf` for RFC 4180 compliance, and set `excel_formula_guard: Bool.True` whenever cells contain untrusted user text. The guard prefixes any cell starting with `=`, `+`, `-`, `@`, `\t`, or `\r` with a leading `'` and quotes it so spreadsheets treat it as plain text.
+Set `delimiter: LocaleListSep(locale)` on `Format.csv_table` or
+`Ui.export_grid_csv` to match the Windows list separator. A user who
+writes `1,25` for one and a quarter may use a semicolon to separate
+columns. The default line ending is `CrLf`.
+
+`excel_formula_guard` defaults to `Bool.False`. Enable it for untrusted
+text. If the first character is `=`, `+`, `-`, `@`, `\t` or `\r`, the
+guard prefixes the value with an apostrophe and quotes the field.
+This also affects formatted negative numbers. If you need typed numeric
+cells, see xref:visual-reviews.adoc#review-export[spreadsheet export].
 
 [source,roc]
 ----
@@ -232,12 +294,16 @@ number_locale = Forms.LocaleNumberSpec.from_locale_info(locale)
 ----
 
 [#forms-and-formatting-examples]
-== Showcase examples and API docs
+== Examples and API reference
 
-* `tests/todos-fixture` — `Forms.Check` record builder with cross-field `.and_then`, `Forms.focus_first_invalid`, `Forms.date_range_picker`, and `Forms.UndoStack` wired to `Forms.undo_accelerators`.
-* `examples/fluent` — `Forms.field` with horizontal labels, `Forms.number_box`, `Forms.paired_range_slider_f64`, `Forms.masked_text_field`, `Forms.auto_suggest_box`, `Forms.searchable_combo_box`, `Forms.tag_picker`, `Forms.date_range_picker`, `Forms.wizard` + `Forms.stepper`, and multi-locale `Format` readouts (`en-US`, `de-DE`, `ja-JP`).
-* `tests/workers-fixture` — `Forms.auto_suggest_box`, `Forms.tag_picker`, `Forms.number_box` with `accepts_expression: Bool.True`, `Format.integer` / `Format.delta`, and worker CSV export via `Ui.export_grid_csv` (`Format.csv_table`).
-* `examples/tcp` — `Forms.Check` host/port validation, `Forms.field`, `Forms.masked_text_field`, `Format.bytes`, and `Format.duration_ms`.
-* `examples/starter` — `Forms.field` with live duplicate-item `Forms.Feedback`.
+[cols="2,4",options="header"]
+|===
+| App | What to try
+| `tests/todos-fixture` | Submit a due time without a date, focus the invalid field and undo an edit.
+| `examples/fluent` | Try number boxes, linked sliders, masked inputs, suggestions, tags, date ranges and the wizard. Compare en-US, de-DE and ja-JP formatting.
+| `tests/workers-fixture` | Enter a numeric expression and export a grid to CSV in a worker.
+| `examples/tcp` | Validate the connection form and display bytes and elapsed time.
+| `examples/starter` | Enter an existing title to see live feedback.
+|===
 
 Run `roc docs platform/main.roc` and inspect `pf.Forms`, `pf.Format`, `pf.System`, and `pf.Ui` for complete type signatures and validator helpers.

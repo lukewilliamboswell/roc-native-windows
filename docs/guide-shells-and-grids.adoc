@@ -1,18 +1,29 @@
 [#shells-and-grids]
 = Build adaptive shells and large data grids
 
-Multi-pane Windows apps need navigation that adapts to window width, overlays that stay out of the way, and grids that stay responsive at 100,000+ rows. Import `pf.Dashboard` for application chrome and executive widgets, `pf.Ui` for virtualized collections and document tabs, and `pf.Advanced` when you need custom CSS Grid tracks, sticky headers, or in-scene drag-and-drop.
+Run `blueprint run example -- fluent` from the repository root. Narrow
+the window until the side pane becomes an icon rail, then a menu button.
+`pf.Dashboard` handles this transition. Use `pf.Ui` for document tabs
+and virtualized collections, and `pf.Advanced` for custom grid tracks,
+sticky headers or drag-and-drop.
 
 [#adaptive-shell]
 == Assemble an adaptive application shell
 
-`Dashboard.navigation_view` builds a Fluent 2 navigation shell around your main content pane. Pass a `selected` key signal, an `on_select` handler, a list of `Dashboard.NavEntry` values (`Item`, `Group`, `Header`, or `Separator`), and your active page element. With `mode: Auto` (the default), the pane follows your viewport `breakpoint` signal:
+Pass `Dashboard.navigation_view` a `selected` key signal, an `on_select`
+handler, a list of `Dashboard.NavEntry` values (`Item`, `Group`, `Header` or
+`Separator`) and the active page. With the default `mode: Auto`, the
+`breakpoint` signal chooses the navigation layout.
 
-* `Wide` and `Expanded` show a full side pane (`pane_width`, default 240 DIP, clamped to 180–400 DIP) with optional `pane_title`, `header`, `footer_items`, and `footer_slot`.
-* `Medium` collapses the side pane to a 48 DIP icon rail with hover tooltips and flyouts for `Group` children.
-* `Compact` replaces the rail with a 44 DIP top bar whose menu button opens a left-anchored overlay drawer.
+[cols="2,4",options="header"]
+|===
+| Breakpoint | Navigation layout
+| `Wide` or `Expanded` | A side pane 240 device-independent pixels (DIPs) wide. `pane_width` clamps to 180–400 DIPs. Optional slots are `pane_title`, `header`, `footer_items` and `footer_slot`.
+| `Medium` | A 48-DIP icon rail with hover tooltips and flyouts for `Group` children.
+| `Compact` | A 44-DIP top bar. Its menu button opens a drawer on the left.
+|===
 
-Pair `navigation_view` with the rest of the shell chrome and dashboard widgets in `pf.Dashboard` and `pf.Ui`:
+=== Add commands and status information
 
 [cols="2,4",options="header"]
 |===
@@ -23,11 +34,23 @@ Pair `navigation_view` with the rest of the shell chrome and dashboard widgets i
 | `Dashboard.drawer` | Slide-over (`Overlay`) or flex (`Inline`) side panel docked to `Start` or `End`. Width presets are `Narrow` (320 DIP), `Standard` (420 DIP), `Wide` (560 DIP), or `Custom(w)` (clamped to 260–900 DIP).
 | `Ui.tabs` (`style: Document`) | Closable document tab strip. Configure per-tab `closable`, `on_close`, `dirty`, `icon`, and `badge` via `Ui.tab_with`; add `+` creation with `on_add` and an all-tabs menu with `overflow_picker: Bool.True`.
 | `Dashboard.status_bar` | Bottom status bar docked on `Ui.window({ status_bar: StatusBar(...) })`. Accepts a primary `text` signal plus clickable `leading` and `trailing` `StatusPart` panes with semantic `dot`, inline `progress`, and `badge`.
-| `Dashboard.kpi_card`, `stat_strip`, `gauge` | Executive metrics with tabular numerals. `kpi_card` separates trend `direction` (`Up`, `Down`, `Flat`) from `sentiment` (`Positive`, `Negative`, `Neutral`), so `-12% Latency` renders green with a down arrow. `gauge` draws a `Ring` or 240-degree `SemiCircle` arc with `GaugeThreshold` tone bands.
-| `Dashboard.skeleton`, `empty_state` | `skeleton` renders geometry-preserving loading plates (`TextLine`, `TextBlock`, `Rect`, `Circle`, `KpiCardPlaceholder`, `TableRowsPlaceholder`) that honor Windows Reduced Motion. `empty_state` centers an icon, copy, and recovery buttons when a filter or dataset is empty.
+| `Dashboard.kpi_card`, `stat_strip`, `gauge` | Use tabular numerals for metrics. `kpi_card` separates trend `direction` (`Up`, `Down`, `Flat`) from `sentiment` (`Positive`, `Negative`, `Neutral`), so `-12% Latency` renders green with a down arrow. `gauge` draws a `Ring` or 240-degree `SemiCircle` arc with `GaugeThreshold` tone bands.
+| `Dashboard.skeleton`, `empty_state` | `skeleton` reserves space while data loads with placeholders (`TextLine`, `TextBlock`, `Rect`, `Circle`, `KpiCardPlaceholder`, `TableRowsPlaceholder`) that honor Windows Reduced Motion. `empty_state` centers an icon, copy, and recovery buttons when a filter or dataset is empty.
 |===
 
-For non-blocking status feedback, hold a `Dashboard.ToastQueue` in a store cell, mount `Dashboard.toast_stack` inside `Ui.window`'s `toast_layer`, and mount `Dashboard.auto_dismiss_toasts` inside the window body. `toast_stack` uses a click-through backdrop (`NotPickable`) while keeping each toast card interactive, announces new toasts via `a11y-announce`, and pauses a toast's countdown while the pointer hovers over it (resuming with a 1,200 ms grace floor so cards do not vanish under the cursor). `ToastQueue.empty({})` defaults to `max_visible: 3` and `max_queued: 20`. Under `duration: Auto`, `Info` and `Success` expire after 4,000 ms, `Warning` after 6,000 ms, and `Critical` stays `Sticky` until dismissed. `auto_dismiss_toasts` schedules one `Engine.timer` only while a non-paused timed toast is visible.
+=== Show a temporary message
+
+Keep a `Dashboard.ToastQueue` in a store cell. Mount `Dashboard.toast_stack`
+in the window's `toast_layer` and `Dashboard.auto_dismiss_toasts` in the
+body. The stack announces new messages to screen readers. Users can click
+a toast or interact with the rest of the window while it stays visible.
+
+`ToastQueue.empty({})` defaults to three visible messages (`max_visible`)
+and 20 waiting (`max_queued`). With `duration: Auto`, `Info` and `Success`
+expire after four seconds, `Warning` after six. `Critical` stays `Sticky`
+until dismissed. Hovering pauses the countdown. When the pointer leaves,
+the user has at least 1,200 ms left. The stack runs one timer while any
+visible toast is counting down.
 
 [source,roc]
 ----
@@ -88,18 +111,25 @@ Ui.window(
 [#breakpoints-and-density]
 == Respond to viewport width and density
 
-Responsive shells work best when the first frame already matches the opening window width and resize drags do not trigger Roc turns on every pixel. Declare `Dashboard.breakpoint_queries` in `Engine.program_store`, seed your store cell with `Dashboard.initial_breakpoint(boot)`, and mount `Dashboard.watch_breakpoint` once near the root.
+Declare `Dashboard.breakpoint_queries` in `Engine.program_store` and use
+`Dashboard.initial_breakpoint(boot)` to match the opening window width on
+the first frame. Mount `Dashboard.watch_breakpoint` once near the root.
+It subscribes to `Engine.media_changes` and calls `on_change` only when the
+window crosses a width threshold.
 
-`Dashboard.watch_breakpoint` subscribes to `Engine.media_changes` for the three WinUI 3 width thresholds (`640px`, `1008px`, and `1440px`) and calls `on_change` only when the derived `Dashboard.Breakpoint` changes:
+[cols="2,2",options="header"]
+|===
+| Width in DIPs | Breakpoint
+| Below 640 | `Compact`
+| 640–1007 | `Medium`
+| 1008–1439 | `Expanded`
+| 1440 or wider | `Wide`
+|===
 
-* `Compact`: `< 640` DIP
-* `Medium`: `640..1007` DIP
-* `Expanded`: `1008..1439` DIP
-* `Wide`: `>= 1440` DIP
-
-Between threshold crossings, resizing the window costs zero Roc turns.
-
-Density scales control heights, padding, and row heights across three presets: `Compact` (28 DIP rows), `Standard` (32 DIP rows), and `Comfortable` (40 DIP rows). Set window-wide density through `Ui.AppearanceProps.density` on `Ui.window`, or override a single subtree with `Dashboard.density_scope` to keep a compact inspector beside a standard form without changing the rest of the window.
+Set `Ui.AppearanceProps.density` on `Ui.window` for the whole window.
+The row heights are 28 DIPs for `Compact`, 32 for `Standard` and 40 for
+`Comfortable`. To keep a compact inspector beside a standard form, wrap
+just the inspector in `Dashboard.density_scope`.
 
 [source,roc]
 ----
@@ -129,9 +159,17 @@ To pin headers, footers, or frozen columns inside any enclosing `prim-scroll` vi
 
 === In-scene drag-and-drop
 
-Attach `Advanced.Primitives.drag_source_attrs` (or wrap with `draggable`) to items that can be dragged, and attach `drop_zone_attrs` (or `drop_zone`) to targets. Dragging starts after `threshold_dip` (default 4.0 DIP), constrains the floating ghost with `axis` (`BothAxes`, `HorizontalOnly`, `VerticalOnly`) and `ghost` (`CloneNode`, `CompactPill(Str)`, `NoGhost`), and matches sources to targets by `channel` and `accepts`.
+Add `Advanced.Primitives.drag_source_attrs` to draggable items and
+`drop_zone_attrs` to targets. You can also wrap them in `draggable` and
+`drop_zone`. Match the source's `channel` with the target's `accepts`.
+Dragging starts after `threshold_dip` (4.0 DIPs by default). Set
+`axis` to `BothAxes`, `HorizontalOnly` or `VerticalOnly` and choose a
+`ghost` (`CloneNode`, `CompactPill(Str)` or `NoGhost`).
 
-Drop zones emit `on_drag_over` only when the hovered target or discrete `DropPlacement` (`Before`, `After`, `Inside`) changes, and emit `on_drop` with a `DropEvent` (`source_key`, `target_key`, `channel`, `placement`) on release:
+A drop zone sends `on_drag_over` when the target or `DropPlacement`
+(`Before`, `After`, `Inside`) changes. On release, `on_drop` receives
+the `source_key`, `target_key`, `channel` and `placement` in a
+`DropEvent`. This queue moves rows vertically.
 
 [source,roc]
 ----
@@ -169,21 +207,34 @@ Engine.element(
 ----
 
 [#large-collections]
-== Scale to large virtualized collections
+== Display a large data grid
 
-`Ui.data_grid` handles 100,000 to 1,000,000 rows without materializing off-screen elements. Under the hood, it combines `Advanced.Primitives.virtual_scroll` with `Engine.table_view_counted` (for keyed `TableSource`) or `Engine.ordered_view_where_counted` (for user-ordered `OrderedSource`).
+Use `TableSource` for a keyed `Engine.Table` or `OrderedSource` for a
+user-ordered `Engine.OrderedTable`. The scrollbar reflects the full
+filtered count. `Ui.data_grid` mounts just the visible rows plus six
+extra rows above and below. The host handles small scrolls and asks
+Roc for a new window as the user reaches the three-row margin.
 
-The counted view writes the total filtered row count directly onto the scroll host's `virtual-count` attribute so the scrollbar thumb reflects the full dataset. Only the visible window plus `overscan` rows above and below (default 6 rows each way, hysteresis trigger margin `overscan // 2`) mount in the scene tree. Sub-row mouse-wheel and scrollbar dragging runs inside the host with zero Roc turns; Roc receives a `viewport-window` event only when scrolling crosses the overscan margin.
+Keep one `Ui.GridController` per grid in an `Engine.cell`. It tracks the
+visible `Engine.Window`, sort order, column widths and positions,
+pinning (`Unpinned`, `PinLeft`, `PinRight`), header filters, selection and
+inline edits. Click a sortable header to cycle through `Asc`, `Desc` and
+`Unsorted`. Use `Shift+Click` to add a secondary sort.
 
-Keep one `Ui.GridController` in an `Engine.cell` (remember the 64-cell store limit noted in xref:ui.adoc#controls[the control reference]). The controller owns the active `Engine.Window`, multi-column `MultiSort` (clicking a sortable header cycles `Asc -> Desc -> Unsorted`; `Shift+Click` adds secondary sort columns), column resize overrides, drag-reordered column order, `ColumnPin` (`Unpinned`, `PinLeft`, `PinRight`), per-column header filter popovers, cell/row selection, and inline editor state.
+[cols="2,4",options="header"]
+|===
+| Column setting | Behavior
+| `cell: TextCell(...)` | Render text with optional `tone` (`SemanticTone`), `presentation` (`Plain`, `Pill` or `Heat1` through `Heat6`) and `feedback`.
+| `cell: CustomCell(...)` | Mount an `Elem(Engine.ViewRow(ctx, k))` such as `Ui.badge`, `Ui.progress_bar`, `Charts.sparkline` or `Charts.bullet_chart`. The cell updates with its row.
+| `editor` | Defaults to `ReadOnly`. Choose `TextEditor`, `NumberEditor`, `ChoiceEditor`, `DateEditor`, `ToggleEditor` or `CustomEditor`. Double-click, `F2` or `Enter` opens the editor.
+| `summary: Summary(sig)` | Keep a total pinned below the rows and aligned with the column.
+|===
 
-Each `GridColumnDef` picks a `CellRenderer` and an optional `ColumnEditor`:
-
-* `TextCell` renders fast flat text with optional reactive `tone` (`SemanticTone`), `presentation` (`Plain`, `Pill`, or `Heat1`..`Heat6`), and 4-tone `feedback`.
-* `CustomCell` mounts any `Elem(Engine.ViewRow(ctx, k))` inside a cell (such as `Ui.badge`, `Ui.progress_bar`, `Charts.sparkline`, or `Charts.bullet_chart`) while keeping incremental per-row updates.
-* `editor` defaults to `ReadOnly` and supports `TextEditor`, `NumberEditor`, `ChoiceEditor`, `DateEditor`, `ToggleEditor`, and `CustomEditor`. Double-clicking a cell or pressing `F2` / `Enter` opens the editor inline.
-* `summary: Summary(sig)` mounts a sticky bottom totals bar aligned to the column tracks.
-* `selection` chooses `NoSelection`, `SingleRow`, `MultiRow` (O(1) checkbox state stored in an `Engine.Table(k, {})` cell), or `CellRange` (Shift+Arrow rectangular selection and atomic rectangular TSV paste via `on_paste`).
+Set `selection` on the grid. Choose `NoSelection`, `SingleRow` or
+`MultiRow` for row operations. For rectangular selection with
+`Shift+Arrow`, choose `CellRange` and handle TSV paste in `on_paste`.
+This inventory grid uses an `Engine.Table(k, {})` to track the checked
+rows independently of their positions.
 
 [source,roc]
 ----
@@ -250,7 +301,7 @@ Ui.data_grid({
 })
 ----
 
-To export the grid's current column order to CSV, call `Ui.export_grid_csv(controller, columns, rows, csv_props)`, which delegates escaping and formula neutralization to `Format.csv_table`.
+Call `Ui.export_grid_csv(controller, columns, rows, csv_props)` to export rows in the current column order. Set `excel_formula_guard: Bool.True` in `csv_props` when cells contain untrusted text. See xref:guide-forms-and-formatting.adoc#format-csv[Export CSV for Excel].
 
 === Choosing among virtualized collections
 
@@ -265,14 +316,23 @@ To export the grid's current column order to CSV, call `Ui.export_grid_csv(contr
 | `Ui.tree_grid` | `Signal(ctx, List(Ui.TreeGridNode))` | Multi-column expandable hierarchies (file explorers, BOM trees, nested budgets) with sticky sortable column headers.
 |===
 
-All four controls emit full Windows UI Automation semantics out of the box: `table`, `row`, `cell`, `column-header`, `tree`, and `tree-grid` roles; `a11y-col-index` and `a11y-sort` on headers; `a11y-level`, `a11y-pos-in-set`, and `a11y-set-size` on tree rows; stable row/cell keys (`vrow:` / `vcell:`) that survive window shifts; and optional `find_row` on `Ui.data_grid` sources for off-screen UIA `FindItemByProperty` lookups. See xref:accessibility.adoc#virtualized-collections[Virtualized collections accessibility] for probe details.
+Windows UI Automation (UIA) reports table, row, cell, column header, tree
+and tree grid roles as appropriate. Headers expose the column index and
+sort order. Tree rows expose their level, position and set size. Row and
+cell keys stay stable as the visible window shifts. Supply `find_row` on a
+`Ui.data_grid` source for off-screen `FindItemByProperty` lookups. See
+xref:accessibility.adoc#virtualized-collections[Virtualized collections accessibility].
 
 [#shells-and-grids-examples]
-== Showcase examples and API docs
+== Examples and API reference
 
-* `examples/fluent` — full adaptive shell combining `Dashboard.navigation_view`, `breadcrumb_bar`, `command_bar`, `command_palette`, `drawer`, `status_bar`, `toast_stack`, `kpi_card`, `gauge`, `skeleton`, `empty_state`, `Ui.tabs` (`Document`), `Ui.list_view`, `Ui.data_grid`, `Ui.tree_view`, `Ui.tree_grid`, and in-scene drag-reorder.
-* `tests/workers-fixture` — `TableSource` `Ui.data_grid` in both `CellRange` (TSV paste + inline recounting) and `MultiRow` (O(1) checkboxes + `CustomCell` sparklines/bullet charts + sticky totals) modes, plus worker CSV export via `Ui.export_grid_csv`.
-* `examples/appearance` — `Dashboard.watch_breakpoint`, window-wide `Ui.AppearanceProps.density`, and side-by-side `Dashboard.density_scope` overrides (`Compact`, `Standard`, `Comfortable`).
-* `bench/app` — `virtual-grid-100k` (`VirtualGrid100k`) and `sticky-grid-scroll` (`StickyGridScroll`) scenarios exercising `Ui.data_grid` with pinned columns, `CustomCell` controls, and sticky totals at 100,000+ rows.
+[cols="2,4",options="header"]
+|===
+| App | What to try
+| `examples/fluent` | Open the command palette, switch document tabs, reorder items and compare the list, grid and tree views.
+| `tests/workers-fixture` | Paste a range of counts, edit a cell, select rows with checkboxes and export CSV in a worker.
+| `examples/appearance` | Compare `Compact`, `Standard` and `Comfortable` scopes in one window.
+| `bench/app` | Inspect `virtual-grid-100k` and `sticky-grid-scroll` for pinned columns, custom cells and sticky totals.
+|===
 
 Run `roc docs platform/main.roc` and inspect `pf.Dashboard`, `pf.Ui`, `pf.Engine`, and `pf.Advanced` for complete prop records and helper signatures.

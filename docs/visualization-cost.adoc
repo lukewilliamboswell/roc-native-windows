@@ -1,10 +1,11 @@
 [#visualization-cost]
 = What visualization adds to a Windows executable
 
-Counter grew by *zero bytes* when we added unused helpers for charts, diagrams, spreadsheets, Word and PDF.
-The app called a label formatter in the same module. Each unused helper could read the live count.
-Both optimized profiles gave the same size result on x64 and ARM64.
+Unused helpers for charts, diagrams, spreadsheets, Word and PDF added *zero bytes* to Counter on x64 and ARM64 in both optimized profiles.
+Counter called a label formatter in the same module, and each unused helper could read the live count.
+To see what an app pays for a feature it uses, compare the Bar, Tree and Report columns below.
 
+[#viz-cost-measurements]
 == Measurements
 
 We built the Windows executables with Roc 0.1.0 and the dependencies in Operating Review.
@@ -27,6 +28,7 @@ The report uses `Diagrams.directed`, SVG, evidence and a frozen snapshot.
 It also writes an editable Excel chart, Word tables and a tagged PDF.
 A menu that routes to every export format keeps all three writers reachable.
 
+[#viz-cost-excel]
 == What an Excel export costs
 
 Each column below shows the increase in bytes over Counter.
@@ -46,6 +48,7 @@ The plain sheet retained none of the three drawing markers.
 Each drawing control retained only its own marker.
 For example, on x64 size, adding an editable chart to the plain sheet cost 28,672 bytes.
 
+[#viz-cost-controls]
 == Check the comparison
 
 The audit builds three controls twice. The first uses Counter’s existing dependencies.
@@ -67,6 +70,7 @@ In a separate 500,000-cell test the median peak working set was 94.02 MiB for 10
 The writer can consume one row at a time, but the snapshot retains all reviewed values.
 See `bench/report-snapshots.md` for the wide case and the cost of collecting a second copy.
 
+[#viz-cost-reproduce]
 == Reproduce the measurement
 
 Stage `platform/targets/<target>/libhost.a` for each target using the repository build tasks. Run the following command from the repository root with Python 3 and Roc on `PATH`.
@@ -80,13 +84,21 @@ Use `--target x64mingw --profile size` for one configuration. With both hosts st
 
 Each configuration produces thirteen executables under `build/dce-*`. The JSON report in `build/viz-dce.json` includes host and section hashes, raw and virtual sizes, timings, assets, retained strings and import changes. Unexpected markers, growth in an unused control or a failure to reproduce a control fail the check. If the compiler or platform changes a marker, first check the reachable control in the same profile.
 
+[#viz-cost-growth]
 == How the planners scale
 
-Use `blueprint run test-star` to exercise the planners on generated inputs.
-On Windows x64, Linux x64 and Apple Silicon macOS the three visualization campaigns run 10,000 inputs each.
-A different command, `blueprint run bench-viz`, checks the cost of growing the input.
-See `bench/visualization-growth.md` for the per-workload measurements.
-Each benchmark has a linear growth limit. The command also fails on any superlinear finding from roc-star.
+Run `blueprint run test-star` from the repository root to check correctness.
+On Windows x64, Linux x64 and Apple Silicon macOS, the three visualization
+campaigns each run 10,000 generated inputs alongside the example campaigns.
+Other hosts run the checks and `expect` tests only.
+
+To measure growth, run `blueprint run bench-viz`. Both commands run
+directly on Windows with roc-star 0.10.0. Each benchmark has a linear
+growth limit. The command fails on a superlinear finding. Check the
+`max_growth.judged` field in each workload's report before counting a
+pass. A noisy timing sample can leave the result undecided. CI requires
+a verdict for every limit. See `bench/visualization-growth.md` for the
+measurements and instructions for rerunning one family.
 
 [cols="1,2,4",options="header"]
 |===
@@ -109,6 +121,7 @@ They cannot guarantee worst-case complexity for every graph topology, spatial di
 In particular, labels concentrated in a few spatial cells can require more overlap checks.
 The workloads cover Roc planning, picking and serialization. Use native scenarios for Windows rendering and interaction.
 
+[#viz-cost-compile]
 == Compiler time
 
 Pass `--timings` to time four extra direct compiler invocations per configuration. Cold runs use `--no-cache`. Warm runs use the compilation cache populated by the preceding shipping builds. These runs exclude CLI resource packaging and keep downloaded packages on disk.

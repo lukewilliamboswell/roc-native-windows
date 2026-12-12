@@ -20,7 +20,11 @@ Run `blueprint run example -- operating-review` from the repository root. The fo
 
 [`Review.freeze`](src/Review.roc) creates one opaque value containing the report snapshot and comparison plan. Both use the same ordered accounts. The app opts into source metadata for this synthetic dataset. Review references, owners, dates and visible inputs before sharing your own data.
 
-The app imports [roc-xlsx, roc-docx and roc-pdf directly](src/main.roc). [Spreadsheet](src/Spreadsheet.roc) hands the table, context and optional evidence to `Xlsx.create_tables`. The writer uses the column keys to bind each series and preserves decimal scale in the worksheet, so a plan of 6.0 displays as 6.0. An editable chart error never triggers an image export. [Word](src/Word.roc) and [PrintReview](src/PrintReview.roc) build native blocks and use [Brief](src/Brief.roc) to render the wide source records as paragraphs. The app only needs `Grants.files` for the save dialog. See [third-party licenses](THIRD_PARTY_LICENSES.md).
+The app declares [roc-xlsx, roc-docx and roc-pdf in its package list](src/main.roc). Each writer has its own module in this example. For CSV, `pf.Reports` supplies `Reports.csv(snapshot)` directly.
+
+[Spreadsheet](src/Spreadsheet.roc) hands the table, context and optional evidence to `Xlsx.create_tables`. The writer uses the column keys to bind each series and preserves decimal scale in the worksheet, so a plan of 6.0 displays as 6.0. If the editable chart fails, the app reports the error. Choose the preview explicitly for a static image.
+
+[Word](src/Word.roc) and [PrintReview](src/PrintReview.roc) build native blocks and use [Brief](src/Brief.roc) to render the wide source records as paragraphs. The app only needs `Grants.files` for the save dialog. See [third-party licenses](THIRD_PARTY_LICENSES.md).
 
 ## Check incomplete accounts
 
@@ -30,4 +34,4 @@ With **Missing invoice**, the app shows the approved freight amount, flags F04 a
 
 From this directory, run `roc ../../cli/windows.roc -- test --target x64mingw`. Three native scenarios cover selection, keyboard activation, reconciliation, reset and saving each format. The roc-star target in `tests/star/correctness.roc` varies the ledger inputs. It calls the same `Comparisons`, `Evidence` and `Reports` implementations as the app through `platform/test.roc`. It checks stable ties, withheld values, invalid subtotals, exact scale alignment, estimate propagation, dependency cycles and half-even rounding against integer calculations. It also checks source redaction and rejects evidence whose amount disagrees with the cell.
 
-Run `python tests/check_exports.py` after the native scenario to inspect the saved files with independent CSV, ZIP and XML readers. The check distinguishes the $0.6m rise in expenses shown in SVG from the $0.6m reduction in profit in the table. It checks the chart ranges and gaps, connector endpoints, preview media and frozen assumptions. It reads native Word tables and decodes the PDF body using the embedded Unicode map.
+Run `python tests/check_exports.py` after both the review and validation scenarios to inspect the saved files with independent CSV, ZIP and XML readers. The check distinguishes the $0.6m rise in expenses shown in SVG from the $0.6m reduction in profit in the table. It checks the chart ranges and gaps, connector endpoints, preview media and frozen assumptions. It reads native Word tables and decodes the PDF body using the embedded Unicode map.

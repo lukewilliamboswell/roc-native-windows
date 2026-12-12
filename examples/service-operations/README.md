@@ -1,7 +1,5 @@
 # Service Operations
 
-The layout worker measures card titles and details in one `System.measure_labels!` call before routing connectors. Press F6 or Shift+F6 to move between the workflow diagram and the ordered details.
-
 From the repository root, run `blueprint run example -- service-operations`.
 Order #7184 is due by 10:00 UTC. A stock recount adds two hours and pushes
 dispatch to 11:10. The order, route times, delivery counts and territories
@@ -12,6 +10,7 @@ are synthetic. The app uses local workers and needs no network or map service.
 1. In **Team hand-offs**, follow the red dashed line from Picking to Stock
    check. Select a service or hand-off on the diagram or in **Details**.
    With the diagram focused, use the arrow keys, then Enter or Space.
+   Press F6 or Shift+F6 to move between the diagram and the list.
    The line above the list announces the selected row.
 2. Choose **Trace downstream**. Switch to **Dependencies** to see which
    steps wait on Picking. **Service ownership** groups Warehouse and
@@ -39,7 +38,9 @@ territories. The graph has one key per service and hand-off. The timeline
 reuses those keys. It records the extra work as elapsed time in Stock check
 because reciprocal scheduling prerequisites would be impossible.
 
-`src/main.roc` runs the four graph layouts in a worker. Switching views or
+`src/main.roc` runs the four graph layouts in a worker. The worker measures
+card titles and details in one `System.measure_labels!` call before routing
+connectors. Switching views or
 changing the recount replaces the active request through
 `Engine.watch_latest`. The display accepts a result only when its settings
 match the current request. Selection and tracing reuse the placed cards.
@@ -93,8 +94,8 @@ The ranges below span three process runs. All times are in milliseconds.
 | Network, 250 cards | 21.347–21.719 | 25.915–28.168 | 39.010–43.737 |
 | Upstream trace, 250 cards | 0.155–0.325 | 0.109–0.112 | 0.118–0.215 |
 
-The 500-card layout finished within the proposed 100 ms budget on this
-machine. The 250-card network exceeded a 16 ms frame in every warm p95
-measurement. This is why the app uses a worker. Timings exclude fixture
+The 500-card tree took under 1.5 ms at the warm p95 on this machine.
+The 250-card network took 39–44 ms at the warm p95, more than two frames
+at 60 Hz. The worker keeps this layout off the UI thread. Timings exclude fixture
 construction, worker transport, painting and export. Selection measurements
 here cover logical navigation and graph traversal only.

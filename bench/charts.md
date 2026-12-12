@@ -1,9 +1,9 @@
 # Windows chart performance
 
-The paired benchmark runs the same native gestures against two staged
-`bench/app` executables. It measures the full duration of each host
-scenario step. Use the ordinary `bench` task to check how work grows
-across sizes.
+Compare two builds with the same native gestures in `bench/app`. Each
+sample includes the full duration of a host scenario step. For a single
+build across several input sizes, use `blueprint run bench`. For the
+Roc planners alone, use [`blueprint run bench-viz`](visualization-growth.md).
 
 ## Reproduce the comparison
 

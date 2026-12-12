@@ -1,11 +1,14 @@
 # Report snapshot memory
 
-Freezing 500,000 numeric cells took a median peak working set of 94.02 MiB
-for 100,000 rows and 5 columns on Windows x64. For 2,000 rows and 250
-columns the median peak was 67.72 MiB. Both shapes reached their process
-peak during the freeze. Reading the projection one row at a time kept
-private memory within 0.02 MiB of the frozen baseline in each shape at
-the median.
+If a writer accepts an iterator, pass `snapshot.table().rows` directly.
+Collecting all 500,000 numeric cells in a second list raised median private
+memory by 55.22 MiB for 100,000 rows and five columns, or 37.53 MiB for
+2,000 rows and 250 columns. Iterating once kept private memory within
+0.02 MiB of the frozen baseline in both cases.
+
+Both shapes reached their peak working set during the freeze on Windows
+x64. The median peak was 94.02 MiB for the tall table and 67.72 MiB for
+the wide one.
 
 ## Reproduce
 
@@ -45,11 +48,6 @@ These numbers exclude compilation and the PowerShell parent.
 | | Frozen snapshot | 67.72 | 29.43 | 27.47 |
 | | Iterated once | 67.72 | 29.44 | 27.48 |
 | | Collected all projected rows | 67.72 | 67.54 | 65.01 |
-
-Retaining a projected list alongside the snapshot increased median
-private memory by 55.22 MiB for the tall case and 37.53 MiB for the wide
-case compared with the iteration checkpoint. A writer can avoid this
-second table by consuming `snapshot.table().rows` directly.
 
 The inputs contain short keys, repeated labels and no evidence sources.
 Long text, provenance and an app that retains its original model will

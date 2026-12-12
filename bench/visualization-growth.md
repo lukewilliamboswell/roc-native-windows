@@ -4,17 +4,50 @@ On 12 December 2026 all 56 workloads met their declared linear growth limits acr
 
 ## Reproduce
 
-Run `blueprint run test-star` for the correctness campaigns. Run `blueprint run bench-viz` for the growth checks on Windows x64, Linux x64 or Apple Silicon macOS. Both commands run directly on Windows with roc-star 0.10.0. Windows measures wall time and allocations and reports `no_pmu` for hardware counters. Add `-- charts`, `-- plots` or `-- diagrams` to measure one family. Each CI job uploads its own `bench.json`.
+With roc-star 0.10.0, run these commands directly on Windows x64, Linux x64
+or Apple Silicon macOS. Windows no longer needs Docker.
 
-The original tables below used Roc 0.1.0, roc-star 0.9.0 and Linux x64 under Docker. The executable includes debug information and uses no fuzz instrumentation. Setup runs outside the measured function. The growth check exits unsuccessfully on a failed case, an exceeded budget or a superlinear finding. For each workload the runner has to judge the declared limit before we record it as passing.
+| Command from the repository root | What it checks |
+| --- | --- |
+| `blueprint run test-star` | Fixed examples and 10,000 generated inputs per correctness campaign |
+| `blueprint run bench-viz` | Growth across all three visualization families |
+| `blueprint run bench-viz -- plots` | Just the plots. Substitute `charts` or `diagrams` for another family. |
 
-The hosted Linux VMs do not expose instruction counters. Their native timings sometimes assigned different growth classes to the same code. CI runs each family on one logical CPU under Valgrind's Cachegrind with cache simulation off. The profiler instruments executed instructions, so the time per call includes tracing overhead. Use that report for growth checks only. The numbers in the tables below come from native runs with hardware counters.
+Check `build/star/viz-<family>/results/bench.json` for each family. The
+runner builds a debug executable without fuzz instrumentation and prepares
+inputs outside the timed function. It exits with an error on a failed case,
+an exceeded budget or a superlinear finding. Check that each workload's
+`max_growth` has `judged: true` and `over: false` before counting a pass.
+A noisy sample can leave the verdict undecided even if the command succeeds.
 
-To reproduce the hosted measurement on Linux, install Valgrind and run `ROC_WINDOWS_CACHEGRIND=1 blueprint run bench-viz`. The instrumented run keeps each family in one process. A crash stops the family. A busy machine can leave the fit unclassified, which fails the check. The same cases and linear limits apply to both modes.
+Windows measures elapsed time and reports `no_pmu` for hardware counters.
+The growth command disables allocation tracking. For a longer sample of
+the plots on Windows, run this after building that family. The
+`--in-process` option keeps the cases in one process, so a crash stops
+the family.
+
+```powershell
+Push-Location build/star/viz-plots
+./measure.exe bench --time=2 --min-time=0.65 --in-process --no-cpu --no-allocs --fail-on=super-linear,max-growth --output=native-long --agent
+Pop-Location
+```
+
+## How CI measures growth
+
+The hosted Linux VMs lack hardware counters. Native timings sometimes
+assigned different growth classes to the same code. CI pins each family
+to one logical CPU and runs the cases in one process under Valgrind's
+Cachegrind with cache simulation off. The timings include tracing overhead.
+Use them only for growth checks. Each CI job requires a verdict for
+every linear limit and uploads its own `bench.json`.
+
+To run the instrumented check locally on Linux, install Valgrind and run
+`ROC_WINDOWS_CACHEGRIND=1 blueprint run bench-viz`. The same cases and
+limits apply to both modes.
 
 ## Read the tables
 
-The first two numbers in each row are the smallest and largest input sizes. Each measurement pair shows the median per call at those endpoints. The runner uses every intermediate size when fitting growth. Retired instructions were available for this run, so the classification uses those counts. The allocation count and total requested bytes help identify copying or capacity growth. A change in allocation size alone can move a workload across a buffer boundary.
+We recorded these tables with Roc 0.1.0 and roc-star 0.9.0 on Linux x64 under Docker, with hardware counters enabled. The first two numbers in each row are the smallest and largest input sizes. Each measurement pair shows the median per call at those endpoints. The runner uses every intermediate size when fitting growth. Retired instructions were available for this run, so the classification uses those counts. The allocation count and total requested bytes help identify copying or capacity growth. A change in allocation size alone can move a workload across a buffer boundary.
 
 These are measurements of specific input distributions. They cannot establish a worst-case complexity bound for arbitrary graphs or coincident labels. The native host, paint time, document writers and interactive latency have separate tests.
 
