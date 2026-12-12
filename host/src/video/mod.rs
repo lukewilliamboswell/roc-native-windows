@@ -51,10 +51,15 @@ impl Status {
     }
 }
 
+pub(crate) struct Layer {
+    pub(crate) surface: IUnknown,
+    pub(crate) offset: (i32, i32),
+}
+
 trait Driver {
     fn pending(&self) -> bool;
     fn poll(&mut self, controls: Controls) -> Result<Status>;
-    fn layer(&mut self, bounds: (u32, u32), status: Status, fit: Fit) -> Result<IUnknown>;
+    fn layer(&mut self, bounds: (u32, u32), status: Status, fit: Fit) -> Result<Layer>;
 }
 
 type VideoVtable = fn(FileSlice) -> Result<Box<dyn Driver>>;
@@ -101,10 +106,22 @@ mod tests {
                     let layer = player
                         .layer((480, 320), status, controls.fit)
                         .expect("swapchain");
+                    assert_eq!(
+                        layer.offset,
+                        if controls.fit == Fit::Contain {
+                            (0, 25)
+                        } else {
+                            (0, 0)
+                        }
+                    );
                     let (_, device) = crate::scene::compositor::video_devices().unwrap();
                     // SAFETY: Both interfaces belong to this thread.
                     unsafe {
-                        device.CreateVisual().unwrap().SetContent(&layer).unwrap();
+                        device
+                            .CreateVisual()
+                            .unwrap()
+                            .SetContent(&layer.surface)
+                            .unwrap();
                     }
                     if !seeked && status.position > 100 {
                         controls.playing = false;

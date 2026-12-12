@@ -226,9 +226,12 @@ impl SceneHost {
                 (rect.bottom - rect.top) as u32,
             );
             if let Ok(mut player) = view.try_borrow_mut()
-                && let Some(content) = player.layer(size)
+                && let Some(layer) = player.layer(size)
             {
-                layers.push((id, content, bounds));
+                let mut placed = bounds;
+                placed[0] += layer.offset.0;
+                placed[1] += layer.offset.1;
+                layers.push((id, layer.surface, placed));
             }
         }
         self.watch_visibility(playing && visible);

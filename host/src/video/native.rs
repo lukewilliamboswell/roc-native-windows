@@ -1,6 +1,6 @@
 //! Windowless Media Engine playback. Only the grant registration points at
 //! this constructor. Neither the dispatcher nor the compositor links MF.
-use super::{Controls, Driver, Fit, Seek, Status};
+use super::{Controls, Driver, Fit, Layer, Seek, Status};
 use crate::effects::FileSlice;
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -95,12 +95,19 @@ impl IMFMediaEngineNotify_Impl for Callback_Impl {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Target {
+    bounds: (u32, u32),
+    natural: (u32, u32),
+    fit: Fit,
+}
+
 struct Player {
     engine: IMFMediaEngineEx,
     dcomp: IDCompositionDevice,
     error: Arc<AtomicU32>,
     controls: Option<Controls>,
-    target: Option<(u32, u32, Fit)>,
+    target: Option<Target>,
     surface: Option<IUnknown>,
     follow_up: bool,
     _foundation: Foundation,
@@ -286,13 +293,25 @@ impl Driver for Player {
         }
     }
 
-    fn layer(&mut self, bounds: (u32, u32), status: Status, fit: Fit) -> Result<IUnknown> {
-        let key = (bounds.0, bounds.1, fit);
+    fn layer(&mut self, bounds: (u32, u32), status: Status, fit: Fit) -> Result<Layer> {
+        let natural = (status.width, status.height);
+        let key = Target {
+            bounds,
+            natural,
+            fit,
+        };
+        let (src, dst) = crop(bounds, natural, fit);
         // SAFETY: Layout has positive dimensions. The swap-chain handle
         // returned by Media Engine is passed to our shared composition device.
         unsafe {
             if self.target != Some(key) {
-                let (src, dst) = crop(bounds, (status.width, status.height), fit);
+                // The windowless swap chain uses the destination extent.
+                // Position the visual in the parent only once, in DirectComposition.
+                let dst = RECT {
+                    right: dst.right - dst.left,
+                    bottom: dst.bottom - dst.top,
+                    ..RECT::default()
+                };
                 self.engine
                     .UpdateVideoStream(Some(&src), Some(&dst), None)?;
                 self.target = Some(key);
@@ -306,7 +325,10 @@ impl Driver for Player {
                 self.surface = Some(self.dcomp.CreateSurfaceFromHandle(handle)?);
             }
         }
-        Ok(self.surface.as_ref().unwrap().clone())
+        Ok(Layer {
+            surface: self.surface.as_ref().unwrap().clone(),
+            offset: (dst.left, dst.top),
+        })
     }
 }
 
@@ -319,6 +341,8 @@ mod tests {
         let (src, dst) = crop((400, 400), (800, 400), Fit::Contain);
         assert_eq!((src.left, src.right), (0.0, 1.0));
         assert_eq!((dst.top, dst.bottom), (100, 300));
+        let (_, dst) = crop((400, 400), (400, 800), Fit::Contain);
+        assert_eq!((dst.left, dst.right), (100, 300));
         let (src, dst) = crop((400, 400), (400, 800), Fit::Cover);
         assert_eq!((src.top, src.bottom), (0.25, 0.75));
         assert_eq!((dst.top, dst.bottom), (0, 400));

@@ -132,7 +132,8 @@ See link:0.4.0.adoc[the 0.4.0 release notes] for changes in that version.
   seek, speed, fit, mute and volume to signals. Media Foundation decodes
   the clip and DirectComposition presents it in the window. The installed
   Windows codecs determine which files play. The player keeps the last
-  picture and position while the decoder buffers.
+  picture and position while the decoder buffers. With `Contain`, the
+  compositor centers the picture without cropping it.
   Select *Signal* in Aurora’s queue to compare audio and video. Each
   note in this ten-second short sends a ring out from the rising sun.
 

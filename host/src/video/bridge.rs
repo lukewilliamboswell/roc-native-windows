@@ -158,7 +158,7 @@ impl View {
         self.dirty = true;
     }
 
-    pub(crate) fn layer(&mut self, bounds: (u32, u32)) -> Option<IUnknown> {
+    pub(crate) fn layer(&mut self, bounds: (u32, u32)) -> Option<Layer> {
         if self.status.width == 0 {
             return None;
         }
@@ -341,12 +341,7 @@ mod tests {
             fn poll(&mut self, _: Controls) -> windows_core::Result<Status> {
                 Ok(Status::new("loading"))
             }
-            fn layer(
-                &mut self,
-                _: (u32, u32),
-                _: Status,
-                _: Fit,
-            ) -> windows_core::Result<IUnknown> {
+            fn layer(&mut self, _: (u32, u32), _: Status, _: Fit) -> windows_core::Result<Layer> {
                 unreachable!()
             }
         }
