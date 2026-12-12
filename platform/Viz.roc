@@ -216,39 +216,22 @@ Viz := [].{
 	## keep the business key and never contain the actual label.
 	layout_with : Plan, List(F32) -> Plan
 	layout_with = |plan, measured| {
-		var $widths = Dict.empty()
-		var $i = 0.U64
-		for req in Viz.requests(plan) {
-			w = match measured.get($i) {
-				Ok(v) if v.is_finite() and v >= 0 => v
-				_ => Viz.measure(req.text, req.size)
-			}
-			$widths = $widths.insert((req.text, req.size.to_bits()), w)
-			$i = $i + 1
-		}
+		{ widths, index } = label_metrics(plan, measured)
 		var $issues = plan.issues
-		var $bands = Dict.empty()
+		var $taken = index
 		for mark in plan.marks {
 			match mark.shape {
 				Text(t) => {
-					w = $widths.get((t.text, t.size.to_bits())) ?? 0.0
+					w = widths.get((t.text, t.size.to_bits())) ?? 0.0
 					h = t.size * 1.25
 					rect = label_rect(t, w, h)
 					if rect.x < 0 or rect.y < 0 or rect.x + w > plan.width or rect.y + h > plan.height {
 						$issues = $issues.append(Issue.{ key: mark.key, code: "label-bounds", message: "Reserve a wider label margin or move the label into the table." })
 					}
-					var $band = ((rect.y / 32.0).round_to_i64_try() ?? 0).max(-1000000).min(1000000)
-					end = (((rect.y + h) / 32.0).round_to_i64_try() ?? 0).min($band + 256)
-					var $collision = Bool.False
-					while $band <= end {
-						prev = $bands.get($band) ?? []
-						if !$collision and prev.any(|r| overlaps(rect, r)) {
-							$issues = $issues.append(Issue.{ key: mark.key, code: "label-overlap", message: "Use a leader or reserve a separate text column." })
-							$collision = Bool.True
-						}
-						$bands = $bands.insert($band, prev.append(rect))
-						$band = $band + 1
+					if $taken.has_overlap(rect) {
+						$issues = $issues.append(Issue.{ key: mark.key, code: "label-overlap", message: "Use a leader or reserve a separate text column." })
 					}
+					$taken = $taken.insert(rect)
 				}
 				_ => {}
 			}
@@ -266,27 +249,18 @@ Viz := [].{
 	}
 	reflow : Plan, Reflow -> Plan
 	reflow = |plan, options| {
-		var $widths = Dict.empty()
-		var $i = 0.U64
-		for req in Viz.requests(plan) {
-			w = match options.widths.get($i) {
-				Ok(v) if v.is_finite() and v >= 0 => v
-				_ => Viz.measure(req.text, req.size)
-			}
-			$widths = $widths.insert((req.text, req.size.to_bits()), w)
-			$i = $i + 1
-		}
+		{ widths, index } = label_metrics(plan, options.widths)
 		chosen = Viz.key(options.focus)
 		rows = Set.from_list(plan.rows.map(|r| r.key))
-		var $taken = []
+		var $taken = index
 		var $issues = plan.issues
-		var $labels = []
 		var $marks = plan.marks.keep_if(
 			|m| match m.shape {
 				Text(_) => Bool.False
 				_ => Bool.True
 			},
 		)
+		var $labels = List.with_capacity(plan.marks.len() - $marks.len())
 		for pass in [Required, Focused, Ordinary] {
 			for mark in plan.marks {
 				match mark.shape {
@@ -299,28 +273,21 @@ Viz := [].{
 							Ordinary
 						}
 						if priority == pass {
-							w = $widths.get((t.text, t.size.to_bits())) ?? 0.0
+							w = widths.get((t.text, t.size.to_bits())) ?? 0.0
 							h = t.size * 1.25
-							bounds = label_rect(t, w, h)
-							# Try the original point, then either side of the anchor.
-							options_xy = [t, { ..t, y: t.y - h - 4 }, { ..t, y: t.y + h + 4 }, { ..t, x: t.x + w / 2 + 6, anchor: Center }, { ..t, x: t.x - w / 2 - 6, anchor: Center }]
-							slot = options_xy.find_first(
-								|candidate| {
-									rect = label_rect(candidate, w, h)
-									rect.x >= 0 and rect.y >= 0 and rect.x + w <= plan.width and rect.y + h <= plan.height and !$taken.any(|b| overlaps(b, rect))
-								},
-							)
+							slot = $taken.available({ t, w, h, width: plan.width, height: plan.height })
+							if priority == Required or slot.is_ok() {
+								$taken = $taken.insert(label_rect(slot ?? t, w, h))
+							}
 							match slot {
 								Ok(placed) => {
 									area = label_rect(placed, w, h)
-									$taken = $taken.append(area)
 									if placed != t {
 										$marks = $marks.append(Mark.{ shape: Line([{ x: t.x, y: t.y }, { x: t.x.max(area.x).min(area.x + w), y: t.y.max(area.y).min(area.y + h) }]), token: mark.token, stroke: 1 })
 									}
 									$labels = $labels.append({ ..mark, shape: Text(placed) })
 								}
 								Err(_) if priority == Required => {
-									$taken = $taken.append(bounds)
 									$labels = $labels.append(mark)
 									$issues = $issues.append(Issue.{ severity: Error, key: mark.key, code: "required-label", message: "Increase the page size or reserve a column for the required label." })
 								}
@@ -528,6 +495,122 @@ advance = |byte| {
 		'M' | 'W' | 'w' | 'm' | '@' | '%' => 0.98
 		_ => if (byte >= 'A' and byte <= 'Z') 0.74 else 0.61
 	}
+}
+
+# Label tiles are at least as large as any label in this plan. A rectangle
+# touches at most four tiles. Store chains of indices in one append-only list
+# so adding labels to a crowded tile never copies its previous entries.
+Tile : (I64, I64)
+
+Link : [Empty, At(U64)]
+
+LabelIndex := {
+	tile_width : F32,
+	tile_height : F32,
+	heads : List(Link),
+	entries : List({ rect : Viz.Rect, next : Link }),
+}.{
+	tiles : LabelIndex, Viz.Rect -> List(Tile)
+	tiles = |index, rect| {
+		x = tile_coord(rect.x / index.tile_width)
+		right = tile_coord((rect.x + rect.w) / index.tile_width)
+		y = tile_coord(rect.y / index.tile_height)
+		bottom = tile_coord((rect.y + rect.h) / index.tile_height)
+		if x == right {
+			if (y == bottom) [(x, y)] else [(x, y), (x, bottom)]
+		} else if y == bottom {
+			[(x, y), (right, y)]
+		} else {
+			[(x, y), (right, y), (x, bottom), (right, bottom)]
+		}
+	}
+
+	has_overlap : LabelIndex, Viz.Rect -> Bool
+	has_overlap = |index, rect| {
+		for key in index.tiles(rect) {
+			var $link = index.heads.get(bucket(key, index.heads.len())) ?? crash "has_overlap: bucket index within table"
+			while $link != Empty {
+				match $link {
+					At(i) => {
+						entry = index.entries.get(i) ?? crash "has_overlap: invalid label index"
+						if overlaps(rect, entry.rect) {
+							return Bool.True
+						}
+						$link = entry.next
+					}
+					Empty => break
+				}
+			}
+		}
+		Bool.False
+	}
+
+	available : LabelIndex, { t : Viz.TextProps, w : F32, h : F32, width : F32, height : F32 } -> Try(Viz.TextProps, [NoRoom])
+	available = |index, { t, w, h, width, height }| {
+		# Try the original point, then either side of the anchor.
+		candidates = [t, { ..t, y: t.y - h - 4 }, { ..t, y: t.y + h + 4 }, { ..t, x: t.x + w / 2 + 6, anchor: Center }, { ..t, x: t.x - w / 2 - 6, anchor: Center }]
+		candidates.find_first(
+			|candidate| {
+				rect = label_rect(candidate, w, h)
+				rect.x >= 0 and rect.y >= 0 and rect.x + w <= width and rect.y + h <= height and !index.has_overlap(rect)
+			},
+		).map_err(|_| NoRoom)
+	}
+
+	insert : LabelIndex, Viz.Rect -> LabelIndex
+	insert = |index, rect| {
+		keys = index.tiles(rect)
+		var $heads = index.heads
+		var $entries = index.entries
+		for key in keys {
+			i = bucket(key, $heads.len())
+			next = $heads.get(i) ?? crash "insert: bucket index within table"
+			$heads = $heads.set(i, At($entries.len())) ?? crash "insert: bucket index within table"
+			$entries = $entries.append({ rect, next })
+		}
+		LabelIndex.{ tile_width: index.tile_width, tile_height: index.tile_height, heads: $heads, entries: $entries }
+	}
+}
+
+# Collisions only add candidate rectangles. The final test always uses
+# the unrounded coordinates. Keep both products inside I64 for any tile.
+bucket : Tile, U64 -> U64
+bucket = |(x, y), count| (x * 73856093 + y * 19349663).to_u64_wrap() % count
+
+tile_coord : F32 -> I64
+tile_coord = |v| v.max(-1.0e8).min(1.0e8).round_to_i64_try() ?? 0
+
+label_metrics : Viz.Plan, List(F32) -> { widths : Dict((Str, U32), F32), index : LabelIndex }
+label_metrics = |plan, measured| {
+	var $widths = Dict.empty()
+	var $w = 1.F32
+	var $h = 1.F32
+	var $i = 0.U64
+	for req in Viz.requests(plan) {
+		w = match measured.get($i) {
+			Ok(v) if v.is_finite() and v >= 0 => v
+			_ => Viz.measure(req.text, req.size)
+		}
+		$widths = $widths.insert((req.text, req.size.to_bits()), w)
+		$w = $w.max(w)
+		$h = $h.max(req.size * 1.25)
+		$i = $i + 1
+	}
+	# Reserve space for labels only. A large point cloud can have very few.
+	count = plan.marks.fold(
+		0.U64,
+		|n, mark| match mark.shape {
+			Text(_) => n + 1
+			_ => n
+		},
+	)
+	index = LabelIndex.{
+		tile_width: $w * 1.5,
+		tile_height: $h * 1.5,
+		heads: List.repeat(Empty, 2 * count + 1),
+		entries: List.with_capacity(4 * count),
+	}
+	{ widths: $widths, index }
 }
 
 label_rect : Viz.TextProps, F32, F32 -> Viz.Rect
