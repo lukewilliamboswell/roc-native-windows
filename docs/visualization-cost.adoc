@@ -91,7 +91,7 @@ Each benchmark has a linear growth limit. The command also fails on any superlin
 [cols="1,2,4",options="header"]
 |===
 | Family | Workloads and sizes | Examples of independent checks
-| Charts | 15 workloads, six sizes each | Compare signed bars with their expected coordinates, check bridge balances and resolve clicks to the original row.
+| Charts | 15 workloads, six sizes each and eleven for line scenes | Compare signed bars with their expected coordinates, check bridge balances and resolve clicks to the original row.
 | Plots | 28 workloads, five sizes each | Check area ratios, confidence intervals, flow conservation, distribution order and scores. All 27 public plot constructors have correctness cases. Break-even takes scalar inputs and has no growth workload.
 | Diagrams | 13 workloads, five sizes each | Check graph reachability, connector endpoints, workday counts, state history, owner order and membership intersections.
 |===

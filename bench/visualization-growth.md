@@ -1,6 +1,6 @@
 # How visualization planners scale
 
-On 12 December 2026 all 56 workloads met their declared linear growth limits across 295 workload and input size combinations. The three suites use the same Roc source as the Windows platform. An attempt to call a Windows effect fails the test.
+On 12 December 2026 all 56 workloads met their declared linear growth limits across 300 combinations of workload and input size. The three suites use the same Roc source as the Windows platform. An attempt to call a Windows effect fails the test.
 
 ## Reproduce
 
@@ -18,21 +18,21 @@ These are measurements of specific input distributions. They cannot establish a 
 
 | Workload | Input size | Retired instructions | Allocations | Requested KiB |
 | --- | ---: | ---: | ---: | ---: |
-| normalized bars | 64 → 2,048 | 580,443 → 15,706,452 | 214 → 2,292 | 148.2 → 5,417.8 |
-| paired endpoints | 64 → 2,048 | 1,219,735 → 37,913,509 | 1,521 → 47,183 | 218.4 → 5,608.8 |
-| slope | 64 → 2,048 | 1,863,607 → 55,556,218 | 2,064 → 62,476 | 406.1 → 11,661.0 |
-| lollipop | 64 → 2,048 | 1,193,962 → 37,318,224 | 1,520 → 47,181 | 166.1 → 5,468.9 |
-| variance | 64 → 2,048 | 1,176,925 → 36,742,529 | 1,458 → 45,135 | 131.2 → 4,061.2 |
-| line scene | 64 → 2,048 | 56,102 → 417,163 | 56 → 67 | 11.5 → 255.6 |
-| ranked comparisons | 64 → 2,048 | 1,214,558 → 37,502,354 | 1,467 → 45,144 | 157.3 → 4,397.2 |
-| ledger bridge | 64 → 2,048 | 491,350 → 14,691,881 | 630 → 18,521 | 154.8 → 4,902.1 |
+| normalized bars | 64 → 2,048 | 579,599 → 15,729,743 | 214 → 2,292 | 148.2 → 5,417.8 |
+| paired endpoints | 64 → 2,048 | 1,218,891 → 37,936,736 | 1,521 → 47,183 | 218.4 → 5,608.8 |
+| slope | 64 → 2,048 | 1,859,618 → 55,519,564 | 2,064 → 62,476 | 406.1 → 11,661.0 |
+| lollipop | 64 → 2,048 | 1,193,118 → 37,341,504 | 1,520 → 47,181 | 166.1 → 5,468.9 |
+| variance | 64 → 2,048 | 1,176,081 → 36,765,799 | 1,458 → 45,135 | 131.2 → 4,061.2 |
+| line scene | 64 → 65,536 | 52,651 → 10,717,314 | 51 → 45 | 9.8 → 2,310.8 |
+| ranked comparisons | 64 → 2,048 | 1,213,714 → 37,525,574 | 1,467 → 45,144 | 157.3 → 4,397.2 |
+| ledger bridge | 64 → 2,048 | 490,820 → 14,716,366 | 630 → 18,521 | 154.8 → 4,902.1 |
 | histogram | 64 → 2,048 | 39,643 → 743,861 | 14 → 14 | 20.2 → 148.1 |
 | box summary | 64 → 2,048 | 35,398 → 623,088 | 12 → 12 | 19.6 → 128.1 |
-| pick index | 64 → 2,048 | 234,944 → 7,095,588 | 233 → 6,224 | 23.2 → 1,173.6 |
+| pick index | 64 → 2,048 | 235,412 → 7,067,628 | 233 → 6,224 | 23.2 → 1,173.6 |
 | time series decimation | 1,024 → 32,768 | 68,545 → 670,803 | 1 → 1 | 4.0 → 4.0 |
-| label diagnostics | 64 → 2,048 | 281,541 → 8,801,532 | 214 → 6,187 | 32.3 → 1,179.7 |
-| label reflow | 64 → 2,048 | 500,010 → 15,735,282 | 284 → 8,241 | 77.9 → 2,635.8 |
-| accessible SVG | 64 → 2,048 | 3,407,048 → 93,716,108 | 3,519 → 95,812 | 263.4 → 7,030.0 |
+| label diagnostics | 64 → 2,048 | 281,004 → 8,809,036 | 214 → 6,187 | 32.3 → 1,179.7 |
+| label reflow | 64 → 2,048 | 500,035 → 15,745,546 | 284 → 8,241 | 77.9 → 2,635.8 |
+| accessible SVG | 64 → 2,048 | 3,406,584 → 93,703,431 | 3,519 → 95,812 | 263.4 → 7,030.0 |
 
 ## [Plot workloads](../tests/star/plots/perf.roc)
 

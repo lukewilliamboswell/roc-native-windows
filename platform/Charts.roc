@@ -4410,7 +4410,7 @@ series_extents = |series, positive_y| {
 curve_to_path_local : List({ x : F32, y : F32 }), ChartCore.CurveKind -> List(Geometry.PathEl)
 curve_to_path_local = |pts, curve| match curve {
 	LinearCurve => {
-		var $out = []
+		var $out = List.with_capacity(pts.len())
 		var $first = Bool.True
 		for p in pts {
 			if $first {

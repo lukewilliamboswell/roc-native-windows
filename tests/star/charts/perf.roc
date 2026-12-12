@@ -72,7 +72,9 @@ target = Star.suite([
 	Bench.workload({ name: "slope", cases, setup: pairs, run: |input| Charts.slope(input) ?? crash "Valid slope benchmark input rejected", max_growth: Linear }),
 	Bench.workload({ name: "lollipop", cases, setup: pairs, run: |input| Charts.lollipop(input) ?? crash "Valid lollipop benchmark input rejected", max_growth: Linear }),
 	Bench.workload({ name: "variance", cases, setup: pairs, run: |input| Charts.variance(input) ?? crash "Valid variance benchmark input rejected", max_growth: Linear }),
-	Bench.workload({ name: "line scene", cases, setup: points, run: |ps| Charts.line_scene({ title: "Daily", series: [{ key: "sales", label: "Sales", points: ps }] }), max_growth: Linear }),
+	# Axes dominate small scenes. Keep those cases and measure five more
+	# doublings so the point-by-point path cost is visible on timed runners.
+	Bench.workload({ name: "line scene", cases: cases.concat([4096, 8192, 16384, 32768, 65536]), setup: points, run: |ps| Charts.line_scene({ title: "Daily", series: [{ key: "sales", label: "Sales", points: ps }] }), max_growth: Linear }),
 	Bench.workload({ name: "ranked comparisons", cases, setup: pairs, run: |input| Charts.ranking(input) ?? crash "Valid ranking benchmark input rejected", max_growth: Linear }),
 	Bench.workload({ name: "ledger bridge", cases, setup: bridge, run: |input| Charts.bridge(input) ?? crash "Valid bridge benchmark input rejected", max_growth: Linear }),
 	Bench.workload({ name: "histogram", cases, setup: values, run: bins, max_growth: Linear }),

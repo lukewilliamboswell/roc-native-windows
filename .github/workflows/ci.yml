@@ -113,8 +113,11 @@ jobs:
               limit = w["max_growth"]
               if limit["declared"] != "Linear" or not limit["judged"] or limit["over"]:
                   raise SystemExit(f"{w['name']} needs a passing linear verdict. Got {limit}")
-              if len({c["size"] for c in w["cases"] if c["failed"] is None}) < sizes:
+              measured = {c["size"] for c in w["cases"] if c["failed"] is None}
+              if len(measured) < sizes:
                   raise SystemExit(f"{w['name']} needs at least {sizes} successful input sizes")
+              if w["name"] == "line scene" and not {64 << i for i in range(11)} <= measured:
+                  raise SystemExit("Measure line scenes at every doubling from 64 to 65,536 points")
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
