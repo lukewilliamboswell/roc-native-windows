@@ -11,12 +11,14 @@ document	guides	Graphics, charts & maps	../guide-graphics-charts-maps.html	guide
 document	guides	Choose charts, diagrams and reports	../visual-reviews.html	visual-reviews.adoc
 document	guides	Link a chart to a selected row	../chart-activation.html	chart-activation.adoc
 document	guides	Visualization size and build times	../visualization-cost.html	visualization-cost.adoc
-document	guides	Desktop integration (Tray, Notifications, Print, SingleInstance)	../guide-desktop-integration.html	guide-desktop-integration.adoc
+document	guides	Tray menus, notifications, printing and single-instance apps	../guide-desktop-integration.html	guide-desktop-integration.adoc
 document	guides	Capability-oriented security & grants	../security.html	security.adoc
-document	guides	Advanced authoring seam	../advanced.html	advanced.adoc
+document	guides	Build custom controls	../advanced.html	advanced.adoc
 document	guides	Platform architecture	../architecture.html	architecture.adoc
 document	guides	Accessibility & UIA	../accessibility.html	accessibility.adoc
 document	guides	Spec runner & testing	../spec-runner.html	spec-runner.adoc
+document	guides	Record and read performance	../observatory.html	observatory.adoc
+document	guides	Number and name allocations	../allocations.html	allocations.adoc
 document	guides	Contributing	../contributing.html	contributing.adoc
 term	api	Grants	Grants/	permissions capabilities native features authority security allowlist origins endpoints
 term	api	Grants.none	Grants/#Grants.none	zero authority default no permissions empty grants
@@ -44,7 +46,7 @@ term	api	Advanced.Overlay	Advanced/#Advanced.Overlay	popup flyout menu tooltip d
 term	api	Advanced.Layout	Advanced/#Advanced.Layout	scroll size seen geometry observation on_size on_scroll
 term	api	Advanced.Wire	Advanced/#Advanced.Wire	serialization codec cbor worker sendable bytes
 term	api	Files	Files/	file picker folder bookmark read write filesystem
-term	api	Clipboard	Clipboard/	copy paste text clipboard
+term	api	Clipboard	Clipboard/	copy paste text images clipboard history watch clipboard_read
 term	api	Pty	Pty/	terminal console conpty shell session stream resize
 term	api	Sqlite	Sqlite/	database query transactions SQL worker
 term	api	SystemFacts	SystemFacts/	accessibility reduced motion contrast theme DPI
@@ -63,5 +65,5 @@ term	api	Telemetry	Telemetry/	monitor processes cpu memory disk network gpu
 term	api	System	System/	clock time random csprng locale regional sleep
 term	api	Tray	Tray/	system tray notification area icon taskbar menu minimize hide quit
 term	api	Notifications	Notifications/	toast notification action center aumid alerts reminder
-term	api	Print	Print/	printing print dialog printdlgexw gdi pages canvas document
+term	api	Print	Print/	printing preview NativePreview DirectDialog print dialog printdlgexw gdi pages canvas document
 term	api	SingleInstance	SingleInstance/	single instance mutex copydata deep link custom url protocol launch files

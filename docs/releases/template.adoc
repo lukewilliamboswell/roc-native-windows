@@ -5,12 +5,12 @@
 
 == Roc compiler
 
-Tested with Roc `{roc-version}` — pin this versioned Roc release when building apps.
-Use `roc version` to check your installation.
-{roc-release-url}[Download Roc {roc-version}].
+Tested with Roc `{roc-version}`. Pin this version when building apps.
+{roc-release-url}[Download Roc {roc-version}] and run `roc version` to check
+your installation.
 
-The platform bundle and release tooling were built with Roc `{roc-build-version}`,
-and the examples, Reading List starter, and installers were verified with Roc `{roc-version}`.
+The platform bundle and release tools were built with Roc `{roc-build-version}`.
+We verified the examples, Reading List starter and installers with Roc `{roc-version}`.
 
 == Use this release
 
