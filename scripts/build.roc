@@ -479,7 +479,7 @@ bench_viz! = |roc, families| {
 		mkdir!(dir)?
 		step!(roc, ["build", "--debug", "tests/star/${family}/perf.roc", "--output=${dir}/measure"])?
 		run!(
-			command("./measure", ["bench", "--time=0.25", "--min-time=0.05", "--no-cpu", "--no-allocs", "--fail-on=super-linear,max-growth", "--output=results", "--agent"]).cwd(Path.utf8(dir)),
+			command("./measure", ["bench", "--time=0.75", "--min-time=0.2", "--no-cpu", "--no-allocs", "--fail-on=super-linear,max-growth", "--output=results", "--agent"]).cwd(Path.utf8(dir)),
 			"${family} roc-star performance",
 		)?
 	}

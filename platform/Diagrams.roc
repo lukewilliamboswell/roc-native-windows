@@ -197,7 +197,8 @@ Diagrams := [].{
 			Judgement => "Judgement"
 			Measured => "Measured"
 		}
-		var $marks = [
+		count = props.items.len()
+		var $marks = List.with_capacity(7 + 2 * count).concat([
 			Viz.Mark.{ shape: Line([{ x: left, y: top }, { x: left, y: bottom }, { x: right, y: bottom }]), token: "@viz.axis" },
 			Viz.Mark.{ shape: Line([{ x: xt, y: top }, { x: xt, y: bottom }]), token: "@viz.axis", dash: [4.0, 4.0] },
 			Viz.Mark.{ shape: Line([{ x: left, y: yt }, { x: right, y: yt }]), token: "@viz.axis", dash: [4.0, 4.0] },
@@ -205,10 +206,12 @@ Diagrams := [].{
 			Viz.Mark.{ shape: Text({ x: left - 12.0, y: yt, anchor: Right, text: y_axis.threshold.to_str() }), token: "@viz.label" },
 			Viz.Mark.{ shape: Text({ x: xt, y: bottom + 15.0, text: x_axis.threshold.to_str() }), token: "@viz.label" },
 			Viz.Mark.{ shape: Text({ x: (left + right) * 0.5, y: props.height - 10.0, text: "${x_axis.label} →" }), token: "@viz.label" },
-		]
-		var $rows = []
+		])
+		var $rows = List.with_capacity(count)
 		var $seen = Set.empty()
-		var $boxes = Bounds.empty(16)
+		# A point and its label usually touch four cells between them.
+		# Larger labels still extend the index as needed.
+		var $boxes = Bounds.with_capacity(32, 4 * count)
 		var $occupied = Set.empty()
 		var $issues = []
 		for item in props.items {
@@ -225,9 +228,11 @@ Diagrams := [].{
 				LowHigh => { token: "@viz.3", label: "Low / High" }
 				LowLow => { token: "@viz.4", label: "Low / Low" }
 			}
-			description = "${item.label}, ${x_axis.label} ${item.x.to_str()}, ${y_axis.label} ${item.y.to_str()}, ${group.label}"
+			x_text = item.x.to_str()
+			y_text = item.y.to_str()
+			description = "${item.label}, ${x_axis.label} ${x_text}, ${y_axis.label} ${y_text}, ${group.label}"
 			$marks = $marks.append(Viz.Mark.{ key: item.key, label: description, shape: Dot({ x, y, r: 5.0 }), token: group.token })
-			$rows = $rows.append(Viz.Row.{ key: item.key, label: item.label, cells: [item.x.to_str(), item.y.to_str(), group.label] })
+			$rows = $rows.append(Viz.Row.{ key: item.key, label: item.label, cells: [x_text, y_text, group.label] })
 			rect = Viz.Rect.{ x: x - 6.0, y: y - 6.0, w: 12.0, h: 12.0 }
 			# Coincident scores keep separate marks and table entries. Only
 			# one copy of their footprint is needed for label placement.

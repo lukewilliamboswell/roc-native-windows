@@ -82,5 +82,5 @@ These are measurements of specific input distributions. They cannot establish a 
 | Workdays and dependencies | 4 → 64 | 94,089 → 1,548,134 | 91 → 930 | 20.8 → 408.7 |
 | Alternating messages | 32 → 512 | 226,476 → 3,214,338 | 286 → 4,146 | 171.3 → 1,975.2 |
 | Regional coverage | 32 → 512 | 314,734 → 4,617,179 | 322 → 4,663 | 250.8 → 3,431.1 |
-| Decision labels | 32 → 4,096 | 461,976 → 65,575,320 | 194 → 16,543 | 104.4 → 15,267.8 |
+| Decision labels | 32 → 4,096 | 306,772 → 43,577,159 | 168 → 16,479 | 78.1 → 11,188.1 |
 | Approval history | 32 → 512 | 411,900 → 6,047,731 | 223 → 2,231 | 60.1 → 1,211.6 |

@@ -11,6 +11,9 @@ DiagramBounds := [].{
 	empty : F64 -> Index
 	empty = |size| { size, cells: Dict.empty(), items: [] }
 
+	with_capacity : F64, U64 -> Index
+	with_capacity = |size, count| { size, cells: Dict.with_capacity(count), items: List.with_capacity(count) }
+
 	insert : Index, DiagramLayout.Rect, Str -> Index
 	insert = |{ size, cells, items }, box, key| {
 		var $cells = cells
