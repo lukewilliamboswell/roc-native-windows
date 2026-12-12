@@ -1,6 +1,6 @@
 app [target] {
 	star: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.9.0/H3eSzfPVYWLuu72sYBELu47Au5orUA34FBPBfeW88qaX.tar.zst",
-	viz: "../../../platform/test.roc",
+	viz: "../../../build/star/platform/test.roc",
 }
 
 import viz.ChartCore
@@ -67,16 +67,16 @@ export_plan : U64 -> Viz.Plan
 export_plan = |n| Charts.bar_plan(bars(n)) ?? crash "export_plan: generated bars are valid"
 
 target = Star.suite([
-	Bench.workload({ name: "normalized bars", cases, setup: bars, run: Charts.bar_plan, max_growth: Linear }),
-	Bench.workload({ name: "paired endpoints", cases, setup: pairs, run: Charts.dumbbell, max_growth: Linear }),
-	Bench.workload({ name: "slope", cases, setup: pairs, run: Charts.slope, max_growth: Linear }),
-	Bench.workload({ name: "lollipop", cases, setup: pairs, run: Charts.lollipop, max_growth: Linear }),
-	Bench.workload({ name: "variance", cases, setup: pairs, run: Charts.variance, max_growth: Linear }),
+	Bench.workload({ name: "normalized bars", cases, setup: bars, run: |input| Charts.bar_plan(input) ?? crash "Valid bar_plan benchmark input rejected", max_growth: Linear }),
+	Bench.workload({ name: "paired endpoints", cases, setup: pairs, run: |input| Charts.dumbbell(input) ?? crash "Valid dumbbell benchmark input rejected", max_growth: Linear }),
+	Bench.workload({ name: "slope", cases, setup: pairs, run: |input| Charts.slope(input) ?? crash "Valid slope benchmark input rejected", max_growth: Linear }),
+	Bench.workload({ name: "lollipop", cases, setup: pairs, run: |input| Charts.lollipop(input) ?? crash "Valid lollipop benchmark input rejected", max_growth: Linear }),
+	Bench.workload({ name: "variance", cases, setup: pairs, run: |input| Charts.variance(input) ?? crash "Valid variance benchmark input rejected", max_growth: Linear }),
 	Bench.workload({ name: "line scene", cases, setup: points, run: |ps| Charts.line_scene({ title: "Daily", series: [{ key: "sales", label: "Sales", points: ps }] }), max_growth: Linear }),
-	Bench.workload({ name: "ranked comparisons", cases, setup: pairs, run: Charts.ranking, max_growth: Linear }),
-	Bench.workload({ name: "ledger bridge", cases, setup: bridge, run: Charts.bridge, max_growth: Linear }),
+	Bench.workload({ name: "ranked comparisons", cases, setup: pairs, run: |input| Charts.ranking(input) ?? crash "Valid ranking benchmark input rejected", max_growth: Linear }),
+	Bench.workload({ name: "ledger bridge", cases, setup: bridge, run: |input| Charts.bridge(input) ?? crash "Valid bridge benchmark input rejected", max_growth: Linear }),
 	Bench.workload({ name: "histogram", cases, setup: values, run: bins, max_growth: Linear }),
-	Bench.workload({ name: "box summary", cases, setup: values, run: Charts.compute_box_summary, max_growth: Linear }),
+	Bench.workload({ name: "box summary", cases, setup: values, run: |input| Charts.compute_box_summary(input) ?? crash "Valid compute_box_summary benchmark input rejected", max_growth: Linear }),
 	Bench.workload({ name: "pick index", cases, setup: picks, run: |layers| ChartPicks.build(layers, 3), max_growth: Linear }),
 	Bench.workload({ name: "time series decimation", cases: [1024, 2048, 4096, 8192, 16384, 32768], setup: points, run: |ps| ChartCore.decimate_lttb(ps, 256), max_growth: Linear }),
 	Bench.workload({ name: "label diagnostics", cases, setup: labels, run: Viz.layout, max_growth: Linear }),
@@ -110,4 +110,12 @@ expect {
 	input = points(4096)
 	histogram = bins(input.map(|p| p.y))
 	histogram.len() == 1024 and histogram.fold(0.U64, |n, b| n + b.count) == 4096 and ChartCore.decimate_lttb(input, 256).len() == 256 and ChartCore.decimate_min_max(input, 256).len() <= 256
+}
+
+## Each comparison measured at the largest size must retain every row.
+expect {
+	n = cases.last()?
+	input = pairs(n)
+	plans = [Charts.dumbbell(input)?, Charts.slope(input)?, Charts.lollipop(input)?, Charts.variance(input)?, Charts.ranking(input)?]
+	plans.all(|p| p.rows.len() == n and !p.marks.is_empty())
 }

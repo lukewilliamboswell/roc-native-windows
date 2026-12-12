@@ -21,6 +21,8 @@ zig_probe_cache = "build/link-inputs/zig-cache"
 
 examples = ["starter", "counter", "files", "http", "appearance", "tcp", "graphics", "fluent", "clipboard-history", "database-browser", "shaders", "system-monitor", "terminal-workspace", "music-player", "device-configurator", "video-player", "operating-review", "portfolio-review", "service-operations"]
 
+star_families = ["charts", "plots", "diagrams"]
+
 star_examples = ["starter", "database-browser", "shaders", "system-monitor", "terminal-workspace", "music-player", "device-configurator", "video-player", "operating-review", "portfolio-review", "service-operations"]
 
 # The host benchmark app (scripts/bench.roc). It is checked and built for x64
@@ -138,7 +140,7 @@ format_build_error = |err| match err {
 	Usage(TestAccessibility) => "Usage: scripts/build.roc -- test-accessibility [run.ps1 options]\n       scripts/build.roc -- test-accessibility --target TARGET --stage DIR"
 	Usage(TestNativeVerify) => "Usage: scripts/build.roc -- test-native-verify [--target TARGET] [--skip-expects]"
 	Usage(RunExample) => "Usage: scripts/build.roc -- run <name> [--dev] [--skip-host] [--target x64mingw|arm64mingw] [--config CONFIG]\nExamples: ${Str.join_with(examples, ", ")}"
-	Usage(General) => "Usage: scripts/build.roc -- check | test-star | build | bundle | run <name> [--dev] [--skip-host] [--target TARGET] [--config CONFIG] | test-native [--target TARGET] [--skip-expects] | test-native-verify [--target TARGET] [--skip-expects] | test-accessibility"
+	Usage(General) => "Usage: scripts/build.roc -- check | test-star | prepare-star | bench-viz [charts|plots|diagrams] | build | bundle | run <name> [--dev] [--skip-host] [--target TARGET] [--config CONFIG] | test-native [--target TARGET] [--skip-expects] | test-native-verify [--target TARGET] [--skip-expects] | test-accessibility"
 	WindowsOnly(TestNative) => "Run the test-native task on Windows"
 	WindowsOnly(TestAccessibility) => "Run test-accessibility in an interactive Windows desktop session"
 	WindowsOnly(RunExample) => "Run an example on Windows"
@@ -197,6 +199,9 @@ dispatch! : List(Str), Str => Try({}, BuildError)
 dispatch! = |args, roc| match args {
 	["check"] => check!(roc)
 	["test-star"] => test_star!(roc, supports_fuzz!())
+	["prepare-star"] => stage_star!()
+	["bench-viz"] => bench_viz!(roc, star_families)
+	["bench-viz", family] if star_families.contains(family) => bench_viz!(roc, [family])
 	["build"] => build!(roc)
 	["run", .. as options] => {
 		parsed = parse_run_options(options)?
@@ -391,7 +396,7 @@ bundle! = |roc| {
 	mkdir!("dist/platform")?
 	out = Path.absolute!(Path.utf8("dist/platform")) ? |error| FsFailed({ action: "Invalid platform output directory", detail: Str.inspect(error) })
 	entries = Path.list!(Path.utf8("platform")) ? |error| FsFailed({ action: "Could not list platform source", detail: Str.inspect(error) })
-	modules = entries.keep_oks(|path| Path.filename(path).map_ok(Path.display)).keep_if(|name| name.ends_with(".roc"))
+	modules = entries.keep_oks(|path| Path.filename(path).map_ok(Path.display)).keep_if(|name| name.ends_with(".roc") and name != "test.roc")
 	for target in windows_targets {
 		mkdir!("${stage}/targets/${target.roc}")?
 	}
@@ -415,23 +420,69 @@ supports_fuzz! = || {
 	}
 }
 
-test_star! = |roc, can_fuzz| {
-	for example in star_examples {
-		source = "examples/${example}/tests/star/correctness.roc"
-		step!(roc, ["check", source])?
-		step!(roc, ["test", source])?
-		if can_fuzz {
-			dir = "build/star/${example}"
-			mkdir!(dir)?
-			step!(roc, ["build", "--fuzz", source, "--output=${dir}/campaign"])?
-			run!(
-				command("./campaign", ["run", "--seed=1", "--runs=10000", "--agent"]).cwd(Path.utf8(dir)),
-				"${example} roc-star campaign",
-			)?
+# The planner modules also import Windows UI code. roc-star supplies its
+# own platform, so bind only the four effect modules to fail-on-use
+# implementations. Every planner is copied verbatim from the checkout.
+stage_star! = || {
+	dir = "build/star/platform"
+	if Path.exists!(Path.utf8(dir)) ?? Bool.False {
+		Path.delete_all!(Path.utf8(dir)) ? |error| FsFailed({ action: "Could not refresh ${dir}", detail: Str.inspect(error) })
+	}
+	mkdir!(dir)?
+	effects = ["Hosted.roc", "JobInputHost.roc", "StreamHost.roc", "WaitHost.roc"]
+	entries = Path.list!(Path.utf8("platform")) ? |error| FsFailed({ action: "Could not list platform source", detail: Str.inspect(error) })
+	for name in entries.keep_oks(|file| Path.filename(file).map_ok(Path.display)) {
+		if name.ends_with(".roc") and name != "main.roc" {
+			source = if (effects.contains(name)) "tests/star/host" else "platform"
+			copy!("${source}/${name}", "${dir}/${name}")?
 		}
 	}
-	step!(roc, ["check", "examples/starter/tests/star/perf.roc"])?
-	step!(roc, ["test", "examples/starter/tests/star/perf.roc"])?
+	Ok({})
+}
+
+# Keep instrumented correctness builds separate from the cost measurements.
+star_campaign! = |roc, can_fuzz, name, source| {
+	step!(roc, ["check", source])?
+	step!(roc, ["test", source])?
+	if can_fuzz {
+		dir = "build/star/${name}"
+		mkdir!(dir)?
+		step!(roc, ["build", "--fuzz", source, "--output=${dir}/campaign"])?
+		run!(
+			command("./campaign", ["run", "--seed=1", "--runs=10000", "--agent"]).cwd(Path.utf8(dir)),
+			"${name} roc-star campaign",
+		)?
+	}
+	Ok({})
+}
+
+test_star! = |roc, can_fuzz| {
+	for example in star_examples {
+		star_campaign!(roc, can_fuzz, example, "examples/${example}/tests/star/correctness.roc")?
+	}
+	stage_star!()?
+	for family in star_families {
+		star_campaign!(roc, can_fuzz, "viz-${family}", "tests/star/${family}/correctness.roc")?
+	}
+	workloads = ["examples/starter/tests/star/perf.roc"].concat(star_families.map(|family| "tests/star/${family}/perf.roc"))
+	for source in workloads {
+		step!(roc, ["check", source])?
+		step!(roc, ["test", source])?
+	}
+	Ok({})
+}
+
+bench_viz! = |roc, families| {
+	stage_star!()?
+	for family in families {
+		dir = "build/star/viz-${family}"
+		mkdir!(dir)?
+		step!(roc, ["build", "--debug", "tests/star/${family}/perf.roc", "--output=${dir}/measure"])?
+		run!(
+			command("./measure", ["bench", "--time=0.25", "--min-time=0.05", "--no-cpu", "--no-allocs", "--fail-on=super-linear,max-growth", "--output=results", "--agent"]).cwd(Path.utf8(dir)),
+			"${family} roc-star performance",
+		)?
+	}
 	Ok({})
 }
 
@@ -445,7 +496,7 @@ check! = |roc| {
 		.keep_oks(|path| Path.filename(path).map_ok(Path.display))
 		.keep_if(|name| name.ends_with(".roc") and name != "main.roc")
 		.map(|name| "platform/${name}")
-	step!(roc, ["fmt", "--check"].concat(platform_fmt_files).concat(["examples", "cli", "${bench_app}/src", "tests/forged-registration/allowed.roc"]))?
+	step!(roc, ["fmt", "--check"].concat(platform_fmt_files).concat(["examples", "tests/star", "cli", "${bench_app}/src", "tests/forged-registration/allowed.roc"]))?
 	for test_app in test_apps {
 		step!(roc, ["fmt", "--check", "${test_app}/src"])?
 	}

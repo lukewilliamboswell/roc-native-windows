@@ -1,6 +1,6 @@
 app [target] {
 	star: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.9.0/H3eSzfPVYWLuu72sYBELu47Au5orUA34FBPBfeW88qaX.tar.zst",
-	viz: "../../../platform/test.roc",
+	viz: "../../../build/star/platform/test.roc",
 }
 
 import viz.Diagrams
@@ -383,6 +383,27 @@ check_strategy = |bytes| {
 	cells = members.map(|m| [if (m.code % 2 == 0) "Unknown" else "Gap", "Available"])
 	if matrix.rows.map(|r| r.cells) != cells {
 		crash "Missing evidence classified as a gap"
+	}
+	transitions = members.map(|m| { key: m.key, label: "Branch", before: "Local", after: if (m.code % 2 == 0) "Shared" else "Local" })
+	changes = Diagrams.changes({ title: "Consolidation", rows: transitions })?
+	offers = Diagrams.matrix({ title: "Service", columns: ["Previous", "Next"], rows: transitions.map(|item| { key: item.key, label: item.label, cells: [item.before, item.after] }) })?
+	for result in [changes, offers] {
+		check_plan(result, members.map(|m| m.key))
+		if result.rows.map(|r| r.cells) != transitions.map(|item| [item.before, item.after]) {
+			crash "Transition lost its before and after values"
+		}
+	}
+	owners = ["A", "B", "C"].map(
+		|name| {
+			key: name,
+			label: name,
+			members: members.keep_if(|m| groups(m).first() == Ok(name)).map(|member| { key: member.key, label: "Branch" }),
+		},
+	)
+	directory = Diagrams.ecosystem({ title: "Ownership", segments: owners })?
+	expected = owners.join_map(|owner| owner.members.map(|m| (m.key, [owner.label])))
+	if directory.rows.map(|row| (row.key, row.cells)) != expected {
+		crash "Directory changed a member's primary owner"
 	}
 	Ok({})
 }

@@ -1,6 +1,6 @@
 app [target] {
 	star: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.9.0/H3eSzfPVYWLuu72sYBELu47Au5orUA34FBPBfeW88qaX.tar.zst",
-	viz: "../../../platform/test.roc",
+	viz: "../../../build/star/platform/test.roc",
 }
 
 import viz.Diagrams
@@ -111,7 +111,40 @@ replay = |model| match Diagrams.Machine.replay(model, model.transitions.map(|t| 
 	Err(problem) => crash Str.inspect(problem)
 }
 
+migration : U64 -> Strategy.Changes
+migration = |n| {
+	title: "Migration",
+	rows: List.repeat({}, n).map_with_index(|_, i| { key: i.to_str(), label: "Intake", before: "Manual", after: "Automated" }),
+}
+
+suppliers : U64 -> Strategy.Ecosystem
+suppliers = |n| {
+	members = List.repeat({}, n).map_with_index(|_, i| { key: i.to_str(), label: "Supplier" })
+	{
+		title: "Suppliers",
+		segments: [
+			{ key: "maker", label: "Maker", members: members.take_first(n // 2) },
+			{ key: "retail", label: "Retail", members: members.drop_first(n // 2) },
+		],
+	}
+}
+
+compare : U64 -> Strategy.Matrix
+compare = |n| {
+	title: "Offers",
+	columns: ["Assisted", "Self-service"],
+	rows: List.repeat({}, n).map_with_index(|_, i| { key: i.to_str(), label: "Branch", cells: ["Phone", "Web"] }),
+}
+
+lanes : Graph.Input -> Viz.Plan
+lanes = |graph| plan(Diagrams.swimlanes({ title: "Fulfilment", nodes: graph.nodes, edges: graph.edges }))
+
 target = Star.suite([
+	Bench.workload({ name: "Ownership lanes", cases: handoffs, setup: chain, run: lanes, max_growth: Linear }),
+	Bench.workload({ name: "Migration changes", cases: cards, setup: migration, run: |p| plan(Diagrams.changes(p)), max_growth: Linear }),
+	Bench.workload({ name: "Supplier ecosystem", cases: cards, setup: suppliers, run: |p| plan(Diagrams.ecosystem(p)), max_growth: Linear }),
+	Bench.workload({ name: "Membership regions", cases: cards, setup: suppliers, run: |p| plan(Diagrams.overlaps(p)), max_growth: Linear }),
+	Bench.workload({ name: "Offer matrix", cases: cards, setup: compare, run: |p| plan(Diagrams.matrix(p)), max_growth: Linear }),
 	Bench.workload({ name: "Driver cards and connectors", cases: cards, setup: division, run: |p| plan(Diagrams.tree(p)), max_growth: Linear }),
 	Bench.workload({ name: "Directed handoffs", cases: handoffs, setup: chain, run: directed, max_growth: Linear }),
 	Bench.workload({ name: "Nested operations", cases: handoffs, setup: chain, run: architecture, max_growth: Linear }),
@@ -157,3 +190,16 @@ expect cards.all(
 		plotted.rows.len() == n and plotted.marks.len() >= n + 7 and plotted.marks.len() <= 2 * n + 7 and run.visited.len() == n and run.current == (n - 1).to_str() and run.available.is_empty()
 	},
 )
+
+expect cards.all(
+	|n| {
+		groups = suppliers(n)
+		directory = plan(Diagrams.ecosystem(groups))
+		partitions = plan(Diagrams.overlaps(groups))
+		changes = plan(Diagrams.changes(migration(n)))
+		offers = plan(Diagrams.matrix(compare(n)))
+		[directory, partitions, changes, offers].all(|p| p.rows.len() == n and p.marks.len() <= 6 * n + 8)
+	},
+)
+
+expect handoffs.all(|n| lanes(chain(n)).rows.len() == 2 * n - 1)

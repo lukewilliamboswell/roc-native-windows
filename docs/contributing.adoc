@@ -143,6 +143,36 @@ When adding a target, register its example in `star_examples` in
 `scripts/build.roc`. Give the generator examples that reach important
 boundary cases. A passing campaign only covers the inputs it exercised.
 
+=== Check visualization correctness and growth
+
+The three targets under `tests/star` exercise the chart, plot and diagram planners.
+`platform/test.roc` exposes the source modules to the test runner.
+The planners also import Windows UI modules.
+`blueprint run prepare-star` stages the source under `build/star/platform`
+and substitutes four host modules that fail if a planner calls a Windows effect.
+Both commands below prepare their own copy.
+
+[source,shell]
+----
+blueprint run test-star
+blueprint run bench-viz
+----
+
+Run benchmarks on Linux x64 or Apple Silicon macOS.
+Use `blueprint run bench-viz -- diagrams` to check a single family.
+The runner builds with debug information and without fuzz instrumentation.
+Each workload constructs several input sizes outside the timed function.
+The check fails on a failed case, growth beyond the declared limit or a
+superlinear finding. CI saves each report as `bench.json`.
+Look under `build/star/viz-<family>/results` for the local copy.
+
+For a new chart, add a generated case with an independent calculation or
+geometric invariant and a workload with `max_growth: Linear`.
+Measure the full planner on growing inputs. Treat an unexpected error
+or an empty plan as a failure so the benchmark cannot time a shortcut.
+Inspect the range of cases and the reported instruction, allocation
+and time measurements when a check fails.
+
 [#local-downstream-checkout]
 === Develop a downstream app against a local checkout
 

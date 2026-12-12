@@ -76,6 +76,31 @@ jobs:
       - name: Run the source checks
         run: blueprint run check
 
+  viz-growth:
+    name: Visualization growth (${{ matrix.family }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        family: [charts, plots, diagrams]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blueprint
+        with:
+          cache: 'true'
+          cache-workload: windows-platform
+      - name: Check linear growth with roc-star
+        run: blueprint run bench-viz -- ${{ matrix.family }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: roc-star-${{ matrix.family }}
+          path: build/star/viz-${{ matrix.family }}/results/bench.json
+          if-no-files-found: error
+
   viz-dce:
     name: Visualization cost on x64 and ARM64
     needs: platform

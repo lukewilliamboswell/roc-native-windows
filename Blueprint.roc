@@ -44,6 +44,8 @@ config = [
 	Shell("default", [Use("dev")]),
 	Task("check", [Use("dev"), Run(["roc", "scripts/build.roc", "--", "check"])]),
 	Task("test-star", [Use("dev"), Run(["roc", "scripts/build.roc", "--", "test-star"])]),
+	Task("bench-viz", [Use("dev"), Run(["roc", "scripts/build.roc", "--", "bench-viz"])]),
+	Task("prepare-star", [Use("dev"), Run(["roc", "scripts/build.roc", "--", "prepare-star"])]),
 	Task("test-native", [Use("dev"), Run(["roc", "scripts/build.roc", "--", "test-native"])]),
 	Task("test-native-verify", [Use("dev"), Run(["roc", "scripts/build.roc", "--", "test-native-verify"])]),
 	Task("viz-dce", [Use("dev"), Run(["python", "scripts/check-viz-dce.py"])]),

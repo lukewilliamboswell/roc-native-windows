@@ -42,6 +42,13 @@ See link:0.4.0.adoc[the 0.4.0 release notes] for changes in that version.
   Operating Review shows how to use the same frozen rows for editable
   charts, connected shapes, a static preview and paginated briefs.
 
+* Run `blueprint run test-star` for generated chart, plot and diagram
+  checks. On Linux x64 or Apple Silicon macOS, `blueprint run bench-viz`
+  measures how the planners scale and fails on superlinear growth.
+  Treemaps may group tiles differently and tied beeswarm dots can change
+  lanes. Swimlanes place steps in dependency order and roadmap connectors
+  now follow the gaps between rows.
+
 * The Reading List starter now uses https://github.com/lukewilliamboswell/roc-star[roc-star]
   to test sequences of edits against a reference model and measure how the
   cost of each edit grows with the list. `blueprint run check` runs a
