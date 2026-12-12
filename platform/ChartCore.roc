@@ -1,3 +1,4 @@
+import Radix
 import Canvas
 import Engine exposing [Signal]
 import FluentOverlays
@@ -158,7 +159,7 @@ ChartCore := [].{
 							return Err(InvalidDomain)
 						}
 					}
-					Ok(Scale.(ThresholdInner({ thresholds: sort_f64(thresholds), r0, r1 })))
+					Ok(Scale.(ThresholdInner({ thresholds: Radix.order(thresholds, Radix.float), r0, r1 })))
 				}
 				DivergingScale({ min, mid, max }) => {
 					if !min.is_finite() or !mid.is_finite() or !max.is_finite() {
@@ -459,7 +460,7 @@ ChartCore := [].{
 		if finite.is_empty() {
 			return []
 		}
-		sorted = sort_f64(finite)
+		sorted = Radix.order(finite, Radix.float)
 		(d_min, d_max) = match props.domain {
 			AutoDomain => (sorted.first() ?? 0.0, sorted.last() ?? 0.0)
 			Domain(a, b) => if (a <= b) (a, b) else (b, a)
@@ -481,7 +482,7 @@ ChartCore := [].{
 			raw_idx = floor_non_neg_i64((v - d_min) / width)
 			idx = raw_idx.max(0).min(bin_count.to_i64_wrap() - 1).to_u64_wrap()
 			prev = $counts.get(idx) ?? 0
-			$counts = list_set_u64($counts, idx, prev + 1)
+			$counts = $counts.set(idx, prev + 1) ?? crash "histogram_bins: index clamped to the allocated bins"
 		}
 		total_f = n.to_f64()
 		var $bins = List.with_capacity(bin_count)
@@ -2172,47 +2173,6 @@ floor_div_i64 = |a, b| {
 # ---------------------------------------------------------------------------
 # Sorting, binning & decimation helpers
 
-sort_f64 : List(F64) -> List(F64)
-sort_f64 = |items| {
-	n = items.len()
-	if n <= 1 {
-		return items
-	}
-	mid = n // 2
-	left = sort_f64(items.take_first(mid))
-	right = sort_f64(items.drop_first(mid))
-	merge_f64(left, right)
-}
-
-merge_f64 : List(F64), List(F64) -> List(F64)
-merge_f64 = |a, b| {
-	na = a.len()
-	nb = b.len()
-	var $out = List.with_capacity(na + nb)
-	var $i = 0.U64
-	var $j = 0.U64
-	while $i < na and $j < nb {
-		va = a.get($i) ?? 0.0
-		vb = b.get($j) ?? 0.0
-		if va <= vb {
-			$out = $out.append(va)
-			$i = $i + 1
-		} else {
-			$out = $out.append(vb)
-			$j = $j + 1
-		}
-	}
-	while $i < na {
-		$out = $out.append(a.get($i) ?? 0.0)
-		$i = $i + 1
-	}
-	while $j < nb {
-		$out = $out.append(b.get($j) ?? 0.0)
-		$j = $j + 1
-	}
-	$out
-}
-
 quantile_sorted : List(F64), F64 -> F64
 quantile_sorted = |sorted, q| {
 	n = sorted.len()
@@ -2291,10 +2251,6 @@ repeat_u64 = |val, count| {
 	}
 	$out
 }
-
-list_set_u64 : List(U64), U64, U64 -> List(U64)
-list_set_u64 = |items, target_idx, value|
-	items.map_with_index(|cur, i| if (i == target_idx) value else cur)
 
 lower_bound_x : List(ChartCore.Point2), F64 -> U64
 lower_bound_x = |points, target| {
