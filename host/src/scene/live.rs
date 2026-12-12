@@ -6,6 +6,50 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GetAncestor, IsIconic, IsWindowVisible,
 };
 
+// The client rectangle excludes non-client chrome. A window region can
+// further restrict it. Both must contain the clipped shader in screen space.
+fn covers_shader(hwnd: HWND, shader: RECT) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, GetLastError, SetLastError};
+    use windows_sys::Win32::Graphics::Gdi::{
+        ClientToScreen, GetWindowRgnBox, RGN_ERROR, SIMPLEREGION,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    let covers = |area: RECT, x: i32, y: i32| {
+        x + area.left <= shader.left
+            && y + area.top <= shader.top
+            && x + area.right >= shader.right
+            && y + area.bottom >= shader.bottom
+    };
+    // SAFETY: Each query validates the HWND and writes to a local output.
+    unsafe {
+        let mut client = RECT::default();
+        let mut top = POINT::default();
+        if GetClientRect(hwnd, &mut client) == 0
+            || ClientToScreen(hwnd, &mut top) == 0
+            || !covers(client, top.x, top.y)
+        {
+            return false;
+        }
+
+        // GetWindowRgnBox needs no GDI allocation. The normal case with no
+        // explicit region returns RGN_ERROR too. Reject reported failures.
+        let mut region = RECT::default();
+        SetLastError(ERROR_SUCCESS);
+        match GetWindowRgnBox(hwnd, &mut region) {
+            RGN_ERROR => GetLastError() == ERROR_SUCCESS,
+            SIMPLEREGION => {
+                // The region's origin includes the non-client border.
+                let mut window = RECT::default();
+                GetWindowRect(hwnd, &mut window) != 0 && covers(region, window.left, window.top)
+            }
+            // Empty windows and complex shapes such as LICEcap's hollow
+            // frame cannot establish full coverage from their bounds.
+            _ => false,
+        }
+    }
+}
+
 // Only opaque, rectangular windows above this surface can rule out
 // visibility. Ignore irregular and translucent windows rather than stop a
 // shader the user might still see.
@@ -23,6 +67,12 @@ fn occluded(hwnd: HWND, bounds: [i32; 6]) -> bool {
             return false;
         }
         let [_, _, l, t, r, b] = bounds;
+        let shader = RECT {
+            left: origin.x + l,
+            top: origin.y + t,
+            right: origin.x + r,
+            bottom: origin.y + b,
+        };
         let mut above = GetAncestor(hwnd, GA_ROOT);
         for _ in 0..64 {
             above = GetWindow(above, GW_HWNDPREV);
@@ -36,16 +86,7 @@ fn occluded(hwnd: HWND, bounds: [i32; 6]) -> bool {
             {
                 continue;
             }
-            let mut area = RECT::default();
-            let mut top = POINT::default();
-            if GetClientRect(above, &mut area) == 0 || ClientToScreen(above, &mut top) == 0 {
-                continue;
-            }
-            if top.x <= origin.x + l
-                && top.y <= origin.y + t
-                && top.x + area.right >= origin.x + r
-                && top.y + area.bottom >= origin.y + b
-            {
+            if covers_shader(above, shader) {
                 let mut cloaked = 0u32;
                 if DwmGetWindowAttribute(above, DWMWA_CLOAKED as u32, (&raw mut cloaked).cast(), 4)
                     >= 0
@@ -231,6 +272,76 @@ impl SceneHost {
             } else {
                 live.release();
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Graphics::Gdi::{
+        COMPLEXREGION, ClientToScreen, CombineRgn, CreateRectRgn, HRGN, RGN_DIFF, SetWindowRgn,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, MoveWindow};
+
+    fn set_region(hwnd: HWND, region: HRGN) {
+        assert!(!region.is_null());
+        // SAFETY: Windows takes ownership on success. Otherwise release our region.
+        if unsafe { SetWindowRgn(hwnd, region, 0) } == 0 {
+            crate::native::delete_object(region);
+            panic!("SetWindowRgn failed");
+        }
+    }
+
+    #[test]
+    fn shader_visibility_under_capture_frame() {
+        crate::window::register_test_class();
+        let window = crate::window::create_window("capture frame").unwrap();
+        let hwnd = window.0;
+        let mut client = POINT::default();
+        let mut outer = RECT::default();
+        // SAFETY: This thread owns the hidden window. Query both origins so the
+        // test includes the non-client border without depending on its size.
+        unsafe {
+            assert_ne!(MoveWindow(hwnd, 110, 120, 560, 420, 0), 0);
+            assert_ne!(ClientToScreen(hwnd, &mut client), 0);
+            assert_ne!(GetWindowRect(hwnd, &mut outer), 0);
+        }
+        let shader = RECT {
+            left: client.x + 20,
+            top: client.y + 20,
+            right: client.x + 220,
+            bottom: client.y + 120,
+        };
+        assert!(covers_shader(hwnd, shader));
+        assert!(!covers_shader(
+            hwnd,
+            RECT {
+                left: client.x - 1,
+                ..shader
+            }
+        ));
+
+        let l = shader.left - outer.left;
+        let t = shader.top - outer.top;
+        let r = shader.right - outer.left;
+        let b = shader.bottom - outer.top;
+        // SAFETY: Real GDI regions on the hidden test window. The recorder
+        // leaves a hole large enough for the entire shader to show through.
+        unsafe {
+            let frame = CreateRectRgn(0, 0, outer.right - outer.left, outer.bottom - outer.top);
+            let hole = CreateRectRgn(l, t, r, b);
+            assert_eq!(CombineRgn(frame, frame, hole, RGN_DIFF), COMPLEXREGION);
+            assert!(crate::native::delete_object(hole));
+            set_region(hwnd, frame);
+            assert!(!covers_shader(hwnd, shader));
+
+            set_region(hwnd, CreateRectRgn(l, t, r, b));
+            assert!(covers_shader(hwnd, shader));
+            set_region(hwnd, CreateRectRgn(l, t, r - 1, b));
+            assert!(!covers_shader(hwnd, shader));
+            set_region(hwnd, CreateRectRgn(0, 0, 0, 0));
+            assert!(!covers_shader(hwnd, shader));
         }
     }
 }
