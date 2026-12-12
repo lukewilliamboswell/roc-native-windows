@@ -8,7 +8,9 @@ Run `blueprint run test-star` for the correctness campaigns. Run `blueprint run 
 
 These measurements used Roc 0.1.0, roc-star 0.9.0 and Linux x64 under Docker. The executable includes debug information and uses no fuzz instrumentation. Setup runs outside the measured function. The growth check exits unsuccessfully on a failed case, an exceeded budget or a superlinear finding. For each workload the runner has to judge the declared limit before we record it as passing.
 
-CI measures each family in one process on a single logical CPU. This keeps successive sizes on the same core when the runner has to use wall time. A crash stops the family. A busy machine can leave the fit unclassified, which fails the check. The report tells you whether instruction counts were available.
+The hosted Linux VMs do not expose instruction counters. Their native timings sometimes assigned different growth classes to the same code. CI runs each family on one logical CPU under Valgrind's Cachegrind with cache simulation off. The profiler instruments executed instructions, so the time per call includes tracing overhead. Use that report for growth checks only. The numbers in the tables below come from native runs with hardware counters.
+
+To reproduce the hosted measurement on Linux, install Valgrind and run `ROC_WINDOWS_CACHEGRIND=1 blueprint run bench-viz`. The instrumented run keeps each family in one process. A crash stops the family. A busy machine can leave the fit unclassified, which fails the check. The same cases and linear limits apply to both modes.
 
 ## Read the tables
 

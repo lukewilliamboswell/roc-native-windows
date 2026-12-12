@@ -478,10 +478,15 @@ bench_viz! = |roc, families| {
 		dir = "build/star/viz-${family}"
 		mkdir!(dir)?
 		step!(roc, ["build", "--debug", "tests/star/${family}/perf.roc", "--output=${dir}/measure"])?
-		run!(
-			command("./measure", ["bench", "--in-process", "--time=0.75", "--min-time=0.2", "--no-cpu", "--no-allocs", "--fail-on=super-linear,max-growth", "--output=results", "--agent"]).cwd(Path.utf8(dir)),
-			"${family} roc-star performance",
-		)?
+		args = ["--time=0.75", "--min-time=0.2", "--no-cpu", "--no-allocs", "--fail-on=super-linear,max-growth", "--output=results", "--agent"]
+		# Only the hosted growth check needs software instrumentation.
+		# Keep ordinary local timings native and isolate cases by default.
+		measure = if (Env.var_str!("ROC_WINDOWS_CACHEGRIND") ?? "") == "1" {
+			command("valgrind", ["--tool=cachegrind", "--cache-sim=no", "--cachegrind-out-file=cachegrind.out", "./measure", "bench", "--in-process"].concat(args))
+		} else {
+			command("./measure", ["bench"].concat(args))
+		}
+		run!(measure.cwd(Path.utf8(dir)), "${family} roc-star performance")?
 	}
 	Ok({})
 }

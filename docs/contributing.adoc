@@ -165,6 +165,10 @@ Each workload constructs several input sizes outside the timed function.
 The check fails on a failed case, growth beyond the declared limit or a
 superlinear finding. CI saves each report as `bench.json`.
 Look under `build/star/viz-<family>/results` for the local copy.
+CI uses Cachegrind on Linux because the hosted machines lack hardware
+counters. Timings there include tracing overhead. Use the default local
+command for native measurements. See
+`bench/visualization-growth.md` for both modes.
 
 For a new chart, add a generated case with an independent calculation or
 geometric invariant and a workload with `max_growth: Linear`.

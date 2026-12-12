@@ -95,7 +95,13 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.1
+      - name: Install Cachegrind for the instrumented growth check
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends valgrind
       - name: Check linear growth with roc-star
+        env:
+          ROC_WINDOWS_CACHEGRIND: '1'
         # These VMs lack hardware counters. Keep all cases on the same
         # logical CPU so migration does not distort the wall-time fit.
         run: |
