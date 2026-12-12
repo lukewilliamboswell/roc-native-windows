@@ -11,8 +11,9 @@ Forecast freight falls to $6.6 million.
 Profit rises to $10.9 million, still $1.1 million below plan.
 Freeze the selected driver, reset the screen and save the CSV to check that the snapshot kept the revised figures.
 
-The modules in this chapter ship with the Windows platform.
-Import them from `pf` as needed.
+Import charts, diagrams, evidence and snapshots from `pf`.
+An app that creates Excel, Word or PDF files imports the corresponding Roc writers directly.
+Operating Review shows how to compose all three in one app.
 Rendering and generating report bytes need no grant.
 The examples request `Grants.files` for saving files or `Grants.workers` for background layout.
 
@@ -183,21 +184,54 @@ For a bitmap of the mounted view give it a reference and call `Canvas.export_png
 Use typed sums, differences and ratios. Surface cycles and zero denominators as errors.
 Keep the model for a custom calculation in the app.
 
-Freeze visible typed rows with `Reports.freeze` before showing the save dialog.
-Include the revision, filters, assumptions, page dimensions, palette and public notes.
+Freeze the visible rows before opening a save dialog.
+Keep the snapshot in app state so a refresh or reset cannot change the file.
+Here the caller supplies Forecast before Plan.
+The column keys put 6.0 under Plan and 6.6 under Forecast.
+
+[source,roc]
+----
+snapshot = Reports.freeze({
+    title: "Operating review",
+    revision: 3,
+    columns: [
+        { key: "plan", label: "Plan", unit: Unit("USD m") },
+        { key: "forecast", label: "Forecast", unit: Unit("USD m") },
+    ],
+    rows: [{
+        key: "freight",
+        label: "Freight",
+        cells: [
+            { column: "forecast", value: Number({ unscaled: 66, scale: 1 }) },
+            { column: "plan", value: Number({ unscaled: 60, scale: 1 }) },
+        ],
+    }],
+    assumptions: ["Freight recovery $0.9m"],
+})?
+----
+
+Use a stable key for each row and column, even when labels repeat.
+Supply one cell per column. Use `Missing(reason)` for a gap and `Suppressed` for a withheld value.
+Check keys, labels, free text and totals for sensitive information before freezing.
 Source metadata is redacted by default.
 Only set `provenance: IncludeSources` for observations approved for disclosure.
 
+Each call to `snapshot.table()` gives the writer a fresh iterator over the same ordered rows.
+Read settings from `snapshot.context()` and match `snapshot.evidence()` on `NoEvidence` or `Evidence(table)`.
+To add a table to a longer document, use `Reports.header` and `Reports.cell_text` to format its contents.
+The snapshot retains the reviewed data in memory. A writer may allocate an additional document model.
+
 [cols="2,3,4",options="header"]
 |===
-| Output | Function in `Reports` | What the recipient receives
-| CSV | `csv` | Visible values with formula-like text protected.
-| Spreadsheet | `workbook`, `chart_workbook` | Typed cells, optionally an editable column or line chart with a backing range.
-| Editable diagram | `diagram_workbook` | Movable cards and connections in Excel. Supply the network explicitly.
-| Visual preview | `preview_workbook` | A vector illustration with a PNG fallback and the companion table. Explain this choice before saving.
-| Brief | `document`, `pdf` | A Word document or a paginated PDF. Handle unsupported PDF characters before writing.
+| Output | Call in Operating Review | What the recipient receives
+| CSV | `Reports.csv(snapshot)` | Visible values with formula-like text protected.
+| Spreadsheet | `Spreadsheet.workbook(snapshot)` | Typed cells and an editable chart bound to the Plan, Forecast and Impact columns by key.
+| Editable diagram | `Spreadsheet.diagram(snapshot)` | Movable account cards and connectors.
+| Visual preview | `Spreadsheet.preview` | A static SVG with a PNG fallback beside the table. The app checks the frozen selection again after capture.
+| Brief | `Word.document(snapshot)` or `PrintReview.pdf(snapshot)` | Editable Word tables or a tagged, paginated PDF with repeating headings.
 |===
 
-Each writer returns data to the application.
-Use `Files` to save it under the user's chosen name.
+Use `Files` to save the result under the user's chosen name.
+Handle unsupported PDF characters and Excel precision errors before writing.
+If a chart fails to export, explain the error and let the user choose whether a static preview will do.
 See xref:visualization-cost.adoc#visualization-cost[the executable measurements] for the cost of opting into these writers.

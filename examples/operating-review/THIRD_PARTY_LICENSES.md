@@ -13,7 +13,7 @@ Operating Review imports the three document writers directly. If you distribute 
 | roc-font | 0.2.0 | [UPL-1.0](https://github.com/lukewilliamboswell/roc-font/blob/0.2.0/LICENSE) | roc-pdf |
 | roc-parser | 6.0.0-rc.3.1 | [UPL-1.0](https://github.com/lukewilliamboswell/roc-parser/blob/6.0.0-rc.3.1/LICENSE) | roc-docx |
 | roc-parser | 8.0.0-rc.1 | [UPL-1.0](https://github.com/lukewilliamboswell/roc-parser/blob/8.0.0-rc.1/LICENSE) | roc-xlsx |
-| roc-xml | 2.0.5 | [Apache-2.0](https://github.com/niclas-ahden/roc-xml/blob/2.0.5/LICENSE) | roc-xlsx |
-| roc-zip | 0.3.0-rc7 | [Apache-2.0](https://github.com/lukewilliamboswell/roc-zip/blob/0.3.0-rc7/LICENSE) | roc-docx and roc-xlsx |
+| roc-xml | 2.0.5 | [Apache-2.0](https://github.com/niclas-ahden/roc-xml/blob/2.0.5/LICENSE) | Workbook and roc-xlsx |
+| roc-zip | 0.3.0-rc7 | [Apache-2.0](https://github.com/lukewilliamboswell/roc-zip/blob/0.3.0-rc7/LICENSE) | Workbook, roc-docx and roc-xlsx |
 | unicode | 4.3.3 | [UPL-1.0](https://github.com/roc-lang/unicode/blob/4.3.3/LICENSE) | roc-parser and roc-signals |
 | unicode | 4.4.0 | [UPL-1.0](https://github.com/roc-lang/unicode/blob/4.4.0/LICENSE) | roc-pdf |
