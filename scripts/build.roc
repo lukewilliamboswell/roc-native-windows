@@ -198,7 +198,7 @@ main! = |args| {
 dispatch! : List(Str), Str => Try({}, BuildError)
 dispatch! = |args, roc| match args {
 	["check"] => check!(roc)
-	["test-star"] => test_star!(roc, supports_fuzz!())
+	["test-star"] => test_star!(roc)
 	["prepare-star"] => stage_star!()
 	["bench-viz"] => bench_viz!(roc, star_families)
 	["bench-viz", family] if star_families.contains(family) => bench_viz!(roc, [family])
@@ -412,7 +412,7 @@ bundle! = |roc| {
 	run!(command(roc, arguments).cwd(Path.utf8(stage)), "bundle the Windows platform and both hosts")
 }
 
-supports_fuzz! = || {
+supports_roc_fuzz! = || {
 	system = System.target!()
 	match (system.os(), system.arch()) {
 		(MacOS(_), Arm64) | (Linux(_), X64) => Bool.True
@@ -440,6 +440,15 @@ stage_star! = || {
 	Ok({})
 }
 
+# Windows resolves the executable before applying the child working directory.
+star_executable! = |dir, name| {
+	file = match System.target!().os() {
+		Windows(_) => "${name}.exe"
+		_ => name
+	}
+	Path.absolute!(Path.utf8("${dir}/${file}")).map_err(|error| FsFailed({ action: "Could not resolve ${file}", detail: Str.inspect(error) }))
+}
+
 # Keep instrumented correctness builds separate from the cost measurements.
 star_campaign! = |roc, can_fuzz, name, source| {
 	step!(roc, ["check", source])?
@@ -447,16 +456,25 @@ star_campaign! = |roc, can_fuzz, name, source| {
 	if can_fuzz {
 		dir = "build/star/${name}"
 		mkdir!(dir)?
-		step!(roc, ["build", "--fuzz", source, "--output=${dir}/campaign"])?
+		exe = star_executable!(dir, "campaign")?
+		step!(roc, ["build", "--fuzz", source, "--output=${exe.display()}"])?
 		run!(
-			command("./campaign", ["run", "--seed=1", "--runs=10000", "--agent"]).cwd(Path.utf8(dir)),
+			command(exe.display(), ["run", "--seed=1", "--runs=10000", "--agent"]).cwd(Path.utf8(dir)),
 			"${name} roc-star campaign",
 		)?
 	}
 	Ok({})
 }
 
-test_star! = |roc, can_fuzz| {
+test_star! = |roc| {
+	system = System.target!()
+	can_fuzz = match (system.os(), system.arch()) {
+		(Windows(_), X64) | (MacOS(_), Arm64) | (Linux(_), X64) => Bool.True
+		_ => Bool.False
+	}
+	if !can_fuzz {
+		_ = Stdout.line!("roc-star campaigns require Windows x64, Linux x64 or Apple Silicon macOS. Running checks and expect tests only.")
+	}
 	for example in star_examples {
 		star_campaign!(roc, can_fuzz, example, "examples/${example}/tests/star/correctness.roc")?
 	}
@@ -477,14 +495,15 @@ bench_viz! = |roc, families| {
 	for family in families {
 		dir = "build/star/viz-${family}"
 		mkdir!(dir)?
-		step!(roc, ["build", "--debug", "tests/star/${family}/perf.roc", "--output=${dir}/measure"])?
+		exe = star_executable!(dir, "measure")?
+		step!(roc, ["build", "--debug", "tests/star/${family}/perf.roc", "--output=${exe.display()}"])?
 		args = ["--time=0.75", "--min-time=0.2", "--no-cpu", "--no-allocs", "--fail-on=super-linear,max-growth", "--output=results", "--agent"]
 		# Only the hosted growth check needs software instrumentation.
 		# Keep ordinary local timings native and isolate cases by default.
 		measure = if (Env.var_str!("ROC_WINDOWS_CACHEGRIND") ?? "") == "1" {
-			command("valgrind", ["--tool=cachegrind", "--cache-sim=no", "--cachegrind-out-file=cachegrind.out", "./measure", "bench", "--in-process"].concat(args))
+			command("valgrind", ["--tool=cachegrind", "--cache-sim=no", "--cachegrind-out-file=cachegrind.out", exe.display(), "bench", "--in-process"].concat(args))
 		} else {
-			command("./measure", ["bench"].concat(args))
+			command(exe.display(), ["bench"].concat(args))
 		}
 		run!(measure.cwd(Path.utf8(dir)), "${family} roc-star performance")?
 	}
@@ -553,15 +572,15 @@ check! = |roc| {
 	for (file, diagnostic) in forged_registrations {
 		refused!(roc, "tests/forged-registration/${file}", diagnostic)?
 	}
-	can_fuzz = supports_fuzz!()
+	can_run_roc_fuzz = supports_roc_fuzz!()
 	cmd_tool!("x86_64-windows-gnu")?
 	for example in examples {
 		app_tool!(roc, "examples/${example}", ["test", "--check"])?
-		if can_fuzz and example == "files" {
+		if can_run_roc_fuzz and example == "files" {
 			app_tool!(roc, "examples/${example}", ["fuzz", "--check"])?
 		}
 	}
-	test_star!(roc, can_fuzz)?
+	test_star!(roc)?
 	app_tool!(roc, bench_app, ["test", "--check"])?
 	for test_app in test_apps {
 		app_tool!(roc, test_app, ["test", "--check"])?

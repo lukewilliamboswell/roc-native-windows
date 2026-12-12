@@ -83,7 +83,7 @@ Each configuration produces thirteen executables under `build/dce-*`. The JSON r
 == How the planners scale
 
 Use `blueprint run test-star` to exercise the planners on generated inputs.
-On Linux x64 and Apple Silicon macOS the three visualization campaigns run 10,000 inputs each.
+On Windows x64, Linux x64 and Apple Silicon macOS the three visualization campaigns run 10,000 inputs each.
 A different command, `blueprint run bench-viz`, checks the cost of growing the input.
 See `bench/visualization-growth.md` for the per-workload measurements.
 Each benchmark has a linear growth limit. The command also fails on any superlinear finding from roc-star.

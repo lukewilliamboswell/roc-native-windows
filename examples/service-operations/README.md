@@ -61,9 +61,8 @@ roc ../../cli/windows.roc -- test --target x64mingw
 
 The roc-star campaign varies branch depth, measured dimensions, orientation,
 duplicate labels, loops and impossible pins. It checks navigation, folding,
-determinism, finite bounds and routing past unrelated cards. The fixed
-examples also run on Windows. See the repository's `test-star` command for
-running seeded campaigns on supported systems.
+determinism, finite bounds and routing past unrelated cards. Run `blueprint run test-star` from the checkout for the fixed examples and
+seeded campaigns on Windows x64, Linux x64 or Apple Silicon macOS.
 
 ## Layout timings
 

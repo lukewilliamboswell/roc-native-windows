@@ -84,7 +84,7 @@ roc_dependencies = [
 	{ name: "roc-signals", owner: "lukewilliamboswell", release: "0.10.0", revision: "7c3d662a84f5608df64a3dc34a526e0515595037", license: "UPL-1.0" },
 	{ name: "roc-ansi", owner: "lukewilliamboswell", release: "0.13.3", revision: "31a6c97b1647c7785eb71d1f2bd6e6096c7b714e", license: "UPL-1.0" },
 	{ name: "path", owner: "roc-lang", release: "4.0.0", revision: "87577de0197ccb1bcf52df79723010fa53021382", license: "UPL-1.0" },
-	{ name: "roc-star", owner: "lukewilliamboswell", release: "0.9.0", revision: "6c8dfc29cd2226cb73d8969b855a4c4944d41c3a", license: "MIT" },
+	{ name: "roc-star", owner: "lukewilliamboswell", release: "0.10.0", revision: "7d2971f0758431ee97de7e5708a84e065d3fabe8", license: "MIT" },
 	{ name: "rocsat", owner: "lukewilliamboswell", release: "0.0.2", revision: "136a723eb3336bc0ebecad4a1667c73bb8d17ea2", license: "Apache-2.0" },
 	{ name: "roc-fuzz", owner: "lukewilliamboswell", release: "0.7.0", revision: "df47430d5bb06f6155019569d251fcea59d625d7", license: "UPL-1.0" },
 	{ name: "roc-graph-layout", owner: "lukewilliamboswell", release: "0.4.0", revision: "3bc37fd6b9209090c5c5d28f4b816e5835e12f40", license: "UPL-1.0" },

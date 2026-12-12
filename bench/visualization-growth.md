@@ -4,9 +4,9 @@ On 12 December 2026 all 56 workloads met their declared linear growth limits acr
 
 ## Reproduce
 
-Run `blueprint run test-star` for the correctness campaigns. Run `blueprint run bench-viz` for the growth checks on Linux x64 or Apple Silicon macOS. Add `-- charts`, `-- plots` or `-- diagrams` to measure one family. Each CI job uploads its own `bench.json`.
+Run `blueprint run test-star` for the correctness campaigns. Run `blueprint run bench-viz` for the growth checks on Windows x64, Linux x64 or Apple Silicon macOS. Both commands run directly on Windows with roc-star 0.10.0. Windows measures wall time and allocations and reports `no_pmu` for hardware counters. Add `-- charts`, `-- plots` or `-- diagrams` to measure one family. Each CI job uploads its own `bench.json`.
 
-These measurements used Roc 0.1.0, roc-star 0.9.0 and Linux x64 under Docker. The executable includes debug information and uses no fuzz instrumentation. Setup runs outside the measured function. The growth check exits unsuccessfully on a failed case, an exceeded budget or a superlinear finding. For each workload the runner has to judge the declared limit before we record it as passing.
+The original tables below used Roc 0.1.0, roc-star 0.9.0 and Linux x64 under Docker. The executable includes debug information and uses no fuzz instrumentation. Setup runs outside the measured function. The growth check exits unsuccessfully on a failed case, an exceeded budget or a superlinear finding. For each workload the runner has to judge the declared limit before we record it as passing.
 
 The hosted Linux VMs do not expose instruction counters. Their native timings sometimes assigned different growth classes to the same code. CI runs each family on one logical CPU under Valgrind's Cachegrind with cache simulation off. The profiler instruments executed instructions, so the time per call includes tracing overhead. Use that report for growth checks only. The numbers in the tables below come from native runs with hardware counters.
 
