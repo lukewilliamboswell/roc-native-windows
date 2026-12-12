@@ -447,3 +447,213 @@ csv_text = |raw| {
 	guard = ["=", "+", "-", "@", "＝", "＋", "－", "＠"].any(|start| value.starts_with(start))
 	Csv.field(if (guard) "'${raw}" else raw, { delimiter: ",", guard: Guard })
 }
+
+ordered_review : Reports.FreezeProps
+ordered_review = Reports.FreezeProps.{
+	title: "Q2 costs",
+	revision: U64.highest,
+	columns: [
+		{ key: "plan", label: "Q2", unit: Unit("USD") },
+		{ key: "change", label: "Q2", unit: Unit("USD") },
+	],
+	rows: [
+		{
+			key: "a",
+			label: "  =cmd",
+			cells: [
+				{ column: "change", value: Suppressed },
+				{ column: "plan", value: Number({ unscaled: -125, scale: 2 }) },
+			],
+		},
+		{
+			key: "b",
+			label: "South, Inc.",
+			cells: [
+				{ column: "plan", value: Missing("no base") },
+				{ column: "change", value: Text("+3") },
+			],
+		},
+	],
+	filters: ["Q2"],
+	assumptions: ["No recovery"],
+	notes: ["Internal"],
+	palette: [0x112233],
+}
+
+## Preserve signed decimals and quote text that could become a spreadsheet formula.
+expect {
+	snapshot = Reports.freeze(ordered_review)?
+	Reports.csv(snapshot) == "Key,Label,Q2 (USD),Q2 (USD)\r\na,'  =cmd,-1.25,Suppressed\r\nb,\"South, Inc.\",Missing: no base,'+3"
+}
+
+## Match a column by key even when labels repeat and the cells arrive out of order.
+expect {
+	snapshot = Reports.freeze(ordered_review)?
+	table = snapshot.table()
+	var $rows = []
+	for row in table.rows {
+		$rows = $rows.append(row)
+	}
+	match $rows {
+		[first, second] => {
+			actual = { first: first.cells, second: second.cells }
+			actual == {
+				first: [
+					{ column: "plan", value: Number({ unscaled: -125, scale: 2 }) },
+					{ column: "change", value: Suppressed },
+				],
+				second: [
+					{ column: "plan", value: Missing("no base") },
+					{ column: "change", value: Text("+3") },
+				],
+			}
+		}
+		_ => Bool.False
+	}
+}
+
+## Settings retain exact identifiers, page size, palette and the approved notes.
+expect {
+	snapshot = Reports.freeze(ordered_review)?
+	var $fields = Dict.empty()
+	for row in snapshot.context().rows {
+		match row.cells {
+			[{ column: "value", value }] => {
+				$fields = $fields.insert(row.key, Reports.cell_text(value))
+			}
+			_ => crash "Reports.context: expected one value per setting"
+		}
+	}
+	$fields == Dict.from_list([
+		("title", snapshot.title()),
+		("revision", snapshot.revision().to_str()),
+		("width", snapshot.page().width.to_str()),
+		("height", snapshot.page().height.to_str()),
+		("rgb.0", snapshot.palette().first()?.to_str()),
+		("filter.0", "Q2"),
+		("assumption.0", "No recovery"),
+		("note.0", "Internal"),
+		("column.plan", "USD"),
+		("column.change", "USD"),
+	])
+}
+
+## A review with no observations has no evidence appendix.
+expect {
+	snapshot = Reports.freeze(ordered_review)?
+	match snapshot.evidence() {
+		NoEvidence => Bool.True
+		Evidence(_) => Bool.False
+	}
+}
+
+## A malformed row cannot silently supply a missing value.
+expect {
+	row = ordered_review.rows.first()?
+	Reports.freeze({ ..ordered_review, rows: [{ ..row, cells: row.cells.drop_first(1) }] }) == Err(MissingCell({ row: "a", column: "change" }))
+}
+
+## A duplicate key cannot overwrite a suppressed value.
+expect {
+	row = ordered_review.rows.first()?
+	cells = row.cells.append({ column: "change", value: Text("Visible") })
+	Reports.freeze({ ..ordered_review, rows: [{ ..row, cells }] }) == Err(DuplicateCell({ row: "a", column: "change" }))
+}
+
+## A column removed from the review cannot return in an exported row.
+expect {
+	row = ordered_review.rows.first()?
+	cells = row.cells.append({ column: "hidden", value: Text("Private") })
+	Reports.freeze({ ..ordered_review, rows: [{ ..row, cells }] }) == Err(UnknownColumn({ row: "a", column: "hidden" }))
+}
+
+## A repeated row identity prevents an ambiguous attachment.
+expect {
+	row = ordered_review.rows.first()?
+	Reports.freeze({ ..ordered_review, rows: [row, row] }) == Err(DuplicateRow("a"))
+}
+
+## Reject a duplicate heading key even if the headings look different.
+expect {
+	column = ordered_review.columns.first()?
+	Reports.freeze({ ..ordered_review, columns: [column, { ..column, label: "Q3" }] }) == Err(DuplicateColumn("plan"))
+}
+
+## Retain the platform bounds on source text, even for settings.
+expect Reports.freeze({ ..ordered_review, notes: ["bad\u(0001)"] }) == Err(InvalidText("context"))
+
+## Never round an invalid decimal into the approved data.
+expect {
+	row = ordered_review.rows.first()?
+	cells = [{ column: "plan", value: Number({ unscaled: 1, scale: 19 }) }]
+	Reports.freeze({ ..ordered_review, rows: [{ ..row, cells }] }) == Err(InvalidAmount(row.key))
+}
+
+## A number retains its coefficient and scale, including a final zero.
+expect Reports.cell_text(Number({ unscaled: 660, scale: 2 })) == "6.60"
+
+## A unitless column needs no suffix.
+expect Reports.header({ key: "owner", label: "Owner", unit: Unitless }) == "Owner"
+
+## Formula guards also cover whitespace, a byte-order mark and wide triggers.
+expect csv_text(" \u(FEFF) ＝2") == "' \u(FEFF) ＝2"
+
+## One visible input contains punctuation. Neither a hidden operand nor its
+## owner's details may be retained in a redacted snapshot.
+expect {
+	observations = Evidence.evaluate([
+		{ key: "base, plan", label: "Plan", unit: "USD", period: "Q1", origin: Recorded({ unscaled: 80, scale: 2 }) },
+		{ key: "hidden", label: "Other", unit: "USD", period: "Q1", origin: Estimate({ unscaled: 10, scale: 2 }) },
+		{ key: "total", label: "Total", unit: "USD", period: "Q1", origin: Sum(["base, plan", "hidden"]), source: { owner: "Private", reference: "Invoice", as_of: "Friday" } },
+	])?
+	base = observations.first()?
+	total = observations.last()?
+	props = Reports.FreezeProps.{
+		title: "Forecast",
+		revision: 3,
+		columns: [{ key: "cost", label: "Cost", unit: Unit("USD") }],
+		rows: [
+			{ key: "freight", label: "Freight", cells: [{ column: "cost", value: Number({ unscaled: 90, scale: 2 }) }] },
+			{ key: "baseline", label: "Baseline", cells: [{ column: "cost", value: Number({ unscaled: 80, scale: 2 }) }] },
+		],
+		sources: [
+			{ row: "freight", column: "cost", observation: total },
+			{ row: "baseline", column: "cost", observation: base },
+		],
+	}
+	redacted = Reports.freeze(props)?
+	shared = Reports.freeze({ ..props, provenance: IncludeSources })?
+	projected = |snapshot| match snapshot.evidence() {
+		NoEvidence => []
+		Evidence(table) => {
+			var $rows = []
+			for row in table.rows {
+				if row.label == "total" {
+					$rows = $rows.append(
+						row.cells.keep_if(|cell| ["input", "owner", "reference", "as_of"].contains(cell.column)).map(|cell| cell.value),
+					)
+				}
+			}
+			$rows
+		}
+	}
+	{ redacted: projected(redacted), shared: projected(shared) } == {
+		redacted: [
+			[Text("base, plan"), Suppressed, Suppressed, Suppressed],
+			[Suppressed, Suppressed, Suppressed, Suppressed],
+		],
+		shared: [
+			[Text("base, plan"), Text("Invoice"), Text("Private"), Text("Friday")],
+			[Suppressed, Text("Invoice"), Text("Private"), Text("Friday")],
+		],
+	}
+}
+
+## Reject a source with the right number of cents but the wrong currency.
+expect {
+	observations = Evidence.evaluate([
+		{ key: "cost", label: "Cost", unit: "EUR", period: "Q2", origin: Recorded({ unscaled: -125, scale: 2 }) },
+	])?
+	source = Reports.Source.{ row: "a", column: "plan", observation: observations.first()? }
+	Reports.freeze({ ..ordered_review, sources: [source] }) == Err(SourceMismatch("cost"))
+}
