@@ -392,6 +392,7 @@ FluentControls := [].{
 	## Props for `FluentControls.slider`.
 	SliderProps(ctx) := {
 		label : Signal(ctx, Str),
+		label_visibility : LabelVisibility ?? Visible,
 		on_change : HandlerOf(ctx, I32),
 		range : { min : I32, max : I32 } ?? { min: 0, max: 100 },
 		step : I32 ?? 1,
@@ -4445,7 +4446,10 @@ FluentControls := [].{
 						},
 						extra_attrs: [Engine.attr("spec-kind", "slider")].concat(system_facts_attrs(props.on_system_facts)),
 					},
-					[label_elem, track],
+					match props.label_visibility {
+						Visible => [label_elem, track]
+						AccessibleOnly => [track]
+					},
 				)
 			},
 		)
@@ -4687,7 +4691,10 @@ FluentControls := [].{
 							Engine.attr_presence("a11y-actions", slider_a11y_actions(enabled_l)),
 						],
 					},
-					[label_elem, track],
+					match props.label_visibility {
+						Visible => [label_elem, track]
+						AccessibleOnly => [track]
+					},
 				)
 			},
 		)

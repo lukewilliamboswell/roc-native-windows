@@ -1288,6 +1288,7 @@ Ui := [].{
 
 	SliderProps(ctx) := {
 		label : Signal(ctx, Str),
+		label_visibility : LabelVisibility ?? Visible,
 		on_change : HandlerOf(ctx, I32),
 		range : { min : I32, max : I32 } ?? { min: 0, max: 100 },
 		step : I32 ?? 1,
@@ -1296,11 +1297,14 @@ Ui := [].{
 	}
 
 	## A horizontal Fluent 2 slider controlled by an integer signal.
+	## Use `label_visibility: AccessibleOnly` to keep the accessible name
+	## when the surrounding controls already identify the slider.
 	slider : Signal(ctx, I32), SliderProps(ctx) -> Elem(ctx)
 	slider = |value, props| FluentControls.hosted_slider(
 		value,
 		{
 			label: props.label,
+			label_visibility: props.label_visibility,
 			on_change: props.on_change,
 			range: props.range,
 			step: props.step,

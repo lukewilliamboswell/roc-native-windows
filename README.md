@@ -89,9 +89,8 @@ Run `blueprint run example -- NAME` in the checkout to try these apps.
 | [shaders](examples/shaders/) | Move the pointer through a field of lights, adjust a raymarched surface and compare frame rates. |
 | [system-monitor](examples/system-monitor/) | Chart CPU and memory use, then sort running programs by resource use. |
 | [terminal-workspace](examples/terminal-workspace/) | Run interactive shells in tabs, resize the console and interrupt a running command. |
-| [music-player](examples/music-player/) | Watch the Aurora shader respond to a bundled song or a local album, then synthesize a tone. |
+| [media-player](examples/media-player/) | Play a song with Aurora’s animated visualizer, then switch to a video in the same queue. |
 | [device-configurator](examples/device-configurator/) | Try a virtual echo device, inspect reports and compare ASCII with hex. |
-| [video-player](examples/video-player/) | Seek or step through a timecoded clip, switch aspect fit and open a local video. |
 | [clipboard-history](examples/clipboard-history/) | Search copied items and keep the app in the notification area. |
 | [counter](examples/counter/) | Connect buttons and keyboard input to one piece of state. |
 | [tcp](examples/tcp/) | Inspect a streamed response over TLS. |

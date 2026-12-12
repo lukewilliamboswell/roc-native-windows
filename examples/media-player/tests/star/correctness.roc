@@ -4,6 +4,7 @@ app [target] {
 }
 
 import logic.Player
+import logic.Transport
 import star.Fuzz
 
 verify : U64 -> Fuzz.Outcome
@@ -30,7 +31,7 @@ verify = |seed| {
 		}
 	}
 	step = (seed % 1000).to_i32_wrap()
-	if Player.seek(seed, step) > Player.seek(seed, step + 1) or Player.seek(seed, step + 1) > seed {
+	if Transport.seek(step, seed) > Transport.seek(step + 1, seed) or Transport.seek(step + 1, seed) > seed {
 		crash "non-monotone or out-of-bounds seek"
 	}
 	count = 1 + seed % 256
@@ -41,16 +42,32 @@ verify = |seed| {
 		}
 		Finish => crash "manual skip stopped a nonempty queue"
 	}
+
+	## One clock serves both kinds of media. Include ticks beyond either end.
+	tick = ((seed // 17) % 1201).to_i32_wrap() - 100
+	position = Transport.seek(tick, seed)
+	if position > seed or position > Transport.seek(tick + 1, seed) {
+		crash "seek left the clip or moved backwards"
+	}
+	actual = Transport.progress({ position_ms: position, duration_ms: seed })
+	if seed >= 1000 and actual != tick.max(0).min(1000) {
+		crash "seek did not round-trip"
+	}
+	now = { position_ms: seed // 17, duration_ms: seed }
+	if Transport.scrub(now, Transport.progress(now)) != Stay {
+		crash "the seek bar changed position without a change in tick"
+	}
 	Fuzz.keep
 }
 
 target = Fuzz.target_with({
-	name: "music-player",
+	name: "media-player",
 	generator: Fuzz.u64,
 	test: verify,
 	show: U64.to_str,
 	examples: [
 		Fuzz.example({ name: "zero", revision: "1", make: || 0 }),
+		Fuzz.example({ name: "ten seconds", revision: "1", make: || 10_000 }),
 		Fuzz.example({ name: "phase boundary", revision: "1", make: || 47_999 }),
 		Fuzz.example({ name: "maximum", revision: "1", make: || U64.highest }),
 	],

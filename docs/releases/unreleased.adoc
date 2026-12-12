@@ -120,18 +120,22 @@ See link:0.4.0.adoc[the 0.4.0 release notes] for changes in that version.
   `Audio.watch_waveform` adds a short mono preview to the playback state.
   When pausing or switching outputs, the player checks how many queued
   frames the previous endpoint consumed before it stopped.
-  Run `blueprint run example -- music-player` to see the Aurora shader
-  respond to *Polymorphic Defunctionalization* by Luke Boswell. Choose
-  Waveform for a static view or load a folder of your own music.
+  Run `blueprint run example -- media-player` to open Aurora. Its
+  visualizer responds to *Polymorphic Defunctionalization* by Luke Boswell.
+  Choose *Waveform* for a static view. Open files or add a folder to
+  play music and video in the same queue.
+
+* Set `label_visibility: AccessibleOnly` on `Ui.slider` to keep the name
+  available to screen readers when you hide the visible label.
 
 * `Video.view` plays a local clip with `Grants.video`. Bind playback,
   seek, speed, fit, mute and volume to signals. Media Foundation decodes
   the clip and DirectComposition presents it in the window. The installed
   Windows codecs determine which files play. The player keeps the last
   picture and position while the decoder buffers.
-  Run `blueprint run example -- video-player` for a ten-second sync test
-  with a tone and flash on each second. The clip starts with sound.
+  Select *Signal* in Aurora’s queue to compare audio and video. Each
+  note in this ten-second short sends a ring out from the rising sun.
 
 * The CLI's `speed` profile now passes `--specialize=no` with `--opt=speed`.
   This avoids a Roc 0.1.0 compiler crash when building apps such as
-  Counter and Music Player. The `size` and `dev` profiles are unchanged.
+  Counter and Aurora. The `size` and `dev` profiles are unchanged.

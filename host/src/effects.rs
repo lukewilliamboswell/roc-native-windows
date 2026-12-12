@@ -3922,7 +3922,7 @@ impl FileSlice {
     #[cfg(test)]
     pub(crate) fn demo() -> Self {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../examples/video-player/assets/clips/demo.mp4");
+            .join("../examples/media-player/assets/clips/signal.mp4");
         let entry = files::Entry::open_picked(&path).unwrap();
         Self {
             start: 0,

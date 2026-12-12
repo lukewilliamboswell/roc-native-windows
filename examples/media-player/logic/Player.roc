@@ -52,13 +52,6 @@ Player := [].{
 		}
 	}
 
-	## The slider has 1,000 steps. Split the product to avoid overflow.
-	seek : U64, I32 -> U64
-	seek = |duration, slider| {
-		portion = slider.max(0).min(1000).to_u64_wrap()
-		(duration // 1000) * portion + (duration % 1000) * portion // 1000
-	}
-
 	clock : U64 -> Str
 	clock = |milliseconds| {
 		seconds = (milliseconds // 1000) % 60
@@ -70,10 +63,18 @@ Player := [].{
 		"${(milliseconds // 60000).to_str()}:${pad}${seconds.to_str()}"
 	}
 
-	supported : Str -> Bool
-	supported = |name| {
+	Kind : [AudioTrack, VideoClip, Unknown]
+
+	kind : Str -> Kind
+	kind = |name| {
 		lower = Str.from_utf8_lossy(name.to_utf8().map(|b| if (b >= 'A' and b <= 'Z') b + 32 else b))
-		[".wav", ".mp3", ".flac", ".aac", ".m4a", ".wma", ".ogg"].any(|suffix| lower.ends_with(suffix))
+		if [".wav", ".mp3", ".flac", ".aac", ".m4a", ".wma", ".ogg"].any(|suffix| lower.ends_with(suffix)) {
+			AudioTrack
+		} else if [".mp4", ".m4v", ".mov", ".mkv", ".webm", ".wmv"].any(|suffix| lower.ends_with(suffix)) {
+			VideoClip
+		} else {
+			Unknown
+		}
 	}
 
 	Wave : [Sine, Triangle, Square]
@@ -120,20 +121,11 @@ expect Player.step({ index: 2, count: 3 }, Ended) == Finish
 ## Playback advances to the next track when a song ends.
 expect Player.step({ index: 1, count: 3 }, Ended) == Select(2)
 
-## Seeking halfway rounds down to a whole millisecond.
-expect Player.seek(10_001, 500) == 5_000
-
-## Seeking past the end clamps without overflowing the duration.
-expect Player.seek(U64.highest, 1001) == U64.highest
-
-## Dragging left of the slider starts at zero.
-expect Player.seek(12000, -1) == 0
-
 ## The clock counts total minutes and pads seconds.
 expect Player.clock(3_661_234) == "61:01"
 
 ## Only the final extension determines whether a track appears.
-expect Player.supported("Test.FLAC") and !Player.supported("song.mp3.txt")
+expect Player.kind("Test.FLAC") == AudioTrack and Player.kind("song.mp3.txt") == Unknown
 
 ## Consecutive ten-millisecond blocks retain the phase of the oscillator.
 expect {
@@ -149,3 +141,6 @@ expect {
 	high = Player.bands(List.repeat([32.U8, 224], 512).join(), 44100)
 	low.bass > low.middle and low.middle > low.treble and high.treble > high.middle and high.middle > high.bass
 }
+
+## Extension checks are case insensitive and ignore misleading stems.
+expect ["night.Mp4", "echo.M4A", "notes.wav.txt", "rain.mp3.wmv"].map(Player.kind) == [VideoClip, AudioTrack, Unknown, VideoClip]

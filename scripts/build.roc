@@ -19,11 +19,11 @@ zig_version = "0.17.1"
 
 zig_probe_cache = "build/link-inputs/zig-cache"
 
-examples = ["starter", "counter", "files", "http", "appearance", "tcp", "graphics", "fluent", "clipboard-history", "database-browser", "shaders", "system-monitor", "terminal-workspace", "music-player", "device-configurator", "video-player", "operating-review", "portfolio-review", "service-operations"]
+examples = ["starter", "counter", "files", "http", "appearance", "tcp", "graphics", "fluent", "clipboard-history", "database-browser", "shaders", "system-monitor", "terminal-workspace", "media-player", "device-configurator", "operating-review", "portfolio-review", "service-operations"]
 
 star_families = ["charts", "plots", "diagrams"]
 
-star_examples = ["starter", "database-browser", "shaders", "system-monitor", "terminal-workspace", "music-player", "device-configurator", "video-player", "operating-review", "portfolio-review", "service-operations"]
+star_examples = ["starter", "database-browser", "shaders", "system-monitor", "terminal-workspace", "media-player", "device-configurator", "operating-review", "portfolio-review", "service-operations"]
 
 # The host benchmark app (scripts/bench.roc). It is checked and built for x64
 # alongside the examples, never shipped, and its scenarios run only through the
@@ -956,7 +956,7 @@ build! = |roc| {
 	}
 	# The dev backend links every host feature. Audit optional imports in
 	# optimized apps, including a fixture that calls both launch APIs without grants.
-	for example in ["starter", "http", "files", "tcp", "system-monitor", "terminal-workspace", "music-player", "shaders", "database-browser", "device-configurator", "video-player", "operating-review", "portfolio-review", "service-operations"] {
+	for example in ["starter", "http", "files", "tcp", "system-monitor", "terminal-workspace", "media-player", "shaders", "database-browser", "device-configurator", "operating-review", "portfolio-review", "service-operations"] {
 		app_tool!(roc, "examples/${example}", ["build", "--target", "x64mingw", "--profile", "size"])?
 		check_linked_features!("examples/${example}/build/x64mingw/${example}.exe", example)?
 	}
@@ -996,7 +996,7 @@ check_linked_features! = |path, example| {
 	if dlls.contains("winhttp.dll") != (example == "http") {
 		return Err(UnexpectedWinHttpImports(path))
 	}
-	if dlls.contains("d3d11.dll") != ["files", "workers-fixture", "app", "shaders", "music-player"].contains(example) {
+	if dlls.contains("d3d11.dll") != ["files", "workers-fixture", "app", "shaders", "media-player"].contains(example) {
 		return Err(UnexpectedD3dImports(path))
 	}
 	# Sockets and TLS are reached only from `Tcp` / `Grants.tcp` (D11): only the apps
@@ -1026,10 +1026,10 @@ check_linked_features! = |path, example| {
 	# Both media backends load System32 exports dynamically. An optimized
 	# binary includes only the entry points for the grants it requested.
 	for (name, granted) in [
-		("MFStartup", ["music-player", "video-player"].contains(example)),
-		("MFCreateSourceReaderFromByteStream", example == "music-player"),
-		("AvSetMmThreadCharacteristicsW", example == "music-player"),
-		("MFCreateDXGIDeviceManager", example == "video-player"),
+		("MFStartup", example == "media-player"),
+		("MFCreateSourceReaderFromByteStream", example == "media-player"),
+		("AvSetMmThreadCharacteristicsW", example == "media-player"),
+		("MFCreateDXGIDeviceManager", example == "media-player"),
 	] {
 		if text.contains(name) != granted {
 			return Err(UnexpectedDesktopImports({ name, path }))

@@ -1,7 +1,9 @@
 {
+  "signal": "clips/signal.mp4",
   "tidal": "tracks/tidal.wav",
   "glass": "tracks/glass.mp3",
   "afterglow": "tracks/afterglow.mp3",
   "polymorphic": "tracks/polymorphic-defunctionalization.mp3",
-  "aurora": "shaders/aurora.cso"
+  "aurora": "shaders/aurora.cso",
+  "app-icon": "aurora.ico"
 }

@@ -413,15 +413,18 @@ Each frame step moves it by 33 ms. Playback stops at the end of the clip.
 
 [source,scheme]
 ----
-(advance-time 500)
-(expect-visible (text "00:00.5 / 00:10.0"))
-(click (button "Pause"))
-(set-slider (slider "Position") 675)
 (await-work)
-(expect-visible (text "00:06.7 / 00:10.0"))
+(click (button "Play Signal"))
+(await-work)
+(advance-time 500)
+(expect-visible (text "00:00.5"))
+(click (button "Pause"))
+(set-slider (slider "Seek") 675)
+(await-work)
+(expect-visible (text "00:06.7"))
 ----
 
-See `examples/video-player/tests/specs/playback.scm`. Run the example
+See `examples/media-player/tests/specs/playback.scm`. Run the example
 outside the spec runner to check the installed codecs, hardware composition,
 color, aspect ratio and audio sync.
 

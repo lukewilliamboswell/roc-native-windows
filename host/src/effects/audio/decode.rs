@@ -271,7 +271,7 @@ mod tests {
             ("polymorphic-defunctionalization.mp3", 179170, 10000, 500),
         ] {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../examples/music-player/assets/tracks")
+                .join("../examples/media-player/assets/tracks")
                 .join(name);
             let entry = Entry::open_picked(&path).unwrap();
             let mut reader = Decoder::open(FileSlice {

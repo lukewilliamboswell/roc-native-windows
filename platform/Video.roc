@@ -11,7 +11,7 @@ import Ui
 ## picked. Windows chooses the installed decoder for the container and codec.
 ## **Where to start:** Add `Grants.video` and call `Video.view` with an
 ## `AssetSource("demo")` or `FileSource(file)`. Picked files
-## also need `Grants.files`. See `examples/video-player` for transport controls.
+## also need `Grants.files`. See `examples/media-player` for transport controls.
 Video := [].{
 	Source : [NoVideo, FileSource(Engine.File), AssetSource(Str)]
 	Playback : [Playing, Paused]
