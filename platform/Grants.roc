@@ -9,7 +9,7 @@ import ServiceWire
 ## For an app that opens a file picker, use `grants = Grants.use([Grants.files])`.
 Grants := [].{
 
-	## Pass grants such as `Grants.files` and `Grants.workers` to `Grants.use`.
+	## A single permission, such as `Grants.files`.
 	Grant : GrantHost.Grant
 
 	## The type of the `grants` value your app exports.

@@ -9,6 +9,8 @@ To see what an app pays for a feature it uses, compare the Bar, Tree and Report 
 == Measurements
 
 We built the Windows executables with Roc 0.1.0 and the dependencies in Operating Review.
+The https://github.com/lukewilliamboswell/roc-native-windows/commit/e4d9069ad4f68b5cc36cd27f4e0c5ba7771982ed[recorded measurements]
+use that revision's Windows host. Compare builds from the same checkout when measuring a change in size.
 Counter and Unused are total file sizes in bytes.
 The remaining columns show the additional bytes over Counter when the app calls the helper.
 
@@ -55,9 +57,15 @@ The audit builds three controls twice. The first uses Counter’s existing depen
 The second adds the writer declarations. The third also adds unused calls.
 We check the executable size, code size, installed assets, embedded resources and static imports against Counter.
 We also record the SHA-256 of the PE `.text` section for every build.
-A manifest change can alter generated symbols and instruction addresses without increasing the amount of code.
-Counter, the declarations-only control and the build with unused helpers matched byte for byte in `.text` with roc-xlsx 0.3.0-rc2.
-The audit requires this match and checks that each control reproduces its own machine code on the second build.
+Each control must reproduce its own machine code on the second build.
+The build with unused helpers must also match Counter byte for byte in `.text`.
+The declarations-only build matched too with roc-xlsx 0.3.0-rc2, though the
+audit allows its hash to differ from Counter's.
+
+If the size matches but the hash changes, compare the generated code.
+Even a documentation edit in a Roc module can change instruction addresses
+without adding code. Check the retained strings and imports to see which
+features the compiler kept.
 
 The static imports stayed at 378 symbols on x64 and 385 on ARM64.
 Each installation included 75,275 bytes of external assets.
