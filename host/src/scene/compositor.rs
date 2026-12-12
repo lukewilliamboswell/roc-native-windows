@@ -179,6 +179,11 @@ fn acquire_shared_dcomp() -> Option<SharedDCompDevice> {
     })
 }
 
+pub(crate) fn video_devices() -> Option<(ID3D11Device, IDCompositionDevice)> {
+    let shared = acquire_shared_dcomp()?;
+    Some((shared.device, shared.dcomp))
+}
+
 pub(crate) fn reset_shared_dcomp() {
     SHARED_DCOMP.with(|slot| {
         *slot.borrow_mut() = None;
@@ -242,7 +247,8 @@ struct DirectCompSurface {
     context: ID3D11DeviceContext,
     dcomp: IDCompositionDevice,
     _target: IDCompositionTarget,
-    _visual: IDCompositionVisual,
+    visual: IDCompositionVisual,
+    children: std::collections::HashMap<host_scene::NodeId, Child>,
     swap_chain: IDXGISwapChain1,
     width: u32,
     height: u32,
@@ -251,6 +257,12 @@ struct DirectCompSurface {
     prev_dirty: Vec<PixelRect>,
     /// The back buffers hold no frame yet (new or resized swap chain).
     needs_full: bool,
+}
+
+struct Child {
+    visual: IDCompositionVisual,
+    chain: windows_core::IUnknown,
+    bounds: [i32; 6],
 }
 
 impl DirectCompSurface {
@@ -297,7 +309,8 @@ impl DirectCompSurface {
                 context: shared.context,
                 dcomp: shared.dcomp,
                 _target: target,
-                _visual: visual,
+                visual,
+                children: Default::default(),
                 swap_chain,
                 width: w,
                 height: h,
@@ -510,6 +523,68 @@ pub(crate) struct Compositor {
 }
 
 impl Compositor {
+    pub(super) fn sync_children(
+        &mut self,
+        layers: &[(host_scene::NodeId, windows_core::IUnknown, [i32; 6])],
+    ) -> windows_core::Result<()> {
+        let Some(surface) = self.dcomp.as_mut() else {
+            return Ok(());
+        };
+        // SAFETY: Visuals and their parent stay on the UI thread. The producer
+        // may present to the chain but never changes these visual bindings.
+        unsafe {
+            let before = surface.children.len();
+            surface.children.retain(|id, child| {
+                if layers.iter().any(|(key, _, _)| key == id) {
+                    return true;
+                }
+                let _ = surface.visual.RemoveVisual(&child.visual);
+                false
+            });
+            let mut changed = before != surface.children.len();
+            for (id, chain, bounds) in layers {
+                if let Some(child) = surface.children.get(id)
+                    && child.bounds == *bounds
+                    && child.chain == *chain
+                {
+                    continue;
+                }
+                let visual = if let Some(child) = surface.children.get(id) {
+                    child.visual.clone()
+                } else {
+                    let child = surface.dcomp.CreateVisual()?;
+                    surface
+                        .visual
+                        .AddVisual(&child, true, None::<&IDCompositionVisual>)?;
+                    child
+                };
+                let [x, y, left, top, right, bottom] = *bounds;
+                visual.SetContent(chain)?;
+                visual.SetOffsetX2(x as f32)?;
+                visual.SetOffsetY2(y as f32)?;
+                visual.SetClip2(&windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                    left: (left - x) as f32,
+                    top: (top - y) as f32,
+                    right: (right - x) as f32,
+                    bottom: (bottom - y) as f32,
+                })?;
+                surface.children.insert(
+                    *id,
+                    Child {
+                        visual,
+                        chain: chain.clone(),
+                        bounds: *bounds,
+                    },
+                );
+                changed = true;
+            }
+            if changed {
+                surface.dcomp.Commit()?;
+            }
+        }
+        Ok(())
+    }
+
     /// Create a compositor targeting `hwnd`.
     ///
     /// When `allow_dcomp` is `true`, DirectComposition is initialized lazily on

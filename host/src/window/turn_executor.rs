@@ -63,6 +63,8 @@ pub(super) enum PumpState {
 pub(super) struct BatchState {
     open: bool,
     opened_at: Option<Instant>,
+    #[cfg(test)]
+    pub(super) test_now: Option<Instant>,
 }
 
 impl BatchState {
@@ -73,8 +75,16 @@ impl BatchState {
         }
     }
 
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = self.test_now {
+            return now;
+        }
+        Instant::now()
+    }
+
     pub(super) fn open(&mut self) {
-        self.open_at(Instant::now());
+        self.open_at(self.now());
     }
 
     pub(super) fn is_open(&self) -> bool {
@@ -89,7 +99,7 @@ impl BatchState {
     }
 
     pub(super) fn expired(&self) -> bool {
-        self.expired_at(Instant::now())
+        self.expired_at(self.now())
     }
 
     pub(super) fn close(&mut self) {

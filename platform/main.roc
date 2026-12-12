@@ -9,14 +9,14 @@
 ##   `grants = Grants.none`).
 ## - **Tier 2 (Rich UI & Data — pure Roc, zero grants):** `Canvas` (retained
 ##   2D vector graphics and `Canvas.Geometry`), `Charts` (statistical and micro
-##   charts plus `Charts.Core`), `Dashboard` (adaptive shell, breakpoints,
+##   charts plus `Charts.Core`), `Plots`, `Viz`, `Diagrams`, `Evidence`, `Reports`, `Dashboard` (adaptive shell, breakpoints,
 ##   density scoping, overlays, KPI widgets, and status bar), `Format`
 ##   (synchronous locale formatting and CSV), `Forms` (form layout, `Check`
 ##   validation, `number_box`, searchable choice, `date_range_picker`,
 ##   `masked_text_field`, `UndoStack`, and `wizard`), and `GeoMap` (accessible
 ##   thematic maps).
-## - **Tier 3 (Opt-in OS & Workers):** `Files`, `Clipboard`, `Cmd`, `Tcp`,
-##   `Tray`, `Notifications`, `Print`, `SingleInstance`, `System`, and `Worker`.
+## - **Tier 3 (Opt-in OS & Workers):** `Audio`, `Files`, `Clipboard`, `Cmd`, `Hid`, `Serial`, `Pty`, `Sqlite`, `Tcp`,
+##   `Tray`, `Notifications`, `Print`, `SingleInstance`, `System`, `Telemetry`, `Video`, and `Worker`.
 ## - **Low-Level Extensibility:** `Advanced` (`Primitives`, `Tokens`,
 ##   `Overlay`, `Layout`, `Wire`) for custom controls and handwritten codecs.
 platform ""
@@ -24,8 +24,11 @@ platform ""
 		[Store : st] for main : Engine.Program(st),
 		grants : Grants.Config
 	}
-	exposes [Advanced, Canvas, Charts, Clipboard, Cmd, Dashboard, Engine, Files, Format, Forms, GeoMap, Grants, Notifications, Print, SingleInstance, System, Tcp, Tray, Ui, Worker]
-	packages { engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.10.0/engine-DEgjeYswFwzf74NtPnnwgoTVc2rToDkrsjxUhHRS5nAF.tar.zst" }
+	exposes [Advanced, Audio, Canvas, Charts, Clipboard, Cmd, Dashboard, Diagrams, Engine, Evidence, Files, Format, Forms, GeoMap, Grants, Hid, Notifications, Plots, Print, Pty, Reports, Serial, SingleInstance, Sqlite, System, SystemFacts, Tcp, Telemetry, Tray, Ui, Video, Viz, Worker]
+	packages {
+		engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.10.0/engine-DEgjeYswFwzf74NtPnnwgoTVc2rToDkrsjxUhHRS5nAF.tar.zst",
+		layout: "https://github.com/lukewilliamboswell/roc-graph-layout/releases/download/0.4.0/layout-21Hp5xxSFLU3WN25NxREEzxZ8JHqEBTt9j3VNRJkLCL4.tar.zst",
+	}
 	provides {
 		"roc_engine_ask": ask_for_host!,
 		"roc_engine_drop": drop_for_host,
@@ -40,6 +43,9 @@ platform ""
 		"roc_engine_work": work_for_host!,
 	}
 	hosted {
+		"roc_audio_box": AudioHost.boxed!,
+		"roc_audio_open": AudioHost.open!,
+		"roc_audio_write": AudioHost.write!,
 		"roc_cmd_close_input": CmdHost.close_input!,
 		"roc_cmd_kill": CmdHost.kill!,
 		"roc_cmd_mint": CmdHost.mint!,
@@ -48,9 +54,24 @@ platform ""
 		"roc_cmd_spawn": CmdHost.spawn!,
 		"roc_cmd_wait": CmdHost.wait!,
 		"roc_cmd_write": CmdHost.write!,
+		"roc_device_box": DeviceHost.boxed!,
+		"roc_hid_run": DeviceHost.hid!,
 		"roc_job_clock_monotonic": JobInputHost.monotonic!,
 		"roc_job_clock_now": JobInputHost.now!,
+		"roc_job_label_widths": JobInputHost.label_widths!,
 		"roc_job_random_bytes": JobInputHost.random!,
+		"roc_pty_kill": PtyHost.kill!,
+		"roc_pty_mint": PtyHost.mint!,
+		"roc_pty_read": PtyHost.read!,
+		"roc_pty_resize": PtyHost.resize!,
+		"roc_pty_spawn": PtyHost.spawn!,
+		"roc_pty_wait": PtyHost.wait!,
+		"roc_pty_write": PtyHost.write!,
+		"roc_pty_writer": PtyHost.writer!,
+		"roc_serial_run": DeviceHost.serial!,
+		"roc_sqlite_box": SqliteHost.boxed!,
+		"roc_sqlite_open": SqliteHost.open!,
+		"roc_sqlite_run": SqliteHost.run!,
 		"roc_stream_emit": StreamHost.emit!,
 		"roc_task_append": Hosted.append!,
 		"roc_task_append_file": Hosted.append_file!,
@@ -67,19 +88,26 @@ platform ""
 		"roc_tcp_start_tls": TcpHost.start_tls!,
 		"roc_tcp_write": TcpHost.write!,
 		"roc_wait_sleep": WaitHost.sleep!,
+		"roc_windows_register_audio": GrantHost.audio!,
 		"roc_windows_register_clipboard": GrantHost.clipboard!,
 		"roc_windows_register_clipboard_read": GrantHost.clipboard_read!,
 		"roc_windows_register_cmd": GrantHost.cmd!,
 		"roc_windows_register_direct3d": GrantHost.direct3d!,
 		"roc_windows_register_files": GrantHost.files!,
+		"roc_windows_register_hid": GrantHost.hid!,
 		"roc_windows_register_http": GrantHost.http!,
 		"roc_windows_register_image_codecs": GrantHost.image_codecs!,
 		"roc_windows_register_notifications": GrantHost.notifications!,
 		"roc_windows_register_print": GrantHost.print!,
+		"roc_windows_register_pty": GrantHost.pty!,
+		"roc_windows_register_serial": GrantHost.serial!,
 		"roc_windows_register_single_instance": GrantHost.single_instance!,
+		"roc_windows_register_sqlite": GrantHost.sqlite!,
 		"roc_windows_register_taskbar": GrantHost.taskbar!,
 		"roc_windows_register_tcp": GrantHost.tcp!,
+		"roc_windows_register_telemetry": GrantHost.telemetry!,
 		"roc_windows_register_tray": GrantHost.tray!,
+		"roc_windows_register_video": GrantHost.video!,
 		"roc_windows_register_workers": GrantHost.workers!,
 	}
 	targets: {
@@ -90,14 +118,19 @@ platform ""
 
 import engine.EngineHost
 import Advanced
+import Audio
+import AudioHost
 import Canvas
 import Charts
 import Clipboard
 import Cmd
 import CmdHost
 import Dashboard
+import DeviceHost
+import Diagrams
 import Effects
 import Engine
+import Evidence
 import Files
 import FluentCollections
 import FluentControls
@@ -110,18 +143,30 @@ import Forms
 import GeoMap
 import GrantHost
 import Grants
+import Hid
 import Hosted
 import JobInputHost
 import Notifications
+import Plots
 import Print
 import ProgramCore
+import Pty
+import PtyHost
+import Reports
+import Serial
 import SingleInstance
 import StreamHost
 import System
+import Sqlite
+import SqliteHost
+import SystemFacts
 import Tcp
 import TcpHost
+import Telemetry
 import Tray
 import Ui
+import Video
+import Viz
 import WaitHost
 import Worker
 import WorkerRuntime

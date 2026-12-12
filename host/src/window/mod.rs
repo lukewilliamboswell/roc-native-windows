@@ -172,6 +172,7 @@ struct App {
     held_input: HeldInputQueue,
     quit_posted: bool,
     effects: Effects,
+    videos: crate::video::Bridge,
     rasters: RasterBridge,
     /// Binary `prim-layer` buffers (service kind 121).
     buffers: BufferBridge,
@@ -269,6 +270,7 @@ impl App {
             held_input: HeldInputQueue::default(),
             quit_posted: false,
             effects,
+            videos: crate::video::Bridge::default(),
             rasters: RasterBridge::default(),
             buffers: BufferBridge::default(),
             pending_scroll_commands: Vec::new(),
@@ -632,7 +634,17 @@ impl App {
             self.surface.display_preferences(&self.tree, settings)?;
             self.queue_system_facts();
         }
+        let mut video_events = self.videos.poll();
         self.surface.poll();
+        let stats: Vec<_> = self
+            .surface
+            .surfaces_mut()
+            .flat_map(|surface| surface.shader_stats())
+            .collect();
+        video_events.extend(stats);
+        if !video_events.is_empty() {
+            self.deliver_scene_events(video_events)?;
+        }
         if self.exited() || self.pump_state != PumpState::Idle {
             return Ok(());
         }
@@ -724,6 +736,7 @@ impl App {
             || !self.held_input.is_empty()
             || !self.close_requests.is_empty()
             || !self.effects.idle()
+            || self.videos.busy()
             || !self.rasters.ready()
             || !self.buffers.ready()
             || !crate::shader::ready()
@@ -950,6 +963,7 @@ impl App {
                             let key = body.string()?;
                             self.effects.storage(4, key, None)?;
                         }
+                        360 => self.videos.bind(&handles, &mut body, self.driven)?,
                         120 => self.rasters.defer(Attachment::read(&handles, &mut body)?),
                         121 => {
                             let command = BufferCommand::read(&handles, &mut body)?;
@@ -986,6 +1000,7 @@ impl App {
                             self.surface.shutdown();
                             self.finish_exit();
                         }
+                        343 => self.effects.audio_command(&handles, &mut body)?,
                         _ => return Err(format!("unsupported service command {kind}")),
                     }
                     if !body.done() {
@@ -1079,6 +1094,14 @@ impl App {
         }
         self.private.extend(bindings);
         self.private.extend(buffer_bindings);
+        self.private.extend(self.videos.sync(&self.tree));
+        for (&key, view) in &self.videos.views {
+            if let Some(owner) = self.surface.for_key(&self.tree, key)
+                && let Some(surface) = self.surface.at(owner)
+            {
+                surface.register_video(key, view);
+            }
+        }
         self.publish_buffers(buffers, &changes.changed)?;
         self.queue_system_facts();
         self.sync_media_snapshot();
@@ -1471,6 +1494,7 @@ impl App {
             && self.pending_events.is_empty()
             && self.private.is_empty()
             && self.effects.work_settled()
+            && !self.videos.busy()
             && self.rasters.ready()
             && self.buffers.ready()
             && crate::shader::ready()
@@ -1937,6 +1961,30 @@ impl App {
             surface.sync_overlays(&self.tree)?;
         }
         Ok(())
+    }
+
+    fn deliver_window_scene_events(
+        &mut self,
+        hwnd: HWND,
+        mut events: Vec<crate::scene::SceneWireEvent>,
+    ) -> Result<()> {
+        let surface = self.surface.for_handle(hwnd);
+        if self.driven {
+            // Specs supply their own input. Layout still reports the real size
+            // of a mounted canvas, including changes after a split or resize.
+            // Never feed events from a fresh verification twin into the app.
+            events.retain(|event| event.event == "size");
+            if surface.is_none() || events.is_empty() {
+                return Ok(());
+            }
+        }
+        if let Some(id) = surface {
+            if self.window_blocked(id) {
+                return Ok(());
+            }
+            let _ = self.select_surface(id);
+        }
+        self.deliver_scene_events(events)
     }
 
     fn deliver_scene_events(&mut self, events: Vec<crate::scene::SceneWireEvent>) -> Result<()> {
@@ -2898,16 +2946,7 @@ pub(crate) unsafe extern "system" fn window_proc(
                 let Some(app) = state.as_mut() else {
                     return (Ok(()), Vec::new(), Vec::new());
                 };
-                if app.driven {
-                    return (Ok(()), Vec::new(), Vec::new());
-                }
-                if let Some(id) = app.surface.for_handle(hwnd) {
-                    if app.window_blocked(id) {
-                        return (Ok(()), Vec::new(), Vec::new());
-                    }
-                    let _ = app.select_surface(id);
-                }
-                let res = app.deliver_scene_events(wire_events);
+                let res = app.deliver_window_scene_events(hwnd, wire_events);
                 let a11y = app.take_pending_a11y();
                 let announcements = app.take_pending_announcements();
                 (res, a11y, announcements)
@@ -3004,6 +3043,12 @@ pub(crate) unsafe extern "system" fn window_proc(
                     }
                 }
             }
+            WM_TIMER if wparam == crate::scene::VISIBILITY_TIMER => {
+                if let Ok(mut host) = scene_host.try_borrow_mut() {
+                    host.sync_live_shaders();
+                }
+                return 0;
+            }
             WM_TIMER if wparam == crate::scene::SCENE_ANIM_TIMER => {
                 if let Ok(mut host) = scene_host.try_borrow_mut() {
                     let _ = host.on_animation_tick();
@@ -3090,16 +3135,7 @@ pub(crate) unsafe extern "system" fn window_proc(
                         let Some(app) = state.as_mut() else {
                             return (Ok(()), Vec::new(), Vec::new());
                         };
-                        if app.driven {
-                            return (Ok(()), Vec::new(), Vec::new());
-                        }
-                        if let Some(id) = app.surface.for_handle(hwnd) {
-                            if app.window_blocked(id) {
-                                return (Ok(()), Vec::new(), Vec::new());
-                            }
-                            let _ = app.select_surface(id);
-                        }
-                        let res = app.deliver_scene_events(wire_events);
+                        let res = app.deliver_window_scene_events(hwnd, wire_events);
                         let a11y = app.take_pending_a11y();
                         let announcements = app.take_pending_announcements();
                         (res, a11y, announcements)
@@ -3266,6 +3302,7 @@ pub(crate) unsafe extern "system" fn window_proc(
             | WM_ENTERSIZEMOVE
             | WM_EXITSIZEMOVE
             | WM_CANCELMODE
+            | WM_DEVICECHANGE
             | WM_CLIPBOARDUPDATE => {
                 let paths = (message == WM_DROPFILES)
                     .then(|| crate::effects::take_drop(wparam as HDROP))
@@ -3283,6 +3320,15 @@ pub(crate) unsafe extern "system" fn window_proc(
                                 WM_TIMER if wparam == PUMP => app.poll()?,
                                 WAKE_PUMP => app.wake(),
                                 CLOSE_EVENTS => app.drain_closes()?,
+                                WM_DEVICECHANGE
+                                    if matches!(
+                                        wparam as u32,
+                                        DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE
+                                    ) =>
+                                {
+                                    app.effects.on_device_change();
+                                    app.poll()?;
+                                }
                                 WM_CLIPBOARDUPDATE => {
                                     app.effects.on_clipboard_update();
                                     app.poll()?;
@@ -3963,6 +4009,7 @@ mod turn_tests {
             held_input: HeldInputQueue::default(),
             quit_posted: false,
             effects: Effects::new(send.clone(), Declarations::default()).unwrap(),
+            videos: crate::video::Bridge::default(),
             rasters: RasterBridge::default(),
             buffers: BufferBridge::default(),
             pending_scroll_commands: Vec::new(),
@@ -5196,6 +5243,7 @@ mod turn_tests {
             held_input: HeldInputQueue::default(),
             quit_posted: false,
             effects: Effects::new(send, Declarations::default()).unwrap(),
+            videos: crate::video::Bridge::default(),
             rasters: RasterBridge::default(),
             buffers: BufferBridge::default(),
             pending_scroll_commands: Vec::new(),
@@ -6017,6 +6065,9 @@ mod turn_tests {
         let (mut app, send) = scripted_app();
         app.driven = false;
         app.script = None;
+        // Scheduling the real engine thread can take longer than a batch on
+        // loaded machines. Advance batch time explicitly in the timeout test.
+        app.batch.test_now = Some(std::time::Instant::now());
         let engine_thread = turn_executor::EngineThread::from_runner(app.pump.0, runner).unwrap();
         app.executor = TurnExecutor::EngineThread(engine_thread);
         (app, send)
@@ -6207,9 +6258,6 @@ mod turn_tests {
         let (app, send) = async_app(|event| {
             let mut out = vec![0];
             if let Event::Turn { handler, .. } = event {
-                if handler == 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(60));
-                }
                 text(
                     &mut out,
                     12,
@@ -6234,8 +6282,13 @@ mod turn_tests {
         let work_start = crate::work::Work::now();
         APP.with(|state| state.borrow_mut().as_mut().unwrap().poll().unwrap());
 
-        // Turn 0 ran > 50 ms: batch expires and flushes BEFORE Turn 1 starts!
+        // At exactly 50 ms the batch must flush before Turn 1 starts.
         wait_turn_complete(pump);
+        APP.with(|state| {
+            let mut state = state.borrow_mut();
+            let batch = &mut state.as_mut().unwrap().batch;
+            *batch.test_now.as_mut().unwrap() += turn_executor::BATCH_LIMIT;
+        });
         unsafe { window_proc(pump, TURN_COMPLETE, 0, 0) };
         assert_eq!(
             crate::work::Work::since(work_start).get(Op::SurfaceSync),
@@ -6679,6 +6732,7 @@ mod turn_tests {
             .attr(720, "a11y-role", Some("button"))
             .attr(720, "a11y-name", Some("Copy Token"))
             .attr(720, "host-copy", Some("tok_12345"))
+            .attr(720, "host-copy-shortcut", Some("ctrl-shift-c"))
             .listen(720, 103, "host-copy-result")
             .element(721, 720, 0, "prim-text")
             .attr(721, "text", Some("Copy Token"))
@@ -6766,11 +6820,24 @@ mod turn_tests {
         one_default.attr(720, "window-default", None);
         apply_cmds(&mut app, one_default).unwrap();
 
+        // A declared shortcut activates the same Copy button once, outside text editors.
+        use crate::surface_input::Phase;
+        use crate::wire::ROOT;
+        let mut shortcut = |repeat, editing| {
+            app.dispatch_document_key(ROOT, Phase::KeyDown, u16::from(b'C'), 0, 5, repeat, editing)
+                .unwrap()
+        };
+        assert!(!shortcut(false, true));
+        assert!(shortcut(false, false));
+        assert!(shortcut(true, false));
+        assert_eq!(*received.borrow(), vec![(103, "copied".to_owned())]);
+        received.borrow_mut().clear();
+
         // B. Copy button (host-copy + host-copy-result): copied, unavailable, invalid, too-large.
         app.spec_step(&step("click", vec!["1", "button", "Copy Token"]))
             .unwrap();
         assert_eq!(*received.borrow(), vec![(103, "copied".to_owned())]);
-        app.spec_step(&step("expect-clipboard", vec!["1", "tok_12345"]))
+        app.spec_step(&step("expect-clipboard", vec!["2", "tok_12345"]))
             .unwrap();
         received.borrow_mut().clear();
 
@@ -7007,6 +7074,7 @@ mod turn_tests {
             held_input: HeldInputQueue::default(),
             quit_posted: false,
             effects: Effects::new(send, Declarations::default()).unwrap(),
+            videos: crate::video::Bridge::default(),
             rasters: RasterBridge::default(),
             buffers: BufferBridge::default(),
             pending_scroll_commands: Vec::new(),

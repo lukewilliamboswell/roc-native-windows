@@ -76,6 +76,107 @@ jobs:
       - name: Run the source checks
         run: blueprint run check
 
+  viz-growth:
+    name: Visualization growth (${{ matrix.family }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        family: [charts, plots, diagrams]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blueprint
+        with:
+          cache: 'true'
+          cache-workload: windows-platform
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+      - name: Install Cachegrind for the instrumented growth check
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends valgrind
+      - name: Check linear growth with roc-star
+        env:
+          ROC_WINDOWS_CACHEGRIND: '1'
+        # These VMs lack hardware counters. Keep all cases on the same
+        # logical CPU so migration does not distort the wall-time fit.
+        run: |
+          cpu=$(python3 -c 'import os; print(max(os.sched_getaffinity(0)))')
+          taskset -c "$cpu" blueprint run bench-viz -- ${{ matrix.family }}
+      - name: Require a verdict for every linear growth limit
+        shell: python
+        env:
+          FAMILY: ${{ matrix.family }}
+        run: |
+          import json, os, pathlib
+          family = os.environ["FAMILY"]
+          report = pathlib.Path(f"build/star/viz-{family}/results/bench.json")
+          workloads = json.loads(report.read_bytes())["workloads"]
+          minimum, sizes = {"charts": (15, 6), "plots": (28, 5), "diagrams": (13, 5)}[family]
+          if len({w["name"] for w in workloads}) < minimum:
+              raise SystemExit(f"Expected at least {minimum} distinct {family} workloads")
+          # The wider sweeps distinguish fixed setup and cache transitions
+          # from sustained growth on runners without instruction counters.
+          sweeps = {
+              "charts": dict.fromkeys(("line scene", "histogram", "box summary"), (64, 11)),
+              "plots": {"Ranked peers": (8, 10), "Network routes": (8, 9), "Shared domains": (8, 8)},
+              "diagrams": {"Decision labels": (32, 8)},
+          }[family]
+          for w in workloads:
+              limit = w["max_growth"]
+              if limit["declared"] != "Linear" or not limit["judged"] or limit["over"]:
+                  raise SystemExit(f"{w['name']} needs a passing linear verdict. Got {limit}")
+              measured = {c["size"] for c in w["cases"] if c["failed"] is None}
+              if len(measured) < sizes:
+                  raise SystemExit(f"{w['name']} needs at least {sizes} successful input sizes")
+              if w["name"] in sweeps:
+                  first, count = sweeps.pop(w["name"])
+                  missing = {first << i for i in range(count)} - measured
+                  if missing:
+                      raise SystemExit(f"{w['name']} missing sizes: {sorted(missing)}")
+          if sweeps:
+              raise SystemExit(f"Missing {family} workloads: {sorted(sweeps)}")
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: roc-star-${{ matrix.family }}
+          path: build/star/viz-${{ matrix.family }}/results/bench.json
+          if-no-files-found: error
+
+  viz-dce:
+    name: Visualization cost on x64 and ARM64
+    needs: platform
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blueprint
+        with:
+          cache: 'true'
+          cache-workload: windows-platform
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: platform-bundle
+          path: dist/platform
+      - name: Compare unused and reachable chart and report code
+        run: |
+          tar -xf dist/platform/*.tar.zst -C platform --wildcards 'targets/*'
+          blueprint run viz-dce -- --jobs 2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: visualization-cost
+          path: build/viz-dce.json
+          if-no-files-found: error
+
   cross-build:
     name: Linux cross-build
     needs: platform
@@ -127,17 +228,23 @@ jobs:
       - name: Run the source checks on Windows
         run: blueprint run check
       - name: Run native Windows scenarios
+        env:
+          ROC_HOST_ANIMATIONS: '1'
         if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           tests/serve-bundle.ps1 -Directory dist/platform
           blueprint run test-native -- --target x64mingw
       - name: Verify native scenarios against a fresh mount
+        env:
+          ROC_HOST_ANIMATIONS: '0'
         if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           tests/serve-bundle.ps1 -Directory dist/platform
           blueprint run test-native-verify -- --target x64mingw
+      - name: Verify the frozen report in all five saved formats
+        run: python examples/operating-review/tests/check_exports.py
       - name: Probe Windows UI Automation (Tier 1 Headless)
         if: ${{ !cancelled() && !inputs.accessibility }}
         shell: pwsh

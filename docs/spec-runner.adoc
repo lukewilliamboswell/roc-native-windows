@@ -49,7 +49,7 @@ thread. Scenario windows ignore queued desktop keyboard and mouse messages,
 including while shown for recording. Use a normal app build for manual
 keyboard traversal and physical mouse capture checks.
 
-Selectors look up `button`, `checkbox`, `toggle-switch`, `text-field`, `text-area`, `text`,
+Selectors look up `button`, `checkbox`, `toggle-switch`, `text-field`, `text-area`, `search-box`, `text`,
 `file-button`, `folder-button`, `file-drop-target`, `image`, `combo-box`, `list-box`, `radio-group`, `list-view`,
 `date-field`, `time-field`, `data-grid`, `tabs`, `toolbar`, `toolbar-button`,
 `progress-bar`, `progress-ring`, `tree-view`, `slider`, `range-slider`, and `shader-view`.
@@ -140,8 +140,16 @@ and `(expect-range LOCATOR LOW HIGH)`:
 (set-range (range-slider "Weight band (kg)") 50 250)
 (expect-range (range-slider "Weight band (kg)") 50 250)
 (await-work)
+(step-shader-clock 16)
 (expect-shader (shader-view "Image comparison") "rendered")
 ----
+
+In a scenario an animated shader starts at frame zero. Each
+`(step-shader-clock milliseconds)` advances running shaders by one frame
+and sets their `dt` to the supplied interval in seconds. Paused shaders
+keep their previous time and frame. Use `(await-work)` before checking
+the pixels. The scenario uses the same HLSL as the app and reads pixels
+back for assertions and screenshots.
 
 Shader statuses include `rendered`, `fallback` and `error`. Wait for
 work before checking a frame or capturing it with `screenshot`.
@@ -175,7 +183,7 @@ focused mark, button or toggle, and `Escape` leaves the marks. On an
 interactive canvas, `+`, `-` and `0` zoom and reset the view, and
 `Ctrl+` with an arrow pans it. `KEY` is one of `ArrowLeft`, `ArrowRight`,
 `ArrowUp`, `ArrowDown`, `Home`, `End`, `PageUp`, `PageDown`, `Enter`,
-`Space`, `Escape`, `+`, `-` or `0`. It can have `Ctrl+`, `Shift+` and
+`Space`, `Escape`, `F6`, `+`, `-` or `0`. It can have `Ctrl+`, `Shift+` and
 `Alt+` prefixes, as in `"Ctrl+ArrowUp"`. Custom surfaces take only the
 navigation keys, without prefixes.
 
@@ -353,6 +361,14 @@ In spec mode, worker scheduling and UI turns stay deterministic:
   live `roc-engine` thread, keeping `(expect-work ...)` step attribution and
   native sync ordering repeatable across runs.
 
+Telemetry scenarios require `Grants.telemetry` and always use synthetic
+counters. Call `(advance-time 0)` to collect the first sample. CPU starts
+at 25% and increases by one percentage point every 250 ms of virtual time,
+wrapping after ten seconds. Each advance delivers at most one sample per
+watch. The process fixture contains `System`, `explorer.exe` and `roc.exe`.
+See `examples/system-monitor/tests/specs/monitor.scm` for interval, pause,
+sorting and filtering checks.
+
 Clipboard requests in a scenario use a private test clipboard.
 `(expect-clipboard N "value")` checks the successful write count and last
 text. `(clipboard-busy)` makes the next plain-text copy return
@@ -383,6 +399,35 @@ retired a request. Cancelled requests cannot receive fixture bytes.
 The native caps on timestamps and entropy also apply under simulation.
 
 [#simulate-connections-and-processes]
+== Step through video playback
+
+A `Video.view` spec uses a ten-second 1280 × 720 test clip. Supply a real
+packaged asset or a picked file. The runner checks the grant and opens the
+source, then draws a checkerboard with a moving position marker. It skips
+decoding and plays no audio.
+
+Use `(await-work)` after a seek to deliver the new status. Use
+`(advance-time MS)` to advance playing clips by the elapsed time multiplied
+by their playback rate. A paused clip stays at its current position.
+Each frame step moves it by 33 ms. Playback stops at the end of the clip.
+
+[source,scheme]
+----
+(await-work)
+(click (button "Play Signal"))
+(await-work)
+(advance-time 500)
+(expect-visible (text "00:00.5"))
+(click (button "Pause"))
+(set-slider (slider "Seek") 675)
+(await-work)
+(expect-visible (text "00:06.7"))
+----
+
+See `examples/media-player/tests/specs/playback.scm`. Run the example
+outside the spec runner to check the installed codecs, hardware composition,
+color, aspect ratio and audio sync.
+
 == Simulate connections and processes
 
 A spec opens no real socket and starts no real process. A worker job's
@@ -403,6 +448,46 @@ a `demo` and under a bare `(live-effects)`.
     (await-work)
     (expect-visible (text "Bound as admin"))))
 ----
+
+`device-fixture` loads one simulated COM port or HID collection per file.
+Specs never access real devices. Discovery, notifications and open use the
+app's grants. For example, a spec can add this setup entry and removal step.
+
+[source,scheme]
+----
+(setup (device-fixture "tests/fixtures/adapter.device"))
+(steps
+  (await-work)
+  (device-change serial "COM7" removed)
+  (await-work))
+----
+
+The first line names the endpoint. Use `serial COM7` or
+`hid console 1209 0001 FF00 0001` (path, vendor ID, product ID, usage page,
+usage, with all four IDs in hexadecimal). Each subsequent line describes
+one operation in order, including across reopenings. Blank lines and lines
+starting with `#` are ignored.
+
+[source,text]
+----
+serial COM7
+lines 0102
+write 4849
+flush
+read 4849
+timeout
+disconnect
+----
+
+Payloads are pairs of hex digits. `lines` encodes DTR then RTS (00 unchanged,
+01 asserted, 02 cleared). `write` checks the exact bytes. `read` returns
+the data and keeps any unread serial tail. An empty transcript times out
+on read. HID transcripts also support `get 01020304` and `set 01020304`
+for feature reports. Include the report ID as the first byte.
+`timeout` and `disconnect` fail the next I/O call. Use `device-change`
+with `serial` or `hid`, the exact name or path, and `removed` or `arrived`
+to simulate unplugging or reconnecting. Existing sessions stay disconnected
+after reconnect.
 
 `tcp-fixture` serves an endpoint, by the host and port the app connects
 to. The host is compared in the same form as the app's grant: case and a

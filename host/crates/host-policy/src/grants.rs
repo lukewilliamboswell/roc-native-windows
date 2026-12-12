@@ -7,6 +7,7 @@
 //! repeated or carries a bad grant stops startup instead of being ignored,
 //! so list order never decides a grant.
 
+use crate::devices;
 use crate::http::{self, Policy};
 use crate::notifications;
 use crate::single_instance;
@@ -31,6 +32,8 @@ pub enum Grant {
     Http(Vec<u8>),
     /// The encoded endpoints of `Grants.tcp({ endpoints })`.
     Tcp(Vec<u8>),
+    Serial(Vec<u8>),
+    Hid(Vec<u8>),
     /// The encoded AUMID of `Grants.notifications({ app_id })`.
     Notifications(Vec<u8>),
     /// The encoded app identity of `Grants.single_instance({ app_id })`.
@@ -62,12 +65,24 @@ pub enum Feature {
     Print = 46,
     /// Single-instance per-session coordination and activation forwarding.
     SingleInstance = 47,
+    /// Shared output and media playback.
+    Audio = 48,
+    /// Local Media Foundation playback.
+    Video = 49,
+    Serial = 50,
+    Hid = 51,
+    /// SQLite for worker tasks.
+    Sqlite = 52,
+    /// Interactive shells with the same execution authority as Cmd.
+    Pty = 53,
+    /// Read resource counters and the names of other running programs.
+    Telemetry = 54,
     /// Opt-in clipboard watching and reading (`Clipboard.watch_changes`, `read_text`, `read_image`).
     ClipboardRead = 55,
 }
 
 impl Feature {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 21] = [
         Self::Clipboard,
         Self::Direct3d,
         Self::Files,
@@ -81,6 +96,13 @@ impl Feature {
         Self::Notifications,
         Self::Print,
         Self::SingleInstance,
+        Self::Audio,
+        Self::Video,
+        Self::Serial,
+        Self::Hid,
+        Self::Sqlite,
+        Self::Pty,
+        Self::Telemetry,
         Self::ClipboardRead,
     ];
 
@@ -100,6 +122,13 @@ impl Feature {
             Self::Notifications => "notifications",
             Self::Print => "print",
             Self::SingleInstance => "single_instance",
+            Self::Audio => "audio",
+            Self::Video => "video",
+            Self::Serial => "serial",
+            Self::Hid => "hid",
+            Self::Sqlite => "sqlite",
+            Self::Pty => "pty",
+            Self::Telemetry => "telemetry",
             Self::ClipboardRead => "clipboard_read",
         }
     }
@@ -147,6 +176,8 @@ pub struct Startup {
     features: BTreeSet<Feature>,
     http: Policy,
     tcp: tcp::Policy,
+    serial: devices::Serial,
+    hid: devices::Hid,
     notifications: notifications::Policy,
     single_instance: single_instance::Policy,
 }
@@ -173,6 +204,12 @@ impl Startup {
                 self.tcp = tcp::Policy::from_grant(&bytes)
                     .map_err(|error: tcp::GrantError| Refusal::BadGrant(error.to_string()))?;
             }
+            (Feature::Serial, Grant::Serial(bytes)) => {
+                self.serial = devices::Serial::parse(&bytes).map_err(Refusal::BadGrant)?;
+            }
+            (Feature::Hid, Grant::Hid(bytes)) => {
+                self.hid = devices::Hid::parse(&bytes).map_err(Refusal::BadGrant)?;
+            }
             (Feature::Notifications, Grant::Notifications(bytes)) => {
                 self.notifications = notifications::Policy::from_grant(&bytes).map_err(
                     |error: notifications::GrantError| Refusal::BadGrant(error.to_string()),
@@ -184,10 +221,16 @@ impl Startup {
                 )?;
             }
             (
-                Feature::Http | Feature::Tcp | Feature::Notifications | Feature::SingleInstance,
+                Feature::Http
+                | Feature::Tcp
+                | Feature::Serial
+                | Feature::Hid
+                | Feature::Notifications
+                | Feature::SingleInstance,
                 Grant::None,
             )
             | (_, Grant::Http(_))
+            | (_, Grant::Serial(_) | Grant::Hid(_))
             | (_, Grant::Tcp(_))
             | (_, Grant::Notifications(_))
             | (_, Grant::SingleInstance(_)) => {
@@ -231,6 +274,8 @@ impl Startup {
             features: self.features,
             http: self.http,
             tcp: self.tcp,
+            serial: self.serial,
+            hid: self.hid,
             notifications: self.notifications,
             single_instance: self.single_instance,
         })
@@ -287,6 +332,8 @@ pub struct Grants {
     features: BTreeSet<Feature>,
     http: Policy,
     tcp: tcp::Policy,
+    serial: devices::Serial,
+    hid: devices::Hid,
     notifications: notifications::Policy,
     single_instance: single_instance::Policy,
 }
@@ -300,6 +347,13 @@ impl Grants {
     /// The HTTP origins the app granted; none without `Grants.http`.
     pub fn http(&self) -> &Policy {
         &self.http
+    }
+
+    pub fn serial(&self) -> &devices::Serial {
+        &self.serial
+    }
+    pub fn hid(&self) -> &devices::Hid {
+        &self.hid
     }
 
     /// The TCP endpoints the app granted; none without `Grants.tcp`.
@@ -579,7 +633,12 @@ mod tests {
     #[test]
     fn feature_numbers_and_names_are_stable() {
         let numbers: Vec<u8> = Feature::ALL.iter().map(|feature| *feature as u8).collect();
-        assert_eq!(numbers, [1, 2, 3, 5, 6, 7, 8, 16, 24, 44, 45, 46, 47, 55]);
+        assert_eq!(
+            numbers,
+            [
+                1, 2, 3, 5, 6, 7, 8, 16, 24, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55
+            ]
+        );
         assert_eq!(Feature::Cmd.to_string(), "Grants.cmd");
         assert_eq!(Feature::ImageCodecs.to_string(), "Grants.image_codecs");
         assert_eq!(Feature::Tray.to_string(), "Grants.tray");
@@ -589,6 +648,10 @@ mod tests {
             Feature::SingleInstance.to_string(),
             "Grants.single_instance"
         );
+        assert_eq!(Feature::Audio.to_string(), "Grants.audio");
+        assert_eq!(Feature::Sqlite.to_string(), "Grants.sqlite");
+        assert_eq!(Feature::Pty.to_string(), "Grants.pty");
+        assert_eq!(Feature::Telemetry.to_string(), "Grants.telemetry");
         assert_eq!(Feature::ClipboardRead.to_string(), "Grants.clipboard_read");
     }
 

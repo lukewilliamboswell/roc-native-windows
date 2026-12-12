@@ -23,7 +23,7 @@ import cli.System
 # identity, its counters, span timings and handle counts. The harness reads
 # those rows with basic-cli's Sqlite module. See docs/contributing.adoc#benchmark-the-host.
 
-usage = "Usage: scripts/bench.roc -- [--large] [--repeat N] [--sizes N,N,...] [--only SCENARIO] [--no-examples | --examples-only] [--update-baseline] [--target x64mingw|arm64mingw]"
+usage = "Usage: scripts/bench.roc -- --charts BASELINE_CHECKOUT [--repeat N] [--only NAME] | [--large] [--repeat N] [--sizes N,N,...] [--only SCENARIO] [--no-examples | --examples-only] [--update-baseline] [--target x64mingw|arm64mingw]"
 
 examples = [
 	("starter", "examples/starter"),
@@ -195,6 +195,13 @@ main! = |args| {
 
 run! : List(Str) => Try(I32, BenchError)
 run! = |args| {
+	match args {
+		["--charts", base, .. as extra] => {
+			opts = chart_options(extra, { repeats: 21, only: "" }) ? |err| Options(err)
+			return chart_pair!(base, opts)
+		}
+		_ => {}
+	}
 	if (args.contains("--io")) return io_bench!(args.drop_if(|arg| arg == "--io"))
 	parsed = parse_options(args, defaults) ? |err| Options(err)
 	# A baseline keeps the greatest count it saw, so it takes more repeats.
@@ -351,7 +358,7 @@ no_handles = { gdi_before: 0, gdi_after: 0, user_before: 0, user_after: 0 }
 
 ## One spec_steps row. `line` and `column` name the measured step in the
 ## plan, 0 for the mount.
-Report : { line : U64, column : U64, step : Str, work : Work, spans : Work, handles : Handles, peak : U64 }
+Report : { elapsed_ns : U64, alloc_bytes : U64, alloc_calls : U64, line : U64, column : U64, step : Str, work : Work, spans : Work, handles : Handles, peak : U64 }
 
 ## `spans` holds each span's elapsed microseconds; see
 ## docs/spec-runner.adoc#work-report.
@@ -469,13 +476,16 @@ run_plan! = |exe, app_dir, plan, steps| {
 
 ## One spec_steps row as text: work and spans are `name=count` lists, with
 ## span times in whole microseconds; see docs/spec-runner.adoc#work-report.
-StepRow : { line : Str, col : Str, step : Str, gdi_before : Str, gdi_after : Str, user_before : Str, user_after : Str, peak : Str, work : Str, spans_us : Str }
+StepRow : { elapsed_ns : Str, alloc_bytes : Str, alloc_calls : Str, line : Str, col : Str, step : Str, gdi_before : Str, gdi_after : Str, user_before : Str, user_after : Str, peak : Str, work : Str, spans_us : Str }
 
 ## Read a capture's spec_steps, one row per measured step.
 read_steps! = |capture| {
 	db = Sqlite.open!(capture, { mode: ReadOnly }) ? |error| SqliteOpenFailed({ path: capture.display(), detail: Str.inspect(error) })
 	text = |name| Sqlite.Decoder.str(name)
 	decoder = {
+		elapsed_ns: text("elapsed_ns"),
+		alloc_bytes: text("alloc_bytes"),
+		alloc_calls: text("alloc_calls"),
 		line: text("line"),
 		col: text("col"),
 		step: text("step"),
@@ -494,7 +504,9 @@ read_steps! = |capture| {
 ## Span times come back in whole microseconds.
 steps_query : Sqlite.Query
 steps_query =
-	\\SELECT CAST(s.line AS TEXT) AS line, CAST(s."column" AS TEXT) AS col, s.step AS step,
+	\\SELECT CAST(s.end_ns - s.start_ns AS TEXT) AS elapsed_ns, CAST(s.line AS TEXT) AS line, CAST(s."column" AS TEXT) AS col, s.step AS step,
+	\\    CAST(COALESCE((SELECT SUM(t.alloc_bytes) FROM turns t WHERE t.start_ns >= s.start_ns AND t.end_ns <= s.end_ns),0) AS TEXT) AS alloc_bytes,
+	\\    CAST(COALESCE((SELECT SUM(t.alloc_calls) FROM turns t WHERE t.start_ns >= s.start_ns AND t.end_ns <= s.end_ns),0) AS TEXT) AS alloc_calls,
 	\\    CAST(s.gdi_before AS TEXT) AS gdi_before, CAST(s.gdi_after AS TEXT) AS gdi_after,
 	\\    CAST(s.user_before AS TEXT) AS user_before, CAST(s.user_after AS TEXT) AS user_after,
 	\\    CAST(s.peak_working_set AS TEXT) AS peak,
@@ -506,6 +518,9 @@ read_step : StepRow -> Report
 read_step = |row| {
 	num = |text| U64.from_str(text) ?? 0
 	{
+		elapsed_ns: num(row.elapsed_ns),
+		alloc_bytes: num(row.alloc_bytes),
+		alloc_calls: num(row.alloc_calls),
 		line: num(row.line),
 		column: num(row.col),
 		step: row.step,
@@ -579,6 +594,161 @@ measure_plan! = |exe, app_dir, plan, steps, measured| {
 			},
 		),
 	)
+}
+
+# ── Paired chart timings ────────────────────────────────────────────────
+
+## Compare already staged speed builds. Both binaries receive the same
+## current plan. New controlled overlays can run on the current build alone.
+chart_cases : List((Str, U64))
+chart_cases = [
+	("chart-100k-line-zoom-x", 100_000),
+	("chart-100k-scatter", 100_000),
+	("chart-crosshair-sweep", 60),
+	("chart-crosshair-step", 60),
+	("chart-brush-drag", 100_000),
+	("chart-theme-flip", 6),
+	("chart-export-png-2x", 10_000),
+	("chart-selection", 500),
+]
+
+## Keep semantic assertions, such as a successful PNG. Replace the original
+## size-specific work limits with a ledger probe after each action.
+chart_steps : Plan -> List(Step)
+chart_steps = |plan| {
+	commands = plan.steps.drop_if(|step| step.command == "expect-work")
+	var $steps = [probe]
+	var $i = 0.U64
+	for step in commands {
+		$i = $i + 1
+		$steps = $steps.append(step)
+		if !step.command.starts_with("expect-") and (commands.get($i) ?? probe).command != "await-work" {
+			$steps = $steps.append(probe)
+		}
+	}
+	$steps
+}
+
+ChartData : { median : U64, p95 : U64, peak : U64 }
+
+## Calculate nearest ranks on ledger nanoseconds per action. Spans can
+## contain other spans, so adding their durations would count work twice.
+chart_data : List(Report) -> ChartData
+chart_data = |observed| {
+	ordered = observed.map(|r| r.elapsed_ns).sort_with(compare_u64)
+	n = ordered.len()
+	{ median: ordered.get(n.minus_saturated(1) // 2) ?? 0, p95: ordered.get(n.minus_saturated(n // 20 + 1)) ?? 0, peak: observed.fold(0, |m, r| m.max(r.peak)) }
+}
+
+chart_delta : U64, U64 -> Str
+chart_delta = |before, after| if before == 0 {
+	"n/a"
+} else {
+	"${hundredths(100.0 * (after.to_f64() / before.to_f64() - 1.0))}%"
+}
+
+chart_report : Str, Str, List(Report), List(Report) -> Str
+chart_report = |scenario, action, baseline, current| {
+	old = chart_data(baseline)
+	new = chart_data(current)
+	value = |v| if (v == 0) "n/a" else (v // 1000).to_str()
+	"| ${scenario} | ${md(action)} | ${value(old.median)} | ${value(new.median)} | ${chart_delta(old.median, new.median)} | ${value(old.p95)} | ${value(new.p95)} | ${chart_delta(old.p95, new.p95)} | ${(new.peak // 1024).to_str()} |"
+}
+
+ChartOptions : { repeats : U64, only : Str }
+
+chart_options : List(Str), ChartOptions -> Try(ChartOptions, OptionError)
+chart_options = |args, opts| match args {
+	[] => Ok(opts)
+	["--repeat", raw, .. as tail] => match U64.from_str(raw) {
+		Ok(repeats) if repeats > 0 => chart_options(tail, { ..opts, repeats })
+		_ => Err(InvalidRepeat)
+	}
+	["--only", name, .. as tail] => chart_options(tail, { ..opts, only: name })
+	_ => Err(Usage)
+}
+
+chart_pair! = |baseline_dir, { repeats, only }| {
+	match System.target!().os() {
+		Windows(_) => {}
+		_ => return Err(WindowsOnly)
+	}
+	selected = chart_cases.keep_if(|(name, _)| only.is_empty() or name == only)
+	if selected.is_empty() {
+		return Err(NoMatchingScenario(only))
+	}
+	mkdir!(out_dir)?
+	stage = "build/spec-executables/x64mingw"
+	app_dir = "bench/app"
+	old_dir = "${baseline_dir}/bench/app"
+	plans = read_plans!("${app_dir}/${stage}/plans")?
+	baseline_plans = read_plans!("${old_dir}/${stage}/plans")?
+	exe = |root| Path.utf8("${root}/${stage}/app.exe")
+	before = Path.absolute!(exe(old_dir)) ? |error| ResolvePathFailed({ context: old_dir, detail: Str.inspect(error) })
+	after = Path.absolute!(exe(app_dir)) ? |error| ResolvePathFailed({ context: app_dir, detail: Str.inspect(error) })
+	var $csv = ["scenario,size,side,run,line,action,elapsed_ns,turn_us,paint_us,sync_us,buffer_prepares,geometry_prepares,peak_bytes,turn_alloc_bytes,turn_alloc_calls"]
+	var $summary = ["# Chart timings", "", "${repeats.to_str()} runs per build after two warmups. All times in microseconds. Peak is process working set in KiB.", "", "| Scenario | Step | Base median | Median | Change | Base p95 | p95 | Change | Peak |", "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+	for (name, size) in selected {
+		plan = plans.find_first(|p| scenario_name(p) == name) ? |_| NoMatchingScenario(name)
+		paired = baseline_plans.any(|p| scenario_name(p) == name)
+		if !paired and name != "chart-selection" and name != "chart-crosshair-step" {
+			return Err(NoMatchingScenario(name))
+		}
+		say!("+ ${name} n=${size.to_str()}")
+		steps = chart_steps(plan)
+		measured = steps.count_if(|step| step.command == "expect-work")
+		var $old = []
+		var $new = []
+		for trial in (0.U64).until(repeats.plus_saturated(2)) {
+			# Alternate order to avoid consistently giving one side a warm cache.
+			order = if !paired {
+				[Current]
+			} else if trial % 2 == 0 {
+				[Base, Current]
+			} else {
+				[Current, Base]
+			}
+			for side in order {
+				(binary, dir, tag) = if (side == Base) (before, old_dir, "base") else (after, app_dir, "current")
+				run = run_plan!(binary, dir, with_size(plan, size), steps)?
+				match run.outcome {
+					Err(err) => return Err(StageFailed({ dir, output: "${name} ${format_run_failure(err)}" }))
+					Ok(_) => {}
+				}
+				if run.reports.len() != measured {
+					return Err(StageFailed({ dir, output: "Missing ledger entry for ${name}" }))
+				}
+				if trial >= 2 {
+					for r in run.reports {
+						identity = "${name},${size.to_str()},${tag},${(trial - 1).to_str()},${r.line.to_str()},${r.step}"
+						counters = [r.elapsed_ns, count_in(r.spans, "turn"), count_in(r.spans, "paint"), count_in(r.spans, "sync"), count_in(r.work, "buffer-prepare"), count_in(r.work, "geometry-prepare"), r.peak, r.alloc_bytes, r.alloc_calls]
+						$csv = $csv.append("${identity},${Str.join_with(counters.map(U64.to_str), ",")}")
+					}
+					if side == Base {
+						$old = $old.concat(run.reports)
+					} else {
+						$new = $new.concat(run.reports)
+					}
+				}
+			}
+		}
+		for step in $new.take_first(measured) {
+			if step.step != "await-work" {
+				same = |r| r.line == step.line and r.column == step.column and r.step == step.step
+				previous = $old.keep_if(same)
+				current = $new.keep_if(same)
+				if (paired and previous.len() != repeats) or current.len() != repeats {
+					return Err(StageFailed({ dir: app_dir, output: "Unmatched step for ${name}" }))
+				}
+				label = if (step.line == 0) "mount" else "${step.step} (L${step.line.to_str()})"
+				$summary = $summary.append(chart_report(name, label, previous, current))
+			}
+		}
+		write!("${out_dir}/charts.csv", Str.join_with($csv, "\n"))?
+		write!("${out_dir}/charts.md", Str.join_with($summary, "\n"))?
+	}
+	say!("Wrote ${out_dir}/charts.csv and ${out_dir}/charts.md.")
+	Ok(0)
 }
 
 # ── Sweeps ─────────────────────────────────────────────────────────────
@@ -1159,8 +1329,8 @@ expect parse_baseline(baseline_json("quick", [{ scenario: "list", step: "click C
 expect compare([{ scenario: "list", step: "mount", counter: "set-text", sizes: [1, 2], counts: [3, 40], highs: [3, 40], slope: 3, flag: "" }], [{ scenario: "list", step: "mount", counter: "set-text", sizes: [1, 2], counts: [3, 4], highs: [3, 4], slope: 0.25 }]).regressions.len() == 1
 expect parse_options(["--large", "--sizes", "1,2"], defaults).map_ok(|options| (options.large, options.sizes)) == Ok((Bool.True, [1, 2]))
 expect {
-	row = { line: "11", col: "5", step: "tick-interval", gdi_before: "10", gdi_after: "12", user_before: "21", user_after: "21", peak: "17211392", work: "set-text=6 roc-turn=6", spans_us: "turn=234 sync=181" }
-	read_step(row) == { line: 11, column: 5, step: "tick-interval", work: [("set-text", 6), ("roc-turn", 6)], spans: [("turn", 234), ("sync", 181)], handles: { gdi_before: 10, gdi_after: 12, user_before: 21, user_after: 21 }, peak: 17211392 }
+	row = { elapsed_ns: "22", alloc_bytes: "512", alloc_calls: "9", line: "11", col: "5", step: "tick-interval", gdi_before: "10", gdi_after: "12", user_before: "21", user_after: "21", peak: "17211392", work: "set-text=6 roc-turn=6", spans_us: "turn=234 sync=181" }
+	read_step(row) == { elapsed_ns: 22, alloc_bytes: 512, alloc_calls: 9, line: 11, column: 5, step: "tick-interval", work: [("set-text", 6), ("roc-turn", 6)], spans: [("turn", 234), ("sync", 181)], handles: { gdi_before: 10, gdi_after: 12, user_before: 21, user_after: 21 }, peak: 17211392 }
 }
 expect {
 	m = |label, handles| { label, run_ms: 0, work: Ok([]), spans: [], handles, peak: 0 }
@@ -1171,3 +1341,28 @@ expect {
 	ok.is_empty() and leaked == ["churn / click Toggle .. click Toggle #2 n=8: handles leak: USER 100 -> 110"]
 }
 expect compare([{ scenario: "list", step: "mount", counter: "roc-turn", sizes: [1, 2], counts: [3, 4], highs: [3, 4], slope: 0.4, flag: "" }], [{ scenario: "list", step: "mount", counter: "set-text", sizes: [1, 2], counts: [3, 4], highs: [3, 4], slope: 0.25 }]).regressions.is_empty()
+
+## The wait belongs to its trigger. Keep semantic assertions and discard
+## the template's size-specific work limits.
+expect {
+	step = |label| { ..probe, command: label }
+	sample = chart_steps({ mode: "test", name: "chart", source: "", setup: [], steps: [step("await-work"), step("click"), step("await-work"), step("expect-work"), step("expect-text")] })
+	sample.map(|item| item.command) == ["expect-work", "await-work", "expect-work", "click", "await-work", "expect-work", "expect-text"]
+}
+
+## Each observed value contributes once to the nearest rank. In particular,
+## a single slowest trial lies beyond p95 with 20 or 21 samples.
+expect {
+	make = |i| { elapsed_ns: i, alloc_bytes: 0.U64, alloc_calls: 0.U64, line: 1.U64, column: 1.U64, step: "click", work: [], spans: [], handles: no_handles, peak: i * 2 }
+	data = List.repeat(0.U64, 21).map_with_index(|_, i| make(i + 1))
+	chart_data(data) == { median: 11, p95: 20, peak: 42 } and chart_data(data.take_first(20)) == { median: 10, p95: 19, peak: 40 } and chart_data([]) == { median: 0, p95: 0, peak: 0 }
+}
+
+expect chart_delta(100, 105) == "5.00%" and chart_delta(100, 90) == "-10.00%" and chart_delta(0, 1) == "n/a"
+
+expect {
+	defaults_chart : ChartOptions
+	defaults_chart = { repeats: 21, only: "" }
+	chart_options(["--only", "chart-selection", "--repeat", "2"], defaults_chart) == Ok({ repeats: 2, only: "chart-selection" })
+		and chart_options(["--repeat", "0"], defaults_chart) == Err(InvalidRepeat)
+}

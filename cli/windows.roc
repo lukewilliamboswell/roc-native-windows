@@ -1126,6 +1126,10 @@ spec_setup = |expr| {
 			fixture = spec_fixture_path(path, path_pos)?
 			Ok(("setup-process-fixture", [kind, name, fixture]))
 		}
+		Form([Word("device-fixture", _), Quoted(path, path_pos)], _) => {
+			fixture = spec_fixture_path(path, path_pos)?
+			Ok(("setup-device-fixture", [fixture]))
+		}
 		Form([Word("job-inputs", _), Quoted(path, path_pos)], _) => {
 			fixture = spec_fixture_path(path, path_pos)?
 			Ok(("setup-job-inputs", [fixture]))
@@ -1529,6 +1533,7 @@ spec_step = |expr| {
 			Ok($out)
 		}
 		("dismiss", [locator]) => spec_native_surface(locator, "dialog")
+		("device-change", [Word(kind, _), Quoted(path, _), Word(action, _)]) if ["hid", "serial"].contains(kind) and ["arrived", "removed"].contains(action) => Ok([kind, path, action])
 		("set-clipboard-text", [Quoted(value, _)]) => Ok([value])
 		("set-clipboard-image", [Quoted(path, pos)]) =>
 			spec_texts([Quoted(path, pos)], "Expected an image fixture path in quotes")
@@ -1555,6 +1560,8 @@ spec_step = |expr| {
 			spec_number(value, "random request number", 1, 4294967295).map_ok(|number| [number, reason])
 		("expect-random-cancelled", [value]) =>
 			spec_number(value, "random request number", 1, 4294967295).map_ok(|number| [number])
+		("step-shader-clock", [value]) =>
+			spec_number(value, "shader step in milliseconds", 0, 4294967295).map_ok(|number| [number])
 		("advance-time", [value]) =>
 			spec_number(value, "milliseconds to advance", 0, 9223372036854775807).map_ok(|number| [number])
 		("expect-pending-effects", [value]) =>
@@ -1697,7 +1704,7 @@ spec_texts = |nodes, problem| {
 ## after any `Ctrl+`, `Shift+` and `Alt+` prefixes.
 spec_key_name : Str -> Bool
 spec_key_name = |key| {
-	keys = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown", "Enter", "Space", "Escape", "+", "-", "0"]
+	keys = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown", "Enter", "Space", "Escape", "F6", "+", "-", "0"]
 	if keys.contains(key) {
 		Bool.True
 	} else {
@@ -1810,7 +1817,7 @@ spec_screenshot_name = |name, pos|
 
 spec_locator_parts : SpecExpr -> Try(List(Str), SpecIssue)
 spec_locator_parts = |expr| {
-	kinds = ["button", "checkbox", "toggle-switch", "text-field", "text-area", "text", "file-button", "folder-button", "file-drop-target", "image", "test-id", "combo-box", "list-box", "radio-group", "list-view", "date-picker", "time-picker", "date-field", "time-field", "data-grid", "tabs", "progress-bar", "progress-ring", "toolbar", "toolbar-button", "tree-view", "slider", "range-slider", "shader-view"]
+	kinds = ["button", "checkbox", "toggle-switch", "text-field", "text-area", "search-box", "text", "file-button", "folder-button", "file-drop-target", "image", "test-id", "combo-box", "list-box", "radio-group", "list-view", "date-picker", "time-picker", "date-field", "time-field", "data-grid", "tabs", "progress-bar", "progress-ring", "toolbar", "toolbar-button", "tree-view", "slider", "range-slider", "shader-view"]
 	match expr {
 		Form([Word("within", _), outer, inner], _) => {
 			left = spec_locator_parts(outer)?
@@ -1968,6 +1975,25 @@ build_in! = |target, settings, profile, variant, parent| {
 	Ok({ dir, name, target, variant })
 }
 
+# Roc 0.1.0 crashes in lambda_solve with the default speed flags even
+# when building Counter. Keep LLVM speed optimizations and use the same
+# lowering as the size profile until the compiler can specialize this app.
+compiler_flags : BuildProfile -> List(Str)
+compiler_flags = |profile| match profile {
+	Shipping(Speed) | ScenarioRunner(Speed) => ["--opt=speed", "--specialize=no"]
+	Shipping(Size) | ScenarioRunner(Size) => ["--opt=size"]
+	Shipping(Dev) | ScenarioRunner(Dev) | Development => ["--opt=dev"]
+}
+
+## A speed scenario uses the same lowering as a shipping executable.
+expect {
+	flags = compiler_flags(Shipping(Speed))
+	flags == ["--opt=speed", "--specialize=no"] and flags == compiler_flags(ScenarioRunner(Speed))
+}
+
+## Size and development builds keep their compiler defaults.
+expect compiler_flags(Shipping(Size)) == ["--opt=size"] and compiler_flags(Development) == ["--opt=dev"]
+
 stage_build! : Str, Str, Str, Str, Str, AppMetadata, BuildProfile, Variant => Try({}, _)
 stage_build! = |entry, name, target, stage, dir, settings, profile, variant| {
 	fresh = "${stage}/candidate"
@@ -1981,16 +2007,11 @@ stage_build! = |entry, name, target, stage, dir, settings, profile, variant| {
 		Ok(asset) => icon_resource_types(read_icon!(fresh, catalog.get(asset) ?? asset)?)
 	}
 	program = "${fresh}/${name}.exe"
-	optimization = match profile {
-		Shipping(Speed) | ScenarioRunner(Speed) => "speed"
-		Shipping(Size) | ScenarioRunner(Size) => "size"
-		Shipping(Dev) | ScenarioRunner(Dev) | Development => "dev"
-	}
 	# The variant is copied after the assets, just before Roc reads it, and
 	# checked again afterwards: another build in this folder may have
 	# replaced config/selected/ while Roc was reading it.
 	selection = select_variant!(variant, stage)?
-	compiled = roc!(["build", entry, "--target=${target}", "--opt=${optimization}", "--output=${program}"], "build")
+	compiled = roc!(["build", entry, "--target=${target}"].concat(compiler_flags(profile)).append("--output=${program}"), "build")
 	verify_variant!(selection)?
 	compiled?
 	image = Path.utf8(program)
@@ -3065,6 +3086,12 @@ expect {
 	fields = ["roc-windows-spec 1", "test", "Café", "3", "10", "5", "fill", "1", "text-field", "Title", "quoted \"text\"\n\tab"]
 	expected = fields.fold([], |bytes, field| bytes.concat(field.to_utf8()).append(0))
 	scenario.map_ok(spec_encode) == Ok(expected)
+}
+
+## Search fields retain their own locator through the native plan.
+expect {
+	plan = spec_parse("search.scm", "(test \"filter\" (steps (fill (search-box \"Find\") \"roc\")))")?
+	plan.steps.map(|step| step.fields) == [["1", "search-box", "Find", "roc"]]
 }
 
 expect spec_parse("ticks.scm", "(test \"a\" (steps (tick-interval 1000 coalesced) (tick-interval 5)))").map_ok(|scenario| scenario.steps.map(|step| (step.op, step.fields))) ==

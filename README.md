@@ -1,6 +1,6 @@
 # roc-native-windows
 
-Build native Windows desktop apps in Roc. [Roc Signals](https://github.com/lukewilliamboswell/roc-signals) connects application state to pure-Roc Fluent 2 controls, and a Rust host renders each window onto a single DirectComposition surface with Windows UI Automation.
+Build native Windows desktop apps in Roc. [Roc Signals](https://github.com/lukewilliamboswell/roc-signals) connects application state to pure-Roc Fluent 2 controls, and a Rust host presents the scene through DirectComposition and exposes it to Windows UI Automation.
 
 The platform targets Windows x64 and ARM64. See the [Windows validation checklist](docs/contributing.adoc#windows-handoff) for the native test coverage and remaining checks.
 
@@ -19,13 +19,13 @@ This creates the reading-list starter and writes `dist/my-app-x64mingw.msi`. Bui
 - [Build, test, and package an app](docs/apps.adoc)
 - [Capability-oriented security and grants](docs/security.adoc)
 - [Fluent 2 controls and Canvas reference](docs/ui.adoc)
-- Topic guides: [Shells and grids](docs/guide-shells-and-grids.adoc) · [Forms and formatting](docs/guide-forms-and-formatting.adoc) · [Graphics, charts, and maps](docs/guide-graphics-charts-maps.adoc) · [Desktop integration](docs/guide-desktop-integration.adoc)
+- Topic guides: [Shells and grids](docs/guide-shells-and-grids.adoc) · [Forms and formatting](docs/guide-forms-and-formatting.adoc) · [Graphics, charts, and maps](docs/guide-graphics-charts-maps.adoc) · [Visual reviews and reports](docs/visual-reviews.adoc) · [Desktop integration](docs/guide-desktop-integration.adoc)
 - [Run the examples on Windows and contribute](docs/contributing.adoc)
 - [Read the manual](https://lukewilliamboswell.github.io/roc-native-windows/) · [PDF](https://lukewilliamboswell.github.io/roc-native-windows/roc-native-windows.pdf)
 
 ## Examples
 
-Select a recording to open its example folder. [Run the examples on Windows](docs/contributing.adoc#verify-native-windows).
+Select a preview to open its example folder. [Run the examples on Windows](docs/contributing.adoc#verify-native-windows).
 
 <table>
   <tr>
@@ -62,13 +62,42 @@ Select a recording to open its example folder. [Run the examples on Windows](doc
       Switch mode and theme and watch the window restyle.
     </td>
   </tr>
+  <tr>
+    <td width="33%" valign="top">
+      <a href="examples/operating-review/"><img src="docs/images/operating-review.png" width="100%" alt="Trace a freight overrun from the forecast to operating profit."></a><br>
+      <a href="examples/operating-review/"><strong>Operating Review</strong></a><br>
+      Trace a freight overrun from the forecast to operating profit.
+    </td>
+    <td width="33%" valign="top">
+      <a href="examples/portfolio-review/"><img src="docs/images/portfolio-review.png" width="100%" alt="Follow 3,100 parcels through two depots and inspect a selected route."></a><br>
+      <a href="examples/portfolio-review/"><strong>Portfolio Review</strong></a><br>
+      Follow 3,100 parcels through two depots and inspect a selected route.
+    </td>
+    <td width="33%" valign="top">
+      <a href="examples/service-operations/"><img src="docs/images/service-operations.png" width="100%" alt="Trace a stock recount and the hand-off to dispatch."></a><br>
+      <a href="examples/service-operations/"><strong>Service Operations</strong></a><br>
+      Trace a stock recount and the hand-off to dispatch.
+    </td>
+  </tr>
 </table>
 
-More examples in [`examples/`](examples/): [**Counter**](examples/counter/) and [**TCP**](examples/tcp/).
+Run `blueprint run example -- NAME` in the checkout to try these apps.
+
+| Name | What to try |
+| --- | --- |
+| [database-browser](examples/database-browser/) | Explore a 50,000-row sample, cancel a query and export a page of results. |
+| [shaders](examples/shaders/) | Move the pointer through a field of lights, adjust a raymarched surface and compare frame rates. |
+| [system-monitor](examples/system-monitor/) | Chart CPU and memory use, then sort running programs by resource use. |
+| [terminal-workspace](examples/terminal-workspace/) | Run interactive shells in tabs, resize the console and interrupt a running command. |
+| [media-player](examples/media-player/) | Play a song with Aurora’s animated visualizer, then switch to a video in the same queue. |
+| [device-configurator](examples/device-configurator/) | Try a virtual echo device, inspect reports and compare ASCII with hex. |
+| [clipboard-history](examples/clipboard-history/) | Search copied items and keep the app in the notification area. |
+| [counter](examples/counter/) | Connect buttons and keyboard input to one piece of state. |
+| [tcp](examples/tcp/) | Inspect a streamed response over TLS. |
 
 ## Architecture
 
-`roc-native-windows` splits UI into three testable layers: pure Roc Fluent 2 controls built from eight primitives, a portable Rust scene and accessibility engine, and a native Windows host presenting each window on a single DirectComposition surface with Windows UI Automation and Mica/Acrylic backdrops. See the [architecture guide](docs/architecture.adoc) for the full design.
+`roc-native-windows` splits UI into three testable layers: pure Roc Fluent 2 controls built from eight primitives, a portable Rust scene and accessibility engine, and a native Windows host presenting the scene through DirectComposition with Windows UI Automation and Mica/Acrylic backdrops. See the [architecture guide](docs/architecture.adoc) for the full design.
 
 ```mermaid
 flowchart LR

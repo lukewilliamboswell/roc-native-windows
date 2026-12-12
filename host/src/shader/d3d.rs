@@ -1,8 +1,10 @@
+use super::native::{Display, Snapshot};
 use super::native::{FrameSize, Sampling};
 use crate::Result;
 use crate::raster::Pixels;
 use crate::shader::bytecode::Reflection;
 use std::collections::BTreeMap;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::Arc;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::{
@@ -10,8 +12,17 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
 };
 use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_PREMULTIPLIED;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::IDXGIAdapter;
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
+};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, IDXGISwapChain2,
+};
+use windows_core::Interface;
+use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 const VERTEX_SHADER: &[u8] = include_bytes!("../../shaders/fullscreen.cso");
 
@@ -28,6 +39,14 @@ pub(super) struct ViewGpu {
     program: Option<(Arc<Program>, Shader)>,
     source: [Option<Texture>; 2],
     target: Option<Target>,
+    flip: Option<Flip>,
+}
+
+struct Flip {
+    ready: OwnedHandle,
+    size: FrameSize,
+    chain: IDXGISwapChain1,
+    color: ID3D11RenderTargetView,
 }
 
 pub(super) struct Program {
@@ -134,9 +153,10 @@ impl Gpu {
         program: &Arc<Program>,
         sources: &[Option<Arc<Pixels>>; 2],
         parameters: &BTreeMap<String, f32>,
-        sampling: Sampling,
-        size: FrameSize,
-    ) -> Result<Arc<Pixels>> {
+        snapshot: &Snapshot,
+    ) -> Result<Display> {
+        let size = snapshot.size;
+        let sampling = snapshot.sampling;
         let constants = program.reflection.constants(parameters)?;
         if !state
             .program
@@ -160,14 +180,33 @@ impl Gpu {
                 *texture = Some(self.upload(source.clone())?);
             }
         }
-        if !state
-            .target
-            .as_ref()
-            .is_some_and(|target| target.size == size)
-        {
-            state.target = Some(self.target(size)?);
-        }
-        let target = state.target.as_ref().unwrap();
+        let direct = snapshot.motion.as_ref().filter(|m| m.stepped.is_none());
+        let color = if direct.is_some() {
+            state.target = None;
+            if state.flip.as_ref().is_none_or(|flip| flip.size != size) {
+                state.flip = Some(
+                    self.flip(size)
+                        .map_err(|err| format!("create shader swapchain: {err}"))?,
+                );
+            }
+            let flip = state.flip.as_ref().unwrap();
+            // SAFETY: DXGI signals room for another queued frame. Bound the
+            // wait so that a lost device cannot prevent worker shutdown.
+            unsafe {
+                WaitForSingleObject(flip.ready.as_raw_handle(), 100);
+            }
+            &flip.color
+        } else {
+            state.flip = None;
+            if state
+                .target
+                .as_ref()
+                .is_none_or(|target| target.size != size)
+            {
+                state.target = Some(self.target(size)?);
+            }
+            &state.target.as_ref().unwrap().color
+        };
         let shader = &state.program.as_ref().unwrap().1;
         let inputs = state
             .source
@@ -200,18 +239,78 @@ impl Gpu {
             ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
             ctx.RSSetViewports(Some(&[viewport]));
             ctx.OMSetRenderTargets(
-                Some(&[Some(target.color.clone())]),
+                Some(&[Some(color.clone())]),
                 None::<&ID3D11DepthStencilView>,
             );
-            ctx.ClearRenderTargetView(&target.color, &[0.0, 0.0, 0.0, 0.0]);
+            ctx.ClearRenderTargetView(color, &[0.0, 0.0, 0.0, 0.0]);
             ctx.Draw(3, 0);
             ctx.PSSetShaderResources(0, Some(&[None, None]));
             ctx.PSSetConstantBuffers(0, Some(&[None]));
             ctx.PSSetShader(None::<&ID3D11PixelShader>, None);
             ctx.OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
+            if let Some(motion) = direct {
+                let flip = state.flip.as_ref().unwrap();
+                flip.chain
+                    .Present(1, DXGI_PRESENT(0))
+                    .ok()
+                    .map_err(|err| format!("present shader: {err}"))?;
+                let mut chain = motion.live.chain.lock().unwrap();
+                if chain.as_ref() != Some(&flip.chain) {
+                    *chain = Some(flip.chain.clone());
+                    crate::win32::wake_pump();
+                }
+                return Ok(Display::Presented);
+            }
+            let target = state.target.as_ref().unwrap();
             ctx.CopyResource(&target.staging, &target.texture);
+            self.readback(target).map(Display::Rendered)
         }
-        self.readback(target)
+    }
+
+    fn flip(&self, size: FrameSize) -> windows_core::Result<Flip> {
+        // SAFETY: The swapchain and its output view belong to this worker's device.
+        // Only DirectComposition on the UI thread also holds the swapchain.
+        unsafe {
+            let factory: IDXGIFactory2 = self
+                .device
+                .cast::<IDXGIDevice>()?
+                .GetAdapter()?
+                .GetParent()?;
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: size.width,
+                Height: size.height,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
+                ..Default::default()
+            };
+            let chain = factory.CreateSwapChainForComposition(&self.device, &desc, None)?;
+            let paced = chain.cast::<IDXGISwapChain2>()?;
+            paced.SetMaximumFrameLatency(1)?;
+            let ready = paced.GetFrameLatencyWaitableObject();
+            if ready.is_invalid() {
+                return Err(windows_core::Error::from_thread());
+            }
+            let ready = OwnedHandle::from_raw_handle(ready.0);
+            let buffer: ID3D11Texture2D = chain.GetBuffer(0)?;
+            let mut color = None;
+            self.device
+                .CreateRenderTargetView(&buffer, None, Some(&mut color))?;
+            Ok(Flip {
+                ready,
+                size,
+                chain,
+                color: color.unwrap(),
+            })
+        }
     }
 
     fn pixel_shader(&self, program: &Program) -> Result<Shader> {

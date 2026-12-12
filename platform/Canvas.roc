@@ -436,13 +436,22 @@ Canvas := [].{
 	with_table : WithTableProps, Elem(ctx), Elem(ctx) -> Elem(ctx)
 		where [ctx.outside_rows : () -> Engine.OutsideRows(ctx)]
 	with_table = |props, canvas_elem, table_elem| {
+		# In a natural stack each pane measures its own content. Making both
+		# panes fill and grow divides the total height equally, which can put
+		# the first pane's last marks underneath a shorter table.
+		natural_stack = match props.layout {
+			Stacked(_) => props.height == Natural
+			_ => Bool.False
+		}
 		canvas_pane = table_twin_pane(
+			natural_stack,
 			props.canvas_label,
 			props.canvas_ref,
 			props.attach_canvas_ref,
 			canvas_elem,
 		)
 		table_pane = table_twin_pane(
+			natural_stack,
 			props.table_label,
 			props.table_ref,
 			props.attach_table_ref,
@@ -663,8 +672,9 @@ Canvas := [].{
 		## Receives freehand polygon lasso begin/update/end/cancel events.
 		on_lasso : [NoHandler, Handle(HandlerOf(ctx, Try(LassoEvent, LassoDecodeError)))] ?? NoHandler,
 
-		## Receives enter, leave, press, click, context and focus events on marks.
-		on_mark : [NoHandler, Handle(HandlerOf(ctx, Try(MarkEvent, MarkDecodeError)))] ?? NoHandler,
+		## Use `Activate` for mouse and keyboard activation alone or `Handle` for
+		## enter, leave, press, click, context and focus events on marks.
+		on_mark : [NoHandler, Handle(HandlerOf(ctx, Try(MarkEvent, MarkDecodeError))), Activate(HandlerOf(ctx, Try(MarkEvent, MarkDecodeError)))] ?? NoHandler,
 
 		## Receives canvas-level pointer move events in normalized (`0..1`) and DIP coordinates.
 		on_pointer_move : [NoHandler, Handle(HandlerOf(ctx, Try(PointerEvent, PointerDecodeError)))] ?? NoHandler,
@@ -971,12 +981,16 @@ table_pane_focus_commands = |pane, canvas_ref, table_ref| {
 	if (target.is_empty()) [] else [Engine.command(Focus(target))]
 }
 
-table_twin_pane : Str, Str, Bool, Elem(ctx) -> Elem(ctx)
-table_twin_pane = |label, ref_name, attach_ref, content| {
+table_twin_pane : Bool, Str, Str, Bool, Elem(ctx) -> Elem(ctx)
+table_twin_pane = |natural_stack, label, ref_name, attach_ref, content| {
 	attach = attach_ref and !ref_name.is_empty()
 	Primitive.static_box(
 		{
-			layout: Primitive.Layout.{ dir: Column, align: Stretch, w: Pct(100.0), h: Pct(100.0), grow: 1.0, min_w: Px(0.0), min_h: Px(0.0) },
+			layout: if natural_stack {
+				Primitive.Layout.{ dir: Column, align: Stretch, w: Pct(100.0), min_w: Px(0.0) }
+			} else {
+				Primitive.Layout.{ dir: Column, align: Stretch, w: Pct(100.0), h: Pct(100.0), grow: 1.0, min_w: Px(0.0), min_h: Px(0.0) }
+			},
 			a11y: Primitive.A11y.{ role: Role(Region), name: label, landmark: Bool.True },
 			input: if (attach) Primitive.StaticInput.{ focusable: Focusable } else Primitive.StaticInput.{},
 			reference: if (attach) ref_name else "",
@@ -1399,7 +1413,7 @@ expect {
 
 ## `Canvas.with_table` mounts split/stacked/side-by-side layouts with landmarks, `Engine.ref`, and `F6` document shortcut.
 expect {
-	mount_layout = |layout| canvas_mount_wire_bytes(
+	mount_layout = |layout, height| canvas_mount_wire_bytes(
 		|| Engine.state(
 			NoSelection,
 			|local| Canvas.with_table(
@@ -1409,6 +1423,7 @@ expect {
 					canvas_label: "Spatial canvas",
 					table_label: "Feature table",
 					layout,
+					height,
 				},
 				Canvas.view(
 					{
@@ -1428,16 +1443,17 @@ expect {
 			),
 		),
 	)
-	below = mount_layout(SplitBelow({ initial_canvas_dip: 320 }))
-	beside = mount_layout(SplitBeside({ initial_canvas_dip: 480 }))
-	stacked = mount_layout(Stacked({ spacing: 8 }))
-	side_by_side = mount_layout(SideBySide({ spacing: 10 }))
+	below = mount_layout(SplitBelow({ initial_canvas_dip: 320 }), Fill)
+	beside = mount_layout(SplitBeside({ initial_canvas_dip: 480 }), Fill)
+	stacked = mount_layout(Stacked({ spacing: 8 }), Natural)
+	filled = mount_layout(Stacked({ spacing: 8 }), Fill)
+	side_by_side = mount_layout(SideBySide({ spacing: 10 }), Fill)
 	canvas_wire_contains(below, "canvas-with-table")
 		and canvas_wire_contains(below, "split-pane")
 		and canvas_wire_contains(below, "a11y-landmark")
 		and canvas_wire_contains(below, "F6")
 		and canvas_wire_contains(beside, "horizontal")
-		and canvas_wire_contains(stacked, "Spatial canvas")
+		and canvas_wire_contains(stacked, "Spatial canvas") and filled != stacked and canvas_wire_contains(stacked, "F6")
 		and canvas_wire_contains(side_by_side, "Feature table")
 }
 

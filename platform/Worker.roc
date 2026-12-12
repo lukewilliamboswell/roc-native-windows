@@ -9,7 +9,7 @@ import engine.WireCodec
 ## Background Roc tasks, streaming tasks, and prepared stateful workers.
 ##
 ## **When to use:** Offload CPU-heavy work, file streaming, subprocesses (`Cmd`),
-## or TCP/TLS I/O (`Tcp`) off the UI thread.
+## TCP/TLS I/O (`Tcp`) or SQL (`Sqlite`) off the UI thread.
 ## **Where to start:** Add `Grants.workers` to `grants`, declare a task with
 ## `Worker.task` or `Worker.stream`, register it via `Program.with_workers`, and
 ## bind it to UI state with `Worker.resource`.
@@ -77,8 +77,9 @@ import engine.WireCodec
 ## to close, and is such a wait.
 ## A crash in a job is `Lost(AppCrash)`; exceeding
 ## `memory_limit`, or the OS refusing memory, is `Lost(OutOfMemory)`.
-## A job that is stopped, times out or fails leaves nothing the page can see:
-## the files it was building go with it.
+## A stopped or failed job loses the files it was building. SQLite
+## interrupts a running statement on stop or timeout. Database changes
+## already committed persist, even if the job never delivers its answer.
 ##
 ## A [StreamTask], made with `stream`, is a task whose `run!` answers a
 ## builtin `Stream` of updates instead of one output. Its job pulls the

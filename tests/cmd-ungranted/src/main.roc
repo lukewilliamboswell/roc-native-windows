@@ -1,34 +1,60 @@
 app [grants, main] { pf: platform "../../../platform/main.roc" }
 
+import pf.Audio
 import pf.Cmd
 import pf.Engine
 import pf.Grants
+import pf.Hid
+import pf.Pty
+import pf.Serial
+import pf.Sqlite
+import pf.Telemetry
 import pf.Ui
 import pf.Worker
 
-## An app that uses `Cmd` without the grant: it registers workers but
-## not `Grants.cmd`, so every launch answers `NotGranted`, even one
-## a spec scripts with a process fixture.
+## Workers run, but neither a worker nor a fixture can grant extra authority.
 main = Engine.program_store({}, |_| store, |_| view()).with_workers([run.registration()])
 
 grants = Grants.use([Grants.workers])
 
-run : Worker.Task({}, Str, Worker.Never)
+Report : { processes : Str, devices : Str, local : Str }
+
+run : Worker.Task({}, Report, Worker.Never)
 run = Worker.task({
 	name: "roc-native-windows.test/cmd-ungranted/run",
-	run!: |{}| Ok(
-		match Cmd.new("tool").output!() {
+	run!: |{}| {
+		pty = match Pty.spawn!({ program: "tool" }) {
+			Ok(_) => "Started"
+			Err(problem) => Str.inspect(problem)
+		}
+		cmd = match Cmd.new("tool").output!() {
 			Ok({ exit_code, .. }) => "Ran, exit ${exit_code.to_str()}"
 			Err(problem) => Str.inspect(problem)
-		},
-	),
+		}
+		serial = denial(Serial.list_ports!())
+		hid = denial(Hid.list_devices!())
+		sql = denial(Sqlite.open_memory!())
+		pcm = denial(Audio.open_pcm!({ device: DeviceId("spec-speakers") }))
+		Ok({
+			processes: "Cmd ${cmd}, Pty ${pty}",
+			devices: "Serial ${serial}, HID ${hid}",
+			local: "SQLite ${sql}, PCM ${pcm}",
+		})
+	},
 })
+
+denial : Try(a, error) -> Str
+denial = |answer| match answer {
+	Ok(_) => "Allowed"
+	Err(problem) => Str.inspect(problem)
+}
 
 store = Engine.store(
 	Ungranted,
 	{
 		running: Engine.cell(Bool.False),
-		note: Engine.cell("This app does not register Grants.cmd."),
+		sample: Engine.cell("No sample"),
+		track: Engine.cell("No track"),
 	}.Engine.Cells,
 )
 
@@ -36,16 +62,30 @@ cells = store.cells()
 
 view = || {
 	Ui.window(
-		{ title: Engine.const(Title("Ungranted Cmd")) },
+		{ title: Engine.const(Title("Worker grant checks")) },
 		Ui.vstack(
 			{ padding: 16 },
 			[
-				Ui.text(cells.note.signal()),
+				Engine.watch_latest(
+					cells.running.signal(),
+					|on| if (on) [Telemetry.sample_system({})] else [],
+					Engine.react(|_, result| [cells.sample.set("Telemetry ${denial(result)}")]),
+				),
+				Engine.watch_latest(
+					cells.running.signal(),
+					|on| if (on) [Audio.open(AssetSource("missing"))] else [],
+					Engine.react(|_, result| [cells.track.set("Audio ${denial(result)}")]),
+				),
+				Ui.text(cells.sample.signal()),
+				Ui.text(cells.track.signal()),
 				Ui.button("Run", { on_press: Engine.handle(|_| [cells.running.set(Bool.True)]) }),
 				Worker.resource_when(
 					run,
 					cells.running.signal().map(|on| if (on) Run({}) else Skip),
-					|remote| Ui.text(remote.map(|r| r.answered() ?? "Not run")),
+					|remote| {
+						report = remote.map(|r| r.answered() ?? { processes: "Not run", devices: "", local: "" })
+						Ui.vstack({}, [Ui.text(report.map(|r| r.processes)), Ui.text(report.map(|r| r.devices)), Ui.text(report.map(|r| r.local))])
+					},
 				),
 			],
 		),

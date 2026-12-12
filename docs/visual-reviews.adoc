@@ -1,0 +1,237 @@
+[#visual-reviews]
+= Choose a chart or diagram for a decision
+
+A freight forecast of $7.5 million against a plan of $6 million is a $1.5 million increase in spending.
+The same change *reduces* forecast profit by $1.5 million.
+An analyst needs to see both signs and follow the number back to the invoice.
+
+Run `blueprint run example -- operating-review` from the repository root.
+Select *Freight*, sort by impact and move *Freight recovery* nine steps to the right.
+Forecast freight falls to $6.6 million.
+Profit rises to $10.9 million, still $1.1 million below plan.
+Freeze the selected driver, reset the screen and save the CSV to check that the snapshot kept the revised figures.
+
+Import charts, diagrams, evidence and snapshots from `pf`.
+An app that creates Excel, Word or PDF files imports the corresponding Roc writers directly.
+Operating Review shows how to compose all three in one app.
+Rendering and generating report bytes need no grant.
+The examples request `Grants.files` for saving files or `Grants.workers` for background layout.
+
+== Compare two numbers
+
+Import `pf.Charts` and `pf.Viz`.
+Give each account a durable key and each endpoint its own availability.
+The key survives a translation, a tie or a change of rank.
+
+[source,roc]
+----
+expenses = Charts.dumbbell({
+    title: "Quarterly expenses, USD millions",
+    rows: [
+        { key: "goods", label: "Goods", left: Value(32), right: Value(37.5) },
+        { key: "freight", label: "Freight", left: Value(6), right: Value(7.5) },
+    ],
+    order: LargestGapFirst,
+})
+----
+
+Handle `Err` before mounting a view.
+For `Ok(plan)`, mount `Viz.view({ plan: Engine.const(plan) })` and offer the ordered `plan.rows` under `plan.columns`.
+A missing invoice can be `Missing("Invoice")`. A withheld figure can be `Suppressed`.
+Neither contributes a fabricated zero to a change.
+Apply disclosure rules to aggregates, titles, notes and keys upstream.
+
+Use `Charts.slope` for movement between dates, `Charts.lollipop` for distance from zero, `Charts.ranking` for the second value in descending order or `Charts.variance` for a signed gap.
+Set `target` for a common reference.
+Use `Charts.bridge` for reconciled changes.
+Pass signed integer amounts with a common decimal scale, starting with `Opening` and ending with `Closing`.
+A `Mismatch` identifies the first incorrect balance with its key, expected amount and actual amount.
+The full ledger, including the missing invoice and unbalanced close, lives in `examples/operating-review`.
+
+== Choose an analytical plot
+
+Import `pf.Plots`.
+The application in `examples/portfolio-review` contains working inputs for every constructor in this table.
+Run `blueprint run example -- portfolio-review`, choose a tab and switch the review lens.
+For example, vary one input at a time and hold the rest of the business case fixed.
+
+[source,roc]
+----
+sensitivity = Plots.tornado({
+    frame: { title: "Profit, USD millions" },
+    baseline: 10,
+    scenarios: [
+        { key: "freight", label: "Freight", low_case: 9, high_case: 11.5 },
+        { key: "demand", label: "Demand", low_case: 8, high_case: 13 },
+    ],
+})
+----
+
+[cols="2,3,5",options="header"]
+|===
+| Decision | Functions in `Plots` | How to read the result
+
+| Which proposals lead?
+| `scorecard`, `kpi_strip`
+| Rank raw measures in their own direction of improvement. Benchmarks do not compete for rank. Use magnitude bars for size, a heatmap for rank, quarter symbols for a rating and trend cells for history.
+
+| Which input could overturn the decision?
+| `tornado`, `scenario_ranges`, `break_even`
+| Sort by swing or preserve proposal order. Keep the baseline and units visible. Use break-even for a fixed cost and a positive contribution per unit.
+
+| Are forecasts comparable?
+| `trend`, `small_multiples`
+| Use the same units and calendar across panels. Separate actuals from forecasts, name the interval kind and leave gaps at missing periods. Add control limits, a reference period or dated events where relevant.
+
+| How is the market divided?
+| `marimekko`, `treemap`, `nested_shares`, `cost_curve`
+| Width can represent volume. A share within a category then encodes a product by area. Use a cost curve when negative unit costs must remain visible.
+
+| Where do customers drop out?
+| `funnel`, `retention`, `survey`, `pareto`
+| Name the starting population and period. Distinguish a cohort still awaiting observation from observed zero and suppressed cells. Use diverging bars for sentiment and cumulative share for concentrated causes.
+
+| How do samples differ?
+| `strip`, `beeswarm`, `violin`, `cumulative`, `quantile`
+| Inspect individual observations before smoothing. Check sample sizes. Use the empirical cumulative curve for the fraction below a threshold or quantiles for the corresponding value at a chosen fraction.
+
+| Does a range cross a reference?
+| `forest`, `candles`, `calendar`
+| Compare ordered intervals with a reference using a forest plot. For prices retain the open, high, low and close. For daily patterns use a calendar with a consistent time basis.
+
+| Which territories need attention?
+| `choropleth`, `flow_map`
+| Supply the polygons or coordinates. Show the population behind rates and explain class boundaries. Distinguish missing data from the lowest class. Symbol area represents quantity. Use an inset or a callout for a small territory.
+
+| Where does the volume go?
+| `sankey`, `alluvial`
+| Transfer nodes must balance. Declare gain, loss or residual explicitly in a Sankey. Use an alluvial view for adjacent stages of a conserved population. Provide the ordered edges as a table.
+|===
+
+== Follow a relationship
+
+Import `pf.Diagrams`.
+Use an ordered primary tree to explain an equation, organize an issue or display a reporting line.
+Compute the totals from the complete input before collapsing subtrees.
+
+[source,roc]
+----
+drivers = Diagrams.tree({
+    title: "Operating profit",
+    root: "profit",
+    nodes: [
+        { key: "profit", label: "Profit" },
+        { key: "revenue", label: "Revenue", parent: Parent("profit"), relation: Add },
+        { key: "cost", label: "Expenses", parent: Parent("profit"), relation: Subtract },
+    ],
+})
+----
+
+Pass `collapsed` keys and choose `TopDown` for a hierarchy with room below the root.
+Use `Diagrams.organisation` for secondary reporting links, keeping one primary parent per person.
+Supply measured card sizes for long names.
+Follow the navigation and fallback code in `examples/service-operations/src/Order.roc`.
+Run `blueprint run example -- service-operations` to inspect a late order.
+
+[cols="2,3,5",options="header"]
+|===
+| Question | Functions in `Diagrams` | What to preserve
+| Who owns the next step? | `swimlanes`, `sequence` | Group work by team or inspect hand-offs in time order. Keep step labels and distinguish decisions from transfers. Use `Diagrams.transitions` to replay changes of state and inspect invalid steps.
+| What depends on this service? | `directed`, `architecture`, `Graph.manual` | Use directed edges and explicit feedback links. Give constraints stable keys. Fall back to the ordered list when routing fails.
+| When is delivery at risk? | `from_gantt`, `roadmap`, `dependency_graph` | Reuse task identifiers and links. Preserve milestone dates and check calendar assumptions.
+| Where should we invest? | `quadrants`, `changes`, `matrix`, `capabilities` | Name judgement axes, state the threshold rule and keep both states visible when comparing a change.
+| Which participants overlap? | `ecosystem`, `overlaps` | Treat the geometry as schematic. Use a table to quantify membership.
+| How can I inspect a large network? | `network`, `drawing`, `minimap` | Pin stable nodes and expand clusters on demand. Compute expensive layout in a worker and discard superseded results.
+|===
+
+== Keep the view, table and export together
+
+. Derive each plan from one validated model. Increase its revision when a change can alter the meaning of an activation. Keep the revision constant for a selection-only update.
+. Share a `Viz.Pick` cell with `selection: Controlled({ value: selected.signal(), on_change: Engine.handle(|pick| [selected.set(pick)]) })`. Use `Viz.key` for row lookup. A `Part` retains series and part. A `Group` names a query at a revision, so resolve it against that revision only.
+. Pass complete and visible key sets to `Viz.reconcile` after a refresh. A filtered selection can return when the filter clears. A removed entity or expired query clears once. See xref:chart-activation.adoc#chart-activation[chart activation] for dense charts.
+. Use `Viz.annotate` for a keyed label, benchmark, band, brace, bracket, outline, event or numbered note. A missing anchor produces a warning and omits the note. Read issue codes and keys before exporting.
+. Provide a table or outline. Pair it with the chart using `Canvas.with_table` for F6 navigation. In Service Operations, use arrows and Enter to inspect a step, then F6 to reach the list. On narrow screens show the full details there.
+
+=== Fit labels and choose an output size
+
+`Viz.requests` collects distinct text and size pairs in order.
+Inside a worker call `System.measure_labels!(Viz.requests(plan))` to measure up to 4,096 single-line labels at once.
+This uses the same Windows UI font shaping and tabular digits as Canvas.
+Pass the returned widths in request order to `Viz.layout_with` or `Viz.reflow`.
+Service Operations measures node names and details before routing connectors.
+Headless layout without supplied widths uses estimates.
+Use measurements for the same typeface, text scale and locale as the intended output.
+Refresh them when the font, scale, locale or DPI changes.
+
+`Viz.layout` reports out-of-bounds labels and overlaps without moving marks.
+For sparse labels use `Viz.reflow` with required keys and focus.
+It tries nearby placements with leaders, then leaves optional values in the table.
+A required label that cannot fit stays in the plan with an error.
+Increase the size or reserve a text column before saving.
+Keep dense line and scatter charts in their column representation.
+
+Use `Viz.svg(plan)` for light output or `Viz.scene_for(plan, facts)` for a complete light, dark or High Contrast palette, including geographic features.
+Pass the returned scene to `Charts.Core.emit_svg` with `{ output_scale: 2 }` for twice the resolution.
+Use `Viz.scene(plan, palette)` to set custom chart colors on a light map.
+SVG includes the supplied rows and business keys as metadata.
+Pass only public values.
+Replan for different page proportions.
+For a bitmap of the mounted view give it a reference and call `Canvas.export_png`.
+
+== Explain and freeze the figures
+
+`Evidence.evaluate` resolves fixed-point measures by key, checks units and derived inputs and propagates estimates.
+Use typed sums, differences and ratios. Surface cycles and zero denominators as errors.
+Keep the model for a custom calculation in the app.
+
+Freeze the visible rows before opening a save dialog.
+Keep the snapshot in app state so a refresh or reset cannot change the file.
+Here the caller supplies Forecast before Plan.
+The column keys put 6.0 under Plan and 6.6 under Forecast.
+
+[source,roc]
+----
+snapshot = Reports.freeze({
+    title: "Operating review",
+    revision: 3,
+    columns: [
+        { key: "plan", label: "Plan", unit: Unit("USD m") },
+        { key: "forecast", label: "Forecast", unit: Unit("USD m") },
+    ],
+    rows: [{
+        key: "freight",
+        label: "Freight",
+        cells: [
+            { column: "forecast", value: Number({ unscaled: 66, scale: 1 }) },
+            { column: "plan", value: Number({ unscaled: 60, scale: 1 }) },
+        ],
+    }],
+    assumptions: ["Freight recovery $0.9m"],
+})?
+----
+
+Use a stable key for each row and column, even when labels repeat.
+Supply one cell per column. Use `Missing(reason)` for a gap and `Suppressed` for a withheld value.
+Check keys, labels, free text and totals for sensitive information before freezing.
+Source metadata is redacted by default.
+Only set `provenance: IncludeSources` for observations approved for disclosure.
+
+Each call to `snapshot.table()` gives the writer a fresh iterator over the same ordered rows.
+Read settings from `snapshot.context()` and match `snapshot.evidence()` on `NoEvidence` or `Evidence(table)`.
+To add a table to a longer document, use `Reports.header` and `Reports.cell_text` to format its contents.
+The snapshot retains the reviewed data in memory. A writer may allocate an additional document model.
+
+[cols="2,3,4",options="header"]
+|===
+| Output | Call in Operating Review | What the recipient receives
+| CSV | `Reports.csv(snapshot)` | Visible values with formula-like text protected.
+| Spreadsheet | `Spreadsheet.workbook(snapshot)` | Typed cells and an editable chart bound to the Plan, Forecast and Impact columns by key.
+| Editable diagram | `Spreadsheet.diagram(snapshot)` | Movable account cards and connectors.
+| Visual preview | `Spreadsheet.preview` | A static SVG with a PNG fallback beside the table. The app checks the frozen selection again after capture.
+| Brief | `Word.document(snapshot)` or `PrintReview.pdf(snapshot)` | Editable Word tables or a tagged, paginated PDF with repeating headings.
+|===
+
+Use `Files` to save the result under the user's chosen name.
+Handle unsupported PDF characters and Excel precision errors before writing.
+If a chart fails to export, explain the error and let the user choose whether a static preview will do.
+See xref:visualization-cost.adoc#visualization-cost[the executable measurements] for the cost of opting into these writers.

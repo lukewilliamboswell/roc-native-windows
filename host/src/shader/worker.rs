@@ -1,4 +1,5 @@
 use super::d3d::{Driver, Gpu, Program, ViewGpu};
+use super::motion::Timeline;
 use super::native::{Display, Snapshot, Source};
 use crate::Result;
 use crate::raster::{Pixels, decode_asset};
@@ -26,6 +27,7 @@ struct Mailbox {
     ready: Surfaces<u64>,
     retired: BTreeSet<u64>,
     stop: bool,
+    visibility_changed: bool,
 }
 
 #[derive(Default)]
@@ -70,6 +72,11 @@ impl Worker {
         state.live.insert(id, snapshot.revision);
         state.wanted.insert(id, snapshot);
         state.frames.remove(&id);
+        self.shared.render.notify_one();
+    }
+
+    pub(super) fn wake(&self) {
+        self.shared.state.lock().unwrap().visibility_changed = true;
         self.shared.render.notify_one();
     }
 
@@ -202,6 +209,9 @@ struct View {
     images: Option<Decoded>,
     program: Result<Arc<Program>>,
     gpu: ViewGpu,
+    timeline: Timeline,
+    last: Option<Instant>,
+    failed: bool,
 }
 
 impl View {
@@ -213,6 +223,9 @@ impl View {
             images: None,
             program,
             gpu: ViewGpu::default(),
+            timeline: Timeline::default(),
+            last: None,
+            failed: false,
         }
     }
 
@@ -224,6 +237,11 @@ impl View {
         if self.wanted.shader != wanted.shader || self.wanted.assets != wanted.assets {
             self.program = cached_program(&wanted, programs);
         }
+        if self.wanted.motion.is_some() != wanted.motion.is_some() {
+            self.timeline = Timeline::default();
+            self.last = None;
+        }
+        self.failed = false;
         self.wanted = wanted;
     }
 
@@ -258,6 +276,24 @@ impl View {
         }
     }
 
+    fn deadline(&mut self) -> Option<Instant> {
+        let motion = self.wanted.motion.as_ref()?;
+        if motion.stepped.is_some()
+            || self.failed
+            || self.needs_images()
+            || self.wanted.sources.contains(&Source::Waiting)
+            || !motion.clock.running
+            || !motion.live.visible()
+        {
+            self.last = None;
+            return None;
+        }
+        let interval = motion.clock.cap.map_or(Duration::ZERO, |fps| {
+            Duration::from_secs_f64(1.0 / f64::from(fps))
+        });
+        self.last.map(|last| last + interval)
+    }
+
     fn display(&mut self, gpu: &Result<Gpu>) -> Display {
         let images = self.images.as_ref().unwrap();
         let result = (|| {
@@ -269,25 +305,31 @@ impl View {
                     parameters.entry(name.into()).or_insert(value);
                 }
             }
+            if let Some(motion) = &self.wanted.motion {
+                if motion.stepped.is_none() && motion.clock.running && motion.live.visible() {
+                    let now = Instant::now();
+                    if let Some(last) = self.last.replace(now) {
+                        self.timeline.advance(now.duration_since(last), motion);
+                    }
+                } else {
+                    self.last = None;
+                }
+                for (name, value) in motion.stepped.unwrap_or(self.timeline).uniforms(motion) {
+                    if program.reflection.declares(name) {
+                        parameters.entry(name.into()).or_insert(value);
+                    }
+                }
+            }
             let mut textures = [None, None];
             for (index, needed) in program.reflection.textures.iter().copied().enumerate() {
                 if needed {
                     textures[index] = images.images[index].clone().transpose()?;
                 }
             }
-            gpu.draw(
-                &mut self.gpu,
-                program,
-                &textures,
-                &parameters,
-                self.wanted.sampling,
-                self.wanted.size,
-            )
+            gpu.draw(&mut self.gpu, program, &textures, &parameters, &self.wanted)
         })();
-        match result {
-            Ok(frame) => Display::Rendered(frame),
-            Err(error) => Display::Failed(error),
-        }
+        self.failed = result.is_err();
+        result.unwrap_or_else(Display::Failed)
     }
 }
 
@@ -382,15 +424,27 @@ impl<G> DeviceLadder<G> {
     }
 }
 
-fn take_batch(shared: &Shared) -> Option<(Surfaces<Snapshot>, Surfaces<Decoded>, BTreeSet<u64>)> {
+fn take_batch(
+    shared: &Shared,
+    deadline: Option<Instant>,
+) -> Option<(Surfaces<Snapshot>, Surfaces<Decoded>, BTreeSet<u64>)> {
     let mut state = shared.state.lock().unwrap();
     while !state.stop
         && state.wanted.is_empty()
         && state.decoded.is_empty()
         && state.retired.is_empty()
+        && !state.visibility_changed
     {
-        state = shared.render.wait(state).unwrap();
+        state = if let Some(deadline) = deadline {
+            let Some(wait) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            shared.render.wait_timeout(state, wait).unwrap().0
+        } else {
+            shared.render.wait(state).unwrap()
+        };
     }
+    state.visibility_changed = false;
     if state.stop {
         return None;
     }
@@ -464,9 +518,15 @@ fn render_loop(shared: &Shared) {
     let mut programs: HashMap<(PathBuf, String), Arc<Program>> = HashMap::new();
     let mut gpu = DeviceLadder::<Gpu>::default();
     let mut deadline = Instant::now();
-    while let Some((mut wanted, mut decoded, mut retired)) = take_batch(shared) {
+    loop {
+        let next = views.values_mut().filter_map(View::deadline).min();
+        let Some((mut wanted, mut decoded, mut retired)) = take_batch(shared, next) else {
+            return;
+        };
         // Coalesce new input received during the normal 60 Hz frame interval.
-        if let Some(wait) = deadline.checked_duration_since(Instant::now()) {
+        if next.is_none()
+            && let Some(wait) = deadline.checked_duration_since(Instant::now())
+        {
             let state = shared.state.lock().unwrap();
             let _ = shared
                 .render
@@ -483,7 +543,20 @@ fn render_loop(shared: &Shared) {
             state.live.keys().copied().collect::<BTreeSet<_>>()
         };
         let batch = crate::work::span(crate::work::Span::ShaderRender);
-        let dirty = apply_batch(&mut views, &mut programs, &live, wanted, decoded, retired);
+        let mut dirty = apply_batch(&mut views, &mut programs, &live, wanted, decoded, retired);
+        for (&id, view) in &mut views {
+            if view
+                .wanted
+                .motion
+                .as_ref()
+                .is_some_and(|m| m.stepped.is_none() && m.clock.running && m.live.visible())
+                && !view.failed
+                && !view.needs_images()
+                && view.deadline().is_none_or(|at| at <= Instant::now())
+            {
+                dirty.insert(id);
+            }
+        }
         let mut retry = Vec::new();
         let mut lost = false;
         for id in dirty {
@@ -493,6 +566,12 @@ fn render_loop(shared: &Shared) {
             }
             if view.needs_images() {
                 view.prepare(id, shared);
+                continue;
+            }
+            if view
+                .deadline()
+                .is_some_and(|deadline| deadline > Instant::now())
+            {
                 continue;
             }
             if lost {
@@ -576,12 +655,14 @@ mod tests {
 
     fn snapshot(revision: u64, source: Source) -> Snapshot {
         Snapshot {
+            motion: None,
             revision,
             size: FrameSize {
                 width: 4,
                 height: 4,
             },
             inputs: Inputs {
+                clock: None,
                 assets: PathBuf::new(),
                 shader: "missing.cso".into(),
                 parameters: String::new(),

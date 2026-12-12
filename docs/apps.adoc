@@ -57,18 +57,14 @@ a custom platform, pass `init --platform <platform/main.roc-or-bundle-URL>`.
 == Choose a build profile
 
 `build` and `package` accept `--profile dev`, `--profile size` and
-`--profile speed`. `speed` is the default and passes `--opt=speed` to Roc.
-`size` passes `--opt=size`, and `dev` uses the Roc dev backend, which builds
-in about a second but makes a larger, slower executable. `test` builds its
-scenario executable with `dev` unless you pass `--profile`. With the tested
-compiler, `speed` can miscompile `List.map`
-over a list of UI elements or signals
-(https://github.com/roc-lang/roc/issues/13391[roc-lang/roc#13391]), and on
-larger applications (roughly 10k LOC and above) `--profile speed` can also
-hit high compiler memory usage or out-of-memory failures. Prefer
-`--profile size` for shipping large applications, or when an app crashes
-while mounting under `speed` but not under `size` (building lists with a
-fold also avoids `#13391`).
+`--profile speed`. The default `speed` profile passes `--opt=speed` and
+`--specialize=no` to Roc. This keeps LLVM speed optimizations and avoids a
+crash in Roc 0.1.0's lambda-set solver. If you invoke `roc build` directly,
+include both flags. Specialization can also miscompile `List.map` over UI
+elements or signals (https://github.com/roc-lang/roc/issues/13391[roc-lang/roc#13391]).
+
+Use `size` for smaller executables and `dev` for fast builds during
+development. `test` uses `dev` unless you specify another profile.
 
 [WARNING]
 ====
@@ -398,18 +394,26 @@ isolation, and threat model.
 [cols="1,3",options="header"]
 |===
 | Grant | Use it for
-| `Grants.clipboard` | Copy buttons and `Clipboard` commands that write plain text.
+| `Grants.audio` | Listing output devices, playing packaged or selected audio, and streaming PCM samples from a worker. Dependencies can play sound.
+| `Grants.clipboard` | Copy buttons and gesture-authorized image writes. Use `Ui.copy_button` to copy text.
+| `Grants.clipboard_read` | Reading text and images and watching for clipboard changes.
 | `Grants.cmd` | Running other programs from worker tasks (<<run-programs>>). With it, the app and every package it depends on can run any program.
 | `Grants.direct3d` | Shader views and their image textures. Includes image codecs.
 | `Grants.files` | Native file and folder pickers, drops, file operations, and folder listings (`Files`).
+| `Grants.hid({ filters })` | Listing, watching and exchanging reports with matching HID collections. Each filter needs a vendor ID.
 | `Grants.http({ origins })` | Native HTTP requests (`Engine.http`) to exactly the origins listed.
 | `Grants.image_codecs` | PNG, JPEG, and BMP assets and selected file decoding.
 | `Grants.notifications({ app_id })` | Native Windows 11 toast notifications (`Notifications`) under the declared AppUserModelID (`app_id`, 2 to 4 dot-separated ASCII segments such as `"Acme.Notebook"`). See xref:guide-desktop-integration.adoc#desktop-integration[Desktop integration].
+| `Grants.pty` | Running interactive console programs with `Pty.spawn!` and `Grants.workers`. Every dependency can run arbitrary programs as the current user.
+| `Grants.sqlite` | Using SQLite in worker tasks. Open a private or in-memory database, or pass a file or folder handle to the job.
+| `Grants.telemetry` | Sampling resource counters and listing running programs. Process names are visible to dependencies.
 | `Grants.print` | User-confirmed native Windows printing (`Print`) via `PrintDlgExW`. See xref:guide-desktop-integration.adoc#desktop-integration[Desktop integration].
+| `Grants.serial({ ports })` | Listing, watching and using named COM ports or all COM ports. Opening a port may reset the attached device.
 | `Grants.single_instance({ app_id })` | Single running instance per user session for `app_id` (`SingleInstance`), forwarding subsequent custom-scheme URLs and Explorer-opened files to the primary instance. See xref:guide-desktop-integration.adoc#desktop-integration[Desktop integration].
 | `Grants.taskbar` | Progress on the Windows taskbar button.
 | `Grants.tcp({ endpoints })` | TCP and TLS connections from worker tasks (`Tcp`) to the endpoints listed.
 | `Grants.tray` | Windows notification area (system tray) icon and context menu (`Tray`). See xref:guide-desktop-integration.adoc#desktop-integration[Desktop integration].
+| `Grants.video` | Showing a local video in `Video.view`. A packaged clip needs only this grant. Selected files also require `Grants.files`.
 | `Grants.workers` | Background Roc workers (`Worker`) declared through `with_workers`.
 |===
 

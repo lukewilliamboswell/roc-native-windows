@@ -84,11 +84,17 @@ roc_dependencies = [
 	{ name: "roc-signals", owner: "lukewilliamboswell", release: "0.10.0", revision: "7c3d662a84f5608df64a3dc34a526e0515595037", license: "UPL-1.0" },
 	{ name: "roc-ansi", owner: "lukewilliamboswell", release: "0.13.3", revision: "31a6c97b1647c7785eb71d1f2bd6e6096c7b714e", license: "UPL-1.0" },
 	{ name: "path", owner: "roc-lang", release: "4.0.0", revision: "87577de0197ccb1bcf52df79723010fa53021382", license: "UPL-1.0" },
+	{ name: "roc-star", owner: "lukewilliamboswell", release: "0.10.0", revision: "7d2971f0758431ee97de7e5708a84e065d3fabe8", license: "MIT" },
+	{ name: "rocsat", owner: "lukewilliamboswell", release: "0.0.2", revision: "136a723eb3336bc0ebecad4a1667c73bb8d17ea2", license: "Apache-2.0" },
 	{ name: "roc-fuzz", owner: "lukewilliamboswell", release: "0.7.0", revision: "df47430d5bb06f6155019569d251fcea59d625d7", license: "UPL-1.0" },
+	{ name: "roc-graph-layout", owner: "lukewilliamboswell", release: "0.4.0", revision: "3bc37fd6b9209090c5c5d28f4b816e5835e12f40", license: "UPL-1.0" },
+	{ name: "roc-cbor", owner: "lukewilliamboswell", release: "0.6.3", revision: "9873532fdd188b587d7583365581c519fc65e28e", license: "UPL-1.0" },
+	{ name: "roc-parser", owner: "lukewilliamboswell", release: "6.0.0-rc.5", revision: "5683b36cfd959e617855719b41db29fdb5f414a1", license: "UPL-1.0" },
+	{ name: "unicode", owner: "roc-lang", release: "4.3.3", revision: "6a230bf2a9a8d327e2160e000e84651363a923ce", license: "UPL-1.0" },
 ]
 
 # The files whose package URLs the Roc dependencies above must match.
-roc_configuration = ["Blueprint.roc", "platform/main.roc", "cli/windows.roc", "examples/files/tests/fuzz/main.roc"]
+roc_configuration = ["Blueprint.roc", "platform/main.roc", "cli/windows.roc", "examples/files/tests/fuzz/main.roc", "examples/starter/tests/star/correctness.roc", "examples/starter/tests/star/perf.roc"]
 
 main! = |raw_args| {
 	args = if (raw_args.first() == Ok(OsStr.from_str("--"))) raw_args.drop_first(1) else raw_args
@@ -1081,6 +1087,9 @@ roc_components! = |notices| {
 		{ name, owner, release, revision, license } = dependency
 		url = roc_package_url(configured, dependency) ? |_| "review the source revision and license for ${owner}/${name} in roc_dependencies"
 		$notices = $notices.insert("roc/${name}-${release}/LICENSE", download!("https://raw.githubusercontent.com/${owner}/${name}/${revision}/LICENSE")?)
+		if $deps.contains(name) {
+			return Err("duplicate component ${name} in the platform and CLI inventory")
+		}
 		$deps = $deps.insert(name, { ..component(name, release), url, license, comment: "Reviewed source revision ${revision}. The Roc URL embeds the archive content hash." })
 	}
 	compiler = configured_compiler(configured) ? |_| "no compiler: \"...\" in ${Str.join_with(roc_configuration, ", ")}"
@@ -1093,8 +1102,9 @@ roc_components! = |notices| {
 	Ok({ deps: $deps, compiler: { ..component("Roc", compiler), url: release_url, license: "UPL-1.0" }, notices: $notices })
 }
 
-roc_package : RocComponents, Str -> Package
-roc_package = |roc, name| roc.deps.get(name) ?? component(name, "")
+## Fail if a dependency in the SBOM has no reviewed package.
+roc_package : RocComponents, Str -> Try(Package, Str)
+roc_package = |roc, name| roc.deps.get(name).map_err(|_| "Review ${name} in roc_dependencies before including it in the SBOM")
 
 ## The channel in rust-toolchain.toml.
 toolchain_channel : Str -> Try(Str, [NotFound])
@@ -1418,9 +1428,9 @@ collect! = |directory, version, base| {
 			$links = $links.append(link(Component(artifact), "GENERATED_FROM", Component(toolchain.zig), "Zig distribution"))
 		}
 	}
-	spdx!(release, platform_name, $components, $links, "The Windows x64 and ARM64 host archive inventories use the resolved Cargo graph. Toolchain runtime symbol composition and roc-signals transitive coverage are incomplete. Contact ${repo}/issues.")?
+	spdx!(release, platform_name, $components, $links, "The Windows x64 and ARM64 host archive inventories use the resolved Cargo graph. Toolchain runtime symbol composition is incomplete. Contact ${repo}/issues.")?
 
-	tool_deps = ["basic-cli", "http", "weaver", "roc-zip", "roc-crc32", "roc-deflate", "roc-ansi", "path", "roc-fuzz"].map(|name| roc_package(roc, name))
+	tool_deps = ["basic-cli", "http", "weaver", "roc-zip", "roc-crc32", "roc-deflate", "roc-ansi", "path", "roc-fuzz", "roc-star", "rocsat"].map_try(|name| roc_package(roc, name))?
 	wrapper = { ..component("Reading List scaffold", version), url: repo, license: "UPL-1.0", comment: "Embedded by scripts/release.roc from examples/starter/scaffold.txt." }
 	platform_dep = { ..component(platform_name, version), url: "${base}/${platform_name}", sha: digest!(platform_path)? }
 	for cli in [tool, launcher] {
@@ -1442,9 +1452,20 @@ platform_sources! = |root| {
 	glue = read_bytes!("host/glue/LICENSE")?
 	roc = roc_components!(Dict.single("roc/roc-glue/LICENSE", glue))?
 	toolchain = toolchain_notices!(roc.notices)?
-	signals = roc_package(roc, "roc-signals")
-	var $components = [signals, toolchain.rust, toolchain.zig, roc.compiler, hosted_windows]
-	var $links = [link(Subject, "DEPENDS_ON", Component(signals), "Resolved when compiling an app"), link(Component(roc.compiler), "BUILD_DEPENDENCY_OF", Subject, "Bundles the platform")]
+	signals = roc_package(roc, "roc-signals")?
+	layout = roc_package(roc, "roc-graph-layout")?
+	cbor = roc_package(roc, "roc-cbor")?
+	parser_package = roc_package(roc, "roc-parser")?
+	unicode = roc_package(roc, "unicode")?
+	var $components = [signals, layout, cbor, parser_package, unicode, toolchain.rust, toolchain.zig, roc.compiler, hosted_windows]
+	var $links = [
+		link(Subject, "DEPENDS_ON", Component(layout), "Pure Roc diagram layout"),
+		link(Subject, "DEPENDS_ON", Component(signals), "Resolved when compiling an app"),
+		link(Component(signals), "DEPENDS_ON", Component(cbor), "Roc package dependency"),
+		link(Component(signals), "DEPENDS_ON", Component(parser_package), "Roc package dependency"),
+		link(Component(parser_package), "DEPENDS_ON", Component(unicode), "Roc package dependency"),
+		link(Component(roc.compiler), "BUILD_DEPENDENCY_OF", Subject, "Bundles the platform"),
+	]
 	var $notices = toolchain.notices
 	for target in host_targets {
 		graph = rust_graph!(root, "host/Cargo.toml", target, $notices)?
@@ -1499,6 +1520,15 @@ configured_fixture = "x \"https://github.com/roc-lang/path/releases/download/4.0
 expect roc_package_url(configured_fixture, { name: "path", owner: "roc-lang", release: "4.0.0", revision: "", license: "" }) == Ok("https://github.com/roc-lang/path/releases/download/4.0.0/HASH.tar.zst")
 expect roc_package_url(configured_fixture, { name: "path", owner: "roc-lang", release: "4.0.1", revision: "", license: "" }) == Err(NotFound)
 expect configured_compiler(configured_fixture) == Ok("0.1.0")
+
+## The CLI uses ZIP. Only apps that export documents import writers.
+expect {
+	names = roc_dependencies.map(|dependency| dependency.name)
+	names.keep_if(|name| name == "roc-zip") == ["roc-zip"] and !(["roc-xlsx", "roc-pdf", "roc-docx"].any(|name| names.contains(name)))
+}
+
+## Missing reviews must stop release generation.
+expect roc_package({ deps: Dict.empty(), compiler: component("Roc", "0.1.0"), notices: Dict.empty() }, "roc-signals").is_err()
 
 expect spdx_id(component("Roc", "0.1.0")) == "SPDXRef-${Str.from_utf8_lossy(Crypto.SHA256.hash("Roc-0.1.0--".to_utf8()).to_hex().to_utf8().take_first(24))}"
 

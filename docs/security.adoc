@@ -38,7 +38,8 @@ CI verifies dead-stripping directly on the PE import tables and symbol strings o
 
 * Without `Grants.http`, the binary has no static `winhttp.dll` import.
 * Without `Grants.tcp`, the binary has no static `ws2_32.dll`, `secur32.dll`, or `crypt32.dll` imports.
-* Without `Grants.cmd`, the binary contains no `CreateProcessW`, `CreateJobObjectW`, or `CreateNamedPipeW` references.
+* Without `Grants.pty`, the linker strips `CreatePseudoConsole`, `ResizePseudoConsole` and `ClosePseudoConsole`.
+* Without either `Grants.cmd` or `Grants.pty`, the binary contains no `CreateProcessW`, `CreateJobObjectW`, or `CreateNamedPipeW` references.
 * Without `Grants.direct3d`, the binary has no static `d3d11.dll` import (the scene compositor loads DirectComposition dynamically at runtime and falls back to GDI when unavailable).
 * Without `Grants.print`, `Grants.tray`, `Grants.notifications`, `Grants.single_instance`, or `Grants.clipboard_read`, the binary strips `comdlg32.dll` / `PrintDlgExW` / `StartDocW`, `Shell_NotifyIconW`, `SetCurrentProcessExplicitAppUserModelID` / `ToastNotificationManager`, `CreateMutexExW` / `AllowSetForegroundWindow`, and clipboard listener/reader code respectively.
 
@@ -79,7 +80,7 @@ A `Grants.none` app (such as `examples/starter`, `examples/counter`, or `tests/v
 
 | `Grants.files`
 | Native file/folder pickers (`Files.pick_files`, `Files.pick_folder`, `Ui.file_button`, `Ui.folder_button`), Save As (`Files.save_file`, `Ui.save_button`), drag-and-drop, `Files` folder/file operations, bookmarks, path opens, and Explorer `boot.launch_files`.
-| `Files` service requests (`pick_files`, `pick_folder`, `save_file`, `open_folder_at`, `open_file_at`, `open_bookmark`, `file_path`, and all `Folder` ops) return `NotGranted` (`253`, distinct from OS `Unavailable` and missing-gesture `NotAllowed`); drops and launch files are refused.
+| `Files` service requests (`pick_files`, `pick_folder`, `save_file`, `open_asset`, `open_folder_at`, `open_file_at`, `open_bookmark`, `file_path`, and all `Folder` ops) return `NotGranted` (`253`, distinct from OS `Unavailable` and missing-gesture `NotAllowed`); drops and launch files are refused.
 
 | `Grants.workers`
 | Background Roc tasks, streaming tasks, and cached preparations (`Worker`) registered via `with_workers`.
@@ -97,9 +98,37 @@ A `Grants.none` app (such as `examples/starter`, `examples/counter`, or `tests/v
 | Opt-in clipboard watching and reading (`Clipboard.watch_changes`, `Clipboard.read_text` capped at 1 MiB UTF-8, `Clipboard.read_image` capped at 32 MiB). Sensitive entries tagged with Windows clipboard privacy formats (such as password managers) are suppressed by the host.
 | Every watch/read request returns `NotGranted`; clipboard format listener and image-reader code are stripped.
 
+| `Grants.telemetry`
+| System load, memory, disk and network rates, GPU memory, and up to 2,048 process names, IDs and usage counters. Any dependency can see which programs are running. Windows restricts access to protected processes.
+| All `Telemetry` requests return `NotGranted`. The linker omits the sampler.
+
 | `Grants.cmd`
 | Running external programs from worker tasks (`Cmd`). Unbounded: no allowlist; any dependency in a worker task can run any program as the current user.
-| Every `Cmd` call returns `NotGranted` (`253`); process-spawning imports are stripped.
+| `Cmd` launches return `NotGranted` (`253`).
+
+| `Grants.pty`
+| Any dependency can start an interactive program as the current user from a worker task. Treat untrusted terminal input as code when the program is a shell.
+| `Pty.spawn!` returns `NotGranted` (`253`).
+
+| `Grants.video`
+| Decode and present local video with Media Foundation. Audio in the clip can play. Reading a file handle also requires `Grants.files`.
+| The video view reports `NotGranted`.
+
+| `Grants.audio`
+| Enumerate output devices, play packaged assets or granted file bytes, and send PCM from tasks. Dependencies can make sound. No microphone access.
+| Opening tracks or PCM streams and listing devices return `NotGranted`. Only apps that register audio link the WASAPI and audio decoder entry points.
+
+| `Grants.serial`
+| Worker tasks can open and configure the named COM ports, or every port with `AnyPort`. Subscriptions disclose when those ports come and go.
+| Discovery, opening and notifications return `NotGranted`.
+
+| `Grants.hid`
+| Worker tasks can exchange reports with matching HID collections. Subscriptions disclose their paths.
+| Discovery, opening and notifications return `NotGranted`.
+
+| `Grants.sqlite`
+| Worker tasks can create databases in memory or under the app's database directory. Opening another database takes a whole `Engine.File` (read only) or a `Files.Folder` and a leaf name.
+| Opens return `NotGranted` before SQLite loads or the host touches a file.
 
 | `Grants.tcp`
 | `{ endpoints }`: Worker-task TCP and TLS connections (`Tcp`) to the listed `Exact`, `AnyHostOn`, or `AnyEndpoint` targets (at most 64).
@@ -129,11 +158,33 @@ New platform capabilities follow the same rule: each distinct authority gets its
 
 Startup grants establish which subsystems an app may use. Within those subsystems, the host narrows authority through opaque handles backed by OS objects and through user-confirmed native dialogs.
 
+Audio output (`Audio.Track` and `Audio.PcmStream`)::
+`Audio.open` takes an asset alias or an existing file capability. Media Foundation reads the granted range from a read-only COM stream. No path or URL is accepted. Tracks stay on the page and PCM streams stay in the creating task. The host allows up to 16 outputs per owner and 32 per app. Cancelling the task discards queued PCM. Playback uses shared mode and the installed Windows decoders.
++
+In a spec, each readable, nonempty track lasts 10 virtual seconds. `advance-time` moves playback and frees PCM queue space. The simulated endpoint ID is `spec-speakers`. Selecting an unknown ID on a playing track reports `DeviceLost` until the app selects the default or test speakers. Specs never activate a real output client.
+
+Serial ports and HID collections::
+Use `Grants.serial({ ports: Named(["COM7"]) })` for a specific port. The host accepts 1–64 distinct uppercase names from `COM1` to `COM65535`. `AnyPort` still checks this syntax. A port number can point to a different peripheral after reconnection.
++
+`Grants.hid` accepts 1–64 distinct filters. Each names a vendor ID, a product or `AnyProduct`, and a usage page or `AnyPage`. All three must match the same filter. The host resolves paths through filtered SetupAPI enumeration, then checks the opened collection again. HID attributes are device claims. They do not authenticate a peripheral. Windows can also deny access to protected keyboards and mice.
++
+All dependencies share the grants. A write or control report can reconfigure hardware. Opening a serial port or changing its control lines can reset a board. Request narrowly scoped access and have users select the target. A worker can hold 32 movable handles of each kind and an app can hold 256. An I/O payload is limited to 1 MiB. A disconnect retires the session. Close or drop a live handle before unplugging.
+
+SQLite databases (`Sqlite.Db`)::
+A worker can hand its database to another task. Once sent, the old handle answers `Closed`. Only one job uses a connection at a time. The host opens the database through Windows' `winsqlite3.dll`, so the SQLite version depends on the installed Windows updates. A worker can hold 32 connections and an app can hold 256.
++
+`Sqlite.open_app_db!` appends `.db` to a validated leaf name in `%LOCALAPPDATA%\roc-native-windows\<exe>\db`. Executables with the same stem share this directory. `Sqlite.open_in_folder!` takes the exact leaf name. The host rejects traversal, device names and reparse points, checks file identity and holds the database open without delete sharing. SQLite still opens journal and WAL sidecars by path. Use a trusted local directory where other processes cannot replace these files while SQLite is running.
++
+The host enables foreign keys and uses WAL for writable disk databases. File opens use SQLite's read-only flag and `query_only`. The SQL authorizer blocks `ATTACH`, `DETACH`, `VACUUM INTO`, extension loading, changes to database settings and transaction control through SQL. Pass values as parameters. Use `transaction!` to roll back a group of writes on error. Cancellation interrupts the running statement, but cannot undo a commit that already finished.
+
 Opaque file and folder handles (`Engine.File`, `Files.Folder`)::
 App code cannot manufacture a file or folder handle from a string. Users mint handles through native pickers (`Ui.file_button`, `Ui.folder_button`, `Files.pick_files`, `Files.pick_folder`), drag-and-drop, Explorer "Open With" launches (`boot.launch_files`), or persisted folder bookmarks (`Folder.bookmark` and `Files.open_bookmark`, backed by host-generated `bm-<hex>` tokens in local storage). Operations on a `Files.Folder` (`files`, `children`, `subdirectory`, `file`, `create_dir`, `write_bytes`, `write_file`, `copy_file`, `rename_file`, `delete_file`) walk each relative segment through the held parent directory handle via `NtCreateFile`, rejecting `..` traversal, NTFS alternate data streams, reserved device names, and reparse points. Desktop workflows that must open a known location directly under `Grants.files` can call `Files.open_folder_at` or `Files.open_file_at`, which still validate local drive or UNC paths and reject traversal, raw device prefixes (`\\.\`, `\\?\`, `\??\`), and reparse points before minting a handle.
 
 TOCTOU-safe Save As destinations::
 When the user confirms a Save As dialog (`Ui.save_button` or `Files.save_file`), the host binds a `Destination` inside the Shell dialog's `OnFileOk` callback before the dialog closes (`host/src/effects/pickers.rs`). If the chosen file already exists, the host opens a handle to it, checks that it has a single hard link, and prompts for overwrite confirmation while holding that handle so the target cannot be swapped underneath. If the file is new, the host holds the open parent directory handle, checks before writing that the parent directory's file identity has not changed, and creates the target exclusively (`FILE_CREATE`), refusing to overwrite a file that appeared in the gap. Inline `Files.save_file` payloads (`Bytes` / `Text`) are bounded to 64 MiB while `File` payloads stream off the UI thread.
+
+Interactive sessions (`Pty.Session`, `Pty.Control`)::
+Both handles move between jobs. Calling `session.writer!()` once transfers input and resize to a control so one job can type while another reads. Dropping the session ends the shell and its descendants even when the control survives. An app can hold 128 session and control handles in total, with at most 64 per job.
 
 Movable exclusive handles (`Tcp.Connection`, `Cmd.Process`)::
 A live connection or child process lives in the host's typed handle heap (`host-handles`), while Roc holds an opaque token. Sending a `Tcp.Connection` or `Cmd.Process` between the UI page and a worker task moves ownership: the receiver gets a fresh handle slot and the sender's copy becomes dead (`Closed`). Two holders never use the same socket or pipe concurrently. Dropping the last reference, stopping the job, or closing the app closes the connection (sending TLS `close_notify` first) or terminates the child process tree through its nested Windows job object. Sending an `Engine.File` copies shared read access instead, and exclusive handles cannot be sent to a `Worker.preparation` whose cached state outlives one request.
@@ -170,7 +221,25 @@ Separating these contexts protects two invariants: UI turns never block on socke
 | Denied
 | Allowed
 
-| Waiting effects (`System.sleep!`, `Cmd`)
+| Waiting effects (`System.sleep!`, `Cmd`, `Pty`)
+| Denied
+| Denied
+| Denied
+| Allowed
+
+| Serial and HID discovery, open, I/O and close
+| Denied
+| Denied
+| Denied
+| Allowed
+
+| PCM output (`Audio`)
+| Denied
+| Denied
+| Denied
+| Allowed
+
+| SQLite (`Sqlite`)
 | Denied
 | Denied
 | Denied
@@ -259,7 +328,7 @@ Fixed host caps bound origins and endpoints (64), open files (4,096 process-wide
 === What grants do not protect against
 
 Shared authority inside a granted app::
-Grants are app-wide, not per-package. Once an app grants `Grants.cmd`, any dependency running in a worker task can start any program with the current user's Windows rights. Once an app grants `Grants.files`, any code in the app can call `Files.open_file_at` or `Files.open_folder_at`, or operate on a `Files.Folder` the user picked. Once an app grants `Grants.http` for an origin, any dependency can send requests to that origin.
+Grants are app-wide, not per-package. Once an app grants `Grants.cmd` or `Grants.pty`, any dependency running in a worker task can start any program with the current user's Windows rights. Once an app grants `Grants.files`, any code in the app can call `Files.open_file_at` or `Files.open_folder_at`, or operate on a `Files.Folder` the user picked. Once an app grants `Grants.http` for an origin, any dependency can send requests to that origin.
 
 OS process sandboxing::
 `roc-native-windows` is not a Windows AppContainer, restricted token, or virtualization sandbox. Ordinary Windows account privileges, NTFS ACLs, firewall rules, and endpoint security policies still govern the process. Deployments that require OS-enforced isolation must run the executable inside an AppContainer or restricted user environment.
@@ -283,4 +352,4 @@ Pass individual object capabilities to helpers and workers::
 Design helper modules and worker tasks to accept a single `Engine.File`, `Files.Folder`, or `Tcp.Connection` as an argument so they do not open paths or dial hosts on their own. A worker task handed one `Engine.File` can read only that file, and a task handed a `Tcp.Connection` can talk only to the already-verified peer.
 
 Audit `grants` and `ProgramProps` in code review::
-Treat edits to `grants` in `src/main.roc`, `ProgramProps` (`env_vars`, `url_schemes`, `launch_files`), and new package dependencies as security-sensitive changes. When a PR adds `Grants.cmd` or a wildcard TCP endpoint, verify that no narrower capability or user-confirmed picker covers the workflow, and review the app's dependencies as code that can invoke those grants.
+Treat edits to `grants` in `src/main.roc`, `ProgramProps` (`env_vars`, `url_schemes`, `launch_files`), and new package dependencies as security-sensitive changes. When a PR adds `Grants.cmd`, `Grants.pty` or a wildcard TCP endpoint, verify that no narrower capability or user-confirmed picker covers the workflow, and review the app's dependencies as code that can invoke those grants.

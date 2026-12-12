@@ -6,3 +6,140 @@
 See link:0.4.0.adoc[the 0.4.0 release notes] for changes in that version.
 
 == Unreleased changes
+
+* Run the new Operating Review, Portfolio Review and Service Operations
+  examples with `blueprint run example -- operating-review`, `portfolio-review`
+  or `service-operations`. Follow freight through a forecast, change investment
+  priorities or trace a delayed order across teams.
+* Chart activation handlers now receive a `Try` with a `Viz.Pick` or a typed
+  error. Supply entity keys for durable selections and increment the revision
+  when the meaning of a mark changes. See link:../chart-activation.adoc[the migration guide].
+* `Charts.bar_plan` shares bar geometry with the interactive chart.
+  Compare endpoints with `Charts.dumbbell` and check every subtotal with
+  `Charts.bridge`. Use `Plots.scorecard` for mixed units and
+  `Plots.small_multiples` for aligned panels.
+* SVG can include ordered rows and keys. Filter sensitive data before building
+  the plan. `Viz.reflow` prioritizes required labels and offers a table
+  fallback. Use `System.measure_labels!` in a worker to measure a batch
+  with the Windows UI fonts. `Viz.scene_for` uses the requested theme
+  for maps and charts. Native scenario tests can exercise F6 and Shift+F6.
+
+* Use `Viz.view` to display a plan on a retained Canvas, share a selection
+  by business key and export the same geometry with `Viz.svg`. Supply label
+  metrics with `Viz.layout_with` to check bounds and collisions. Canvas
+  handlers can now use `Activate` to receive just clicks and keyboard
+  activation.
+
+* Build maps, sensitivity analyses, market comparisons and cohort reports
+  with `Plots`. Use `Diagrams.tree` and dependency layouts for reporting
+  lines and the effect of a change on connected services. The platform
+  uses `roc-graph-layout` for node placement.
+
+* `Evidence.evaluate` checks keyed calculations and tracks estimates.
+  Use `Reports.freeze` to bind visible cells to row and column keys.
+  Source references are redacted by default. Save CSV with `Reports.csv`.
+  Apps that need Excel, Word or PDF import the writers directly.
+  Operating Review shows how to use the same frozen rows for editable
+  charts, connected shapes, a static preview and paginated briefs.
+
+* Run `blueprint run test-star` for generated chart, plot and diagram
+  checks. On Linux x64 or Apple Silicon macOS, `blueprint run bench-viz`
+  measures how the planners scale and fails on superlinear growth.
+  Treemaps may group tiles differently and tied beeswarm dots can change
+  lanes. Swimlanes place steps in dependency order and roadmap connectors
+  now follow the gaps between rows.
+
+* The Reading List starter now uses https://github.com/lukewilliamboswell/roc-star[roc-star]
+  to test sequences of edits against a reference model and measure how the
+  cost of each edit grows with the list. A title index preserves insertion
+  order and avoids scanning the list on each edit.
+  With roc-star 0.10.0, `blueprint run test-star` runs the 13 seeded
+  campaigns directly on Windows x64, Linux x64 and Apple Silicon macOS.
+  Each campaign runs 10,000 inputs. The full `blueprint run check` task
+  includes them. Run `blueprint run bench-viz` separately for growth checks.
+  On Windows the benchmarks use wall time and report allocations.
+
+* With `Grants.telemetry`, apps can sample CPU use per core, memory and
+  commit, disk and network throughput, GPU memory and uptime. Use
+  `Telemetry.watch_system` for updates at intervals of 250 ms or longer.
+  `Telemetry.list_processes` returns up to 2,048 processes, including
+  names and IDs for processes whose resource counters Windows protects.
+  Run `blueprint run example -- system-monitor` to chart the last 60
+  samples or filter and sort the process table.
+
+* Worker tasks can open in-memory, app-private and folder-scoped SQLite
+  databases with `Grants.sqlite`. `Sqlite.Db` supports typed parameters,
+  bounded queries and transactions. Cancelling a job interrupts its SQL.
+  Use `Files.open_asset` or a file picker with `Sqlite.open_readonly_file!`
+  to inspect a database without changing it. Use a trusted local directory
+  for writable databases because SQLite opens journal and WAL files by path.
+  Run `blueprint run example -- database-browser` to explore a 50,000-row
+  sample, run parameterized SQL, save queries and export a page as CSV.
+
+* `Pty.spawn!` starts an interactive Windows pseudoconsole in a worker.
+  Split off a `Pty.Control` to send keystrokes and resize the terminal
+  while `Worker.stream` reads output. Grant `Grants.pty` only to trusted
+  code. It can run arbitrary programs as the current user.
+  Run `blueprint run example -- terminal-workspace` to open PowerShell,
+  Command Prompt or WSL in separate tabs. The example draws its screen on
+  a Canvas and handles common VT cursor, erase and color sequences in Roc.
+
+* Native specs now deliver Canvas size changes, so a test can resize a
+  window and check how the app responds. Terminal Workspace checks that
+  the terminal grid follows the window.
+
+* Optimized apps that call `Cmd` or `Pty` without either launch grant
+  return `NotGranted` without linking the Windows process launcher.
+
+* `Sqlite.Db.query!` accepts `skip_rows` for paging. Data grid headings
+  now take signals, so a results view can update column names and their
+  accessible labels when you run a different query.
+
+* `Ui.shader_view` can animate a precompiled shader with `Grants.direct3d`.
+  Use the display refresh rate or set a frame cap, read time and pointer
+  coordinates in the shader, and receive frame statistics twice a second.
+  A hollow recording frame such as LICEcap's keeps the shader running.
+  An opaque window covering the whole shader still suspends drawing.
+  `Ui.window` now reports display and accessibility preferences through
+  `on_system_facts`. Try the four studies in `blueprint run example -- shaders`.
+  Specs can advance running views with `(step-shader-clock 16)`.
+
+* A window can designate one `Ui.copy_button` for Ctrl+Shift+C with
+  `shortcut: CtrlShiftC`. The shortcut leaves text editors alone and
+  follows the same clipboard and disabled-state checks as clicking.
+
+* Workers can list and open COM ports with `Grants.serial` and exchange
+  reports with HID collections under `Grants.hid`. Both grants limit
+  discovery, connection notifications and I/O to the devices you specify.
+  Specs can replay device traffic and disconnections without hardware.
+  Run `blueprint run example -- device-configurator` to configure a port,
+  exchange hex or text messages and inspect HID reports. Start with the
+  virtual echo device before connecting hardware.
+
+* Use `Audio.open` with `Grants.audio` to play an asset or a file through
+  Media Foundation. You can seek, select an output device and subscribe
+  to playback updates. Workers can stream generated samples to WASAPI
+  through `Audio.open_pcm!`. Specs use a silent output device.
+  `Audio.watch_waveform` adds a short mono preview to the playback state.
+  When pausing or switching outputs, the player checks how many queued
+  frames the previous endpoint consumed before it stopped.
+  Run `blueprint run example -- media-player` to open Aurora. Its
+  visualizer responds to *Polymorphic Defunctionalization* by Luke Boswell.
+  Choose *Waveform* for a static view. Open files or add a folder to
+  play music and video in the same queue.
+
+* Set `label_visibility: AccessibleOnly` on `Ui.slider` to keep the name
+  available to screen readers when you hide the visible label.
+
+* `Video.view` plays a local clip with `Grants.video`. Bind playback,
+  seek, speed, fit, mute and volume to signals. Media Foundation decodes
+  the clip and DirectComposition presents it in the window. The installed
+  Windows codecs determine which files play. The player keeps the last
+  picture and position while the decoder buffers. With `Contain`, the
+  compositor centers the picture without cropping it.
+  Select *Signal* in Aurora’s queue to compare audio and video. Each
+  note in this ten-second short sends a ring out from the rising sun.
+
+* The CLI's `speed` profile now passes `--specialize=no` with `--opt=speed`.
+  This avoids a Roc 0.1.0 compiler crash when building apps such as
+  Counter and Aurora. The `size` and `dev` profiles are unchanged.

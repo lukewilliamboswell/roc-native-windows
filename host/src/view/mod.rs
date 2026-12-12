@@ -496,6 +496,34 @@ impl Surface {
         bake.set_size(client.right, client.bottom);
     }
 
+    pub(crate) fn register_video(
+        &self,
+        key: Key,
+        view: &std::rc::Rc<std::cell::RefCell<crate::video::View>>,
+    ) {
+        if let Some(host) = &self.scene_host {
+            host.borrow_mut()
+                .register_video(host_scene::NodeId(key as u64), view);
+        }
+    }
+
+    pub(crate) fn shader_stats(&self) -> impl Iterator<Item = crate::scene::SceneWireEvent> + '_ {
+        self.scene_shaders.iter().filter_map(|(&node, entry)| {
+            let (fps, duration) = entry.bake.live()?.stats.lock().unwrap().take()?;
+            Some(crate::scene::SceneWireEvent {
+                node,
+                event: "shader-stats",
+                payload: format!("{fps},{duration}"),
+            })
+        })
+    }
+
+    pub(crate) fn step_shader_clock(&mut self, ms: u32) {
+        for entry in self.scene_shaders.values_mut() {
+            entry.bake.step(ms);
+        }
+    }
+
     pub(crate) fn poll_shaders(&mut self) {
         if let Some(bake) = &mut self.bake
             && let Some(baked) = bake.poll()
@@ -507,12 +535,18 @@ impl Surface {
                 let _ = host.invalidate_backdrop_and_present();
             }
         }
-        if !self.scene_shaders.is_empty()
-            && let Some(host) = &self.scene_host
+        if let Some(host) = &self.scene_host
             && let Ok(mut host) = host.inner().try_borrow_mut()
         {
             let mut updated = false;
+            host.clear_shader_bindings();
             for (&key, entry) in &mut self.scene_shaders {
+                if let Some(live) = entry.bake.live() {
+                    host.register_shader(host_scene::NodeId(key as u64), live);
+                    if live.chain.lock().unwrap().is_some() {
+                        entry.status = "rendered";
+                    }
+                }
                 if let Some(baked) = entry.bake.poll() {
                     let node_id = host_scene::NodeId(key as u64);
                     match baked {
@@ -536,6 +570,8 @@ impl Surface {
                     updated = true;
                 }
             }
+            host.poll_video_frames();
+            host.sync_live_shaders();
             if updated {
                 let _ = host.present_with_inset_if_dirty();
             }
@@ -1073,6 +1109,71 @@ mod tests {
             surface.status_texts(&with_status),
             vec!["Ready", "0 unread"]
         );
+    }
+
+    #[test]
+    fn animated_shader_presents_without_baking_and_sleeps_when_hidden() {
+        crate::shader::register_for_tests();
+        crate::window::register_test_class();
+        let window = crate::window::create_window("animated-shader").unwrap();
+        // SAFETY: Set a client area without showing the test HWND.
+        unsafe {
+            MoveWindow(window.0, 0, 0, 320, 320, 0);
+        }
+        let mut tree = Tree::new();
+        let mut cmds = Commands::new();
+        cmds.element(1, 0, 0, "prim-box")
+            .attr(1, "layout-w", Some("100%"))
+            .attr(1, "layout-h", Some("100%"))
+            .element(2, 1, 0, "prim-image")
+            .attr(2, "spec-kind", Some("shader-view"))
+            .attr(2, "shader", Some("glow.cso"))
+            .attr(2, "parameters", Some("hue=0.5\nstrength=1"))
+            .attr(2, "shader-clock", Some("running"))
+            .attr(2, "shader-fps", Some("30"))
+            .attr(2, "shader-stats", Some("enabled"))
+            .attr(2, "layout-w", Some("64"))
+            .attr(2, "layout-h", Some("48"));
+        cmds.apply(&mut tree).unwrap();
+        let key = tree.key(2).unwrap();
+        let mut surface = Surface::new(
+            window.0,
+            DisplayPreferences {
+                text_scale: 1.0,
+                animations: true,
+            },
+            FontRegistry::default(),
+        )
+        .unwrap();
+        surface.set_assets(appearance_assets());
+        sync_surface(&mut surface, &tree, tree.key(1).unwrap(), None);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while surface.shader_status(key).unwrap() == "pending" {
+            surface.poll_shaders();
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(surface.shader_status(key).unwrap(), "rendered");
+        assert!(surface.shader_pixel(key, 0, 0).is_err());
+        let live = surface.scene_shaders[&key].bake.live().unwrap();
+        let chain = live.chain.lock().unwrap().clone().unwrap();
+        // SAFETY: Querying DXGI presentation counts does not bind the render context.
+        let count = || unsafe { chain.GetLastPresentCount().unwrap() };
+        let first = count();
+        assert!(!live.visible());
+        live.show(true);
+        while live.stats.lock().unwrap().is_none() {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        live.show(false);
+        let fps = live.stats.lock().unwrap().unwrap().0;
+        assert!((0.0..=31.0).contains(&fps), "{fps}");
+        assert!(count() > first);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let hidden = count();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(count(), hidden);
     }
 
     #[test]

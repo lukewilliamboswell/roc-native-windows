@@ -8,6 +8,9 @@ document	guides	Fluent 2 controls & Canvas	../ui.html	ui.adoc
 document	guides	Shells, dashboards & grids	../guide-shells-and-grids.html	guide-shells-and-grids.adoc
 document	guides	Forms, validation & formatting	../guide-forms-and-formatting.html	guide-forms-and-formatting.adoc
 document	guides	Graphics, charts & maps	../guide-graphics-charts-maps.html	guide-graphics-charts-maps.adoc
+document	guides	Choose charts, diagrams and reports	../visual-reviews.html	visual-reviews.adoc
+document	guides	Link a chart to a selected row	../chart-activation.html	chart-activation.adoc
+document	guides	Visualization size and build times	../visualization-cost.html	visualization-cost.adoc
 document	guides	Desktop integration (Tray, Notifications, Print, SingleInstance)	../guide-desktop-integration.html	guide-desktop-integration.adoc
 document	guides	Capability-oriented security & grants	../security.html	security.adoc
 document	guides	Advanced authoring seam	../advanced.html	advanced.adoc
@@ -26,6 +29,11 @@ term	api	Canvas.Geometry	Canvas/#Canvas.Geometry	svg path vector shapes polygons
 term	api	Canvas.data_table	Canvas/#Canvas.data_table	accessible companion table screen reader data
 term	api	Charts	Charts/	statistical chart line area bar histogram scatter bubble donut pie heatmap waterfall box gantt sparkline bullet legend
 term	api	Charts.Core	Charts/#Charts.Core	scales ticks decimation svg export vector scene custom plot
+term	api	Viz	Viz/	mark annotation plan revision selection keyboard business key SVG label measurement accessibility
+term	api	Plots	Plots/	forecast tornado sensitivity cohort distribution portfolio funnel Sankey beeswarm treemap scorecard KPI violin mosaic choropleth
+term	api	Diagrams	Diagrams/	drivers organization hierarchy swimlane process dependency graph layout roadmap network topology schedule milestone
+term	api	Evidence	Evidence/	calculation formula sum difference ratio units estimate provenance source assumptions
+term	api	Reports	Reports/	snapshot workbook spreadsheet Excel Word CSV report XLSX DOCX PDF export editable drawing
 term	api	Dashboard	Dashboard/	adaptive shell navigation view command bar command palette drawer toast kpi gauge status bar breakpoints density
 term	api	Format	Format/	locale number currency compact si percent delta bytes duration date csv tsv
 term	api	Forms	Forms/	form layout validation check number_box masked_text_field tag_picker date_range_picker date_time_picker undo stack wizard
@@ -37,9 +45,21 @@ term	api	Advanced.Layout	Advanced/#Advanced.Layout	scroll size seen geometry obs
 term	api	Advanced.Wire	Advanced/#Advanced.Wire	serialization codec cbor worker sendable bytes
 term	api	Files	Files/	file picker folder bookmark read write filesystem
 term	api	Clipboard	Clipboard/	copy paste text clipboard
+term	api	Pty	Pty/	terminal console conpty shell session stream resize
+term	api	Sqlite	Sqlite/	database query transactions SQL worker
+term	api	SystemFacts	SystemFacts/	accessibility reduced motion contrast theme DPI
+term	api	Ui.shader_view	Ui/#Ui.shader_view	direct3d shaders animated pointer frames
 term	api	Cmd	Cmd/	subprocess process exec command line spawn stdout stderr
+term	api	Serial	Serial/	com port serial baud usb uart device
+term	api	Hid	Hid/	usb device report vid pid controller
 term	api	Tcp	Tcp/	socket tls network connection client
 term	api	Worker	Worker/	background thread async task stream offload
+term	api	Video	Video/	video playback movie mp4 h264 media foundation seek step frame
+term	api	Audio	Audio/	media player music audio output devices volume mute scrub seek playback
+term	api	Audio.open	Audio/#Audio.open	wave mp3 wav flac m4a aac ogg wma media foundation file asset
+term	api	Audio.watch_waveform	Audio/#Audio.watch_waveform	audio visualization visualizer music samples levels spectrum
+term	api	Audio.open_pcm!	Audio/#Audio.open_pcm!	wasapi pcm synthesis stream samples tone
+term	api	Telemetry	Telemetry/	monitor processes cpu memory disk network gpu
 term	api	System	System/	clock time random csprng locale regional sleep
 term	api	Tray	Tray/	system tray notification area icon taskbar menu minimize hide quit
 term	api	Notifications	Notifications/	toast notification action center aumid alerts reminder

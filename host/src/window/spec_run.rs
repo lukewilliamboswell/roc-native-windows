@@ -1055,6 +1055,10 @@ impl App {
                 self.effects.spec_mut()?.clipboard_busy = true;
                 Ok(())
             }
+            ("device-change", [kind, path, action]) => {
+                self.effects.simulate_device(kind, path, action)?;
+                self.poll()
+            }
             ("set-clipboard-text", [text]) => {
                 self.effects.spec_set_clipboard_text(text)?;
                 self.poll()
@@ -1120,6 +1124,13 @@ impl App {
                     .random_cancelled(number(count)?)?,
                 true,
             ),
+            ("step-shader-clock", [milliseconds]) => {
+                let delta: u32 = number(milliseconds)?;
+                for surface in self.surface.surfaces_mut() {
+                    surface.step_shader_clock(delta);
+                }
+                Ok(())
+            }
             ("advance-time", [milliseconds]) => {
                 let delta: i64 = number(milliseconds)?;
                 let now_ms = {
@@ -1127,6 +1138,7 @@ impl App {
                     spec.simulated.advance(delta)?;
                     if let Ok(delta_u64) = u64::try_from(delta) {
                         spec.notifications.advance_time_ms(delta_u64);
+                        self.videos.advance(delta_u64);
                     }
                     spec.simulated.mono
                 };
@@ -2641,6 +2653,7 @@ fn scene_key(name: &str) -> Result<(host_scene::Key, host_scene::Modifiers)> {
             "Enter" => K::Enter,
             "Space" => K::Space,
             "Escape" => K::Escape,
+            "F6" => K::Named(rest.to_owned()),
             "+" | "-" | "0" => K::Character(rest.to_owned()),
             _ => {
                 let (flag, tail) = if let Some(tail) = rest.strip_prefix("Ctrl+") {
@@ -2863,6 +2876,9 @@ mod tests {
             scene_key("Enter").unwrap(),
             (K::Enter, Modifiers::default())
         );
+        let (focus, modifiers) = scene_key("Shift+F6").unwrap();
+        assert_eq!(focus, K::Named("F6".into()));
+        assert!(modifiers.shift);
         assert_eq!(scene_key("Space").unwrap().0, K::Space);
         assert_eq!(scene_key("Escape").unwrap().0, K::Escape);
         assert_eq!(scene_key("+").unwrap().0, K::Character("+".into()));

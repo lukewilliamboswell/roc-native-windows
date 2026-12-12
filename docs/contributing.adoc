@@ -103,6 +103,94 @@ project generated from that preview on Windows x64 with a fresh Roc cache.
 Run xref:accessibility.adoc#verify-uia[the accessibility probe and desktop
 walkthroughs] before recording accessibility verification for a release.
 
+=== Review the example windows
+
+Run `blueprint run test-native-verify -- --target x64mingw` on Windows after
+building the hosts. The runner compares each incremental update with a
+fresh mount and prints the artifact directories under each app's
+`build/specs/`. Use the PNGs to check layout and labels. The console,
+system measurements, peripherals and media clock use fixtures. Video
+screenshots show the simulated frame. The shader scenario renders the
+compiled shader at a specific time.
+
+For checks that need a speaker, a peripheral, a live console or a particular
+GPU, follow the walkthrough in the corresponding example's README.
+
+=== Check pure app logic with roc-star
+
+Keep pure decisions in an app's `logic/` package. Import it in both
+`src/main.roc` and `tests/star/correctness.roc`. The latter uses
+https://github.com/lukewilliamboswell/roc-star[roc-star]. For example,
+the Reading List test checks every edit against a separate model.
+
+Run `blueprint run test-star` to check all the pure Roc targets separately.
+The full `blueprint run check` task includes the same checks.
+On Windows x64, Linux x64 and Apple Silicon macOS, roc-star 0.10.0
+runs the seeded campaigns natively. Docker is unnecessary. Each of the
+ten example apps and three visualization families runs 10,000 generated
+inputs with seed 1. Other hosts run only type checks and `expect` tests.
+
+To repeat one campaign on Windows after `blueprint run test-star`, open
+PowerShell in the checkout and run the executable in its own directory.
+Keep the report and any failing input under `build/`.
+
+[source,powershell]
+----
+Push-Location build/star/starter
+./campaign.exe run --seed=1 --runs=10000 --agent
+Pop-Location
+----
+
+On Linux or macOS, build and run the same target from the checkout.
+
+[source,shell]
+----
+mkdir -p build/star/starter
+roc build --fuzz examples/starter/tests/star/correctness.roc --output=build/star/starter/campaign
+cd build/star/starter
+./campaign run --seed=1 --runs=10000 --agent
+----
+
+When adding a target, register its example in `star_examples` in
+`scripts/build.roc`. Give the generator examples that reach important
+boundary cases. A passing campaign only covers the inputs it exercised.
+
+=== Check visualization correctness and growth
+
+The three targets under `tests/star` exercise the chart, plot and diagram planners.
+`platform/test.roc` exposes the source modules to the test runner.
+The planners also import Windows UI modules.
+`blueprint run prepare-star` stages the source under `build/star/platform`
+and substitutes four host modules that fail if a planner calls a Windows effect.
+Both commands below prepare their own copy.
+
+[source,shell]
+----
+blueprint run test-star
+blueprint run bench-viz
+----
+
+Run benchmarks on Windows x64, Linux x64 or Apple Silicon macOS.
+Windows reports wall time and allocations. Hardware instruction counts
+are unavailable there, so close busy applications before measuring.
+Use `blueprint run bench-viz -- diagrams` to check a single family.
+The runner builds with debug information and without fuzz instrumentation.
+Each workload constructs several input sizes outside the timed function.
+The check fails on a failed case, growth beyond the declared limit or a
+superlinear finding. CI saves each report as `bench.json`.
+Look under `build/star/viz-<family>/results` for the local copy.
+CI uses Cachegrind on Linux because the hosted machines lack hardware
+counters. Timings there include tracing overhead. Use the default local
+command for native measurements. See
+`bench/visualization-growth.md` for both modes.
+
+For a new chart, add a generated case with an independent calculation or
+geometric invariant and a workload with `max_growth: Linear`.
+Measure the full planner on growing inputs. Treat an unexpected error
+or an empty plan as a failure so the benchmark cannot time a shortcut.
+Inspect the range of cases and the reported instruction, allocation
+and time measurements when a check fails.
+
 [#local-downstream-checkout]
 === Develop a downstream app against a local checkout
 

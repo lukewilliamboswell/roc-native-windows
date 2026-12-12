@@ -62,6 +62,7 @@ const KEY_IO: usize = 3;
 const BATCH: usize = 64;
 
 /// A job parked on an operation: what firing its registration needs.
+#[derive(Clone)]
 pub(crate) struct Waiter {
     pub(crate) token: WaitToken,
     pub(crate) job_id: u64,

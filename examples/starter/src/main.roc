@@ -72,7 +72,8 @@ view : Engine.Boot -> Elem(Engine.StoreRoot(_))
 view = |boot| {
 	design = ReadingStyle.{}
 	draft = cells.draft.signal()
-	items = cells.items.signal()
+	model = cells.items.signal()
+	items = model.map(ReadingList.entries)
 	filter = cells.filter.signal()
 	visible_items = { items, filter }.Signal.map(
 		|{ items: all, filter: choice }|
@@ -92,31 +93,31 @@ view = |boot| {
 		},
 	)
 	draft_feedback : Signal(_, Forms.Feedback)
-	draft_feedback = { draft, items }.Signal.map(
+	draft_feedback = { draft, items: model }.Signal.map(
 		|{ draft: raw, items: all }| {
 			trimmed = raw.trim()
-			if !trimmed.is_empty() and all.any(|item| item.title == trimmed) {
+			if !trimmed.is_empty() and ReadingList.find(all, trimmed).is_ok() {
 				Warning("Already on your reading list.")
 			} else {
 				Clear
 			}
 		},
 	)
-	badge_label = items.map(
+	badge_label = model.map(
 		|list| {
 			unread = ReadingList.remaining(list)
-			if list.is_empty() {
+			if list.count == 0 {
 				"0 titles"
 			} else if unread == 0 {
-				"All ${list.len().to_str()} read"
+				"All ${list.count.to_str()} read"
 			} else {
 				"${unread.to_str()} unread"
 			}
 		},
 	)
-	badge_tone = items.map(
+	badge_tone = model.map(
 		|list|
-			if list.is_empty() {
+			if list.count == 0 {
 				Secondary
 			} else if ReadingList.remaining(list) == 0 {
 				Positive
@@ -190,7 +191,7 @@ view = |boot| {
 			_ => Bool.False
 		},
 	)
-	empty_title = { total: items.map(List.len), is_filtered }.Signal.map(
+	empty_title = { total: model.map(|list| list.count), is_filtered }.Signal.map(
 		|{ total, is_filtered: filtered }|
 			if total == 0 {
 				"No titles yet"
@@ -200,7 +201,7 @@ view = |boot| {
 				"No titles yet"
 			},
 	)
-	empty_description = { total: items.map(List.len), is_filtered }.Signal.map(
+	empty_description = { total: model.map(|list| list.count), is_filtered }.Signal.map(
 		|{ total, is_filtered: filtered }|
 			if total == 0 {
 				"Add a book or article above to start your reading list."
@@ -418,7 +419,7 @@ view = |boot| {
 		],
 	)
 	visible_count = visible_items.map(|list| "${list.len().to_str()} visible")
-	unread_count = items.map(|list| "${ReadingList.remaining(list).to_str()} unread")
+	unread_count = model.map(|list| "${ReadingList.remaining(list).to_str()} unread")
 	Ui.window(
 		{
 			appearance: Engine.const(design.appearance),

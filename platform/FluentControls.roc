@@ -153,6 +153,7 @@ FluentControls := [].{
 	## Props for `FluentControls.copy_button`.
 	CopyButtonProps(ctx) := {
 		text : Signal(ctx, Str),
+		shortcut : [NoShortcut, CtrlShiftC] ?? NoShortcut,
 		on_result : Handler(ctx),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		icon : Signal(ctx, IconInternal.CommandIcon) ?? Engine.const(NoIcon),
@@ -391,6 +392,7 @@ FluentControls := [].{
 	## Props for `FluentControls.slider`.
 	SliderProps(ctx) := {
 		label : Signal(ctx, Str),
+		label_visibility : LabelVisibility ?? Visible,
 		on_change : HandlerOf(ctx, I32),
 		range : { min : I32, max : I32 } ?? { min: 0, max: 100 },
 		step : I32 ?? 1,
@@ -590,7 +592,10 @@ FluentControls := [].{
 		props.emphasis,
 		props.tooltip,
 		"button",
-		[],
+		match props.shortcut {
+			NoShortcut => []
+			CtrlShiftC => [Engine.attr("host-copy-shortcut", "ctrl-shift-c")]
+		},
 	)
 
 	## Self-hosted Fluent 2 button whose activation is intercepted by the host
@@ -4441,7 +4446,10 @@ FluentControls := [].{
 						},
 						extra_attrs: [Engine.attr("spec-kind", "slider")].concat(system_facts_attrs(props.on_system_facts)),
 					},
-					[label_elem, track],
+					match props.label_visibility {
+						Visible => [label_elem, track]
+						AccessibleOnly => [track]
+					},
 				)
 			},
 		)
@@ -4683,7 +4691,10 @@ FluentControls := [].{
 							Engine.attr_presence("a11y-actions", slider_a11y_actions(enabled_l)),
 						],
 					},
-					[label_elem, track],
+					match props.label_visibility {
+						Visible => [label_elem, track]
+						AccessibleOnly => [track]
+					},
 				)
 			},
 		)

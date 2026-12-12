@@ -114,7 +114,7 @@ GeoMap := [].{
 		motion : Canvas.ViewportMotion ?? Animate({ duration_ms: 200, ease: EaseOut }),
 		layers : List(MapLayer(ctx)),
 		selection_gestures : SelectionGestures(ctx) ?? ClickOnly,
-		on_mark : [NoHandler, Handle(HandlerOf(ctx, Try(Canvas.MarkEvent, Canvas.MarkDecodeError)))] ?? NoHandler,
+		on_mark : [NoHandler, Handle(HandlerOf(ctx, Try(Canvas.MarkEvent, Canvas.MarkDecodeError))), Activate(HandlerOf(ctx, Try(Canvas.MarkEvent, Canvas.MarkDecodeError)))] ?? NoHandler,
 		selection_count : Signal(ctx, U64) ?? Engine.const(0),
 		on_clear_selection : [NoHandler, Handle(HandlerOf(ctx, {}))] ?? NoHandler,
 		high_contrast : Signal(ctx, Bool) ?? Engine.const(Bool.False),

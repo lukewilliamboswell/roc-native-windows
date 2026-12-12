@@ -7,7 +7,7 @@ A Roc app describes a view and how events change its state. The
 Roc Signals engine owns the reactive state and emits incremental
 commands. The Rust host applies those commands to a retained scene of
 composable `prim-*` primitives (`SceneHost`) rendered onto the window's
-single DirectComposition surface (with a GDI fallback) and owned popup
+root DirectComposition surface (with a GDI fallback) and owned popup
 overlays (`OverlayBridge`). It translates Win32 input and UI Automation
 notifications into Roc events on the window thread.
 
@@ -46,8 +46,21 @@ Windows Imaging Component decodes bounded images off the window thread.
 The image worker resamples large images to their display size and keeps
 the immutable source available for shader input. A separate Direct3D 11
 worker retains textures and coalesces pending changes for each view.
-It reads back the committed frame for compositing in the view surface.
-Screenshots and recordings use that same frame.
+For static views it reads back the committed frame for compositing in the
+scene. For animated views the worker renders directly into a flip-model
+swapchain. A child visual follows the node's position and ancestor clips.
+Pointer events update one atomic sample. The shader reads it on the
+render thread, so moving the pointer alone requires no Roc event.
+Scenarios step the clock explicitly and read back each requested frame
+for screenshots and pixel assertions.
+
+Video uses the same child visual layout and clipping. Media Foundation
+decodes local files into a windowless swapchain using the shared D3D11
+device. The host sends transport commands and samples playback status on
+the UI thread. Audio tracks use a separate decoder and a shared-mode
+WASAPI render thread. Audio and video both read through the same seekable
+COM stream. Its position is relative to the granted file slice. Clones
+hold the original file open and seek independently.
 
 [#incremental-sync]
 === Incremental sync
@@ -613,7 +626,10 @@ it registers (see <<native-linking>>). The scene loads DirectComposition,
 Direct3D and ICU at run time, and the size-profile build of each example
 checks its executable's import table: `d3d11.dll` appears only in the
 apps that register Direct3D shaders, and Winsock, SChannel and process
-creation only in the apps that use them.
+creation only in the apps that use them. For code loaded at run time, the
+build also checks the export names the host looks up. For instance,
+`MFCreateDXGIDeviceManager` belongs to video and
+`MFCreateSourceReaderFromByteStream` to audio.
 
 [#native-linking]
 == Link native features at startup
@@ -973,6 +989,50 @@ it and everything it started (`host/src/effects/cmd/process.rs`).
   stopped while its program stalls still stops, and the program ends.
 
 See xref:apps.adoc#run-programs[Run other programs].
+
+[#security-interactive]
+=== Interactive consoles
+
+`Grants.pty` lets every dependency start a program as the signed-in user
+from a worker. The command and argument rules in <<security-cmd>> apply.
+Treat pasted text as input to that program. In a shell, even a single
+newline can submit a command.
+
+A session owns the child process tree. A split control holds a weak
+reference to the session so a pending input operation cannot keep a shell
+alive after its reader closes. The handle table in
+`host/src/effects/cmd/pty.rs` allows 64 handles per owner and 128 per app.
+Both the reader and the control count toward those limits.
+
+[#security-local-io]
+=== Databases and peripherals
+
+A worker can use `Grants.sqlite` without file access for an in-memory or
+app-private database. Picked databases and directories require a file
+or folder handle. Keep writable databases in a trusted directory because
+SQLite opens sidecar files by path. A single result is bounded by
+`MAX_ROWS` (100,000) and `MAX_BYTES` (16 MiB) in
+`host/src/effects/sqlite.rs`. Stopping a job interrupts its statement.
+
+With `Grants.serial` or `Grants.hid`, every dependency can communicate
+with matching devices. A device can claim another device's identifiers.
+Validate received data before acting on it. The host checks the scope at
+discovery, on device changes and again at open. For handle limits and
+device selection see xref:security.adoc#object-capabilities[Object capabilities].
+
+[#security-media]
+=== Playback and system measurements
+
+`Grants.audio` allows output and endpoint enumeration. `Grants.video`
+also allows the sound in a clip to play. Both accept declared assets or
+existing file handles. Neither lets a decoder open an arbitrary URL.
+The audio table in `host/src/effects/audio/mod.rs` limits tracks and PCM
+streams to 16 per owner and 32 per app. A full PCM queue parks the worker.
+
+`Grants.telemetry` discloses process names and resource counters to all
+dependencies. The sampler in `host/src/effects/telemetry.rs` admits 64
+requests at once, combines requests for the same reading and returns up
+to 2,048 processes. A watch samples at most four times per second.
 
 [#security-workers]
 === Workers and streaming tasks
