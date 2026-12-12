@@ -3,9 +3,11 @@
   (steps
     (expect-visible (text "6 proposals · Route planner leads at 79/100"))
     (screenshot "priority")
-    (drag (test-id "exhibit") 455 190 455 190 1)
+    (select-row (list-view "Visible figures") "lockers")
+    (expect-row-selected (list-view "Visible figures") "lockers")
     (expect-visible (text "Retail · Secure leases at six stations before ordering hardware."))
     (set-slider (slider "Impact weight") 90)
+    (expect-row-selected (list-view "Visible figures") "lockers")
     (expect-visible (text "6 proposals · Parcel lockers leads at 85.2/100"))
     (expect-visible (text "Retail · Secure leases at six stations before ordering hardware."))
     (select (combo-box "Quadrant") "prepare")
