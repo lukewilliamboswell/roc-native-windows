@@ -15,6 +15,11 @@ import star.Star
 cases : List(U64)
 cases = [64, 128, 256, 512, 1024, 2048]
 
+## Cross buffer and cache boundaries for dense numeric data. Small scenes
+## mostly measure the fixed cost of drawing axes or setting up radix passes.
+dense_cases : List(U64)
+dense_cases = cases.concat([4096, 8192, 16384, 32768, 65536])
+
 ids : U64 -> List(Str)
 ids = |n| List.repeat("", n).map_with_index(|_, i| "site-${(10000 + i).to_str()}")
 
@@ -72,13 +77,11 @@ target = Star.suite([
 	Bench.workload({ name: "slope", cases, setup: pairs, run: |input| Charts.slope(input) ?? crash "Valid slope benchmark input rejected", max_growth: Linear }),
 	Bench.workload({ name: "lollipop", cases, setup: pairs, run: |input| Charts.lollipop(input) ?? crash "Valid lollipop benchmark input rejected", max_growth: Linear }),
 	Bench.workload({ name: "variance", cases, setup: pairs, run: |input| Charts.variance(input) ?? crash "Valid variance benchmark input rejected", max_growth: Linear }),
-	# Axes dominate small scenes. Keep those cases and measure five more
-	# doublings so the point-by-point path cost is visible on timed runners.
-	Bench.workload({ name: "line scene", cases: cases.concat([4096, 8192, 16384, 32768, 65536]), setup: points, run: |ps| Charts.line_scene({ title: "Daily", series: [{ key: "sales", label: "Sales", points: ps }] }), max_growth: Linear }),
+	Bench.workload({ name: "line scene", cases: dense_cases, setup: points, run: |ps| Charts.line_scene({ title: "Daily", series: [{ key: "sales", label: "Sales", points: ps }] }), max_growth: Linear }),
 	Bench.workload({ name: "ranked comparisons", cases, setup: pairs, run: |input| Charts.ranking(input) ?? crash "Valid ranking benchmark input rejected", max_growth: Linear }),
 	Bench.workload({ name: "ledger bridge", cases, setup: bridge, run: |input| Charts.bridge(input) ?? crash "Valid bridge benchmark input rejected", max_growth: Linear }),
-	Bench.workload({ name: "histogram", cases, setup: values, run: bins, max_growth: Linear }),
-	Bench.workload({ name: "box summary", cases, setup: values, run: |input| Charts.compute_box_summary(input) ?? crash "Valid compute_box_summary benchmark input rejected", max_growth: Linear }),
+	Bench.workload({ name: "histogram", cases: dense_cases, setup: values, run: bins, max_growth: Linear }),
+	Bench.workload({ name: "box summary", cases: dense_cases, setup: values, run: |input| Charts.compute_box_summary(input) ?? crash "Valid compute_box_summary benchmark input rejected", max_growth: Linear }),
 	Bench.workload({ name: "pick index", cases, setup: picks, run: |layers| ChartPicks.build(layers, 3), max_growth: Linear }),
 	Bench.workload({ name: "time series decimation", cases: [1024, 2048, 4096, 8192, 16384, 32768], setup: points, run: |ps| ChartCore.decimate_lttb(ps, 256), max_growth: Linear }),
 	Bench.workload({ name: "label diagnostics", cases, setup: labels, run: Viz.layout, max_growth: Linear }),
