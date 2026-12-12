@@ -6,6 +6,7 @@ import concurrent.futures
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -15,6 +16,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 COUNTER = ROOT / "examples/counter"
+REVIEW = ROOT / "examples/operating-review/src"
 TARGETS = {"x64mingw": 0x8664, "arm64mingw": 0xAA64}
 PROFILES = ("size", "speed")
 MARKERS = {
@@ -25,6 +27,10 @@ MARKERS = {
     "graph": b"A card blocks the route.",
     "svg": b'<svg xmlns="http://www.w3.org/2000/svg" width="',
     "xlsx": b"spreadsheetml/2006/main",
+    # Speed builds can inline the short asvg:svgBlip tag as immediates.
+    "chart": b"drawingml/2006/chart",
+    "diagram": b"xdr:cNvCxnSpPr",
+    "preview": b"office/drawing/2016/SVG/main",
     "docx": b"wordprocessingml/2006/main",
     "pdf": b"ROC-PDF-PDFA4-6-2-10-8-ACTUAL-TEXT",
 }
@@ -33,7 +39,11 @@ EXPECTED = {
     "unused": set(),
     "bar": {"bar"},
     "tree": {"tree"},
-    "report": {"graph", "svg", "xlsx", "docx", "pdf"},
+    "sheet": {"xlsx"},
+    "chart": {"xlsx", "chart"},
+    "diagram": {"xlsx", "diagram"},
+    "preview": {"xlsx", "preview"},
+    "report": {"graph", "svg", "xlsx", "chart", "docx", "pdf"},
 }
 RUNS = ((1, ("base", "unused")), (2, tuple(EXPECTED)))
 IMPORTS = """import pf.Engine exposing [Elem, Signal]
@@ -43,7 +53,6 @@ import pf.Diagrams
 import pf.Evidence
 import pf.Reports
 import pf.Viz
-
 """
 MODULE = """Probe := [].{
     label : I64 -> Str
@@ -69,29 +78,120 @@ HELPERS = """
         }) ?? crash "Invalid hierarchy"),
     })
 
-    report : Signal(ctx, I64) -> Elem(ctx)
-    report = |count| Ui.text(count.map(|n| {
-        graph = Diagrams.directed({
-            title: "Production",
-            nodes: [{ key: "a", label: "Plant" }, { key: "b", label: n.to_str() }],
-            edges: [{ key: "ab", source: "a", target: "b" }],
-        }) ?? crash "Invalid route"
-        origin = Evidence.Measure.{ key: "units", label: "Actual", period: "Q1", unit: "units", origin: Recorded({ unscaled: n.to_i128(), scale: 0 }) }
-        observations = Evidence.evaluate([origin]) ?? crash "Invalid measure"
-        item = observations.first() ?? crash "No result"
-        snapshot = Reports.freeze({
+    freeze : I64 -> Reports.Snapshot
+    freeze = |count| {
+        measure = Evidence.Measure.{
+            key: "units",
+            label: "Actual",
+            period: "Q1",
+            unit: "units",
+            origin: Recorded({ unscaled: count.to_i128(), scale: 0 }),
+        }
+        observations = Evidence.evaluate([measure]) ?? crash "Probe.freeze: one valid measure"
+        observation = observations.first() ?? crash "Probe.freeze: expected one observation"
+        Reports.freeze({
             title: "Units",
             revision: 1,
-            columns: [{ key: "s", label: "Output", unit: "units" }],
-            rows: [{ key: "b", label: "Delivered", values: [Number(item.amount)] }],
-            sources: [{ row: "b", column: "s", observation: item }],
-        }) ?? crash "Invalid report"
-        workbook = Reports.chart_workbook(snapshot, Columns) ?? []
-        document = Reports.document(snapshot) ?? []
-        pdf = Reports.pdf(snapshot) ?? []
-        Str.concat(Viz.svg(graph), (workbook.len() + document.len() + pdf.len()).to_str())
+            columns: [{ key: "output", label: "Output", unit: Unit("units") }],
+            rows: [{
+                key: "plant",
+                label: "Plant",
+                cells: [{ column: "output", value: Number({
+                    unscaled: observation.amount.unscaled,
+                    scale: observation.amount.scale,
+                }) }],
+            }],
+            sources: [{ row: "plant", column: "output", observation }],
+        }) ?? crash "Probe.freeze: expected a valid row"
+    }
+"""
+
+SHEETS = """
+    sheet : Signal(ctx, I64) -> Elem(ctx)
+    sheet = |count| Ui.text(count.map(|value| {
+        bytes = Xlsx.create_tables([{ name: "Review", table: Probe.freeze(value).table() }])
+            ?? crash "Probe.sheet: expected a valid worksheet"
+        bytes.len().to_str()
+    }))
+
+    chart : Signal(ctx, I64) -> Elem(ctx)
+    chart = |count| Ui.text(count.map(|value| {
+        bytes = Probe.chart_bytes(Probe.freeze(value))
+        bytes.len().to_str()
+    }))
+
+    chart_bytes : Reports.Snapshot -> List(U8)
+    chart_bytes = |snapshot| Xlsx.create_tables([{
+        name: "Review",
+        table: snapshot.table(),
+        drawings: [Xlsx.chart({ series: ["output"] })],
+    }]) ?? crash "Probe.chart_bytes: expected an editable chart"
+
+    diagram : Signal(ctx, I64) -> Elem(ctx)
+    diagram = |count| Ui.text(count.map(|value| {
+        snapshot = Probe.freeze(value)
+        drawing = Xlsx.diagram({
+            page: snapshot.page(),
+            cards: [
+                { key: "plant", label: "Plant", x: 10, y: 10, width: 110, height: 40 },
+                { key: "units", label: value.to_str(), x: 190, y: 10, width: 110, height: 40 },
+            ],
+            links: [{ from: "plant", to: "units" }],
+        })
+        bytes = Xlsx.create_tables([{ name: "Review", table: snapshot.table(), drawings: [drawing] }])
+            ?? crash "Probe.diagram: expected connected shapes"
+        bytes.len().to_str()
+    }))
+
+    preview : Signal(ctx, I64) -> Elem(ctx)
+    preview = |count| Ui.text(count.map(|value| {
+        # One opaque pixel in both formats. The SVG literal keeps the
+        # worksheet image encoder independent from the chart serializer.
+        drawing = Xlsx.preview({
+            description: "Black square",
+            svg: "<svg xmlns='http://www.w3.org/2000/svg' width='1' height='1'><rect width='1' height='1'/></svg>",
+            png: [
+                137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82,
+                0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0, 58, 126, 155, 85,
+                0, 0, 0, 10, 73, 68, 65, 84, 120, 156, 99, 96, 0, 0, 0, 2, 0, 1,
+                72, 175, 164, 113, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+            ],
+        })
+        bytes = Xlsx.create_tables([{ name: "Review", table: Probe.freeze(value).table(), drawings: [drawing] }])
+            ?? crash "Probe.preview: expected an embedded image"
+        bytes.len().to_str()
     }))
 """
+
+REPORT = """
+    report : Signal(ctx, I64) -> Elem(ctx)
+    report = |count| Ui.text(count.map(|value| {
+        graph = Diagrams.directed({
+            title: "Production",
+            nodes: [{ key: "a", label: "Plant" }, { key: "b", label: value.to_str() }],
+            edges: [{ key: "ab", source: "a", target: "b" }],
+        }) ?? crash "Probe.report: expected a valid route"
+        snapshot = Probe.freeze(value)
+        workbook = Probe.chart_bytes(snapshot)
+        document = Word.document(snapshot) ?? crash "Probe.report: expected a Word table"
+        pdf = PrintReview.pdf(snapshot) ?? crash "Probe.report: expected a PDF table"
+        total = workbook.len() + document.len() + pdf.len()
+        "${Viz.svg(graph)} ${total.to_str()}"
+    }))
+"""
+
+
+def writer_packages():
+    """Use Operating Review's actual writer pins. Counter and the platform stay independent."""
+    for path in (ROOT / "platform/main.roc", COUNTER / "src/main.roc"):
+        if re.search(r"/roc-(?:xlsx|docx|pdf|zip)/releases/", path.read_text(encoding="utf-8")):
+            raise ValueError(f"{path} must not import document writers or ZIP")
+    source = (REVIEW / "main.roc").read_text(encoding="utf-8")
+    pins = dict(re.findall(r'(xlsx|docx|pdf):\s*"([^"]+)"', source))
+    for name in ("xlsx", "docx", "pdf"):
+        if f"/roc-{name}/releases/download/" not in pins.get(name, ""):
+            raise ValueError(f"Operating Review must pin roc-{name}")
+    return pins
 
 
 def fixture(path, variant):
@@ -106,9 +206,26 @@ def fixture(path, variant):
     if variant not in ("base", "unused"):
         body += f"\nProbe.{variant}(value),"
     main = text.replace("import pf.Ui", "import pf.Ui\nimport Probe").replace(original, body)
-    helper = MODULE if variant == "base" else IMPORTS + MODULE + HELPERS
+    imports = ""
+    helper = MODULE
+    if variant != "base":
+        imports = IMPORTS
+        helper += HELPERS
+    if variant == "unused" or "xlsx" in EXPECTED[variant]:
+        pins = writer_packages()
+        packages = ["xlsx"]
+        imports += "import xlsx.Xlsx\n"
+        helper += SHEETS
+        if variant in ("unused", "report"):
+            packages.extend(["docx", "pdf"])
+            imports += "import Word\nimport PrintReview\n"
+            helper += REPORT
+            for module in ("Brief.roc", "Word.roc", "PrintReview.roc"):
+                shutil.copy2(REVIEW / module, src / module)
+        declarations = "".join(f'{name}: "{pins[name]}", ' for name in packages)
+        main = main.replace("pf: platform", declarations + "pf: platform", 1)
     (src / "main.roc").write_text(main, encoding="utf-8")
-    (src / "Probe.roc").write_text(helper + "}\n", encoding="utf-8")
+    (src / "Probe.roc").write_text(imports + helper + "}\n", encoding="utf-8")
 
 
 def prepare(target, profile):
@@ -301,13 +418,14 @@ def main():
     if args.jobs < 1:
         parser.error("--jobs must be positive")
     configs = [(t, p, args.timings) for t in args.target or TARGETS for p in args.profile or PROFILES]
+    writers = writer_packages()
     roc_version = subprocess.check_output(["roc", "version"], text=True).strip()
     for target, _, _ in configs:
         if not (ROOT / "platform/targets" / target / "libhost.a").is_file():
             parser.error(f"Stage the {target} host before running this audit.")
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
         lanes = list(pool.map(measure, configs))
-    report = {"roc": roc_version, "markers": {k: v.decode() for k, v in MARKERS.items()}, "results": lanes}
+    report = {"roc": roc_version, "writers": writers, "markers": {k: v.decode() for k, v in MARKERS.items()}, "results": lanes}
     args.output.parent.mkdir(exist_ok=True, parents=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     for lane in lanes:
