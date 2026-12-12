@@ -29,13 +29,15 @@ MARKERS = {
     "xlsx": b"spreadsheetml/2006/main",
     # Speed builds can inline the short asvg:svgBlip tag as immediates.
     "chart": b"drawingml/2006/chart",
-    "diagram": b"xdr:cNvCxnSpPr",
+    # The x64 size backend splits the longer xdr:cNvCxnSpPr tag.
+    "diagram": b"a:stCxn",
     "preview": b"office/drawing/2016/SVG/main",
     "docx": b"wordprocessingml/2006/main",
     "pdf": b"ROC-PDF-PDFA4-6-2-10-8-ACTUAL-TEXT",
 }
 EXPECTED = {
     "base": set(),
+    "pinned": set(),
     "unused": set(),
     "bar": {"bar"},
     "tree": {"tree"},
@@ -45,7 +47,7 @@ EXPECTED = {
     "preview": {"xlsx", "preview"},
     "report": {"graph", "svg", "xlsx", "chart", "docx", "pdf"},
 }
-RUNS = ((1, ("base", "unused")), (2, tuple(EXPECTED)))
+RUNS = ((1, ("base", "pinned", "unused")), (2, tuple(EXPECTED)))
 IMPORTS = """import pf.Engine exposing [Elem, Signal]
 import pf.Ui
 import pf.Charts
@@ -109,7 +111,7 @@ HELPERS = """
 SHEETS = """
     sheet : Signal(ctx, I64) -> Elem(ctx)
     sheet = |count| Ui.text(count.map(|value| {
-        bytes = Xlsx.create_tables([{ name: "Review", table: Probe.freeze(value).table() }])
+        bytes = Workbook.create_tables([{ name: "Review", table: Probe.freeze(value).table() }])
             ?? crash "Probe.sheet: expected a valid worksheet"
         bytes.len().to_str()
     }))
@@ -121,16 +123,16 @@ SHEETS = """
     }))
 
     chart_bytes : Reports.Snapshot -> List(U8)
-    chart_bytes = |snapshot| Xlsx.create_tables([{
+    chart_bytes = |snapshot| Workbook.create_tables([{
         name: "Review",
         table: snapshot.table(),
-        drawings: [Xlsx.chart({ series: ["output"] })],
+        drawings: [Workbook.chart({ series: ["output"] })],
     }]) ?? crash "Probe.chart_bytes: expected an editable chart"
 
     diagram : Signal(ctx, I64) -> Elem(ctx)
     diagram = |count| Ui.text(count.map(|value| {
         snapshot = Probe.freeze(value)
-        drawing = Xlsx.diagram({
+        drawing = Workbook.diagram({
             page: snapshot.page(),
             cards: [
                 { key: "plant", label: "Plant", x: 10, y: 10, width: 110, height: 40 },
@@ -138,7 +140,7 @@ SHEETS = """
             ],
             links: [{ from: "plant", to: "units" }],
         })
-        bytes = Xlsx.create_tables([{ name: "Review", table: snapshot.table(), drawings: [drawing] }])
+        bytes = Workbook.create_tables([{ name: "Review", table: snapshot.table(), drawings: [drawing] }])
             ?? crash "Probe.diagram: expected connected shapes"
         bytes.len().to_str()
     }))
@@ -147,7 +149,7 @@ SHEETS = """
     preview = |count| Ui.text(count.map(|value| {
         # One opaque pixel in both formats. The SVG literal keeps the
         # worksheet image encoder independent from the chart serializer.
-        drawing = Xlsx.preview({
+        drawing = Workbook.preview({
             description: "Black square",
             svg: "<svg xmlns='http://www.w3.org/2000/svg' width='1' height='1'><rect width='1' height='1'/></svg>",
             png: [
@@ -157,7 +159,7 @@ SHEETS = """
                 72, 175, 164, 113, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
             ],
         })
-        bytes = Xlsx.create_tables([{ name: "Review", table: Probe.freeze(value).table(), drawings: [drawing] }])
+        bytes = Workbook.create_tables([{ name: "Review", table: Probe.freeze(value).table(), drawings: [drawing] }])
             ?? crash "Probe.preview: expected an embedded image"
         bytes.len().to_str()
     }))
@@ -187,8 +189,8 @@ def writer_packages():
         if re.search(r"/roc-(?:xlsx|docx|pdf|zip)/releases/", path.read_text(encoding="utf-8")):
             raise ValueError(f"{path} must not import document writers or ZIP")
     source = (REVIEW / "main.roc").read_text(encoding="utf-8")
-    pins = dict(re.findall(r'(xlsx|docx|pdf):\s*"([^"]+)"', source))
-    for name in ("xlsx", "docx", "pdf"):
+    pins = dict(re.findall(r'(xlsx|docx|pdf|xml|zip):\s*"([^"]+)"', source))
+    for name in ("xlsx", "docx", "pdf", "xml", "zip"):
         if f"/roc-{name}/releases/download/" not in pins.get(name, ""):
             raise ValueError(f"Operating Review must pin roc-{name}")
     return pins
@@ -203,18 +205,20 @@ def fixture(path, variant):
     if text.count(original) != 1:
         raise ValueError("Counter readout changed. Update the visualization fixture.")
     body = "Ui.text_with(value.map(Probe.label), design.readout),"
-    if variant not in ("base", "unused"):
+    if variant not in ("base", "pinned", "unused"):
         body += f"\nProbe.{variant}(value),"
     main = text.replace("import pf.Ui", "import pf.Ui\nimport Probe").replace(original, body)
     imports = ""
     helper = MODULE
-    if variant != "base":
+    if variant not in ("base", "pinned"):
         imports = IMPORTS
         helper += HELPERS
     if variant == "unused" or "xlsx" in EXPECTED[variant]:
         pins = writer_packages()
-        packages = ["xlsx"]
-        imports += "import xlsx.Xlsx\n"
+        packages = ["xlsx", "xml", "zip"]
+        imports += "import Workbook\n"
+        for module in ("Workbook.roc", "TableDrawing.roc"):
+            shutil.copy2(REVIEW / module, src / module)
         helper += SHEETS
         if variant in ("unused", "report"):
             packages.extend(["docx", "pdf"])
@@ -222,6 +226,12 @@ def fixture(path, variant):
             helper += REPORT
             for module in ("Brief.roc", "Word.roc", "PrintReview.roc"):
                 shutil.copy2(REVIEW / module, src / module)
+    elif variant == "pinned":
+        # Measure the effect of changing only the manifest. Keep this
+        # separate from the original Counter versus unused-code check.
+        pins = writer_packages()
+        packages = ["xlsx", "xml", "zip", "docx", "pdf"]
+    if variant in ("pinned", "unused") or "xlsx" in EXPECTED[variant]:
         declarations = "".join(f'{name}: "{pins[name]}", ' for name in packages)
         main = main.replace("pf: platform", declarations + "pf: platform", 1)
     (src / "main.roc").write_text(main, encoding="utf-8")
@@ -347,12 +357,15 @@ def inspect_run(path, target, profile, builds):
             expected = EXPECTED[variant]
             if set(result["markers"]) != expected:
                 errors.append(f"{stem} markers {result['markers']}, expected {sorted(expected)}")
-            if variant == "unused":
+            if variant in ("pinned", "unused"):
                 if result["delta_bytes"]:
                     errors.append(f"{stem} changed image size by {result['delta_bytes']} bytes")
-                if result["sections"][".text"] != base["sections"][".text"]:
-                    errors.append(f"{stem} changed .text")
-            if variant in ("base", "unused") and run == 2:
+                sections = result["sections"]
+                if sections[".text"]["virtual_bytes"] != base["sections"][".text"]["virtual_bytes"]:
+                    errors.append(f"{stem} changed code size")
+                if variant == "unused" and sections[".text"] != base["sections"][".text"]:
+                    errors.append(f"{stem} changed .text compared to Counter")
+            if variant in ("base", "pinned", "unused") and run == 2:
                 first = results[f"{variant}-1"]
                 if result["exe_bytes"] != first["exe_bytes"] or result["sections"][".text"] != first["sections"][".text"]:
                     errors.append(f"{stem} failed to reproduce the first build")

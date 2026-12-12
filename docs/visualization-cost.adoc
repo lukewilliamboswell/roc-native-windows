@@ -1,28 +1,72 @@
 [#visualization-cost]
 = What visualization adds to a Windows executable
 
-Counter grew by *zero bytes* when a local module acquired three unused functions for a bar chart, a tree and a report. Each function took the live count as input. The app still called another function in that module to format the count. The result held across both optimized profiles on x64 and ARM64.
+Counter grew by *zero bytes* when we added unused helpers for charts, diagrams, spreadsheets, Word and PDF.
+The app called a label formatter in the same module. Each unused helper could read the live count.
+Both optimized profiles gave the same size result on x64 and ARM64.
 
 == Measurements
 
-The following table records bytes for Roc 0.1.0 using the Windows host with batch text measurement and roc-docx 0.4.1-rc1. The last three columns show the increase over Counter when the app calls that function.
+We built the Windows executables with Roc 0.1.0 and the dependencies in Operating Review.
+Counter and Unused are total file sizes in bytes.
+The remaining columns show the additional bytes over Counter when the app calls the helper.
 
 [cols="2,2,2,2,2,2",options="header"]
 |===
 | Target and profile | Counter | Unused | Bar | Tree | Report
-| x64 size | 6,798,848 | 6,798,848 | 1,127,424 | 1,051,136 | 25,664,000
-| x64 speed | 8,009,216 | 8,009,216 | 2,064,896 | 1,853,952 | 35,725,312
-| ARM64 size | 5,597,184 | 5,597,184 | 980,480 | 912,384 | 23,645,696
-| ARM64 speed | 6,483,456 | 6,483,456 | 1,696,768 | 1,520,128 | 30,514,176
+| x64 size | 6,798,848 | 6,798,848 | 1,127,424 | 1,051,136 | 25,728,512
+| x64 speed | 8,009,216 | 8,009,216 | 2,064,896 | 1,853,952 | 35,862,528
+| ARM64 size | 5,597,184 | 5,597,184 | 980,480 | 912,384 | 23,690,240
+| ARM64 speed | 6,483,456 | 6,483,456 | 1,696,768 | 1,520,128 | 30,619,136
 |===
 
-The bar calls `Charts.bar_chart`. The tree mounts `Diagrams.tree` with `Viz.view`. Neither retained the SVG exporter or the diagnostic for blocked routes in the general graph layout.
+The bar calls `Charts.bar_chart`. The tree mounts `Diagrams.tree` with `Viz.view`.
+Neither retained the SVG exporter or the diagnostic for blocked routes in the general graph layout.
 
-The report calls `Diagrams.directed`, serializes its plan to SVG and uses `Evidence` and `Reports` to produce an editable Excel chart, Word document and tagged PDF. Its cost includes all three document writers, their resources and the code to consume their results. On x64 size, the read-only data section alone grew from 1,248,368 to 19,778,960 bytes. Use only the export functions your app needs. A menu that routes to every export format keeps each writer reachable.
+The report uses `Diagrams.directed`, SVG, evidence and a frozen snapshot.
+It also writes an editable Excel chart, Word tables and a tagged PDF.
+A menu that routes to every export format keeps all three writers reachable.
 
-For each target and profile the first and repeated Counter builds matched their unused counterparts in total size and SHA-256 of the PE `.text` section. Each positive control changed machine code and retained the expected implementation strings. Static imports stayed at 378 symbols on x64 and 385 on ARM64. Each installation included 75,275 bytes of external assets. The embedded resource section had a virtual size of 1,160 bytes.
+== What an Excel export costs
 
-These results describe reachable code in matched shipping builds. Whole-file hashes can differ. Package downloads, build time, assets and native code have separate costs. A different host, linker or compiler can also change the numbers.
+Each column below shows the increase in bytes over Counter.
+The last three columns include the sheet itself.
+The fixture imports the same pure Roc adapter as Operating Review.
+
+[cols="2,2,2,2,2",options="header"]
+|===
+| Target and profile | Sheet | Editable chart | Connected cards | SVG and PNG preview
+| x64 size | 493,568 | 522,752 | 517,120 | 504,320
+| x64 speed | 872,448 | 958,464 | 932,352 | 903,680
+| ARM64 size | 387,584 | 410,112 | 404,992 | 394,752
+| ARM64 speed | 656,384 | 723,456 | 706,048 | 680,448
+|===
+
+The plain sheet retained none of the three drawing markers.
+Each drawing control retained only its own marker.
+For example, on x64 size, adding an editable chart to the plain sheet cost 29,184 bytes.
+
+== Check the comparison
+
+The audit builds three controls twice. The first uses Counter’s existing dependencies.
+The second adds the writer declarations. The third also adds unused calls.
+We check the executable size, code size, installed assets, embedded resources and static imports against Counter.
+We also record the SHA-256 of the PE `.text` section for every build.
+A manifest change can alter generated symbols and instruction addresses without increasing the amount of code.
+The declarations-only control had a different hash at the same code size.
+Counter and the build with unused helpers matched byte for byte in `.text`.
+The audit requires this match and checks that each control reproduces its own machine code on the second build.
+
+The static imports stayed at 378 symbols on x64 and 385 on ARM64.
+Each installation included 75,275 bytes of external assets.
+The embedded resource section had a virtual size of 1,160 bytes.
+The first check of Counter with an empty package cache fetched five packages.
+None of the document writers or their ZIP dependency was required.
+
+These measurements cover linked code. They exclude download time, compiler time and memory while exporting.
+In a separate 500,000-cell test the median peak working set was 94.02 MiB for 100,000 rows and five columns.
+The writer can consume one row at a time, but the snapshot retains all reviewed values.
+See `bench/report-snapshots.md` for the wide case and the cost of collecting a second copy.
 
 == Reproduce the measurement
 
@@ -35,19 +79,8 @@ python scripts/check-viz-dce.py
 
 Use `--target x64mingw --profile size` for one configuration. With both hosts staged, `--jobs 2` allows two configurations to run concurrently. The script builds the app through `cli/windows.roc` and reads PE files directly. Cross-compilation works without running the executables.
 
-Each configuration produces seven executables under `build/dce-*`. The JSON report in `build/viz-dce.json` includes host and section hashes, raw and virtual sizes, timings, assets, retained strings and import changes. A change in the unused executable size or machine code fails the check. If the compiler or platform changes a marker, first check the reachable control in the same profile.
+Each configuration produces thirteen executables under `build/dce-*`. The JSON report in `build/viz-dce.json` includes host and section hashes, raw and virtual sizes, timings, assets, retained strings and import changes. Unexpected markers, growth in an unused control or a failure to reproduce a control fail the check. If the compiler or platform changes a marker, first check the reachable control in the same profile.
 
 == Compiler time
 
 Pass `--timings` to time four extra direct compiler invocations per configuration. Cold runs use `--no-cache`. Warm runs use the compilation cache populated by the preceding shipping builds. These runs exclude CLI resource packaging and keep downloaded packages on disk.
-
-[cols="2,2,2,2,2",options="header"]
-|===
-| Target and profile | Counter cold (s) | Counter warm (s) | Unused cold (s) | Unused warm (s)
-| x64 size | 16.77 | 10.17 | 15.27 | 10.84
-| x64 speed | 38.06 | 22.25 | 33.70 | 21.20
-| ARM64 size | 24.86 | 11.38 | 19.45 | 10.56
-| ARM64 speed | 39.12 | 24.11 | 35.53 | 21.69
-|===
-
-These are single observations on a shared Windows machine with concurrent builds at `7a03878`. They illustrate the difference between cache modes. Use repeated, isolated runs for a performance comparison.
