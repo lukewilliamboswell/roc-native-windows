@@ -102,7 +102,9 @@ DiagramLayout := [].{
 					return Err(BadRoot(node.key))
 				}
 				Parent(key) => {
-					$children = $children.insert(key, ($children.get(key) ?? []).append(node.key))
+					prior = $children.get(key) ?? []
+					$children = $children.remove(key)
+					$children = $children.insert(key, prior.append(node.key))
 				}
 			}
 		}

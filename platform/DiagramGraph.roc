@@ -1,3 +1,4 @@
+import DiagramBounds as Bounds
 import DiagramLayout
 import layout.Layered
 import layout.Constrained
@@ -315,7 +316,9 @@ DiagramGraph := [].{
 			wait = sample.map_ok(|ms| Observed(ms)) ?? Missing
 			longest = $largest > 0 and sample == Ok($largest)
 			entry = { vertex, wait, longest }
-			$groups = $groups.insert(vertex.owner, ($groups.get(vertex.owner) ?? []).append(entry))
+			prior = $groups.get(vertex.owner) ?? []
+			$groups = $groups.remove(vertex.owner)
+			$groups = $groups.insert(vertex.owner, prior.append(entry))
 		}
 		groups = $groups
 		Ok($owners.map(|owner| { owner, steps: groups.get(owner) ?? [] }))
@@ -479,13 +482,14 @@ DiagramGraph := [].{
 		if !indexed.attachments.is_empty() {
 			return Err(Unsatisfiable(indexed.constraints))
 		}
+		edge_keys = graph.edges.fold(Set.empty(), |keys, edge| keys.insert(edge.key))
 		var $groups = Dict.empty()
 		var $children = Dict.empty()
 		for group in props.groups {
 			if group.key.is_empty() {
 				return Err(EmptyKey)
 			}
-			if $groups.get(group.key).is_ok() or indexed.ids.get(group.key).is_ok() or graph.edges.any(|edge| edge.key == group.key) {
+			if $groups.get(group.key).is_ok() or indexed.ids.get(group.key).is_ok() or edge_keys.contains(group.key) {
 				return Err(DuplicateKey(group.key))
 			}
 			$groups = $groups.insert(group.key, group)
@@ -494,7 +498,9 @@ DiagramGraph := [].{
 				Parent(key) if key.is_empty() => return Err(MissingOwner(group.key))
 				Parent(key) => key
 			}
-			$children = $children.insert(owner, ($children.get(owner) ?? []).append(group.key))
+			prior = $children.get(owner) ?? []
+			$children = $children.remove(owner)
+			$children = $children.insert(owner, prior.append(group.key))
 		}
 		for group in props.groups {
 			match group.parent {
@@ -509,7 +515,9 @@ DiagramGraph := [].{
 				return Err(MissingOwner(vertex.key))
 			}
 			index = indexed.ids.get(vertex.key) ? |_| MissingNode(vertex.key)
-			$owners = $owners.insert(owner, ($owners.get(owner) ?? []).append(index))
+			prior = $owners.get(owner) ?? []
+			$owners = $owners.remove(owner)
+			$owners = $owners.insert(owner, prior.append(index))
 		}
 		var $stack = [""]
 		var $order = []
@@ -520,7 +528,8 @@ DiagramGraph := [].{
 			$stack = ($children.get(key) ?? []).fold_rev($stack, |child, acc| acc.append(child))
 		}
 		if $order.len() != props.groups.len() + 1 {
-			outside = props.groups.find_first(|group| !$order.contains(group.key)) ? |_| TooLarge
+			reachable = $order.fold(Set.empty(), |keys, key| keys.insert(key))
+			outside = props.groups.find_first(|group| !reachable.contains(group.key)) ? |_| TooLarge
 			var $path = []
 			var $current = outside.key
 			var $seen = Dict.empty()
@@ -756,7 +765,9 @@ adjacency = |graph, direction| {
 		} else {
 			edge.from
 		}
-		$out = $out.insert(key, ($out.get(key) ?? []).append(neighbour))
+		prior = $out.get(key) ?? []
+		$out = $out.remove(key)
+		$out = $out.insert(key, prior.append(neighbour))
 	}
 	$out
 }
@@ -777,21 +788,25 @@ assemble = |indexed, raw| {
 	origin = { x: bounds.x - 12.0, y: bounds.y - 12.0 }
 	local = |point| { x: point.x - origin.x, y: point.y - origin.y }
 	var $cards = []
-	var $rects = []
+	# Use fine cells for ordinary diagrams. Scale them for distant pins
+	# so one connector spans a bounded number of cells in world space.
+	cell = (bounds.width.max(bounds.height) / 2048).max(128)
+	var $rects = Bounds.empty(cell)
 	for vertex in indexed.model.nodes {
 		i = $cards.len()
 		size = indexed.graph.nodes.get(i) ? |_| MissingNode(vertex.key)
 		center = local(raw.layout.positions.get(i) ? |_| MissingNode(vertex.key))
 		rect = { x: center.x - size.width * 0.5, y: center.y - size.height * 0.5, w: size.width, h: size.height }
-		if $rects.any(|other| overlap({ a: rect, b: other })) {
+		if Bounds.blocked($rects, rect, All) {
 			return Err(Collision(vertex.key))
 		}
 		$cards = $cards.append({ vertex, rect })
-		$rects = $rects.append(rect)
+		$rects = Bounds.insert($rects, rect, vertex.key)
 	}
 	var $warnings = raw.warnings
 	var $routes = []
-	var $obstacles = $rects
+	backwards = raw.backwards.fold(Set.empty(), |set, index| set.insert(index))
+	var $obstacles = Bounds.empty(cell)
 	for edge in indexed.model.edges {
 		idx = $routes.len()
 		wire = raw.layout.routes.get(idx) ? |_| InvalidPort(edge.key)
@@ -808,11 +823,11 @@ assemble = |indexed, raw| {
 			b = pts.get($step) ? |_| InvalidPort(edge.key)
 			# Reserve half the active stroke and a minimum separation.
 			segment = { x: a.x.min(b.x) - 2, y: a.y.min(b.y) - 2, w: (b.x - a.x).abs() + 4, h: (b.y - a.y).abs() + 4 }
-			if $cards.any(|other| other.vertex.key != edge.source and other.vertex.key != edge.target and overlap({ a: segment, b: other.rect })) {
+			if Bounds.blocked($rects, segment, Except(edge.source, edge.target)) {
 				$blocked = Bool.True
 			}
 			if !indexed.labels.is_empty() {
-				$obstacles = $obstacles.append(segment)
+				$obstacles = Bounds.insert($obstacles, segment, edge.key)
 			}
 			$step = $step + 1
 		}
@@ -820,7 +835,7 @@ assemble = |indexed, raw| {
 			$warnings = $warnings.append(Reroute(edge.key))
 		}
 
-		$routes = $routes.append({ edge, points: if ($blocked) [] else pts, feedback: edge.kind == Feedback or (edge.kind == Flow and (edge.source == edge.target or raw.backwards.contains(idx))) })
+		$routes = $routes.append({ edge, points: if ($blocked) [] else pts, feedback: edge.kind == Feedback or (edge.kind == Flow and (edge.source == edge.target or backwards.contains(idx))) })
 	}
 	# Reserve captions only after all routes are known. Test above and below
 	# the line, then on either side. Keep unplaceable text in the table.
@@ -842,9 +857,9 @@ assemble = |indexed, raw| {
 			if !route_row.points.is_empty() {
 				for pos in candidates {
 					box = { x: pos.x - label.width * 0.5, y: pos.y - label.height * 0.5, w: label.width, h: label.height }
-					if box.x >= 0 and box.y >= 0 and box.x + box.w <= bounds.width + 24 and box.y + box.h <= bounds.height + 24 and !$obstacles.any(|other| overlap({ a: box, b: other })) {
+					if box.x >= 0 and box.y >= 0 and box.x + box.w <= bounds.width + 24 and box.y + box.h <= bounds.height + 24 and !Bounds.blocked($rects, box, All) and !Bounds.blocked($obstacles, box, All) {
 						$placed = At(pos)
-						$obstacles = $obstacles.append(box)
+						$obstacles = Bounds.insert($obstacles, box, edge.key)
 						break
 					}
 				}
@@ -875,9 +890,6 @@ assemble = |indexed, raw| {
 	)
 	Ok({ cards: $cards, links: $links, groups, origin, width: bounds.width + 24.0, height: bounds.height + 24.0, warnings: $warnings })
 }
-
-overlap : { a : DiagramLayout.Rect, b : DiagramLayout.Rect } -> Bool
-overlap = |{ a, b }| a.x < b.x + b.w and b.x < a.x + a.w and a.y < b.y + b.h and b.y < a.y + a.h
 
 chain : DiagramGraph.Input
 chain = {
