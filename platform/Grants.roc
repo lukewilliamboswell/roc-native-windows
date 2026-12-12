@@ -1,22 +1,21 @@
 import GrantHost
 import ServiceWire
 
-## Startup capability grants validated and sealed by the host before mount.
+## Declare which Windows services your app and its dependencies can use.
 ##
-## **When to use:** Every app exports `grants : Grants.Config` to declare which
-## native OS capabilities it links and what origins or endpoints it may reach.
-## **Where to start:** Set `grants = Grants.none` for a zero-authority app, or
-## `grants = Grants.use([Grants.files, ...])` to opt into specific capabilities.
+## **When to use:** Every app exports `grants : Grants.Config`. The host
+## checks the list before the first view appears.
+## **Where to start:** Set `grants = Grants.none` if you need no grants.
+## For an app that opens a file picker, use `grants = Grants.use([Grants.files])`.
 Grants := [].{
 
-	## One capability grant. Only `Grants` builds one, so a grant in `grants`
-	## is always one of these.
+	## Pass grants such as `Grants.files` and `Grants.workers` to `Grants.use`.
 	Grant : GrantHost.Grant
 
-	## The app's `grants` configuration.
+	## The type of the `grants` value your app exports.
 	Config : GrantHost.Config
 
-	## Zero capability grants. Use this default for pure UI and vector apps.
+	## Request no capabilities. Standard controls and vector graphics work with this setting.
 	none : Config
 	none = GrantHost.config([])
 
@@ -163,7 +162,7 @@ Grants := [].{
 		GrantHost.grant(|| GrantHost.notifications!(grant))
 	}
 
-	## Enable user-confirmed native Windows printing via `PrintDlgExW` (`Print`).
+	## Let the user preview and print a view or a sequence of pages with `Print`.
 	print : Grant
 	print = GrantHost.grant(GrantHost.print!)
 

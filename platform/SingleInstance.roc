@@ -3,14 +3,13 @@ import Engine
 import FileInternal
 import ServiceWire
 
-## Single-instance session coordination and warm-launch activation forwarding.
+## Forward later launches to the running app in the same Windows user session.
 ##
-## **When to use:** Run only one instance of an app per Windows user session and
-## forward subsequent launches (custom protocol URIs and Explorer-opened files)
-## into the running instance.
-## **Where to start:** Add `Grants.single_instance({ app_id: "Acme.App" })` to
-## `grants`, declare `url_schemes` and/or `launch_files` on `Engine.ProgramProps`,
-## and subscribe with `SingleInstance.activations`.
+## **When to use:** You want one instance to handle files opened in Explorer
+## or links that use a custom URL scheme.
+## **Where to start:** Add `Grants.single_instance({ app_id: "Acme.App" })`.
+## Declare `url_schemes` or `launch_files` on `Engine.ProgramProps` and
+## subscribe with `SingleInstance.activations`.
 SingleInstance := [].{
 
 	## Activation forwarded from a subsequent launch of the application.

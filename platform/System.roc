@@ -4,12 +4,13 @@ import JobInputHost
 import ServiceWire
 import WaitHost
 
-## Native Windows clocks, regional presentation, secure entropy, and machine identity.
+## Read clocks and regional settings, measure text and generate random bytes.
 ##
-## **When to use:** Read monotonic or wall clocks, query Windows regional
-## settings, format timestamps, draw CSPRNG bytes, or sleep in worker tasks.
-## **Where to start:** No grant is required. Call `System.monotonic`,
-## `System.regional_settings`, `System.format_timestamps`, or `System.sleep!`.
+## **When to use:** Measure elapsed time, format timestamps or size a layout
+## using the Windows UI font.
+## **Where to start:** Call `System.monotonic` or `System.regional_settings`
+## without a grant. Run `System.measure_labels!` and `System.sleep!` in a
+## worker with `Grants.workers`.
 System := [].{
 
 	## Shape a batch of labels in a worker using the system UI face and tabular

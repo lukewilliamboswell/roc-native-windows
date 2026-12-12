@@ -9,12 +9,13 @@ import ServiceWire
 import SystemFacts
 import Ui
 
-## Retained 2D vector graphics, layered data visualization, and planar geometry.
+## Draw vector graphics in layers that support pan and zoom.
 ##
-## **When to use:** Rendering vector graphics, maps, plots, node graphs, or large
-## interactive mark layers with GPU-cached pan/zoom and screen-reader companion tables.
-## **Where to start:** Mount a surface with `Canvas.view`, build vector paths with
-## `Canvas.Geometry.build` / `Canvas.Geometry.from_svg`, and pair with `Canvas.data_table`.
+## **When to use:** You want to position your own marks, draw a map or let
+## users explore a large graph.
+## **Where to start:** Create paths with `Canvas.Geometry.build` or
+## `Canvas.Geometry.from_svg` and display them with `Canvas.view`. Give
+## screen reader users the same data in `Canvas.data_table`.
 Canvas := [].{
 
 	## Planar vector geometry (`RGEO v1`), SVG path parsing, and unit symbols.

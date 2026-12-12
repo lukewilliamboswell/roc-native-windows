@@ -1,24 +1,13 @@
-## Native Windows desktop platform built on DirectComposition, Fluent 2,
-## and `roc-signals`.
+## Build desktop apps for Windows x64 and ARM64 in Roc.
 ##
-## ## Where to Start
+## Import modules from the platform, for example `import pf.Ui`.
+## Define `main` with `Engine.program` or `Engine.program_store`, build
+## a window with `Ui.window` and export a `grants` configuration.
 ##
-## - **Tier 1 (Core — every app):** `Engine` (reactive state, tables, effects,
-##   and app lifecycle), `Ui` (Fluent 2 controls, layout, dialogs, and
-##   `Ui.asset`), and `Grants` (startup capability grants; default to
-##   `grants = Grants.none`).
-## - **Tier 2 (Rich UI & Data — pure Roc, zero grants):** `Canvas` (retained
-##   2D vector graphics and `Canvas.Geometry`), `Charts` (statistical and micro
-##   charts plus `Charts.Core`), `Plots`, `Viz`, `Diagrams`, `Evidence`, `Reports`, `Dashboard` (adaptive shell, breakpoints,
-##   density scoping, overlays, KPI widgets, and status bar), `Format`
-##   (synchronous locale formatting and CSV), `Forms` (form layout, `Check`
-##   validation, `number_box`, searchable choice, `date_range_picker`,
-##   `masked_text_field`, `UndoStack`, and `wizard`), and `GeoMap` (accessible
-##   thematic maps).
-## - **Tier 3 (Opt-in OS & Workers):** `Audio`, `Files`, `Clipboard`, `Cmd`, `Hid`, `Serial`, `Pty`, `Sqlite`, `Tcp`,
-##   `Tray`, `Notifications`, `Print`, `SingleInstance`, `System`, `Telemetry`, `Video`, and `Worker`.
-## - **Low-Level Extensibility:** `Advanced` (`Primitives`, `Tokens`,
-##   `Overlay`, `Layout`, `Wire`) for custom controls and handwritten codecs.
+## Use `Grants.none` when the app needs no grants. Check each module's
+## requirements before adding a capability with `Grants.use`. For example,
+## a chart can draw without grants, but saving it through a Windows file
+## dialog requires `Grants.files`.
 platform ""
 	requires {
 		[Store : st] for main : Engine.Program(st),

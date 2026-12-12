@@ -5,37 +5,31 @@ import HandleWire
 import ServiceWire
 import TcpHost
 
-## Endpoint-granted TCP and TLS connections from background worker tasks.
+## Open TCP and TLS connections from worker tasks.
 ##
-## **When to use:** Speak custom TCP or verified TLS protocols to declared hosts
-## from a worker task when HTTP (`Engine.http`) is not enough.
-## **Where to start:** Add `Grants.tcp({ endpoints: [...] })` and `Grants.workers`
-## to `grants`, then dial with `Tcp.connect_tls!` (or `Tcp.connect!`).
+## **When to use:** The server uses a protocol that `Engine.http` cannot speak.
+## **Where to start:** Add `Grants.workers` and use `Grants.tcp` to list
+## the allowed endpoints. Call `Tcp.connect_tls!` for TLS or `Tcp.connect!`
+## for plain TCP. Outside a worker task, these operations return `WrongContext`.
 ##
-## An app lists the endpoints it may reach with `Grants.tcp`; a
-## connect to anything else answers `NotGranted` before any name is
-## looked up or socket made. Lead with `connect_tls!`: it is encrypted and
-## verified from the first byte, against the Windows certificate store and
-## any `extra_roots`, with no way to turn verification off.
+## The host checks the requested endpoint before looking up a name or
+## opening a socket. An unlisted endpoint returns `NotGranted`. TLS verifies
+## the server against the Windows certificate store and any `extra_roots`
+## you supply. You cannot disable verification.
 ##
-## A `Connection` is a host-owned handle. A task may return it in its
-## answer, the page may keep it in state, and a later task may be sent it
-## and carry on mid-conversation, TLS session included. It moves with each
-## send: the sender's copy answers `Closed` afterwards. The handle carries
-## the authority to talk to its endpoint, which was checked at connect, so
-## hand a connection only to code you would let talk to that server.
+## A task can return a [Connection] to the UI. Store it in app state and
+## send it to another task to continue the same session, including TLS.
+## Each send transfers ownership. The sender's copy returns `Closed`.
+## Only send the handle to code you trust to talk to that server. The host
+## does not pool connections. If your protocol allows reuse, keep a list
+## of available connections in app state.
 ##
-## The host does not pool connections: it cannot know what a protocol has
-## bound to one (a login, a transaction, a selected mailbox). A pool is a
-## list of connections in the app's state.
-##
-## Every call waits without holding a worker thread. Each read is bound to
-## 1 MiB (`TooLarge`), each read or write by `io_timeout`, and the whole
-## connect (lookup, every address, the handshake) by `connect_timeout`.
-## Outside a worker task every call answers `WrongContext` and does
-## nothing. A task that has used a connection is never run again from the
-## start: if the host must stop it for memory it answers
-## `Lost(Interrupted)`.
+## `connect_timeout` covers name lookup, all address attempts and the
+## handshake (5 seconds by default). `io_timeout` applies to each read or
+## write (30 seconds by default). A single read over 1 MiB returns
+## `TooLarge`. A waiting call releases the worker thread. Once a job uses
+## a connection, the host cannot safely restart it. If memory pressure
+## forces it to stop, the job returns `Lost(Interrupted)`.
 Tcp := [].{
 
 	## Where to connect. `extra_roots` adds trusted roots (PEM

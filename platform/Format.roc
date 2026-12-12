@@ -1,16 +1,13 @@
 import Csv
 import System
 
-## Synchronous, pure, locale-aware formatting for numbers, currencies, compact SI
-## quantities, percentages, deltas, byte counts, durations, UTC civil dates, and
-## RFC 4180 CSV/TSV export.
+## Format values and export delimited text in Roc.
 ##
-## **When to use:** Formatting KPI values, chart axes, tooltips, timestamps, and
-## data-table CSV/TSV exports synchronously without async host round-trips.
-## **Where to start:** Pass a built-in preset like `Format.en_us` or a live
-## `System.LocaleInfo` from `System.locale_info` into `Format.number`,
-## `Format.compact`, `Format.currency`, `Format.delta`, `Format.date_iso`, or
-## `Format.csv_table`.
+## **When to use:** Format chart labels, timestamps or currency amounts
+## while building a view, or turn a table into CSV or TSV.
+## **Where to start:** Choose a preset such as `Format.en_us` or request
+## the Windows user's settings with `System.locale_info`. Pass the locale
+## in the options for `Format.number` or `Format.currency`.
 Format := [].{
 
 	## Windows user locale formatting conventions returned by `System.locale_info`.

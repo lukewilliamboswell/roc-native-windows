@@ -11,22 +11,13 @@ import FormsNumber
 import FormsValidation
 import Primitive
 
-## Fluent 2 form layout, validation, numeric/masked/searchable inputs,
-## date-range and date-time pickers, undo/redo history, and multi-step wizards.
+## Group inputs, check values and track unsaved edits.
 ##
-## **When to use:** Any data-entry workflow beyond basic `Ui.text_field` and
-## `Ui.combo_box` inputs—horizontal or multi-column form grids, multi-field
-## validation with `Forms.Check` and dirty-leave guards, locale-aware `Decimal`
-## `number_box` controls, searchable combos and `tag_picker` chips,
-## `date_range_picker` and `date_time_picker`, `masked_text_field`, bounded
-## `UndoStack`, and `wizard` flows.
-##
-## **Where to start:** Wrap inputs in `Forms.field` and `Forms.section`, validate
-## your model with `Forms.Check` (`{ ... }.Forms.Check` with `Check.required`,
-## `Check.email`, `Check.range_i64`), track dirty and touched state with
-## `Forms.FormMeta` and `Forms.dirty_guard`, or drop in specialized controls like
-## `Forms.number_box`, `Forms.searchable_combo_box`, `Forms.tag_picker`,
-## `Forms.date_range_picker`, `Forms.masked_text_field`, and `Forms.wizard`.
+## **When to use:** You need fields that depend on each other, specialized
+## inputs such as `Forms.number_box`, or a form with several steps.
+## **Where to start:** Group fields with `Forms.field` and `Forms.section`.
+## Validate the model with `Forms.Check` and use `Forms.dirty_guard` to
+## warn before leaving a form with unsaved changes.
 Forms := [].{
 
 	# =========================================================================

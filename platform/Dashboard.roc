@@ -8,16 +8,13 @@ import IconInternal
 import Primitive
 import Ui
 
-## Adaptive application shell, responsive breakpoints, density scoping, overlays,
-## KPI widgets, and interactive Fluent 2 status bar.
+## Adapt a window's layout and navigation to its width.
 ##
-## **When to use:** Building multi-pane desktop dashboards, toolbars, navigation
-## shells, command palettes, slide-over drawers, passive toasts, KPI cards, gauges,
-## or an interactive window status bar.
-## **Where to start:** Pass `Dashboard.breakpoint_queries` in `Engine.program_store`,
-## derive the initial class with `Dashboard.initial_breakpoint`, compose your shell
-## with `Dashboard.navigation_view` and `Dashboard.command_bar`, and dock
-## `Dashboard.status_bar` and `Dashboard.toast_stack` on `Ui.window`.
+## **When to use:** You need a navigation pane, command bar, status bar or
+## a dashboard whose panels change at different window widths.
+## **Where to start:** Pass `Dashboard.breakpoint_queries` to
+## `Engine.program_store` and call `Dashboard.initial_breakpoint` with
+## the boot facts. Use the result to lay out `Dashboard.navigation_view`.
 Dashboard := [].{
 
 	# =========================================================================

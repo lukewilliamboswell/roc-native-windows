@@ -15,17 +15,13 @@ import Primitive
 import SystemFacts
 import Ui
 
-## Fluent 2 statistical charts, inline micro-charts, interactive legends,
-## dashboard chart cards, and analytical primitives (`Charts.Core`).
+## Draw charts in Fluent 2 controls or share a chart plan with other views.
 ##
-## **When to use:** Rendering KPI sparklines, line, area, bar, histogram, scatter,
-## bubble, donut, pie, heatmap, waterfall, box, or Gantt charts, or composing
-## custom plots with automatic light, dark, and High Contrast theme updates and no
-## capability grants.
-## **Where to start:** Mount a micro-chart (`Charts.sparkline`, `Charts.bullet_chart`)
-## or core chart (`Charts.line_chart`, `Charts.bar_chart`, `Charts.donut_chart`),
-## wrap it in `Charts.chart_card` with `Charts.legend`, or reach into `Charts.Core`
-## for scales, nice ticks, decimation, and SVG export.
+## **When to use:** Plot a series, compare values or add a sparkline to a
+## table cell. Drawing charts requires no grants.
+## **Where to start:** Use `Charts.line_chart` for a series or
+## `Charts.sparkline` for a compact trend. To link a bar chart to a table
+## or export the same bars as SVG, start with `Charts.bar_plan`.
 Charts := [].{
 
 	## Analytical math, scales, ticks, binning, decimation, geometry builders,

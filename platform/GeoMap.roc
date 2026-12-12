@@ -7,15 +7,13 @@ import Primitive
 import SystemFacts
 import Ui
 
-## Data-agnostic thematic geographic map widget with WCAG 2.2 / CVD-verified
-## palettes, declarative spatial layers, HUD chrome, and companion table twin.
+## Display projected geographic data and pair it with an accessible table.
 ##
-## **When to use:** Rendering interactive choropleths, proportional symbols,
-## origin-destination flow corridors, categorical coverage layers, or
-## world-anchored raster underlays paired with an accessible data table.
-## **Where to start:** Pass projected `Canvas.GeometrySource` layers and
-## viewport state to `GeoMap.map`, verify custom color ramps with
-## `GeoMap.audit_palette`, and pair a `SplitTableTwin` for `F6` / `Enter`-to-zoom.
+## **When to use:** Shade regions by value, size symbols by quantity or
+## show flows between locations.
+## **Where to start:** Pass layers and viewport state to `GeoMap.map`.
+## Check custom colors with `GeoMap.audit_palette`. With `SplitTableTwin`,
+## users can press F6 to switch views and Enter to zoom to a row's feature.
 GeoMap := [].{
 
 	# --- Core Entry Point & Top-Level Props ---

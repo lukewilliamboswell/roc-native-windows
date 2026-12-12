@@ -8,117 +8,109 @@ import engine.WireCodec
 
 ## Background Roc tasks, streaming tasks, and prepared stateful workers.
 ##
-## **When to use:** Offload CPU-heavy work, file streaming, subprocesses (`Cmd`),
-## TCP/TLS I/O (`Tcp`) or SQL (`Sqlite`) off the UI thread.
+## **When to use:** Keep expensive calculations, file streaming, subprocesses,
+## network requests and SQL queries off the UI thread.
 ## **Where to start:** Add `Grants.workers` to `grants`, declare a task with
-## `Worker.task` or `Worker.stream`, register it via `Program.with_workers`, and
-## bind it to UI state with `Worker.resource`.
+## `Worker.task` or `Worker.stream`, and register it with `Program.with_workers`.
+## Use `Worker.resource` for one result or `Worker.stream_resource` for updates.
 ##
-## A [Task] is a name and a function `run!` from an input to a `Try` of an
-## output and the task's own error, made with `task` from a props record.
-## The app lists each task's `registration` in `Program.with_workers`, and
-## an effect site asks for a job with `request`; the answer comes back as an
-## ordinary result, read with `result`. `resource` wraps both in a resource that
-## follows the answers for an input, for the common case of showing a value
-## computed from other values.
+## Each run of a [Task] is a job. Give the task a unique name and a
+## `run!` function that returns `Ok(output)` or `Err(error)`. For example,
+## a word counter can use `run!: |text| Ok(count_words(text))`. Register
+## a task named `count` once with `.with_workers([count.registration()])`.
+## Use `request` and `result` to handle a job explicitly, or `resource` to
+## keep the view up to date as the input changes.
 ##
-## `run!` may be a plain calculation (`run!: |text| Ok(count_words(text))`)
-## or it may call the platform's hosted effects on the files its input
-## holds: read them (`file.read!`, `file.contents!`) and write new files
-## (`Files.build!`, from the platform's `Files` module), which its answer
-## may hold. A job's files carry its effects, which the platform hands them
-## when the job starts. A writable snapshot arrives as a read-only file.
-## Keep its save target on the page and save the job's output from a
-## result turn. A task, but not a preparation, may also wait on the outside
-## world: sleep (`System.sleep!`), talk over a connection (`Tcp`) or
-## run another program (`Cmd`). A job reports nothing until it
-## answers, unless it is a streaming task's (below).
+## **What a job can use**
 ##
-## The page and each worker run the same compiled module, so both know the
-## types of every task: inputs, outputs and errors cross as `Advanced.Wire`
-## payloads the compiler derives, and an app writes no codec. A type crosses
-## if it is `Advanced.Wire.Sendable`: numbers, `Bool`, `Str`, lists, sets,
-## dictionaries, records, tuples, tag unions, files (as handles, never their
-## bytes), and nominal types that declare `parser_for : _` and `encoder_for : _`.
-## Functions, states and signals do not, and using one is a compile error at
-## the task's declaration. Send bulk bytes as `Advanced.Wire.Bytes`, which
-## crosses as one block. A task that cannot fail names its error [Never].
+## A worker runs the same compiled module as the UI in a separate instance.
+## The host can reuse that instance for later jobs. An optional [Preparation]
+## builds state that several tasks can read. Reusing that state can change
+## how long the job takes. The result must stay the same.
 ##
-## One execution of a task is a job, and a job runs in an instance that
-## shares nothing with the page but the input it is sent, possibly one that
-## ran other jobs before. A job is stopped when its site is disposed (unless
-## the task says `on_dispose: Keep`), when a `watch_latest` or `resource` site moves
-## on to a newer input, or when its timeout expires: a job still waiting
-## for a worker is dropped, and a running one is stopped promptly at an
-## arbitrary point in the job with no cooperation API to write. On Windows
-## ARM64 the host does not interrupt a job by the clock unless the app's
-## environment sets `ROC_WINDOWS_ARM64_PREEMPT=1`: a job looping
-## without allocating, waiting or calling an effect is stopped only when it
-## next does one, and holds its worker thread until then (see
-## "Stopping a job that never yields" in the architecture guide). No code of
-## the job runs afterwards (Roc has no finalizers to skip), and the files it
-## was building are discarded. A task that says `on_cancel: Finish` instead
-## lets a cancelled job complete at background priority and drops its answer,
-## though under memory pressure a cancelled `Finish` job is abandoned rather
-## than re-queued.
+## Pass inputs, outputs and errors that implement `Advanced.Wire.Sendable`.
+## The compiler derives the codecs for numbers, `Bool`, `Str`, lists, sets,
+## dictionaries, records, tuples, tag unions and files. Nominal types declare
+## `parser_for : _` and `encoder_for : _`. Use `Advanced.Wire.Bytes` to send
+## a block of bytes and [Never] for a task that cannot return an error.
+## Functions, states and signals cause a compile error at the task declaration.
 ##
-## Under memory pressure the host may stop a running or paused job and
-## re-execute it from the start (keeping its input). Only the last run's
-## answer and files are seen. Time spent waiting and in earlier runs counts
-## against `timeout`, so a job that would have finished without a restart can
-## answer `Timeout`. A job that has called an effect that waits on the outside
-## world is never re-executed, because it may already have acted there: if
-## the host must stop it for memory, it answers `Lost(Interrupted)`, and the
-## host stops jobs that can run again first. While a job waits it holds no
-## worker thread and no admission slot, only the memory it has used (tens of
-## KiB for a small job), and up to 10,000 jobs may wait at once. A job is
-## never stopped for memory while it waits. `Files.build!` in a job that holds
-## all the handles it may, with some it dropped still closing, waits for one
-## to close, and is such a wait.
-## A crash in a job is `Lost(AppCrash)`; exceeding
-## `memory_limit`, or the OS refusing memory, is `Lost(OutOfMemory)`.
-## A stopped or failed job loses the files it was building. SQLite
-## interrupts a running statement on stop or timeout. Database changes
-## already committed persist, even if the job never delivers its answer.
+## Files cross as handles. A job can call `file.read!` or `file.contents!`
+## on its inputs and return a new file built with `Files.build!`. A writable
+## snapshot arrives read-only. Keep the save target in the UI and save the
+## output when the result arrives. Tasks can also call `System.sleep!`, use
+## `Tcp` or run a program with `Cmd`. Preparations cannot perform those waits.
 ##
-## A [StreamTask], made with `stream`, is a task whose `run!` answers a
-## builtin `Stream` of updates instead of one output. Its job pulls the
-## stream one item at a time and sends each update to the page as it comes;
-## the page sees every update as its own turn, in order, and then the end.
-## `run!` answering `Err` means the stream never started (`NotStarted`); an
-## item that is `Err` ends it part way (`Failed`), after the updates before
-## it. Updates are bytes only: an update that holds a file is a contract
-## error in the job. Each open stream holds one slot of the engine's
-## in-flight bound until it ends. The host buffers a few updates (eight, or
-## 4 MiB) the page has not read; past that the job waits in its next
-## update, holding no worker thread or admission slot, unless the task
-## keeps only the `Latest` update, in which case it never waits and a page
-## that falls behind skips to the newest. Disposing the site stops the job,
-## as for any task, and drops what it buffered. `stream_resource` shows a
-## stream: the newest update, how many came, and how it ended. Write
-## `Stream.map` with a lambda (`.map(|line| parse(line))`): it takes an
-## effectful function, and a named pure one is a type error.
+## **Streaming results**
 ##
-## A [Preparation] is an optional shared step, from an input to a state that
-## several of its tasks read; a worker may keep that state between jobs,
-## which changes how long an answer takes and never what it is.
+## A [StreamTask] returns a `Stream`. By default the UI receives each update
+## in order, one turn per item, followed by the end of the stream.
+## If `run!` returns `Err`, the stream reports `NotStarted`. An `Err` item ends
+## the stream with `Failed` after the preceding updates. Sending a file
+## in an update is a contract error. When mapping a stream, use a lambda
+## such as `.map(|line| parse(line))`. `Stream.map` expects an effectful
+## function and rejects a named pure function.
+##
+## Each stream takes one in-flight slot until it ends. The host buffers up
+## to eight unread updates or 4 MiB. Once the buffer fills, the job waits
+## on its next update and releases its worker thread and admission slot.
+## Use `Latest` to skip older updates when the UI falls behind. The job then
+## continues without waiting for the UI. Disposing the subscription drops
+## buffered updates. `stream_resource` exposes the latest update, the count
+## and how the stream ended.
+##
+## **Cancellation and timeouts**
+##
+## By default, disposing the requesting view cancels its job. Use
+## `on_dispose: Keep` to keep it running. A new input to `watch_latest`
+## or `resource` also cancels the previous request. The host drops queued
+## jobs and can stop running jobs without a cancellation check in `run!`.
+## With `on_cancel: Finish`, a running job continues at background priority
+## and the host discards its result. The host can abandon that job under
+## memory pressure. A timeout stops the job even with `Finish`.
+##
+## On Windows ARM64, a loop that never allocates, waits or calls an effect
+## can hold a worker thread after cancellation. By default the host stops
+## it at the next such operation. Set `ROC_WINDOWS_ARM64_PREEMPT=1` in the
+## app's environment to enable clock interrupts.
+##
+## Stopped jobs run no further code. Roc has no finalizers to skip.
+## The host discards unfinished files when a job stops or fails. Stopping
+## a job or reaching its timeout interrupts a running SQLite statement.
+## Committed changes persist even if the UI never receives a result.
+##
+## **Memory pressure**
+##
+## The host can restart a running or paused job with its original input.
+## Only the final run returns files and a result. The timeout includes time
+## spent waiting and all earlier runs. A job that has called an effect
+## that waits on the outside world may already have changed something.
+## The host restarts other jobs first and reports `Lost(Interrupted)` if it
+## has to stop this one.
+##
+## Up to 10,000 jobs can wait at once by default. A waiting job retains
+## its memory but releases its worker thread and admission slot. The host
+## does not stop it for memory while it waits. At the file handle limit,
+## `Files.build!` can wait for a dropped handle to finish closing.
+## A crash returns `Lost(AppCrash)`. Exceeding `memory_limit` or failing
+## to allocate memory returns `Lost(OutOfMemory)`.
 Worker := [].{
 
-	## Why a job has no output: the task answered with its own `error`
-	## (`Failed`), its timeout expired and it was stopped (`Timeout`), the
-	## in-flight bound turned the request away (`Refused`), its input or its
-	## answer nested containers deeper than a payload may hold, 128 levels of
-	## lists, sets, dictionaries, records, tuples, tags with a payload and
-	## files (`TooDeep`: nothing was sent, or nothing answered, and the
-	## worker and its prepared state are kept), its input or its answer
-	## held a dictionary with more than one NaN key, which a payload cannot
-	## tell apart (`NanKeys`, likewise), its answer held more than
-	## 64 files (`TooManyFiles`: nothing was answered, the worker is kept, and
-	## the files stay the job's), or the worker could not run
-	## it or failed running it (`Lost`, with the fault class; the diagnostic
-	## goes to the page's console). `Lost(ResourceLimit)` includes a request
-	## or a job that exceeded a file attachment limit. A crash in a job is `Lost`, never
-	## `Failed`: `Failed` is only what `run!` chose to answer.
+	## Handle the task's own errors separately from scheduling and worker failures.
+	##
+	## - `Failed(error)` carries the error that `run!` returned.
+	## - `NotGranted` means the app lacks permission to run workers.
+	## - `Timeout` means the deadline expired. `Refused` means the engine
+	##   reached its in-flight request limit.
+	## - `TooDeep` means the input or result exceeded 128 nested levels of
+	##   lists, sets, dictionaries, records, tuples, tags with a payload or files.
+	## - `NanKeys` means a dictionary contained multiple NaN keys that the
+	##   codec cannot distinguish.
+	## - `TooManyFiles` means a result contained more than 64 files. The job
+	##   keeps ownership of them. These three encoding errors leave the worker
+	##   and its prepared state available for reuse.
+	## - `Lost` carries a worker fault. Check the console for the diagnostic.
+	##   `Lost(ResourceLimit)` includes file attachment limits on a request or job.
 	Error(error) : [Failed(error), NotGranted, Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)]
 
 	## The error of a task that cannot fail: a type with no values.
@@ -337,7 +329,6 @@ Worker := [].{
 	## Like other subscriptions, this takes one slot of the engine's
 	## `max_inflight` bound (32 by default; see `Engine.program_boot`), and
 	## answers `Refused` if the bound is already full.
-	## Uses service kind 23 (`WorkerRuntime.capacity_kind`).
 	capacity : {} -> Engine.Ask(Capacity, [Refused])
 	capacity = |_| EngineHost.service_ask(
 		{
