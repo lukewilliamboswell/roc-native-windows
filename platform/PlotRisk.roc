@@ -1,3 +1,4 @@
+import Radix
 import PlotFrame as Frame
 import Viz
 
@@ -211,13 +212,7 @@ compare_cases = |props, order| {
 when_ordered : List(PlotRisk.Scenario), [ByImpact, AsProvided] -> List(PlotRisk.Scenario)
 when_ordered = |rows, order| match order {
 	AsProvided => rows
-	ByImpact => rows.sort_with(
-		|a, b| {
-			left = (a.high_case - a.low_case).abs()
-			right = (b.high_case - b.low_case).abs()
-			if (left > right) Before else if (left < right) After else Same
-		},
-	)
+	ByImpact => Radix.order(rows, |scenario| U64.highest - Radix.float((scenario.high_case - scenario.low_case).abs()))
 }
 
 ## Decreasing models keep their endpoint order after sensitivity ranking.

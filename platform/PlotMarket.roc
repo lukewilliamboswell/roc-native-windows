@@ -1,3 +1,4 @@
+import Radix
 import PlotFrame as Frame
 import Viz
 
@@ -57,7 +58,7 @@ PlotMarket := [].{
 		y = { low: bounds.low, high: bounds.high, start: frame.height - 40, end: 30.0.F32 }
 		x = { low: 0.0.F64, high: $total, start: 60.0.F32, end: frame.width - 14 }
 		zero = Frame.project(y, 0)
-		sorted = props.items.sort_with(|a, b| if (a.unit_cost < b.unit_cost) Before else if (a.unit_cost > b.unit_cost) After else Same)
+		sorted = Radix.order(props.items, |item| Radix.float(item.unit_cost))
 		var $marks = Frame.x_labels(frame, { scale: x, y: frame.height - 25 }).concat(Frame.y_labels(frame, y))
 			.append(Frame.text("Cumulative ${props.unit}", { x: (x.start + x.end) * 0.5, y: frame.height - 9, align: Mid }))
 		var $rows = []
@@ -95,41 +96,77 @@ Allocation : { key : Str, label : Str, volume : F64, rect : Viz.Rect }
 
 Block : { items : List(PlotMarket.Share), total : F64, rect : Viz.Rect }
 
-## Use an explicit stack so skewed volume distributions do not consume the call stack.
-allocate : Block, [Columns, Tiles, Strips] -> List(Allocation)
-allocate = |root, mode| {
-	var $stack = [root]
-	var $out = []
-	while !$stack.is_empty() {
-		block = $stack.last() ?? crash "allocate: nonempty block stack required"
-		$stack = $stack.drop_last(1)
-		rect = block.rect
-		match block.items {
-			[] => {}
-			[one] => {
-				$out = $out.append({ key: one.key, label: one.label, volume: one.volume, rect })
-			}
-			[first, ..] => {
-				var $mass = first.volume
-				var $cut = 1.U64
-				if mode == Tiles {
-					while $mass < block.total * 0.5 and $cut < block.items.len() - 1 {
-						item = block.items.get($cut) ?? crash "allocate: cut inside volume list"
-						$mass = $mass + item.volume
-						$cut = $cut + 1
+## Pair adjacent volumes from the bottom up. On the way down each
+## rectangle has at most two children and only needs their cached sums.
+## A level has half as many nodes as the previous level, rounded up.
+tiles : Block -> List(Viz.Rect)
+tiles = |root| {
+	var $levels = [root.items.map(|item| item.volume)]
+	var $count = root.items.len()
+	while $count > 1 {
+		previous = $levels.last() ?? crash "first level exists"
+		var $parents = []
+		var $i = 0.U64
+		while $i < $count {
+			left = previous.get($i) ?? crash "leaf within level"
+			right = previous.get($i + 1) ?? 0
+			$parents = $parents.append(left + right)
+			$i = $i + 2
+		}
+		$count = $parents.len()
+		$levels = $levels.append($parents)
+	}
+	var $rects = [root.rect]
+	var $next = $levels.len() - 1
+	while $next > 0 {
+		$next = $next - 1
+		volumes = $levels.get($next) ?? crash "child level exists"
+		var $children = []
+		for rect in $rects {
+			left = volumes.get($children.len()) ?? crash "every tile has a child"
+			match volumes.get($children.len() + 1) {
+				Err(_) => {
+					$children = $children.append(rect)
+				}
+				Ok(right) => {
+					ratio = (left / (left + right)).to_f32_wrap()
+					if rect.w >= rect.h {
+						dx = rect.w * ratio
+						$children = $children.append({ ..rect, w: dx }).append({ ..rect, x: rect.x + dx, w: rect.w - dx })
+					} else {
+						dy = rect.h * ratio
+						$children = $children.append({ ..rect, h: dy }).append({ ..rect, y: rect.y + dy, h: rect.h - dy })
 					}
 				}
-				ratio = if (block.total <= 0) 0.0.F32 else ($mass / block.total).min(1.0).to_f32_wrap()
-				halves = if mode == Strips or (mode == Tiles and rect.w >= rect.h) {
-					dx = rect.w * ratio
-					{ front: { ..rect, w: dx }, back: { ..rect, x: rect.x + dx, w: rect.w - dx } }
-				} else {
-					dy = rect.h * ratio
-					{ front: { ..rect, h: dy }, back: { ..rect, y: rect.y + dy, h: rect.h - dy } }
-				}
-				$stack = $stack.append({ items: block.items.drop_first($cut), total: block.total - $mass, rect: halves.back })
-					.append({ items: block.items.take_first($cut), total: $mass, rect: halves.front })
 			}
+		}
+		$rects = $children
+	}
+	$rects
+}
+
+## Sequential slices share exact boundaries. Only the treemap needs a hierarchy.
+allocate : Block, [Columns, Tiles, Strips] -> List(Allocation)
+allocate = |root, mode| {
+	if mode == Tiles {
+		rects = tiles(root)
+		return root.items.map_with_index(|item, i| { key: item.key, label: item.label, volume: item.volume, rect: rects.get(i) ?? crash "one rectangle per input" })
+	}
+	rect = root.rect
+	var $mass = 0.0.F64
+	var $last = 0.0.F32
+	var $out = []
+	for item in root.items {
+		$mass = $mass + item.volume
+		ratio = ($mass / root.total).min(1.0).to_f32_wrap()
+		if mode == Strips {
+			x = rect.w * ratio
+			$out = $out.append({ key: item.key, label: item.label, volume: item.volume, rect: { ..rect, x: rect.x + $last, w: x - $last } })
+			$last = x
+		} else {
+			y = rect.h * ratio
+			$out = $out.append({ key: item.key, label: item.label, volume: item.volume, rect: { ..rect, y: rect.y + $last, h: y - $last } })
+			$last = y
 		}
 	}
 	$out

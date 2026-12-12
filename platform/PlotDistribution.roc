@@ -1,4 +1,5 @@
 import Format
+import Radix
 import PlotFrame as Frame
 import Viz
 
@@ -110,7 +111,7 @@ PlotDistribution := [].{
 }
 
 sorted : List(PlotDistribution.Observation) -> List(PlotDistribution.Observation)
-sorted = |observations| observations.sort_with(|a, b| if (a.value < b.value) Before else if (a.value > b.value) After else Same)
+sorted = |observations| Radix.order(observations, |obs| Radix.float(obs.value))
 
 empirical : PlotDistribution.EmpiricalProps, [Quantile, Cumulative] -> Try(Viz.Plan, Frame.Error)
 empirical = |props, kind| {
@@ -197,16 +198,31 @@ samples = |props, mode| {
 			}
 			$marks = $marks.append(Viz.Mark.{ shape: Dot({ x: layout.center, y: $y, r: (slot * 0.25).min(4) }), token, key: sample.key, label, part: "median" })
 		} else {
-			var $lanes = []
+			# Sorted x positions form a queue. Each lane enters and leaves
+			# the active interval once per displayed observation.
+			var $placed = []
+			var $first = 0.U64
+			var $available = []
+			var $next = 0.U64
 			var $hidden = 0.U64
 			var $idx = 0.U64
 			for obs in ordered {
 				px = Frame.project(axis, obs.value)
 				var $lane = 0.U64
 				if mode == Swarm {
-					while $lane < $lanes.len() and ($lanes.get($lane) ?? px) > px - 7 {
-						$lane = $lane + 1
+					while $first < $placed.len() {
+						occupied = $placed.get($first) ?? crash "active lane in queue"
+						if occupied.x > px - 7 {
+							break
+						}
+						$available = $available.append(occupied.lane)
+						$first = $first + 1
 					}
+					if $first == $placed.len() {
+						$next = 0
+						$available = []
+					}
+					$lane = $available.last() ?? $next
 				} else {
 					$lane = ($idx * 3) % 7
 				}
@@ -215,12 +231,12 @@ samples = |props, mode| {
 					$hidden = $hidden + 1
 				} else {
 					if mode == Swarm {
-						if $lane == $lanes.len() {
-							$lanes = $lanes.append(px)
+						if $available.is_empty() {
+							$next = $next + 1
+						} else {
+							$available = $available.drop_last(1)
 						}
-						else {
-							$lanes = $lanes.set($lane, px) ?? crash "swarm: lane exists"
-						}
+						$placed = $placed.append({ lane: $lane, x: px })
 					}
 					y = $y + if (mode == Swarm) dy else dy.max(-slot * 0.42).min(slot * 0.42)
 					$marks = $marks.append(Viz.Mark.{ shape: Dot({ x: px, y, r: 3 }), token, key: obs.key, series: sample.key, label: "${sample.label} · ${Frame.number(frame, obs.value)}" })
