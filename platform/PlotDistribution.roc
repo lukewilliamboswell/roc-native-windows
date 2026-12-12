@@ -21,7 +21,7 @@ PlotDistribution := [].{
 	strip : SampleProps -> Try(Viz.Plan, Frame.Error)
 	strip = |props| samples(props, Strip)
 
-	## Fill the closest free lane for each mark, preserving the quantitative axis.
+	## Reuse lanes as marks clear the horizontal gap. Restart at the center after each cluster.
 	beeswarm : SampleProps -> Try(Viz.Plan, Frame.Error)
 	beeswarm = |props| samples(props, Swarm)
 
