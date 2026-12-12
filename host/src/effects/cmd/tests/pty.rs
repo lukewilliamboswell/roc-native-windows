@@ -160,10 +160,19 @@ fn powershell_observes_a_console_and_the_new_dimensions() {
     Jobs::new(1).run(false, move || {
         let request = command("powershell.exe", &[
             "-NoLogo", "-NoProfile", "-Command",
-            "$line = Read-Host; $size = $Host.UI.RawUI.WindowSize; Write-Host ($line + ':' + $size.Width + 'x' + $size.Height + ':' + [Console]::IsOutputRedirected) -ForegroundColor Green",
+            "$line = Read-Host -Prompt 'ready'; $size = $Host.UI.RawUI.WindowSize; Write-Host ($line + ':' + $size.Width + 'x' + $size.Height + ':' + [Console]::IsOutputRedirected) -ForegroundColor Green",
         ]);
         let token = launch_console(&request);
         assert!(take(roc_pty_resize(token, 101, 33)).is_empty());
+        // PowerShell can discard input sent during console startup. Wait for
+        // the prompt, which ConPTY may deliver across several reads.
+        let mut prompt = Vec::new();
+        while !prompt.windows(5).any(|part| part == b"ready") {
+            match take(roc_pty_read(token)).as_slice() {
+                [0, bytes @ ..] => prompt.extend_from_slice(bytes),
+                other => panic!("console closed before the prompt: {other:?}"),
+            }
+        }
         assert!(take(roc_pty_write(token, list(b"hello\r"))).is_empty());
         *seen.lock().unwrap() = drain(token);
     });
