@@ -242,8 +242,10 @@ playback = |queue, state| match state.status {
 	_ => [cells.state.set(state)]
 }
 
-visualizing : () -> Signal(Engine.StoreRoot(_), Bool)
-visualizing = || { visual: cells.visual.signal(), reduced: cells.reduced.signal(), video: cells.queue.signal().map(|q| is_video(current(q))) }.Engine.Signal.map(|v| v.visual and !v.reduced and !v.video)
+## Reduced motion stops both the shader clock and the waveform feed.
+## Keep the selected artwork visible and the view switch available.
+motion_enabled : () -> Signal(Engine.StoreRoot(_), Bool)
+motion_enabled = || { visual: cells.visual.signal(), reduced: cells.reduced.signal(), video: cells.queue.signal().map(|q| is_video(current(q))) }.Engine.Signal.map(|v| v.visual and !v.reduced and !v.video)
 
 effects : () -> List(Elem(Engine.StoreRoot(_)))
 effects = || {
@@ -350,7 +352,7 @@ effects = || {
 			Engine.ignore({}),
 		),
 		Engine.when(
-			visualizing(),
+			motion_enabled(),
 			|| Engine.watch_latest(
 				session,
 				|s| match s {
@@ -749,13 +751,13 @@ stage = || {
 			],
 			[
 				Engine.when(
-					visualizing(),
+					cells.visual.signal(),
 					|| Ui.shader_view({
 						description: Described({ label: "Music visualization responding to bass, midrange and treble" }),
 						shader: Ui.asset("aurora"),
 						width: Fill,
 						height: 720,
-						clock: Animated({ playback: state.map(|s| if (s.status == Playing) Running else Paused), max_fps: Cap(60) }),
+						clock: Animated({ playback: state.map2(motion_enabled(), |s, motion| if (motion and s.status == Playing) Running else Paused), max_fps: Cap(60) }),
 						parameters: cells.bands.signal().map(
 							|v| [
 								{ name: "bass", value: v.bass },
@@ -1107,7 +1109,7 @@ deck = || {
 						song.map(is_video),
 						|| video_controls(),
 						|| Ui.button(
-							{ active: visualizing(), song }.Signal.map(
+							{ active: cells.visual.signal(), song }.Signal.map(
 								|v| if v.active {
 									match v.song.source {
 										Music(FileSource(_)) => "Cover"
@@ -1117,7 +1119,7 @@ deck = || {
 									"Visualize"
 								},
 							),
-							{ icon: Engine.const(IconGlyph(Codepoint(0xE9D9))), emphasis: Subtle, enabled: cells.reduced.signal().map(|reduced| !reduced), on_press: Engine.handle(|_| [cells.visual.update(|on| !on)]) },
+							{ icon: Engine.const(IconGlyph(Codepoint(0xE9D9))), emphasis: Subtle, on_press: Engine.handle(|_| [cells.visual.update(|on| !on)]) },
 						),
 					),
 				],

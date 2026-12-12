@@ -16,7 +16,7 @@ The picker accepts MP3, WAV, FLAC, AAC, M4A, OGG, WMA, MP4, M4V, MOV, MKV, WebM 
 
 ## Listen and watch
 
-**Waveform** shows peak levels across a bundled recording. Local audio gets a static **Cover** instead. **Visualize** returns to the light trails. Pausing freezes the animation. Turning off animation effects in Windows switches to the static view.
+**Waveform** shows peak levels across a bundled recording. Local audio gets a static **Cover** instead. **Visualize** returns to the light trails. Pausing freezes the animation. With animation effects off in Windows, the light trails stay still. You can still switch to the waveform or cover.
 
 Select **Signal** to watch the sun rise over a mountain lake. Each note sends a ring across the sky. The notes are one second apart so you can compare the video timecode with the seek bar. The last two digits count frames at 30 frames per second.
 
@@ -40,7 +40,7 @@ Use Tab to reach the queue, transport and sliders. Arrow keys adjust the focused
 
 `src/main.roc` owns a single queue and one playback intent. Selecting a video releases the audio handle. Returning to music unmounts `Video.view`. Fullscreen keeps the audio handle and seeks the remounted video to the last reported position. `logic/Transport.roc` ignores repeated slider ticks so moving the pointer over a stationary thumb cannot rewind playback.
 
-`Audio.watch_waveform` delivers up to 1,024 mono samples about every 50 ms, before volume and mute. The visualizer reads only the current track. `Player.bands` estimates bass, midrange and treble with two low-pass filters. Those levels drive the filaments, mirrored columns and sparks. Choosing a static view switches to the lighter `Audio.watch_playback` subscription.
+`Audio.watch_waveform` delivers up to 1,024 mono samples about every 50 ms, before volume and mute. The visualizer reads only the current track. `Player.bands` estimates bass, midrange and treble with two low-pass filters. Those levels drive the filaments, mirrored columns and sparks. Choosing a static view or turning off animation effects switches to the lighter `Audio.watch_playback` subscription.
 
 Aurora uses `Grants.audio` and `Grants.video` for playback, `Grants.files` for local picks, `Grants.direct3d` for the shader, `Grants.taskbar` for progress and `Grants.workers` for the 48 kHz oscillator. The compiled pixel shader ships with the example. To rebuild it with the Windows SDK on PATH, run `fxc /T ps_5_0 /E main /Fo assets/shaders/aurora.cso shaders/aurora.hlsl` from this directory.
 
