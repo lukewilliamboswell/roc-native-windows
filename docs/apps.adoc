@@ -1,27 +1,33 @@
+[#windows-app]
 = Build a Windows app
 
 [#get-started]
 == Create and package a starter app
 
-Install https://github.com/roc-lang/roc/releases/tag/0.1.0[Roc 0.1.0] as `roc`
-and pin that versioned release when building apps (check the
-https://github.com/lukewilliamboswell/roc-native-windows/releases[platform release notes]
-for the verified compiler version). Use the `windows-VERSION-HASH.tar.zst` CLI bundle URL from a
-https://github.com/lukewilliamboswell/roc-native-windows/releases[platform release].
-Set `$env:WINDOWS_TOOL_URL` to that URL in PowerShell.
+Build Reading List and package it as an x64 Windows installer. You can
+build the MSI on Windows, macOS or Linux. To try the app, run the
+installer on Windows.
+
+Install https://github.com/roc-lang/roc/releases/tag/0.1.0[Roc 0.1.0] as
+`roc`. On the
+https://github.com/lukewilliamboswell/roc-native-windows/releases[platform release page],
+check the compiler version and copy the URL of the
+`windows-VERSION-HASH.tar.zst` CLI bundle. In PowerShell, paste the
+copied bundle URL at the prompt.
 
 [source,powershell]
 ----
-roc $env:WINDOWS_TOOL_URL -- init my-app
+$tool = Read-Host 'Windows CLI bundle URL'
+roc $tool -- init my-app
 Set-Location my-app
 roc windows.roc -- package --target x64mingw
 ----
 
-The command writes `dist/my-app-x64mingw.msi`. On Windows x64, open the
-MSI to install the app. Launch it from the Start menu. Enter a title, select
-Add, mark the title read, and remove it. During development on Windows,
-use xref:apps.adoc#hot-reloading[`roc windows.roc -- dev`] to rebuild and
-relaunch from the app.
+Open `dist/my-app-x64mingw.msi` on Windows x64. After installation, launch
+Reading List from the Start menu. Enter a title and select Add. Select
+the row to mark the title read or remove it. To try a change to the
+app, run xref:apps.adoc#hot-reloading[`roc windows.roc -- dev`] in `my-app`
+on Windows, edit the source and press *Ctrl+R* in the app.
 
 The starter keeps the Roc Signals view in `src/`, pure decisions in a
 separate `logic/` package, and its image, icon and font in `assets/`.
@@ -40,18 +46,20 @@ repository root to use the local platform.
 | `--target arm64mingw` | Windows ARM64
 |===
 
-On macOS and Linux the default target is x64; on Windows it follows the
-architecture running Roc. `build` writes the executable and its assets to
-`build/<target>/`, and `package` writes a Windows MSI or ZIP to `dist/`.
-Because the release bundles the Windows host and its linker inputs, consumer
-builds only need Roc (set `ROC_WINDOWS_ROC` to pick a specific compiler
-executable).
+On macOS and Linux the default target is Windows x64. On Windows it
+matches the architecture running Roc. `build` writes an executable and
+assets to `build/<target>/`. `package` writes a Windows MSI or ZIP to
+`dist/`.
 
-An MSI packager's filename identifies the host machine running the tool:
-for example, `roc-windows-msi-0.1.0-linux-x64` runs on x64 Linux and can
-package either Windows target. The CLI selects the matching packager
-automatically and verifies its SHA-256 before running it. To build against
-a custom platform, pass `init --platform <platform/main.roc-or-bundle-URL>`.
+The release includes the Windows host and linker inputs, so you only
+need Roc. To select a particular compiler executable, set
+`ROC_WINDOWS_ROC`. For a custom platform, pass
+`init --platform <platform/main.roc-or-bundle-URL>`.
+
+The MSI packager filename identifies the machine that runs the tool.
+For example, `roc-windows-msi-0.1.0-linux-x64` runs on x64 Linux and
+packages either Windows target. The CLI selects the matching packager
+and checks its SHA-256 before running it.
 
 [#build-profiles]
 == Choose a build profile
@@ -86,22 +94,22 @@ roc windows.roc -- test --profile size --observe
 ----
 
 [#build-values]
-== Build values in at compile time
+== Choose when to set a value
 
-Roc has no build flags and needs none. A top-level constant is evaluated
-when the app is compiled, and `import "file" as name : Str` builds a
-file's contents into the program. A development build and a release build
-differ in which file was read. Choose where each value belongs.
+Use `import "file" as name : Str` to embed text in the program. Roc
+evaluates a top-level constant when it compiles the app, so you can
+parse the file once and reject invalid values before shipping.
 
 [cols="1,2,2",options="header"]
 |===
-| Aspect | Build time: a file import | Run time
-| Fixed | When Roc compiles the app | When the app starts or acts
-| Change it by | Rebuilding, or Ctrl+R in `dev` | Using the app: settings, pickers, requests
-| Good for | A service address, feature flags, a build label, a public key | What the user chooses or supplies, and anything confidential
-| Visible to | Anyone with the EXE | Only the user's own account
-| A bad value | Fails the build | Is the app's to handle
+| Set the value | Use it for | How to change it
+| At build time | Service addresses, feature flags, build labels and public keys | Edit the file and rebuild, or press Ctrl+R in `dev`.
+| At launch | Deployment switches for an installed app | Set a <<boot-env,declared environment variable>> and restart the app.
+| While the app runs | User choices and data from pickers or requests | Validate the input in Roc. Use <<local-storage,local storage>> to remember settings between runs.
 |===
+
+Anyone with the executable can inspect embedded values. See
+<<build-secrets>> before choosing where to keep credentials.
 
 [#build-module]
 === Keep the values in one module
@@ -155,25 +163,19 @@ parser that falls back to a default (`?? default`) accepts anything, and a
 top-level `expect` runs only in `roc test` and `test --check`, not in
 `build`. Use `expect` for extra checks of the parser itself.
 
-What the EXE keeps: the values the app uses, not the file. With the tested
-compiler, a value the app does not use, the raw text of a parsed file, and
-code behind a value that is `false` at compile time were all left out of
-the executable. Rely on that for size, not secrecy: see
-<<build-secrets>>.
+In the Variants fixture, the compiler omitted unused values, the raw
+text after parsing and code behind a compile-time `false` flag. This can
+reduce executable size. Treat every imported value as public.
 
-A file the app opens by name at run time is a packaged asset
-(<<packaged-assets>>): it is installed beside the EXE and the app reads it
-with `Ui.asset`. A file import is a value inside the program, so nothing
-is installed and nothing can be swapped after the build.
+To install a separate file beside the executable, declare a
+<<packaged-assets,packaged asset>>. Look it up at run time with `Ui.asset`.
 
-Known issue: with the tested compiler, when a crashing compile-time
-constant is directly in a module the app imports, such as `Build`, a
-second `roc check` or build with a warm cache can stop with
-`Access violation in the Roc compiler` instead of the message that names
-the file. (A `crash` inside a `match` in a helper function called by the
-constant, as in the Variants example, did not reproduce it.) The build
-still fails, so the app never runs with the bad value; run
-`roc check --no-cache src/main.roc` to restore the named message.
+If a constant in an imported module such as `Build` calls `crash`
+directly, a second build or `roc check` with a warm cache can report
+`Access violation in the Roc compiler`. The build still fails. Run
+`roc check --no-cache src/main.roc` to see the original message. In the
+Variants fixture, calling `crash` inside the parser's `match` avoids this
+problem.
 
 [#build-variants]
 === Choose a build variant
@@ -231,29 +233,22 @@ lost and asks you to build again, so an EXE never mixes two variants. Run
 one build at a time in an app folder, including a `dev` session's
 *Ctrl+R*.
 
-A grant may differ by variant, but only between literals in committed
-source. Choose with a value from `Build`, not by reading an origin from a
-file (<<grants-and-variants>>).
+A grant can vary between builds. Use a value from `Build` to choose
+between literals in committed source (<<grants-and-variants>>).
 
 [#build-secrets]
 === Keep secrets out of builds
 
-Anything built into an EXE can be read out of it. A value in a git-ignored
-file is hidden from the repository, not from the people who have the app.
+A git-ignored file can still put a secret in a distributed executable.
+Keep production API keys, signing keys and shared passwords out of file
+imports and CI-generated configuration. Ask the user for credentials at
+run time or have the app call a server that holds the secret.
 
-* Good uses: a service address, feature flags, a build label, a public
-key, and an account for a local test server in a `dev` build that is
-never packaged.
-* Wrong uses: a production API key, a signing key, a shared password, or
-any value that must stay confidential. Have the user supply the
-credential at run time, or keep the secret on a server you control and
-have the app call it.
-* Keep personal and secret-bearing files out of git, with a committed
-`.example` file beside each. Do not have CI write a real secret into a
-published build: the published EXE then holds it.
-* Make the build refuse a release that carries a development value. The
-Variants example checks this in the same compile-time constant:
-+
+Commit a `.example` file for each personal configuration file and ignore
+the local copy in Git. Keep test accounts for local servers in a `dev`
+variant. The Variants fixture uses a compile-time check to prevent a
+release from showing its debug panel.
+
 [source,roc]
 ----
 checked = |candidate|
@@ -263,27 +258,22 @@ checked = |candidate|
 		candidate
 	}
 ----
-+
-A spec run against the release variant can check the same thing from
-outside, as the example's `tests/specs/release.scm` does with
-`expect-absent`.
 
-At run time the platform offers settings storage (<<local-storage>>),
-which keeps plain files under the user's Local App Data folder. It is not
-encrypted, and the platform has no credential store. An app cannot read
-command-line arguments or arbitrary environment variables; for launch-time
-feature flags and deployment switches, declare an explicit allowlist of
-environment variables (<<boot-env>>).
+A release spec can check the same behaviour from outside the app. See
+`expect-absent` in `tests/variants-fixture/tests/specs/release.scm`.
+
+<<local-storage,Local storage>> keeps plain files under the user's Local
+App Data folder. The platform has no credential store. An app can only
+read declared environment variables and has no direct access to its
+command-line arguments.
 
 [#boot-env]
 == Read declared environment variables
 
-Compile-time build variants (<<build-variants>>) fix values at build time,
-and local storage (<<local-storage>>) persists user choices on disk. When
-an already-built executable needs launch-time switches (such as feature
-flags, enterprise deployment toggles, or diagnostic overlays), declare an
-explicit allowlist in `ProgramProps.env_vars` and read the values
-synchronously from `Boot.Facts` with `Engine.boot_env`:
+To switch a feature on for an installed app, declare its variable in
+`ProgramProps.env_vars`. Read the startup value from `Boot.Facts` with
+`Engine.boot_env`. This example enables experimental features only when
+`APP_EXPERIMENTAL_FEATURES` is `1`.
 
 [source,roc]
 ----
@@ -301,10 +291,9 @@ main = Engine.program_store(
 )
 ----
 
-Because declared values arrive in `Boot.Facts` before the first frame mounts,
-views and stores can act on them immediately with no loading flash and no
-`Grants.cmd` grant. `Engine.environment({})` refreshes deliver
-the same startup snapshot.
+The host supplies these values before the first frame. Reading them
+requires no `Grants.cmd` grant. Refreshing `Engine.environment({})`
+returns the same startup snapshot.
 
 Lookup and spelling::
 Windows environment variable lookup is case-insensitive, so
@@ -316,12 +305,11 @@ Empty vs. unset::
 An unset (or undeclared) variable returns `Err(Missing)`. A variable
 present in the process environment with an empty value returns `Ok("")`.
 Allowlist limits::
-An app may declare at most 64 variable names. Each name must be 1 to 256
-UTF-8 bytes, contain no `=` or NUL bytes, not start with the reserved
-`ROC_WINDOWS_SPEC` prefix (case-insensitive), and not repeat another
-declared name under ASCII case-insensitive comparison. Values may be up to
-32,768 UTF-8 bytes; values that exceed the cap or contain invalid UTF-16
-surrogates are omitted rather than truncated or repaired.
+An app may declare at most 64 variable names. Names must contain 1–256 UTF-8
+bytes. The host rejects `=`, NUL, the reserved `ROC_WINDOWS_SPEC` prefix
+and duplicate names. It ignores case for the prefix and ASCII case for
+duplicates. The host omits a value if it exceeds 32,768 UTF-8 bytes or
+contains invalid UTF-16 surrogates.
 Non-secret configuration only::
 Declared environment variables are intended for non-secret switches, never
 credentials or tokens. Avoid printing them with `dbg` if users may share
@@ -366,30 +354,27 @@ travel with the new code. To preview a shipping build, run `build` and launch
 [#native-features]
 == Select capability grants
 
-Export `grants` alongside `main` in the app header. Keep the configuration
-pure by listing grants from `Grants` in `Grants.use`, or set
-`grants = Grants.none` for a zero-authority app.
-For an app that fetches HTTP responses and displays packaged images, use
-the following configuration.
+Export `grants` alongside `main` in the app header. Choose `Grants.none`
+for an app that uses only core services or list each optional capability
+in `Grants.use`. For example, to fetch HTTP responses from one origin
+and decode packaged images, declare both grants.
 
 [source,roc]
 ----
 grants = Grants.use([Grants.http({ origins: ["https://api.example.com"] }), Grants.image_codecs])
 ----
 
-The platform runs the selected grant registrations before mounting the UI.
-A grant is opaque: only `Grants` builds one, and app code can
-neither make its own nor run one. Use `Grants.none` for an app that only
-needs core Fluent 2 controls and pure-Roc UI modules: `Canvas`, `Charts`,
-`GeoMap` (xref:guide-graphics-charts-maps.adoc#graphics-charts-maps[Graphics, charts, and maps]),
-`Dashboard` (xref:guide-shells-and-grids.adoc#shells-and-grids[Shells and grids]),
-and `Forms` and `Format` (xref:guide-forms-and-formatting.adoc#forms-and-formatting[Forms and formatting]).
-The core includes native accessibility, keyboard input, signals, and app
-settings. The linker discards optional implementations when the app omits their
-grant. Every configuration uses the same platform package and build commands.
-See xref:security.adoc#security[Capability-oriented security and grants] for
-the full three-layer authority model, object capabilities, execution-context
-isolation, and threat model.
+The host checks the list before opening the first window. Grants apply
+to the whole app, including its dependencies. The linker can remove
+unused services in optimized builds. See
+xref:security.adoc#security[Capability-oriented security and grants] for
+the rules that apply to individual handles and worker tasks.
+
+Core controls, keyboard input, accessibility, signals and app settings
+work with `Grants.none`. So do the Roc modules for
+xref:guide-graphics-charts-maps.adoc#graphics-charts-maps[graphics and charts],
+xref:guide-shells-and-grids.adoc#shells-and-grids[shells and grids] and
+xref:guide-forms-and-formatting.adoc#forms-and-formatting[forms and formatting].
 
 [cols="1,3",options="header"]
 |===
@@ -399,7 +384,7 @@ isolation, and threat model.
 | `Grants.clipboard_read` | Reading text and images and watching for clipboard changes.
 | `Grants.cmd` | Running other programs from worker tasks (<<run-programs>>). With it, the app and every package it depends on can run any program.
 | `Grants.direct3d` | Shader views and their image textures. Includes image codecs.
-| `Grants.files` | Native file and folder pickers, drops, file operations, and folder listings (`Files`).
+| `Grants.files` | Opening files and folders by path, showing pickers, handling drops, listing folders and writing files (`Files`).
 | `Grants.hid({ filters })` | Listing, watching and exchanging reports with matching HID collections. Each filter needs a vendor ID.
 | `Grants.http({ origins })` | Native HTTP requests (`Engine.http`) to exactly the origins listed.
 | `Grants.image_codecs` | PNG, JPEG, and BMP assets and selected file decoding.
@@ -407,7 +392,7 @@ isolation, and threat model.
 | `Grants.pty` | Running interactive console programs with `Pty.spawn!` and `Grants.workers`. Every dependency can run arbitrary programs as the current user.
 | `Grants.sqlite` | Using SQLite in worker tasks. Open a private or in-memory database, or pass a file or folder handle to the job.
 | `Grants.telemetry` | Sampling resource counters and listing running programs. Process names are visible to dependencies.
-| `Grants.print` | User-confirmed native Windows printing (`Print`) via `PrintDlgExW`. See xref:guide-desktop-integration.adoc#desktop-integration[Desktop integration].
+| `Grants.print` | User-confirmed printing (`Print`) with Windows 11 print preview or the classic `PrintDlgExW` dialog. See xref:guide-desktop-integration.adoc#desktop-integration[Desktop integration].
 | `Grants.serial({ ports })` | Listing, watching and using named COM ports or all COM ports. Opening a port may reset the attached device.
 | `Grants.single_instance({ app_id })` | Single running instance per user session for `app_id` (`SingleInstance`), forwarding subsequent custom-scheme URLs and Explorer-opened files to the primary instance. See xref:guide-desktop-integration.adoc#desktop-integration[Desktop integration].
 | `Grants.taskbar` | Progress on the Windows taskbar button.
@@ -424,22 +409,20 @@ The app can use HTTP only for the exact origins listed in
 `Grants.http({ origins })`. Write each as a scheme, an ASCII DNS
 name or IPv4 address, and an optional port. An omitted port uses the
 scheme's default. An origin grants all paths at that scheme, host and
-port. Apps without the registration can still use native pickers,
-clipboard commands, assets and local settings.
+port. Other services, such as file pickers and clipboard commands, have
+separate grants.
 
 The host checks the list when the app starts. More than 64 origins, an
 origin with a path, credentials or another scheme, a port of 0, or the
 same origin listed twice in any spelling stops the app with a message
-naming the entry. `windows.json` no longer holds grants: the launcher
-rejects one with `capabilities` and says where the grant goes.
+naming the entry. The launcher rejects `capabilities` in `windows.json`.
+Declare the origins in `grants`.
 
-The host checks requests before starting network work or supplying a
-scenario response. It follows same-origin redirects with a bounded
-deadline. A redirect to another granted origin returns the 3xx response
-so the app can issue a fresh request. A destination the app did not
-grant returns the existing `Network` failure. A
-https://gist.github.com/lukewilliamboswell/92c68a01222f8d36c1ddc893762d481d[Signals proposal]
-describes a distinct policy result.
+The host checks each request before starting network work or supplying a
+scenario response. It follows up to 20 same-origin redirects within the
+request deadline. For another granted origin it returns the 3xx
+response, so the app can issue a fresh request. An ungranted destination
+returns `Network`.
 
 [#tcp-endpoints]
 === Grant TCP endpoints
@@ -482,13 +465,11 @@ the source, as for HTTP origins (<<grants-and-variants>>).
 [#grants-and-variants]
 === Keep grants in the source
 
-A grant is an ordinary Roc value, so review it with the code. Write it
-as a literal in `main.roc`. When it must differ between builds, such as
-a staging and a production API, choose between literals from committed
-files only, keyed on a value from the build variant
-(<<build-variants>>). A grant read from a git-ignored or generated file
-is reviewable nowhere, and a variant folder can hold git-ignored files,
-so do not read origins from one.
+Keep network targets in `main.roc` so reviewers can see every origin
+an app can reach. Avoid reading origins from a variant directory where
+a generated or git-ignored file could add an unreviewed destination.
+
+For a single server, declare an origin list and pass it to `Grants.http`.
 
 [source,roc]
 ----
@@ -496,6 +477,9 @@ api_origins = ["https://api.example.com"]
 
 grants = Grants.use([Grants.http({ origins: api_origins })])
 ----
+
+For separate release and development servers, choose between committed
+lists using a compile-time value from `Build` (<<build-variants>>).
 
 [source,roc]
 ----
@@ -512,20 +496,27 @@ templates supply the grants for their own capabilities.
 [#test-an-app]
 == Check an app
 
-Run these commands from the directory containing `src/main.roc` or
-`main.roc`.
+In the generated Reading List project, run the portable checks and
+the two Star suites' Roc expectations from the app directory.
 
 [source,sh]
 ----
 roc windows.roc -- test --check
-roc windows.roc -- fuzz --check
+roc test tests/star/correctness.roc
+roc test tests/star/perf.roc
 ----
 
-Use `test` on Windows to execute the app's behaviour specs. The portable
-check runs Roc expects and validates spec syntax. The starter has a separate
-roc-fuzz target in `tests/fuzz/main.roc`. On Apple Silicon macOS or x64
-Linux, `fuzz` runs a short generated-input campaign, and `fuzz --check`
-runs the declared cases once.
+`test --check` runs Roc expectations and validates spec syntax. On
+Windows, use `roc windows.roc -- test` to run the behaviour specs.
+For generated inputs and benchmarks, follow the
+https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/starter[Reading List README]
+included with the project. Star runs directly on Windows x64, Linux x64
+and Apple Silicon macOS.
+
+The separate `roc windows.roc -- fuzz` command requires a roc-fuzz target
+at `tests/fuzz/main.roc`, as in the Files example. On Apple Silicon macOS
+or Linux x64 it runs each target for ten seconds. Use `fuzz --check` to
+run the declared cases once.
 
 See xref:spec-runner.adoc#write-a-spec[Write behaviour specs] for native
 control actions, effect simulation, and recording.
@@ -553,8 +544,8 @@ and multiply linked entries, and stages replacements in the same directory.
 [#copy-text]
 == Copy text from an app action
 
-Use `Ui.copy_button(title, { text, on_result })` for a custom Copy command;
-activating the button copies its current text once, and retrying requires
+Add `Grants.clipboard` and use `Ui.copy_button(title, { text, on_result })`
+for a Copy command. Activating the button copies its current text once, and retrying requires
 another activation. Before touching the clipboard, the host checks plain
 text (including Windows line endings) against a 64 KiB UTF-16 limit and
 reports `Copied`, `Unavailable` for a busy clipboard, `InvalidText` for an
@@ -562,28 +553,29 @@ embedded NUL, or `TooLarge`. Native edit Copy, Cut, and Paste continue to
 follow focus.
 
 The Files example uses this button for Copy SHA-256, and HTTP uses it for
-Copy request details. An app-authored `Clipboard.text` request returns
-`NotAllowed`, so move its text signal and response handling to
-`Ui.copy_button`.
+Copy request details. A standalone `Clipboard.text` request returns
+`NotGranted` without `Grants.clipboard` and `NotAllowed` with it because
+the request lacks a native button press.
 
 [#system-services]
 == Read time and regional settings
 
 All `System` services work without an external-resource grant and give the
 app no way to modify system settings or query Windows user account identity.
-The host checks request bounds before native allocation (repeating those
-checks for raw requests), runs region and time-zone refreshes on a worker
-where only the active effect can deliver a response, and keeps returned data
-inside the app until the app shares it (clipboard export remains a separate
-user action).
+The host checks size limits before allocating memory. It refreshes
+regional settings and time zones on a worker. Only the active request
+can deliver a response.
 
 === Clocks and timers
 
 `boot.now_ms` and `Engine.timer(0)` provide signed Unix milliseconds.
-`Engine.interval(milliseconds)` uses a monotonic schedule and samples the
-Windows wall clock on each tick. A firing whose wall clock is outside
-signed Unix milliseconds delivers `Unavailable`; an interval keeps
-running after one. For elapsed time, request
+`Engine.interval` requires a positive `Engine.Milliseconds` value.
+Use `Engine.Milliseconds.from_u32` for a computed duration. The interval
+uses a monotonic schedule and samples the Windows wall clock on each
+tick. A value outside the signed Unix millisecond range returns
+`Unavailable`. The interval continues after that tick.
+
+For elapsed time, request
 `System.monotonic({})` at both ends and call
 `later.elapsed_ms_since(earlier)`. Marks are meaningful only during the
 current app process. Equal millisecond marks are valid, and reversing
@@ -1108,7 +1100,7 @@ asset path. For an image's signal parameter, use
 lookup for a command icon, shader, texture, or font. Existing literal
 paths still work and remain useful for computed paths.
 
-Both `windows.roc test --check` and `build` validate the asset tree and
+Both `roc windows.roc -- test --check` and `build` validate the asset tree and
 every declared path. During a build, staging runs before Roc compiles, and
 the previous executable is replaced only after staging succeeds. Those
 checks enforce regular files, Windows-safe path components, supported media
@@ -1206,14 +1198,28 @@ editing app source files.
 [cols="1,3",options="header"]
 |===
 | Example | What it demonstrates
-| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/starter[Reading List] | A pure logic package, specs, and state-machine + performance tests
+| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/starter[Reading List] | A pure logic package, behaviour specs and Star tests for reading-list edits and their cost
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/counter[Counter] | Local state and a label updated by button actions
-| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/fluent[Fluent 2 Gallery] | WinUI 3-style reference of every control, token, theme, and adaptive shell pattern
+| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/fluent[Fluent 2 Gallery] | Fluent 2 controls, themes and adaptive layouts
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/files[Files] | File selection, text and raster previews, contrast adjustment, image comparison and SHA-256
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/http[HTTP] | WinHTTP requests and bounded response previews
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/appearance[Appearance] | Light, dark and themed appearances derived from app state, with toggle switches
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/tcp[TCP] | Connections from worker tasks: `connect_tls!` to any host on port 443, a connection kept in state and reused across requests, a response streamed line by line, a distinct message for each failure, and a dev variant that grants a loopback test server
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/graphics[Graphics] | Vector canvases from Roc data: a 12,000-sample time series decimated to the chart's width with a sparkline, a node graph with clickable stages, and a region map with hover, picking and a companion data table
+| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/operating-review[Operating Review] | Freeze one report and export CSV, SVG, Excel, Word and PDF files.
+| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/portfolio-review[Portfolio Review] | Select a proposal in a diagram and follow it through a change in ranking.
+| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/service-operations[Service Operations] | Follow a process through a diagram and select steps by keyboard.
+| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/media-player[Media Player] | Play local audio and video in Aurora, seek through tracks and switch between the waveform and music visualization.
+| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/shaders[Shaders] | Animate a Direct3D shader and respond to pointer input.
+| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/clipboard-history[Clipboard History] | Watch for new clipboard entries and inspect text and images.
+| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/database-browser[Database Browser] | Query a SQLite database in a worker.
+| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/device-configurator[Device Configurator] | Discover serial and HID devices and inspect reports.
+| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/system-monitor[System Monitor] | Track resource use by process.
+| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/terminal-workspace[Terminal Workspace] | Run an interactive shell in a Windows pseudoconsole.
 |===
 
-Additional end-to-end fixture apps live under `tests/`: `tests/todos-fixture` (forms, dates, tray, notifications), `tests/workers-fixture` (worker reconciliation, CSV export, multi-page printing), `tests/variants-fixture` (compile-time build variants), and `tests/cmd-app` (streaming bundled tools, PowerShell, and `certutil` via `Cmd`).
+For behaviour specs that cover more platform services, see
+`tests/todos-fixture` (forms, dates, tray and notifications),
+`tests/workers-fixture` (worker reconciliation, CSV export and multi-page
+printing), `tests/variants-fixture` (compile-time build variants)
+and `tests/cmd-app` (streaming bundled tools, PowerShell, and `certutil` via `Cmd`).

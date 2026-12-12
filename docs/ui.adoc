@@ -1,3 +1,4 @@
+[#ui-controls]
 = UI controls
 
 Import `pf.Ui` for Fluent 2 controls, `pf.Canvas` for retained 2D vector
@@ -6,7 +7,7 @@ graphics, `pf.Files` for files, and `pf.System` for system services.
 [#window]
 == Windows and dialogs
 
-An ordinary app gets one main window. Use `Ui.window(props, content)` as
+Each app starts with one main window by default. Use `Ui.window(props, content)` as
 the outermost element to set its title, close behaviour, or chrome.
 `title` defaults to `AppTitle`, which uses the application's configured
 display name. Use `Title(text)` to supply a title from an app signal.
@@ -48,9 +49,9 @@ window. Close and Escape request dismissal, and the app accepts by clearing the
 dialog's controls can set their own default Enter action. Opening or closing the
 dialog leaves the owner's layout in place.
 
-Supplying the optional `subtitle` signal or `footer: Footer(elem)` frames the
-dialog in Fluent `ContentDialog` structure, adding the title/subtitle header and
-a divided footer bar automatically without hand-rolling dividers:
+Add a `subtitle` signal for instructions and use `footer: Footer(elem)` to
+group actions below a divider. This export dialog lets the user confirm
+with Enter.
 
 [source,roc]
 ----
@@ -86,35 +87,26 @@ The primary pane fills the remaining width. At narrow widths, trailing
 panes drop from the right so the primary status stays available. The bar
 stays at the bottom while the window content scrolls.
 
-Set `taskbar_progress` to a `Ui.Progress` signal to reflect work in
-the app's Windows taskbar button. It defaults to `Idle` and shares
-the in-window indicator's progress modes and normalization. The
-taskbar receives the current value when its button becomes available,
-including after Explorer recreates it.
+To show progress on the Windows taskbar, add `Grants.taskbar` to the app
+and pass a `Ui.Progress` signal to `taskbar_progress`. The default is `Idle`.
+The taskbar uses the same progress modes as the in-window indicator. If
+Explorer restarts, the new taskbar button receives the current value.
 
 [#controls]
 == Control reference
 
-Import `pf.Ui` from the Windows platform. The controls receive Roc Signals
-values. A handler sends writes to the state the view reads. See the
-https://github.com/lukewilliamboswell/roc-signals[Roc Signals manual]
-for state, stores, and worker tasks.
+A control reads its value from a signal. Its handler writes changes back
+to the state that supplies the signal. For example, a filter can store
+its status and price bounds together when they change as a group.
 
-[WARNING]
-====
-*Keep `Engine.store` at or below 64 cells.*
-`roc-signals` tracks dirty store cells in a 64-bit bitmask (`cell_id % 64`,
-tracked in https://github.com/lukewilliamboswell/roc-signals/issues/331[roc-signals#331]).
-If a store registers more than 64 `Engine.cell` entries, writes to one cell
-silently collide with the cell 64 indices away, triggering false-positive
-signal recomputations and severe UI-thread turn and allocation blowups.
-
-Group related UI or feature fields into record cells instead of declaring
-one cell per field:
+Roc Signals 0.10.0 tracks the first 256 cells in an `Engine.store`
+individually. Cells 256 positions apart share a flag, so writing one may
+cause extra work for readers of the other. Their values stay independent.
+See the https://github.com/lukewilliamboswell/roc-signals[Roc Signals manual]
+for stores and workers.
 
 [source,roc]
 ----
-# Prefer grouped record cells over dozens of flat scalar cells:
 clean_ui: Engine.cell({
 	search: "",
 	selected_row: NoSelection,
@@ -127,24 +119,16 @@ filters: Engine.cell({
 	max_total: 1000,
 }),
 ----
-====
 
-[NOTE]
-====
-*Conditional rendering and layout stability.*
-Use `Ui.empty()` as the zero-node placeholder for the false branch of
-`Engine.when(...)` rather than `Engine.text_s(Engine.const(""))`. When
-frequently toggling transient indicators such as a thin `progress_bar` or a
-bottom status strip inside a `vstack`, prefer keeping the control mounted at
-a fixed height (for example showing `Idle` progress or an empty status text)
-instead of mounting and unmounting it so downstream content does not jump or
-re-layout on every state transition.
-====
+Use `Ui.empty()` for an `Engine.when` branch that needs no layout space.
+If a status strip or progress bar changes often, keep it mounted at a
+fixed height. An empty status or `Idle` progress keeps nearby controls
+in place.
 
 [cols="1,2,3",options="header"]
 |===
 | Builder | Native role | Inputs
-| `Ui.empty` | Zero-node placeholder | Takes `()`; renders nothing—use as the false branch of `Engine.when`
+| `Ui.empty` | Empty branch | Call `Ui.empty()` to leave a branch empty
 | `Ui.vstack` | Vertical layout | Children, `spacing`, `padding` (`Uniform`, `Axes`, `Edges`), cross-axis `align`, and main-axis `justify` (`Start`, `Center`, `End`, `SpaceBetween`)
 | `Ui.hstack` | Horizontal layout | Children, `spacing`, `padding`, `stack_below`, cross-axis `align`, and main-axis `justify`
 | `Ui.spacer` | Flexible space | Expands to absorb leftover main-axis space inside a stack without painting a visual element
@@ -179,19 +163,20 @@ re-layout on every state transition.
 | `Ui.time_field` | Civil time entry | Time selection signal, accessible `label`, typed `on_change`, optional `enabled`, `minute_increment`, `use_24_hour`, `placeholder`, and `reference`
 | `Ui.progress_bar` | Progress indicator | Progress signal, accessible `label`, optional `height` (default 16 DIP) and `tone` (`SemanticTone`)
 | `Ui.radio_group` | Labeled radio buttons | `label`, `selected` key, `on_select`, optional `enabled`, and a fixed list of `Ui.radio` items
-| `Ui.tree_view` | Hierarchical selection | `label`, `selected`, `on_select`, `on_expand`, optional `enabled`, `visible_rows` (default 8), `height`, and its nodes (`Ui.tree_node`, with an optional `icon`) as children
-| `Ui.tabs` | Tab strip and active page | `label`, `selected` key, `on_select`, optional `style` (`Underline`, `Segmented`) and `label_visibility`, a fixed list of `Ui.tab` / `Ui.tab_with` items, and the page element
+| `Ui.tree_view` | Hierarchical selection | `label`, `selected`, `on_select`, `on_expand`, and a signal of `Ui.TreeItem` entries. Set `visible_rows` (default 8), `height`, `density` or `enabled` as needed.
+| `Ui.tree_grid` | Hierarchical table | `columns`, `label`, `selected`, `on_select`, `on_expand`, and a signal of `Ui.TreeGridNode` entries
+| `Ui.tabs` | Tab strip and active page | `label`, `selected` key, `on_select`, optional `style` (`Underline`, `Segmented`, `Document`) and `label_visibility`, a fixed list of `Ui.tab` / `Ui.tab_with` items, and the page element
 | `Ui.file_drop_target` | Explorer drop area | `label`, `on_files`, optional `style` (`DropZone`, `Borderless`), `label_visibility`, `radius`, and content
 | `Ui.file_button` | System file picker | Title, `on_files`, and optional `selection`, `filters`, `enabled`, `icon`, `emphasis`, and `tooltip`
 | `Ui.folder_button` | System folder picker | Title, `on_folder`, and optional `enabled`, `icon`, `emphasis`, and `tooltip`
-| `Ui.list_view` | Single-selection report | `label`, `columns` (`Auto`, `Fixed`, `Fill`, `Weighted`, `align`, `numerals`), rows and optional `Ui.list_group` section headers, `selected`, handlers, optional `sort`, `density`, `height`, and `label_visibility`
-| `Ui.data_grid` | Editable report grid | `label`, `columns` (`align`, `numerals`), table rows, optional `sort`, `on_column_press`, `density`, `height`, `on_paste`, and `label_visibility`
+| `Ui.list_view` | Report list | `label`, `columns`, `on_select`, and a signal of rows and group headers. Supports single or multiple selection, sorting and hover events.
+| `Ui.data_grid` | Editable grid | `label`, `controller`, `source`, `columns`, optional `selection`, `sort`, `on_column_press`, `density`, `height` and `label_visibility`
 | `Ui.asset_image` | Packaged image | Asset path, `description`, `width`, `height` and optional `fit`
 | `Ui.image` | Raster image | Raster source signal, `description`, `width`, `height` and optional `fit`
 | `Canvas.view` | Retained vector canvas | World rectangle, `fit`, `y_axis`, optional `on_size`, `interaction` (pan/zoom, `on_mark`, pointer/hover events) / `cache`, and `Canvas.Layer` mark layers (`Rects`, `Lines`, `Shapes`, `Symbols`, `Labels`)
 | `Ui.shader_view` | Shader-drawn surface | Packaged pixel shader, `description`, size, optional textures and parameter signals
 | `Ui.slider` | Horizontal trackbar | Integer value signal, accessible `label`, `on_change`, optional range, step and focus reference
-| `Ui.range_slider` | Dual-handle range trackbar | `Ui.RangeValue` (`{ low, high }`) signal, `on_change`, optional `label`, `range`, `step`, histogram `bins` preview signal, `enabled`, and `reference`
+| `Ui.range_slider`, `Ui.range_slider_f64` | Dual-handle slider | `Ui.RangeValue` or `Ui.RangeF64` signal, `on_change`, optional `on_change_committed`, `label`, `range`, `step`, `bins`, `enabled` and `reference`
 |===
 
 Stack spacing, padding and image dimensions use device-independent pixels.
@@ -326,24 +311,14 @@ host-managed splitting is all you need.
 [#tree-view]
 === Tree views
 
-`Ui.tree_view(props, nodes)` takes its nodes as flat children. Each
-`Ui.tree_node(label, { key, parent, expanded, icon })` names its parent,
-`Root` or `ChildOf(key)`, whether it is expanded (default `False`), and an
-optional `icon` (default `NoIcon`). Parents can appear anywhere among the
-nodes. The order of the children orders
-siblings. Use unique nonempty keys and existing parents. Build the nodes in
-one of three ways:
+Pass a signal of `List(Ui.TreeItem)` to `Ui.tree_view`. Give each item
+a stable, unique, nonempty key and a parent of `Root` or `ChildOf(key)`.
+List order determines sibling order. Keep the selected key and expanded
+keys in app state.
 
-* `Ui.tree_literal(items, expanded)` for a fixed tree written as nested
-  `Branch(key, label, children)` and `Leaf(key, label)` items of
-  `Ui.TreeLiteral`, with the branches in the `expanded` signal of keys
-  open. Expansion is controlled, so update that set from `on_expand`.
-* `Ui.tree_nodes(nodes, expanded)` for nodes that follow a `Signal` of a
-  `List(Ui.TreeNode)`, each a `{ key, label, parent, icon }` record, and
-  a `Signal` of the expanded set of keys.
-* `Ui.rows_by(table, sort, template)` with `Ui.tree_node` rows, for nodes
-  kept in an `Engine.table`. A label, icon or expansion change then
-  updates that one node.
+For a fixed hierarchy, `Ui.tree_literal(items, expanded)` takes nested
+`Branch(key, label, children)` and `Leaf(key, label)` entries. The
+`expanded` signal holds a `Set(Str)` of open branch keys.
 
 [source,roc]
 ----
@@ -353,43 +328,48 @@ Ui.tree_view(
 )
 ----
 
-A node's icon is a `Ui.CommandIcon`, as on buttons and tabs:
-`IconGlyph(Folder)` draws a Segoe Fluent Icons glyph (Segoe MDL2 Assets on
-Windows 10) and `IconAsset("folder.ico")` an `.ico` asset, both at 16 DIP
-between the chevron and the label. Glyphs take the label's color, so they
-follow light, dark, High Contrast, hover, selection and the disabled
-state, and they scale with the window's DPI. Once any node has an icon,
-every node keeps an icon's width before its label, so sibling labels
-stay aligned. Icons are decorative: a node's accessible name is its label.
-Prefer a glyph to a symbol in the label text, which Windows draws from
-whichever fallback font has it.
+For a changing hierarchy, use `Ui.tree_nodes(nodes, expanded)`. Each
+`Ui.TreeNode` in the `nodes` signal supplies a key, label, parent and
+optional `Ui.CommandIcon`. The default is `NoIcon`. Choose a glyph such
+as `IconGlyph(Folder)` or an asset such as `IconAsset("folder.ico")`.
+The label supplies the accessible name.
 
 [source,roc]
 ----
-Ui.tree_node(name, { key, parent: Engine.const(Root), icon: Engine.const(IconGlyph(Folder)) })
+Ui.tree_nodes(
+    Engine.const([
+        { key: "docs", label: "Documents", parent: Root, icon: IconGlyph(Folder) },
+        { key: "cv", label: "CV.docx", parent: ChildOf("docs") },
+    ]),
+    expanded,
+)
 ----
 
-A tree supports up to 16,384 nodes, 64 levels, keys of up to 1024 UTF-8
-bytes and labels of up to 1024 UTF-16 code units. A label or expansion
-change costs the same at any size. A change that adds, removes, moves or
-reparents nodes reads only the nodes between those that kept their place,
-and rebuilds the tree's model in time linear in its nodes.
+`on_expand` receives `{ key, expansion }`. Add the key to the set for
+`Expanded` and remove it for `Collapsed`. Update selection in the same
+handler if collapsing a branch should also select it.
 
-`on_expand` receives a key and either `Expanded` or `Collapsed`. Write membership and any selection
-change in the same handler. If the app keeps a selected descendant when its
-branch collapses, keyboard focus moves to the collapsed ancestor and the
-descendant has no visible selection until it is revealed again.
+Use `Ui.tree_grid` when each node needs several columns. Pass a signal of
+`List(Ui.TreeGridNode)` with one cell per column and an `expanded` flag on
+each row. See xref:accessibility.adoc#tree-grid[Tree grid navigation].
 
 [#tabs]
 === Tabs
 
-`Ui.tabs(props, tabs, page)` displays a Fluent tab strip above the active
-page (using the Windows High Contrast system colors in contrast themes). Set `style` to `Underline`
-(default, with an accent active indicator bar) or `Segmented` (pill tray).
-Set `label_visibility: AccessibleOnly` on `tabs`, `list_view`, `data_grid`,
-`tree_view`, or `file_drop_target` to keep the accessible name for screen
-readers and specs while hiding redundant visible label text. Make each tab
-with `Ui.tab(key, label)`, add an optional count badge or icon with
+`Ui.tabs(props, tabs, page)` places a tab strip above the active page.
+The default `Underline` style marks the active tab with an accent bar.
+Choose `Segmented` for a group of buttons or `Document` for closable tabs.
+With `Ui.tab_with`, set `closable: Bool.True` and `on_close: OnClose(handler)`
+to handle a close request. The `dirty` signal marks unsaved changes.
+Use `on_add: OnAdd(handler)` for a new tab button and `overflow_picker: Bool.True`
+to let users choose from a menu of tabs.
+
+Set `label_visibility: AccessibleOnly` on `tabs`, `list_view`, `tree_view`,
+`tree_grid` or `file_drop_target` when a nearby heading already labels the
+control. Screen readers and specs can still use its name.
+`Ui.data_grid` uses `Hidden` for this setting.
+
+Make each tab with `Ui.tab(key, label)`, add an optional count badge or icon with
 `Ui.tab_with(key, label, { badge, icon })`, or build fixed tabs from a
 `List(Ui.Choice)` with `Ui.tab_list(choices)`. A tab's key is fixed for
 the strip's lifetime, and a change of its label signal renames that tab in
@@ -399,15 +379,22 @@ page. If `on_select` declines an intent, the selected tab and page keep
 their previous state. Keep drafts or results that should survive a page
 switch in app state outside the page's scope.
 
-Use `Ui.Progress.Indeterminate` while work is active and its total is
+[#progress-indicators]
+=== Progress indicators
+
+Use `Indeterminate` while work is active and its total is
 unknown. `Determinate({ completed, total })` caps completed work at total.
 A zero total resolves to `Idle`. The bar and its label keep their layout
 space while idle. With client-area animation disabled, an indeterminate
 indicator displays steady busy text.
 
+[#file-pickers-and-drops]
+=== File pickers and drops
+
+Add `Grants.files` to open a picker or accept a drop.
 `Ui.file_drop_target(props, content)` accepts an Explorer file drop over
-its frame or content, highlighting in the window accent when files are
-dragged over it. The default `style: DropZone` renders a rounded dashed
+its frame or content. Dragging files over the target highlights it in
+the window accent. The default `style: DropZone` renders a rounded dashed
 drop surface (`radius` defaults to 8 DIP). Use `style: Borderless` (often
 with `label_visibility: AccessibleOnly`) to wrap an existing panel or table
 without extra padding or visible framing while still showing a subtle accent
@@ -497,47 +484,49 @@ Windows displays the image at the appropriate size for the window DPI.
 [#list-view]
 == Report lists
 
-Use `Ui.list_view(props, rows)` to display records with Fluent headers and
-single-row selection. Define `columns` with unique nonempty `key` values
-and a `heading` for each. The default width, `Auto`, measures the heading
-and mounted cells and clamps the result to 48–360 device-independent pixels.
-Use `Fixed(width)` for a positive width in device-independent pixels, or
-`Fill` / `Weighted(weight)` to distribute remaining client width proportionally
-across flex columns with no trailing header gap. Set `density` to `Compact`
-(24 DIP), `Standard` (34 DIP, default), or `Comfortable` (42 DIP).
-The list scrolls independently. Set `visible_rows` to budget space for
-1–64 rows (the default is eight), or set `height` (`Ui.ControlHeight`) to
-`AutoRows` (default, derived from `visible_rows`), `Fixed(dip)` for an exact
-height in device-independent pixels, or `Fill` to expand into remaining
-vertical space in a stack or split pane. `Ui.tree_view`, `Ui.list_box`, and
-`Ui.data_grid` accept the same `ControlHeight` prop.
+Use `Ui.list_view(props, items)` to display a signal of `List(Ui.ListItem)`.
+Each `Ui.list_row` needs a stable, unique key and one `Ui.list_cell` per
+column, in column order. Insert `Ui.list_group(label, { key })` between
+rows for a section header that users can't select.
 
-Build rows with `Ui.list_row({ key }, cells)` and
-`Ui.list_cell(value, { column, tone, presentation })`, and insert non-selectable
-section headers anywhere in the row stream with
-`Ui.list_group(label, { key })`. Give each row a
-stable, unique, nonempty key and one cell per column. The column key
-determines where the cell appears. Optional `tone` (`Primary`, `Secondary`,
-`Accent`, `Positive`, `Warning`, `Critical`) and `presentation` (`Plain`,
-`Pill` badge, or sequential heatmap shades `Heat1` through `Heat6`) signals
-style individual cells in both `list_view` and `data_grid` while preserving
-WCAG AA text contrast in light and dark modes.
-For dynamic rows, pass the element produced by `Engine.each` or
-`Engine.table_view` in the list's child array.
+Reading List builds the following row for each book. The first cell shows
+the title. The second shows a status badge.
 
-[TIP]
-====
-*Paginate or window large tables (>200 rows).*
-Although `host-scene` virtualizes painting to the visible viewport,
-`Engine.each` still materializes every mounted row's Roc signals on the UI
-thread. For datasets larger than roughly 200 rows, either slice pages (in
-Roc or in a worker task) or back the table with a windowed
-`Engine.table_view` so only the active page's signals exist at once.
-====
+[source,roc]
+----
+Ui.list_row(
+    { key: entry.title },
+    [
+        Ui.list_cell(entry.title, {}),
+        Ui.list_cell(
+            if (entry.read) "Read" else "Unread",
+            { tone: if (entry.read) Positive else Warning, presentation: Pill },
+        ),
+    ],
+)
+----
 
-Supply a `selected` signal of type `Ui.Selection` and write its new value
-from `on_select`. The selection is `NoSelection` or `Selected(key)`.
-When the key is outside the mounted rows, the highlight clears.
+Give each column a unique `key` and a `heading`. `Auto` columns share
+available space with a minimum width of 80 device-independent pixels (DIP). Choose
+`Fixed(width)` for a fixed width, `Fill` for one share of the remaining
+space or `Weighted(weight)` for several shares. Cell tones are `Primary`,
+`Secondary`, `Accent`, `Positive`, `Warning` and `Critical`. Use `Plain`
+text, a `Pill` badge or heatmap shades `Heat1` through `Heat6`.
+
+`density` sets row height to 28 DIP for `Compact`, 32 for `Standard`
+(the default) or 40 for `Comfortable`. With `height: AutoRows`, the list
+reserves space for `visible_rows` (default eight, minimum one). Use
+`Fixed(dip)` for a set height (minimum 48 DIP) or `Fill` for the remaining
+space in a stack or split pane. The list scrolls independently and only
+mounts a window of rows. The app still supplies the whole list. For
+incremental updates to a large table, see <<data-grid>>.
+
+Single selection uses `NoSelection` or `Selected(key)`. Write the value
+from `on_select` back to the `selected` signal. For multiple selection,
+set `multi_selection: MultiMode({ selected, on_select })`. Both fields in
+`MultiMode` use a `Set(Str)` of keys. The outer `on_select` field is
+still required.
+
 Use `on_activate: Handle(handler)` to respond to Enter or a double-click
 on a row, even if it is already selected. Use
 `on_column_press: Handle(handler)` to receive a column key and update the
@@ -546,8 +535,7 @@ row order in Roc.
 Show the order with `sort`, a signal of `Unsorted`, `Ascending(column)` or
 `Descending(column)`. The header item of that column shows a Fluent sort
 chevron in both light and dark modes. The chevron does not reorder
-rows: sort them in Roc, for example with the `sort` of `Ui.rows_by` or a
-table view's plan. A change of `sort` updates only the header. UI
+rows. Sort the list in Roc before passing it to the control. A change of `sort` updates only the header. UI
 Automation exposes a header item's name, its Invoke pattern (which
 presses the column), and its spoken sort state (`Sorted ascending` or
 `Sorted descending` in `HelpText`). Specs check the sort state with
@@ -559,13 +547,9 @@ on_column_press: Handle(Engine.handle(|key| if (key == "title") [cells.sorted.up
 sort: cells.sorted.signal().map(|sorted| if (sorted) Ascending("title") else Unsorted),
 ----
 
-For rows kept in an `Engine.table`, `Ui.rows_by(table, sort, template)`
-draws every row ordered by `sort(key, row)` and then by key. Keys and sort
-values must be ordered, such as numbers or tuples of numbers.
+See xref:apps.adoc#examples[Reading List] for the complete example and specs.
 
-For a complete report list example, see the Starter app and its specs described in
-xref:apps.adoc#examples[Choose an example].
-
+[#default-actions]
 == Default actions and mixed check boxes
 
 Set a button's `enter_action` to `WindowDefault` to submit from a
@@ -577,6 +561,7 @@ from a `state` signal. Activating it requests true from Unchecked or
 Mixed and false from Checked. Use `on_change` to update the underlying
 items and derive the aggregate state from them.
 
+[#multiline-text]
 == Text labels and multiline values
 
 `Ui.text(value)` wraps onto as many lines as needed. Use
@@ -601,41 +586,53 @@ before the reset is applied.
 [#data-grid]
 == Editable data grids
 
-Use `Ui.data_grid({ label, columns }, rows)` with `Engine.table_view` or
-`Ui.rows_by` over a typed table. Column widths, alignment, `Tabular` numerals,
-the visible-row budget, `sort` arrows, and `on_column_press: Handle(handler)`
-header sorting follow report lists.
-A grid can mount up to 1024 rows and 64 columns. Use the table view's window
-to page larger datasets.
+Use `Ui.data_grid({ label, controller, source, columns })` when a user
+needs to edit cells or resize columns. Store `Ui.GridController.init({})`
+in an `Engine.cell`. Pass that cell as `controller` and choose `TableSource`
+for a keyed table or `OrderedSource` for a table with an explicit row order.
+See xref:guide-shells-and-grids.adoc#large-collections[Large collections]
+for a complete grid and its query plan.
 
-Build each row with `Ui.grid_row(cells)` and each cell with
-`Ui.grid_cell(value, { column })`. Define one cell per column.
-The default is read-only. An editable cell uses
-`editor: TextEditor(row.set_value(apply_edit))`, for example.
-The handler receives a `Ui.CellEdit` containing `draft`, the complete text.
-Put validation in the Roc handler and pass a `feedback` signal of
-`Clear` or `Invalid(message)`. An invalid edit can retain the committed
-text and return feedback in the same write.
+Each column defines how to display its own cell. Columns default to
+`ReadOnly`. To edit a stock count, the Workers fixture uses a `TextCell`
+with feedback and a `TextEditor` that passes the draft to `Stock.recount`.
 
-Use the arrow keys to move between cells and Enter or F2 to open the editor.
-Enter commits an open edit. Escape or leaving the editor discards it.
-The edit stays with its mounted cell when rows move and is discarded when
-the cell leaves the window or its committed value changes.
-The Workers example edits stock counts and reconciles a snapshot on a worker.
+[source,roc]
+----
+{
+    key: "counted",
+    heading: "Counted",
+    width: Fixed(106),
+    align: End,
+    numerals: Tabular,
+    cell: TextCell({
+        value: |_, row| row.signal().map(|item| item.counted.to_str()),
+        feedback: Feedback(|_, row| row.signal().map(|item| item.feedback)),
+    }),
+    editor: TextEditor({
+        on_commit: |_, row| row.set_value(|item, draft| Stock.recount(item, { draft })),
+    }),
+}
+----
 
-Hold Shift while moving with the arrow keys to extend a rectangular selection.
-To handle Ctrl+V while the grid has focus, supply \`on_paste: Handle(handler)\`.
-The handler receives \`Try(Ui.GridPaste, Ui.GridPasteError)\`. A successful batch
-contains a one-based \`first_row\`, ordered column keys, and rows of values.
-Resolve the batch against the same sort, filter and page used to display the
-grid. Apply domain validation and changes in one Roc decision.
+Move between cells with the arrow keys and press Enter or F2 to edit.
+Enter submits the draft. Escape cancels it. On a validation error, keep
+the committed value and set feedback to `Invalid(message)`. Clear the
+message with `Clear` when the value passes validation.
 
-The clipboard accepts plain tab-separated text up to 64 KiB of UTF-16 data
-and at most 64 rows by 32 columns. A single active cell is the top-left
-corner for the pasted rectangle. A selected range must match the paste size.
-A paste that exceeds the mounted rows, includes read-only cells or has
-unequal line lengths returns a paste error before any cells change.
-Ctrl+V in the open cell editor pastes directly into the scene's text editor.
+For rectangular selections, set
+`selection: CellRange({ on_paste: Handle(handler) })`. Hold Shift while
+moving with the arrow keys to extend the selection. Ctrl+V sends
+`Try(Ui.GridPaste, Ui.GridPasteError)` to the handler. A successful batch
+contains a one-based `first_row`, ordered column keys and rows of values.
+Resolve the batch against the displayed sort, filter and page, validate
+all values, then apply the changes together.
+
+The clipboard payload can contain up to 64 KiB of UTF-16 text including
+the terminating NUL. A paste starts at the active cell. With multiple cells selected, the
+selection must match the size of the pasted rectangle. Unequal row
+lengths, read-only cells or values outside the grid cause an error before
+any cells change. Ctrl+V in an open editor pastes into its text field.
 
 [#native-styling]
 == Native styling
@@ -689,9 +686,9 @@ specs find it with `toggle-switch`.
 Push buttons (`Ui.button`, `Ui.file_button`, `Ui.folder_button`, and
 `Ui.copy_button`) share unified Fluent 4 DIP rounded styling in both light
 and dark modes (following the Windows High Contrast system colors in
-contrast themes). Set `emphasis` to `Standard` (default elevated
-surface), `Accent` (primary action filled with the window accent), or
-`Subtle` (quiet borderless action with rounded hover pill). Literal `&`
+contrast themes). Set `emphasis` to `Standard` (the default), `Accent` for a primary
+action, `Subtle` for a borderless action or `Critical` for a destructive
+action. Literal `&`
 characters in button, checkbox, radio, and drop-target captions display
 verbatim as `&`. `Ui.toolbar` draws matching 4 DIP rounded hover/pressed
 pills for both icon and text-only commands.
@@ -702,17 +699,12 @@ when the app sets an accent or palette. Report tables (`Ui.list_view` and
 accent-bar row selection, semantic cell tones, and pill badges in both light
 and dark modes. Other windows keep the system selection.
 
-All controls—including sliders, progress bars and rings, column headers,
-buttons, toolbars, date and time pickers, calendars, and overlays—render
-as Fluent 2 primitives through the window's scene engine (`SceneHost`
-and `OverlayBridge`). They follow Light, Dark, custom accents and
-palettes, the Windows High Contrast system color palette, window DPI,
-right-to-left layout, disabled state, reduced motion, and focus cues
-uniformly.
+Controls and overlays use the window's theme and DPI. They respond to
+changes in reading direction, reduced motion and focus cues.
 
 `Ui.text_with` defaults to `Body` style, `PrimaryText` tone, `Start`
-alignment and `Natural` width. Other styles are `Caption`, `Heading`,
-`Title`, `Display` and `Monospace`. Additional tones are `SecondaryText`,
+alignment and `Natural` width. Other styles are `BodyStrong`, `Caption`,
+`Heading`, `Subtitle`, `Title`, `Display` and `Monospace`. Additional tones are `SecondaryText`,
 `AccentText`, `PositiveText`, `WarningText`, and `CriticalText`, all
 contrast-checked against the enclosing surface. Alignment can be `Start`,
 `Center` or `End`. Start and end follow the interface reading direction.
@@ -861,7 +853,8 @@ typography and layout choices in app-owned style records.
 [#raster-images]
 == Raster images
 
-Place PNG, JPEG (`.jpg` or `.jpeg`), and BMP artwork under `assets/`.
+To decode images, add `Grants.image_codecs`. `Grants.direct3d` also
+includes image decoding. Place PNG, JPEG (`.jpg` or `.jpeg`), and BMP artwork under `assets/`.
 `Ui.asset_image(path, props)` resolves its path from that directory. Pass
 an empty path to clear the picture. Use `fit: Contain` to center the
 picture in the requested size while keeping its aspect ratio. The default
@@ -952,7 +945,7 @@ example draws a time series, a node graph and a region map this way.
 [#shader-views]
 == Shader views
 
-Use `Ui.shader_view({ description, shader, width, height, ... })` for one
+Add `Grants.direct3d` to use `Ui.shader_view` for one
 Direct3D 11 pixel pass. Put precompiled shader-model 5.0 DXBC (`.cso`) in
 the app's assets directory and reference it with `Ui.asset(...)`. You
 can build and run the Files example with its checked-in bytecode. If you
@@ -985,11 +978,12 @@ bindings. A parameter change reuses the live texture. Windows uses a
 hardware device where available and can fall back to WARP, then to the
 unprocessed first texture or a visible diagnostic.
 
+[#animate-a-shader]
 === Animate a shader
 
 Use `clock: Static` (the default) for artwork that changes only when you
 resize the view or change an input. For continuous motion, pass a playback
-signal and grant `Grants.direct3d`. The shader thread presents frames to a
+signal. The shader thread presents frames to a
 DirectComposition visual. The app only handles the events it subscribes to.
 
 [source,roc]
@@ -1047,11 +1041,15 @@ requested position. Update the signal to commit the value. Use
 `reference` with a `Focus` command to move focus to the slider when
 a user drags its companion graphic.
 
-`Ui.range_slider(value, props)` selects an inclusive integer interval using
-a `Ui.RangeValue` (`{ low : I32, high : I32 }`) signal, with optional
-`label`, `range` (default `{ min: 0, max: 100 }`), `step` (default `1`),
-`enabled`, `reference`, and an optional reactive `bins : Signal(ctx, List(U32))`
-histogram preview rendered directly above the track:
+Use `Ui.range_slider` for an inclusive interval. `Ui.RangeValue` holds
+`{ low : I64, high : I64 }`. By default the bounds are 0 and 100 and
+the step is 1. For fractional values use `Ui.range_slider_f64` with
+`Ui.RangeF64` and `precision` (default 2).
+
+Update the preview in `on_change`. To defer an expensive operation until
+release, set `on_change_committed: Handle(handler)`. Escape cancels a
+drag. The optional `bins` signal supplies a `List(U32)` of histogram
+counts above the track.
 
 [source,roc]
 ----
