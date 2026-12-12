@@ -582,11 +582,12 @@ tile_coord = |v| v.max(-1.0e8).min(1.0e8).round_to_i64_try() ?? 0
 
 label_metrics : Viz.Plan, List(F32) -> { widths : Dict((Str, U32), F32), index : LabelIndex }
 label_metrics = |plan, measured| {
-	var $widths = Dict.empty()
+	requests = Viz.requests(plan)
+	var $widths = Dict.with_capacity(requests.len())
 	var $w = 1.F32
 	var $h = 1.F32
 	var $i = 0.U64
-	for req in Viz.requests(plan) {
+	for req in requests {
 		w = match measured.get($i) {
 			Ok(v) if v.is_finite() and v >= 0 => v
 			_ => Viz.measure(req.text, req.size)
