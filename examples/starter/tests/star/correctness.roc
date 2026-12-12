@@ -77,13 +77,21 @@ step_pair = |pair, action| {
 ## Verify all ReadingList invariants against the reference oracle after a step.
 check_invariants : Pair -> Try({}, Str)
 check_invariants = |{ actual, oracle }| {
-	if actual.len() != oracle.order.len() {
+	entries = ReadingList.entries(actual)
+	if entries.len() != oracle.order.len() or actual.count != entries.len() {
 		return Err("length diverged from oracle")
 	}
 	var $seen = Set.empty()
 	var $expected_unread = 0.U64
 	var $index = 0.U64
-	for item in actual {
+	if actual.rows.len() > 2 * entries.len() {
+		return Err("removed rows accumulated")
+	}
+	for item in entries {
+		slot = actual.positions.get(item.title) ?? return Err("missing title index")
+		if actual.rows.get(slot) != Ok(Entry(item)) {
+			return Err("index points to the wrong row")
+		}
 		if item.title.is_empty() or item.title != item.title.trim() {
 			return Err("stored title was blank or untrimmed: ${item.title}")
 		}
@@ -157,10 +165,10 @@ expect {
 expect {
 	inputs = [" Roc ", "", "   ", "Roc", "Guide", " Guide "]
 	added = inputs.fold(ReadingList.empty, |list, title| ReadingList.update(list, Add(title)))
-	toggled_once = added.fold(added, |list, item| ReadingList.update(list, Toggle(item.title)))
-	toggled_twice = toggled_once.fold(toggled_once, |list, item| ReadingList.update(list, Toggle(item.title)))
-	drained = added.fold(toggled_once, |list, item| ReadingList.update(list, Remove(item.title)))
-	added.map(|item| item.title) == ["Roc", "Guide"]
+	toggled_once = ReadingList.entries(added).fold(added, |list, item| ReadingList.update(list, Toggle(item.title)))
+	toggled_twice = ReadingList.entries(toggled_once).fold(toggled_once, |list, item| ReadingList.update(list, Toggle(item.title)))
+	drained = ReadingList.entries(added).fold(toggled_once, |list, item| ReadingList.update(list, Remove(item.title)))
+	ReadingList.entries(added).map(|item| item.title) == ["Roc", "Guide"]
 		and ReadingList.remaining(added) == 2
 		and ReadingList.remaining(toggled_once) == 0
 		and ReadingList.remaining(toggled_twice) == 2
@@ -173,6 +181,6 @@ expect {
 	after_read = ReadingList.update(after_add, Toggle("Compiler Notes"))
 	after_remove = ReadingList.update(after_read, Remove("Compiler Notes"))
 	after_readd = ReadingList.update(after_remove, Add("Compiler Notes"))
-	after_readd == [{ title: "Compiler Notes", read: Bool.False }]
+	ReadingList.entries(after_readd) == [{ title: "Compiler Notes", read: Bool.False }]
 		and ReadingList.remaining(after_readd) == 1
 }

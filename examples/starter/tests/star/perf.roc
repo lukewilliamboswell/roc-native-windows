@@ -22,7 +22,7 @@ build_list = |count| {
 sweep : ReadingList.Model, (Str -> ReadingList.Action) -> ReadingList.Model
 sweep = |items, action| {
 	var $current = items
-	for item in items {
+	for item in ReadingList.entries(items) {
 		$current = ReadingList.update($current, action(item.title))
 	}
 	$current
@@ -31,10 +31,10 @@ sweep = |items, action| {
 cases = [30, 60, 120, 240, 480]
 
 target = Star.suite([
-	Bench.workload({ name: "add titles", cases, setup: |count| count, run: build_list }),
-	Bench.workload({ name: "reject duplicates", cases, setup: build_list, run: |items| sweep(items, |title| Add("  ${title}  ")) }),
-	Bench.workload({ name: "toggle every title", cases, setup: build_list, run: |items| sweep(items, |title| Toggle(title)) }),
-	Bench.workload({ name: "remove every title", cases, setup: build_list, run: |items| sweep(items, |title| Remove(title)) }),
+	Bench.workload({ name: "add titles", cases, max_growth: Linear, setup: |count| count, run: build_list }),
+	Bench.workload({ name: "reject duplicates", cases, max_growth: Linear, setup: build_list, run: |items| sweep(items, |title| Add("  ${title}  ")) }),
+	Bench.workload({ name: "toggle every title", cases, max_growth: Linear, setup: build_list, run: |items| sweep(items, |title| Toggle(title)) }),
+	Bench.workload({ name: "remove every title", cases, max_growth: Linear, setup: build_list, run: |items| sweep(items, |title| Remove(title)) }),
 ])
 
 ## Every title starts unread.
@@ -52,5 +52,5 @@ expect ReadingList.remaining(sweep(build_list(120), |title| Toggle(title))) == 0
 ## Removing each title empties the list.
 expect {
 	result = sweep(build_list(120), |title| Remove(title))
-	result.is_empty()
+	ReadingList.entries(result).is_empty()
 }
