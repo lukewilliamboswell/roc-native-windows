@@ -12,8 +12,10 @@ Run these commands in PowerShell. Paste the link when prompted.
 $tool = Read-Host 'Windows CLI bundle URL'
 roc $tool -- init my-app
 Set-Location my-app
-roc windows.roc -- package --target x64mingw
+roc windows.roc -- package --target x64mingw --profile size
 ```
+
+The `size` profile avoids a compiler crash that can occur with the 0.4.0 CLI’s default build.
 
 On Windows x64, open `dist/my-app-x64mingw.msi`, launch the app and add a title. To build for Windows ARM64, use `--target arm64mingw`. For a single-file counter, start with `roc $tool -- init --simple my-app`.
 

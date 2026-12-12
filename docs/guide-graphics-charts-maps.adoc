@@ -3,8 +3,8 @@
 
 Run `blueprint run example -- graphics` from the repository root to explore a
 sensor trace and a regional map. Use `pf.Charts` for standard charts,
-`pf.GeoMap` for maps or `pf.Canvas` to draw your own layers. All three draw
-through Direct2D without a grant. Copying to the clipboard and saving files
+`pf.GeoMap` for maps or `pf.Canvas` to draw your own layers. Drawing vector graphics
+requires no grant. Copying to the clipboard and saving files
 require separate grants.
 
 For a first canvas or a shader surface, see

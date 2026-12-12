@@ -20,13 +20,13 @@ copied bundle URL at the prompt.
 $tool = Read-Host 'Windows CLI bundle URL'
 roc $tool -- init my-app
 Set-Location my-app
-roc windows.roc -- package --target x64mingw
+roc windows.roc -- package --target x64mingw --profile size
 ----
 
 Open `dist/my-app-x64mingw.msi` on Windows x64. After installation, launch
 Reading List from the Start menu. Enter a title and select Add. Select
-the row to mark the title read or remove it. To try a change to the
-app, run xref:apps.adoc#hot-reloading[`roc windows.roc -- dev`] in `my-app`
+the row and use the toolbar to mark it read or remove it.
+To try a change to the app, run xref:apps.adoc#hot-reloading[`roc windows.roc -- dev`] in `my-app`
 on Windows, edit the source and press *Ctrl+R* in the app.
 
 The starter keeps the Roc Signals view in `src/`, pure decisions in a
@@ -65,9 +65,13 @@ and checks its SHA-256 before running it.
 == Choose a build profile
 
 `build` and `package` accept `--profile dev`, `--profile size` and
-`--profile speed`. The default `speed` profile passes `--opt=speed` and
-`--specialize=no` to Roc. This keeps LLVM speed optimizations and avoids a
-crash in Roc 0.1.0's lambda-set solver. If you invoke `roc build` directly,
+`--profile speed`. If you generated your project with the 0.4.0 CLI, use
+`--profile size` as in the quick start. The default `speed` build can
+crash in Roc 0.1.0's lambda-set solver.
+
+The CLI in this checkout passes `--opt=speed` and `--specialize=no` for
+the default `speed` profile. This keeps LLVM speed optimizations and
+avoids the crash. If you invoke `roc build` directly,
 include both flags. Specialization can also miscompile `List.map` over UI
 elements or signals (https://github.com/roc-lang/roc/issues/13391[roc-lang/roc#13391]).
 
@@ -508,10 +512,10 @@ roc test tests/star/perf.roc
 
 `test --check` runs Roc expectations and validates spec syntax. On
 Windows, use `roc windows.roc -- test` to run the behaviour specs.
-For generated inputs and benchmarks, follow the
-https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/starter[Reading List README]
-included with the project. Star runs directly on Windows x64, Linux x64
-and Apple Silicon macOS.
+For projects generated with the CLI in this checkout, the Reading List
+README also shows how to run generated inputs and benchmarks with
+roc-star 0.10.0 on Windows x64, Linux x64 and Apple Silicon macOS.
+The 0.4.0 starter uses an earlier test harness.
 
 The separate `roc windows.roc -- fuzz` command requires a roc-fuzz target
 at `tests/fuzz/main.roc`, as in the Files example. On Apple Silicon macOS
@@ -1141,8 +1145,8 @@ Set app and MSI metadata in `windows.json` at the app root, beside
 
 [source,sh]
 ----
-roc windows.roc -- package --target x64mingw
-roc windows.roc -- package --target arm64mingw --format zip
+roc windows.roc -- package --target x64mingw --profile size
+roc windows.roc -- package --target arm64mingw --profile size --format zip
 ----
 
 Use `--id`, `--app-version`, or `--publisher` to override a field for one
