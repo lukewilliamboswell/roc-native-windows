@@ -1,3 +1,4 @@
+import Csv
 import System
 
 ## Synchronous, pure, locale-aware formatting for numbers, currencies, compact SI
@@ -719,23 +720,13 @@ Format := [].{
 	## `\t`, or `\r` are prefixed with `'` and quoted to block spreadsheet
 	## formula injection.
 	csv_field : Str, CsvProps -> Str
-	csv_field = |raw, props| {
-		delim = resolve_csv_delimiter(props.delimiter)
-		guarded = props.excel_formula_guard and starts_with_formula_trigger(raw)
-		value = if (guarded) "'${raw}" else raw
-		needs_quote =
-			guarded
-				or (!delim.is_empty() and value.contains(delim))
-				or value.contains("\"")
-				or value.contains("\n")
-				or value.contains("\r")
-		if needs_quote {
-			escaped = value.replace_each("\"", "\"\"")
-			"\"${escaped}\""
-		} else {
-			value
-		}
-	}
+	csv_field = |raw, props| Csv.field(
+		raw,
+		{
+			delimiter: resolve_csv_delimiter(props.delimiter),
+			guard: if (props.excel_formula_guard) Guard else Literal,
+		},
+	)
 
 	## Serialize a list of cell strings into one RFC 4180 CSV row.
 	csv_row : List(Str), CsvProps -> Str
@@ -1147,12 +1138,6 @@ resolve_csv_delimiter = |d| match d {
 	Tab => "\t"
 	LocaleListSep(locale) => if (locale.list_separator.is_empty()) "," else locale.list_separator
 	CustomDelimiter(s) => s
-}
-
-starts_with_formula_trigger : Str -> Bool
-starts_with_formula_trigger = |s| match s.to_utf8().first() {
-	Ok(b) => b == '=' or b == '+' or b == '-' or b == '@' or b == '\t' or b == '\r'
-	Err(_) => Bool.False
 }
 
 # ---------------------------------------------------------------------------

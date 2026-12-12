@@ -1,40 +1,36 @@
+import Csv
 import Evidence
-import Format
-import ReportOffice
-import ReportPdf
-import ReportDrawing
-import Viz
 
-## Freeze a visible table and the assumptions used to calculate it.
+## Freeze the visible rows, assumptions and approved evidence before saving.
 ##
-## **When to use:** Export the exact rows and order under review, even if the
-## app refreshes while a user chooses where to save the file.
-## **Where to start:** Call `Reports.freeze` with visible rows, then
-## `Reports.csv`, `Reports.workbook` or `Reports.document` for CSV, Excel or Word.
-## These functions return data. Use Files to write it.
-Reports := [].{
+## **When to use:** Keep the exact values and order even if the app refreshes
+## while a user chooses a file. Apply disclosure rules to keys and totals first.
+## **Where to start:** Call `Reports.freeze`, then pass `snapshot.table()` to
+## the app's writer or call `Reports.csv(snapshot)`. Save the result with Files.
+Reports :: [].{
 
-	## Keys stay stable when the visible column header changes.
-	Column := { key : Str, label : Str, unit : Str }.{
-		is_eq : _
-	}
+	## Display labels may repeat or change. Keys identify columns.
+	Column : { key : Str, label : Str, unit : [Unit(Str), Unitless] }
 
-	## Missing and suppressed cells have separate labels and no numeric value.
-	Cell : [Number(Evidence.Decimal), Missing(Str), Suppressed, Text(Str)]
+	## A decimal is its exact signed coefficient times 10 to the negative scale.
+	## A missing or withheld value has no numeric representation.
+	Cell : [Number({ unscaled : I128, scale : U8 }), Text(Str), Missing(Str), Suppressed]
 
-	## One cell for each visible column, in display order.
-	Row := { key : Str, label : Str, values : List(Cell) }.{
-		is_eq : _
-	}
+	## Supply exactly one cell per column in any order. Freeze binds by key.
+	Row : { key : Str, label : Str, cells : List({ column : Str, value : Cell }) }
 
-	## Link a visible numeric cell to an observation from Evidence.evaluate.
+	## Structural records travel directly to independent writers. Create
+	## the iterator in the task that consumes it, once per export.
+	Table : { columns : List(Column), rows : Iter(Row) }
+
+	## Link a numeric cell to an observation from Evidence.evaluate.
 	Source := { row : Str, column : Str, observation : Evidence.Observation }.{
 		is_eq : _
 	}
 
-	## The caller selects the fields, rows and metadata that may leave the app.
-	## Include only public notes and assumptions. Source references, owners,
-	## as-of times and private input keys are omitted by default.
+	## Only include public notes, assumptions and labels. References,
+	## owners and dates require explicit approval. Inputs outside the
+	## visible observations stay hidden even when sharing sources.
 	FreezeProps := {
 		title : Str,
 		revision : U64,
@@ -51,12 +47,98 @@ Reports := [].{
 		is_eq : _
 	}
 
-	## An immutable, validated table. Keep this value while saving the file.
-	Snapshot :: { props : FreezeProps, sources : List(List(Str)) }.{
+	## A snapshot retains only sanitized records. Store it across the save
+	## dialog and project its data, settings and evidence independently.
+	Snapshot :: Frozen.{
 		is_eq : _
+
+		title : Snapshot -> Str
+		title = |Snapshot.(frozen)| frozen.title
+
+		revision : Snapshot -> U64
+		revision = |Snapshot.(frozen)| frozen.revision
+
+		## Width and height in DIPs.
+		page : Snapshot -> { width : U32, height : U32 }
+		page = |Snapshot.(frozen)| frozen.page
+
+		## Ordered 24-bit RGB colors.
+		palette : Snapshot -> List(U32)
+		palette = |Snapshot.(frozen)| frozen.palette
+
+		## Reattach column keys one row at a time in frozen order.
+		table : Snapshot -> Table
+		table = |Snapshot.({ columns, rows, .. })| {
+			columns,
+			rows: rows.iter().map(
+				|row| {
+					key: row.key,
+					label: row.label,
+					cells: row.values.map_with_index(
+						|value, index| {
+							column = columns.get(index) ?? crash "Snapshot.table: validated row exceeds its columns"
+							{ column: column.key, value }
+						},
+					),
+				},
+			),
+		}
+
+		## A separate settings table. Revision stays literal text even
+		## when the destination cannot preserve a 64-bit numeric identifier.
+		context : Snapshot -> Table
+		context = |Snapshot.(frozen)| {
+			fields = [
+				{ key: "title", label: "Title", value: Text(frozen.title) },
+				{ key: "revision", label: "Revision", value: Text(frozen.revision.to_str()) },
+				{ key: "width", label: "Width (DIP)", value: Number({ unscaled: frozen.page.width.to_i128(), scale: 0 }) },
+				{ key: "height", label: "Height (DIP)", value: Number({ unscaled: frozen.page.height.to_i128(), scale: 0 }) },
+			]
+				.concat(frozen.filters.map_with_index(|text, i| { key: "filter.${i.to_str()}", label: "Filter", value: Text(text) }))
+				.concat(frozen.assumptions.map_with_index(|text, i| { key: "assumption.${i.to_str()}", label: "Assumption", value: Text(text) }))
+				.concat(frozen.notes.map_with_index(|text, i| { key: "note.${i.to_str()}", label: "Note", value: Text(text) }))
+				.concat(frozen.palette.map_with_index(|rgb, i| { key: "rgb.${i.to_str()}", label: "RGB", value: Number({ unscaled: rgb.to_i128(), scale: 0 }) }))
+				.concat(
+					frozen.columns.map(
+						|column| {
+							key: "column.${column.key}",
+							label: column.label,
+							value: Text(
+								match column.unit {
+									Unit(name) => name
+									Unitless => "Unitless"
+								},
+							),
+						},
+					),
+				)
+			{
+				columns: [{ key: "value", label: "Value", unit: Unitless }],
+				rows: fields.iter().map(|field| { key: field.key, label: field.label, cells: [{ column: "value", value: field.value }] }),
+			}
+		}
+
+		## One row per operand, in calculation order. A recorded amount
+		## has a single row without an input. Hidden inputs are Suppressed.
+		evidence : Snapshot -> [NoEvidence, Evidence(Table)]
+		evidence = |Snapshot.({ observations, relationships, .. })| {
+			if observations.is_empty() {
+				return NoEvidence
+			}
+			Evidence({
+				columns: evidence_columns,
+				rows: relationships.iter().map(
+					|link| {
+						observation = observations.get(link.index) ?? crash "Snapshot.evidence: missing frozen observation"
+						evidence_row(observation, link)
+					},
+				),
+			})
+		}
 	}
 
 	## An error identifies a field or stable key. Text and amounts stay private.
+	Location : { row : Str, column : Str }
 	Error : [
 		InvalidTitle,
 		NoColumns,
@@ -65,6 +147,9 @@ Reports := [].{
 		InvalidRow(Str),
 		DuplicateColumn(Str),
 		DuplicateRow(Str),
+		DuplicateCell(Location),
+		UnknownColumn(Location),
+		MissingCell(Location),
 		InvalidAmount(Str),
 		InvalidPage,
 		InvalidPalette,
@@ -74,9 +159,9 @@ Reports := [].{
 		PackageTooLarge,
 	]
 
-	## Check row width, identity, decimal precision, source references and layout.
 	## Limits are 256 columns, 100,000 rows, 500,000 cells and 32,767 UTF-8
-	## bytes per text field. Palette entries are 24-bit RGB. Page size is in DIPs.
+	## bytes per text field. Scales range from 0 through 18. A supplied
+	## observation must match the exact amount, scale and unit of its cell.
 	freeze : FreezeProps -> Try(Snapshot, Error)
 	freeze = |props| {
 		if props.title.trim().is_empty() {
@@ -104,61 +189,89 @@ Reports := [].{
 		}
 		var $columns = Dict.empty()
 		for column in props.columns {
-			if column.key.trim().is_empty() or column.label.trim().is_empty() or !is_text(column.key) or !is_text(header(column)) {
+			if column.key.trim().is_empty() or column.label.trim().is_empty() or !is_text("column.${column.key}") or !is_text(Reports.header(column)) {
 				return Err(InvalidColumn(column.key))
+			}
+			match column.unit {
+				Unit(name) if name.trim().is_empty() => return Err(InvalidColumn(column.key))
+				_ => {}
 			}
 			if $columns.contains(column.key) {
 				return Err(DuplicateColumn(column.key))
 			}
 			$columns = $columns.insert(column.key, { index: $columns.len(), unit: column.unit })
 		}
-		var $rows = Dict.empty()
+		var $indices = Dict.empty()
+		var $rows = List.with_capacity(props.rows.len())
 		for row in props.rows {
-			if row.key.trim().is_empty() or !is_text(row.key) or !is_text(row.label) or row.values.len() != props.columns.len() {
+			if row.key.trim().is_empty() or !is_text(row.key) or !is_text(row.label) {
 				return Err(InvalidRow(row.key))
 			}
-			if $rows.contains(row.key) {
+			if $indices.contains(row.key) {
 				return Err(DuplicateRow(row.key))
 			}
-			for cell in row.values {
-				match cell {
+			var $by_column = Dict.empty()
+			for cell in row.cells {
+				at = { row: row.key, column: cell.column }
+				if !$columns.contains(cell.column) {
+					return Err(UnknownColumn(at))
+				}
+				if $by_column.contains(cell.column) {
+					return Err(DuplicateCell(at))
+				}
+				match cell.value {
 					Number(amount) if amount.scale > 18 => return Err(InvalidAmount(row.key))
 					Missing(reason) if !is_text("Missing: ${reason}") => return Err(InvalidText(row.key))
 					Text(value) if !is_text(value) => return Err(InvalidText(row.key))
 					_ => {}
 				}
+				$by_column = $by_column.insert(cell.column, cell.value)
 			}
-			$rows = $rows.insert(row.key, row)
+			var $values = List.with_capacity(props.columns.len())
+			for column in props.columns {
+				value = $by_column.get(column.key) ? |_| MissingCell({ row: row.key, column: column.key })
+				$values = $values.append(value)
+			}
+			$indices = $indices.insert(row.key, $rows.len())
+			$rows = $rows.append({ key: row.key, label: row.label, values: $values })
 		}
 		var $sources = Set.empty()
-		var $observations = Set.empty()
+		var $visible = Set.empty()
 		for source in props.sources {
-			obs = source.observation
-			measure = obs.measure
-			row = $rows.get(source.row) ? |_| SourceMismatch(source.row)
+			observation = source.observation
+			measure = observation.measure
+			index = $indices.get(source.row) ? |_| SourceMismatch(source.row)
+			row = $rows.get(index) ?? crash "Reports.freeze: missing indexed row"
 			column = $columns.get(source.column) ? |_| SourceMismatch(source.column)
 			match row.values.get(column.index) {
-				Ok(Number(amount)) if amount == obs.amount and column.unit == measure.unit => {}
+				Ok(Number(amount)) if amount.unscaled == observation.amount.unscaled and amount.scale == observation.amount.scale and column.unit == Unit(measure.unit) => {}
 				_ => return Err(SourceMismatch(measure.key))
 			}
-			if $sources.contains((source.row, source.column)) or $observations.contains(measure.key) {
+			location = { row: source.row, column: source.column }
+			if $sources.contains(location) or $visible.contains(measure.key) {
 				return Err(DuplicateSource(measure.key))
 			}
-			$sources = $sources.insert((source.row, source.column))
-			$observations = $observations.insert(measure.key)
-			if !is_text(measure.key) or !is_text(measure.period) {
+			$sources = $sources.insert(location)
+			$visible = $visible.insert(measure.key)
+			if measure.key.trim().is_empty() or measure.period.trim().is_empty() or !is_text(measure.key) or !is_text(measure.period) {
 				return Err(InvalidText(measure.key))
 			}
 			if props.provenance == IncludeSources and (!is_text(measure.source.owner) or !is_text(measure.source.reference) or !is_text(measure.source.as_of)) {
 				return Err(InvalidText(measure.key))
 			}
 		}
-		var $public = [["Row", "Column", "Measure", "Unit", "Period", "Amount", "Basis", "Operation", "Visible inputs", "Reference", "Owner", "As of"]]
+
+		# Sanitize before storage. The complete observation contains the raw
+		# origin expression, including keys the caller may have filtered out.
+		var $approved = List.with_capacity(props.sources.len())
+		var $links = []
 		for source in props.sources {
-			obs = source.observation
-			measure = obs.measure
-			meta = if (props.provenance == IncludeSources) measure.source else Evidence.Source.{}
-			basis = if (obs.basis == Estimated) "Estimated" else "Observed"
+			observation = source.observation
+			measure = observation.measure
+			meta = match props.provenance {
+				IncludeSources => Approved(measure.source)
+				Redacted => Redacted
+			}
 			operation = match measure.origin {
 				Recorded(_) => "Recorded"
 				Estimate(_) => "Estimate"
@@ -166,126 +279,158 @@ Reports := [].{
 				Difference(_) => "Difference"
 				Ratio(_) => "Ratio"
 			}
-			inputs = Evidence.inputs(measure.origin).map(|input| if ($observations.contains(input)) input else "(redacted)")
-			joined = Str.join_with(inputs, ", ")
-			if !is_text(joined) {
-				return Err(InvalidText(measure.key))
+			index = $approved.len()
+			inputs = Evidence.inputs(measure.origin)
+			if inputs.is_empty() {
+				$links = $links.append({ index, slot: 0, input: RecordedValue })
 			}
-			$public = $public.append([source.row, source.column, measure.key, measure.unit, measure.period, obs.amount.to_canonical_str(), basis, operation, joined, meta.reference, meta.owner, meta.as_of])
+			var $slot = 0.U64
+			for input in inputs {
+				visible = if ($visible.contains(input)) Visible(input) else Hidden
+				$slot = $slot + 1
+				$links = $links.append({ index, slot: $slot, input: visible })
+			}
+			$approved = $approved.append({
+				row: source.row,
+				column: source.column,
+				key: measure.key,
+				unit: measure.unit,
+				period: measure.period,
+				amount: observation.amount,
+				basis: observation.basis,
+				operation,
+				meta,
+			})
 		}
-		Ok(Snapshot.({ props: { ..props, sources: [] }, sources: $public }))
+		Ok(
+			Snapshot.(
+				{
+					title: props.title,
+					revision: props.revision,
+					page: props.page,
+					palette: props.palette,
+					filters: props.filters,
+					assumptions: props.assumptions,
+					notes: props.notes,
+					columns: props.columns,
+					rows: $rows,
+					observations: $approved,
+					relationships: $links,
+				},
+			),
+		)
 	}
 
-	## Office rejects invalid tables, unsupported chart inputs and precision loss.
-	ExportError : ReportOffice.Error
+	## Include the unit exactly once in display headings.
+	header : Column -> Str
+	header = |column| match column.unit {
+		Unit(name) => "${column.label} (${name})"
+		Unitless => column.label
+	}
 
-	## Create an editable Excel workbook with context and source sheets.
-	## Numbers with over 15 significant digits return `NumericPrecision`.
-	workbook : Snapshot -> Try(List(U8), ExportError)
-	workbook = |snapshot| ReportOffice.sheets(Reports.table(snapshot))
-
-	## Native Excel chart with a backing range on the Review sheet. Every
-	## measure must be numeric, share a unit and fit in 15 significant digits.
-	## Missing cells stay blank. The Availability sheet records the reason.
-	chart_workbook : Snapshot, [Columns, Lines] -> Try(List(U8), ExportError)
-	chart_workbook = |snapshot, kind| ReportDrawing.chart(Reports.table(snapshot), kind)
-
-	## A movable card in DIPs within the frozen page.
-	Card : ReportDrawing.Card
-
-	## Link cards by key so the spreadsheet can keep them connected when moved.
-	Network : ReportDrawing.Network
-
-	## An editable diagram beside the frozen table. Reject out-of-bounds
-	## boxes and unresolved links rather than flattening them.
-	diagram_workbook : Snapshot, Network -> Try(List(U8), ExportError)
-	diagram_workbook = |snapshot, network| ReportDrawing.connected(Reports.table(snapshot), network)
-
-	## Pair the editable table with an explicitly noneditable SVG illustration.
-	## Supply a PNG of the same view for readers without SVG support. Both
-	## the plan and the PNG must contain only data approved for export.
-	preview_workbook : Snapshot, { plan : Viz.Plan, png : List(U8) } -> Try(List(U8), ExportError)
-	preview_workbook = |snapshot, image| ReportDrawing.preview(Reports.table(snapshot), image)
-
-	## PDF errors identify unsupported report content or a generation failure.
-	PdfError : ReportPdf.Error
-
-	## Write a tagged PDF with an editable source table's values, the
-	## review settings and approved sources. Each A4 page follows the
-	## orientation of the frozen page. Unsupported glyphs fail the export.
-	pdf : Snapshot -> Try(List(U8), PdfError)
-	pdf = |snapshot| ReportPdf.write(Reports.table(snapshot))
-
-	## Write a Word brief with editable tables for the review and its sources.
-	document : Snapshot -> Try(List(U8), ExportError)
-	document = |snapshot| ReportOffice.document(Reports.table(snapshot))
+	## Canonical display text for documents. Spreadsheet adapters should
+	## retain the original cell tags and write numbers as numeric cells.
+	cell_text : Cell -> Str
+	cell_text = |cell| match cell {
+		Missing(reason) => "Missing: ${reason}"
+		Suppressed => "Suppressed"
+		Text(text) => text
+		Number(amount) => Evidence.Decimal.{ unscaled: amount.unscaled, scale: amount.scale }.to_canonical_str()
+	}
 
 	## CSV includes only the table, with keys in the first column. Formula-like
 	## text receives a leading apostrophe. Negative amounts remain numeric.
 	csv : Snapshot -> Str
 	csv = |Snapshot.(frozen)| {
-		props = frozen.props
-		headings = ["Key", "Label"].concat(props.columns.map(|column| csv_text(header(column))))
+		headings = ["Key", "Label"].concat(frozen.columns.map(|column| csv_text(Reports.header(column))))
 		var $lines = [Str.join_with(headings, ",")]
-		for row in props.rows {
+		for row in frozen.rows {
 			cells = row.values.map(
 				|value| match value {
-					Number(amount) => amount.to_canonical_str()
-					_ => csv_text(cell_text(value))
+					Number(_) => Reports.cell_text(value)
+					_ => csv_text(Reports.cell_text(value))
 				},
 			)
 			$lines = $lines.append(Str.join_with([csv_text(row.key), csv_text(row.label)].concat(cells), ","))
 		}
 		Str.join_with($lines, "\r\n")
 	}
-
-	## A structural view for opt-in packages. Amounts retain decimal spelling.
-	## The first two columns are the key and label. Context and source rows
-	## include their own headings. Private provenance never crosses this boundary.
-	Table : ReportOffice.Table
-
-	## Project one snapshot without loading an Office writer.
-	table : Snapshot -> Table
-	table = |Snapshot.(frozen)| {
-		props = frozen.props
-		{
-			title: props.title,
-			revision: props.revision,
-			page: props.page,
-			palette: props.palette,
-			headings: ["Key", "Label"].concat(props.columns.map(header)),
-			units: ["", ""].concat(props.columns.map(|column| column.unit)),
-			rows: props.rows.map(
-				|row| [Label(row.key), Label(row.label)].concat(
-					row.values.map(
-						|cell| match cell {
-							Number(n) => Amount(n.to_canonical_str())
-							Text(text) => Label(text)
-							_ => Unavailable(cell_text(cell))
-						},
-					),
-				),
-			),
-			context: [
-				["Field", "Value"],
-				["Title", props.title],
-				["Revision", props.revision.to_str()],
-				["Width (DIP)", props.page.width.to_str()],
-				["Height (DIP)", props.page.height.to_str()],
-			]
-				.concat(props.filters.map(|value| ["Filter", value]))
-				.concat(props.assumptions.map(|value| ["Assumption", value]))
-				.concat(props.notes.map(|value| ["Note", value]))
-				.concat(props.palette.map(|rgb| ["RGB", rgb.to_str()]))
-				.concat(props.columns.map(|column| ["Column", column.key, column.label, column.unit])),
-			sources: frozen.sources,
-		}
-	}
-
 }
 
-header : Reports.Column -> Str
-header = |column| if (column.unit.is_empty()) column.label else "${column.label} (${column.unit})"
+Frozen : {
+	title : Str,
+	revision : U64,
+	page : { width : U32, height : U32 },
+	palette : List(U32),
+	filters : List(Str),
+	assumptions : List(Str),
+	notes : List(Str),
+	columns : List(Reports.Column),
+	rows : List({ key : Str, label : Str, values : List(Reports.Cell) }),
+	observations : List(PublicObservation),
+	relationships : List(Relationship),
+}
+
+PublicObservation : {
+	row : Str,
+	column : Str,
+	key : Str,
+	unit : Str,
+	period : Str,
+	amount : Evidence.Decimal,
+	basis : [Observed, Estimated],
+	operation : Str,
+	meta : [Approved(Evidence.Source), Redacted],
+}
+
+Relationship : { index : U64, slot : U64, input : [RecordedValue, Visible(Str), Hidden] }
+
+evidence_columns : List(Reports.Column)
+evidence_columns = [
+	{ key: "row", label: "Row", unit: Unitless },
+	{ key: "column", label: "Column", unit: Unitless },
+	{ key: "measure", label: "Measure", unit: Unitless },
+	{ key: "unit", label: "Unit", unit: Unitless },
+	{ key: "period", label: "Period", unit: Unitless },
+	{ key: "amount", label: "Amount", unit: Unitless },
+	{ key: "basis", label: "Basis", unit: Unitless },
+	{ key: "operation", label: "Operation", unit: Unitless },
+	{ key: "input", label: "Input", unit: Unitless },
+	{ key: "reference", label: "Reference", unit: Unitless },
+	{ key: "owner", label: "Owner", unit: Unitless },
+	{ key: "as_of", label: "As of", unit: Unitless },
+]
+
+evidence_row : PublicObservation, Relationship -> Reports.Row
+evidence_row = |observation, link| {
+	meta = match observation.meta {
+		Approved(source) => { reference: Text(source.reference), owner: Text(source.owner), as_of: Text(source.as_of) }
+		Redacted => { reference: Suppressed, owner: Suppressed, as_of: Suppressed }
+	}
+	input = match link.input {
+		RecordedValue => Text("")
+		Visible(key) => Text(key)
+		Hidden => Suppressed
+	}
+	{
+		key: "${link.index.to_str()}.${link.slot.to_str()}",
+		label: observation.key,
+		cells: [
+			{ column: "row", value: Text(observation.row) },
+			{ column: "column", value: Text(observation.column) },
+			{ column: "measure", value: Text(observation.key) },
+			{ column: "unit", value: Text(observation.unit) },
+			{ column: "period", value: Text(observation.period) },
+			{ column: "amount", value: Number({ unscaled: observation.amount.unscaled, scale: observation.amount.scale }) },
+			{ column: "basis", value: Text(if (observation.basis == Estimated) "Estimated" else "Observed") },
+			{ column: "operation", value: Text(observation.operation) },
+			{ column: "input", value: input },
+			{ column: "reference", value: meta.reference },
+			{ column: "owner", value: meta.owner },
+			{ column: "as_of", value: meta.as_of },
+		],
+	}
+}
 
 is_text : Str -> Bool
 is_text = |value|
@@ -294,87 +439,221 @@ is_text = |value|
 		and !value.contains("\u(FFFF)")
 		and value.to_utf8().all(|b| b >= 32 or b == '\n' or b == '\r' or b == '\t')
 
-cell_text : Reports.Cell -> Str
-cell_text = |cell| match cell {
-	Missing(reason) => "Missing: ${reason}"
-	Suppressed => "Suppressed"
-	Text(text) => text
-	Number(amount) => amount.to_canonical_str()
-}
-
 csv_text : Str -> Str
 csv_text = |raw| {
-	# Spreadsheet importers may strip leading space, a byte-order mark or
-	# line breaks before interpreting the first visible character.
+	# Spreadsheet importers may trim leading space, a byte-order mark
+	# or line breaks before interpreting the first visible character.
 	value = raw.trim().drop_prefix("\u(FEFF)").trim()
 	guard = ["=", "+", "-", "@", "＝", "＋", "－", "＠"].any(|start| value.starts_with(start))
-	Format.csv_field(if (guard) "'${raw}" else raw, { excel_formula_guard: Bool.True })
+	Csv.field(if (guard) "'${raw}" else raw, { delimiter: ",", guard: Guard })
 }
 
-## Preserve exact signed decimals and handle spreadsheet text separately.
-expect {
-	snapshot = Reports.freeze({
-		title: "Review",
-		revision: 1,
-		columns: [{ key: "plan", label: "Plan", unit: "USD" }, { key: "change", label: "Change", unit: "USD" }],
-		rows: [
-			{ key: "a", label: "  =cmd", values: [Number({ unscaled: -125, scale: 2 }), Suppressed] },
-			{ key: "b", label: "South, Inc.", values: [Missing("no base"), Text("+3")] },
-		],
-	})
-	snapshot.map_ok(Reports.csv) == Ok("Key,Label,Plan (USD),Change (USD)\r\na,'  =cmd,-1.25,Suppressed\r\nb,\"South, Inc.\",Missing: no base,'+3")
+ordered_review : Reports.FreezeProps
+ordered_review = Reports.FreezeProps.{
+	title: "Q2 costs",
+	revision: U64.highest,
+	columns: [
+		{ key: "plan", label: "Q2", unit: Unit("USD") },
+		{ key: "change", label: "Q2", unit: Unit("USD") },
+	],
+	rows: [
+		{
+			key: "a",
+			label: "  =cmd",
+			cells: [
+				{ column: "change", value: Suppressed },
+				{ column: "plan", value: Number({ unscaled: -125, scale: 2 }) },
+			],
+		},
+		{
+			key: "b",
+			label: "South, Inc.",
+			cells: [
+				{ column: "plan", value: Missing("no base") },
+				{ column: "change", value: Text("+3") },
+			],
+		},
+	],
+	filters: ["Q2"],
+	assumptions: ["No recovery"],
+	notes: ["Internal"],
+	palette: [0x112233],
 }
 
-## Catch malformed rows, duplicate keys and invalid XML before export.
+## Preserve signed decimals and quote text that could become a spreadsheet formula.
 expect {
-	row = Reports.Row.{ key: "east", label: "East", values: [Suppressed] }
-	props = Reports.FreezeProps.{ title: "Units", revision: 1, columns: [{ key: "units", label: "Units", unit: "kg" }], rows: [row] }
-	Reports.freeze({ ..props, rows: [row, row] }) == Err(DuplicateRow("east"))
-		and Reports.freeze({ ..props, rows: [{ ..row, values: [] }] }) == Err(InvalidRow("east"))
-		and Reports.freeze({ ..props, notes: ["bad\u(0001)"] }) == Err(InvalidText("context"))
+	snapshot = Reports.freeze(ordered_review)?
+	Reports.csv(snapshot) == "Key,Label,Q2 (USD),Q2 (USD)\r\na,'  =cmd,-1.25,Suppressed\r\nb,\"South, Inc.\",Missing: no base,'+3"
 }
 
-## Drop provenance at freeze time. A hidden row cannot reappear via a source.
+## Match a column by key even when labels repeat and the cells arrive out of order.
 expect {
-	observations = Evidence.evaluate([
-		{ key: "base", label: "Base", unit: "USD", period: "Q1", origin: Estimate({ unscaled: 90, scale: 2 }) },
-		{ key: "total", label: "Total", unit: "USD", period: "Q1", origin: Sum(["base"]), source: { owner: "Private" } },
-	])
-	match observations {
-		Ok([_, observation]) => {
-			props = Reports.FreezeProps.{
-				title: "Forecast",
-				revision: 3,
-				columns: [{ key: "forecast", label: "Forecast", unit: "USD" }],
-				rows: [{ key: "freight", label: "Freight", values: [Number(observation.amount)] }],
-				sources: [{ row: "freight", column: "forecast", observation }],
+	snapshot = Reports.freeze(ordered_review)?
+	table = snapshot.table()
+	var $rows = []
+	for row in table.rows {
+		$rows = $rows.append(row)
+	}
+	match $rows {
+		[first, second] => {
+			actual = { first: first.cells, second: second.cells }
+			actual == {
+				first: [
+					{ column: "plan", value: Number({ unscaled: -125, scale: 2 }) },
+					{ column: "change", value: Suppressed },
+				],
+				second: [
+					{ column: "plan", value: Missing("no base") },
+					{ column: "change", value: Text("+3") },
+				],
 			}
-			sheet = |settings| Reports.freeze(settings).map_ok(|s| Reports.table(s).sources.last())
-			sheet(props) == Ok(Ok(["freight", "forecast", "total", "USD", "Q1", "0.90", "Estimated", "Sum", "(redacted)", "", "", ""]))
-				and sheet({ ..props, provenance: IncludeSources }) == Ok(Ok(["freight", "forecast", "total", "USD", "Q1", "0.90", "Estimated", "Sum", "(redacted)", "", "Private", ""]))
-				and Reports.freeze({ ..props, sources: [{ row: "missing", column: "forecast", observation }] }) == Err(SourceMismatch("missing"))
 		}
 		_ => Bool.False
 	}
 }
 
-## A tagged PDF, complete through the trailer.
+## Settings retain exact identifiers, page size, palette and the approved notes.
 expect {
-	snapshot = Reports.freeze({
-		title: "Q1 operating review",
-		revision: 3,
-		columns: [{ key: "plan", label: "Plan", unit: "USD" }, { key: "forecast", label: "Forecast", unit: "USD" }],
-		rows: [{ key: "goods", label: "Cost of goods", values: [Number({ unscaled: 320, scale: 1 }), Number({ unscaled: 375, scale: 1 })] }],
-		assumptions: ["No recovery"],
-	})
-	match snapshot {
-		Ok(report) => {
-			res = Reports.pdf(report)
-			match res {
-				Ok(bytes) => bytes.take_first(5) == "%PDF-".to_utf8() and Str.from_utf8_lossy(bytes).contains("%%EOF")
-				Err(_) => Bool.False
+	snapshot = Reports.freeze(ordered_review)?
+	var $fields = Dict.empty()
+	for row in snapshot.context().rows {
+		match row.cells {
+			[{ column: "value", value }] => {
+				$fields = $fields.insert(row.key, Reports.cell_text(value))
 			}
+			_ => crash "Reports.context: expected one value per setting"
 		}
-		Err(_) => Bool.False
 	}
+	$fields == Dict.from_list([
+		("title", snapshot.title()),
+		("revision", snapshot.revision().to_str()),
+		("width", snapshot.page().width.to_str()),
+		("height", snapshot.page().height.to_str()),
+		("rgb.0", snapshot.palette().first()?.to_str()),
+		("filter.0", "Q2"),
+		("assumption.0", "No recovery"),
+		("note.0", "Internal"),
+		("column.plan", "USD"),
+		("column.change", "USD"),
+	])
+}
+
+## A review with no observations has no evidence appendix.
+expect {
+	snapshot = Reports.freeze(ordered_review)?
+	match snapshot.evidence() {
+		NoEvidence => Bool.True
+		Evidence(_) => Bool.False
+	}
+}
+
+## A malformed row cannot silently supply a missing value.
+expect {
+	row = ordered_review.rows.first()?
+	Reports.freeze({ ..ordered_review, rows: [{ ..row, cells: row.cells.drop_first(1) }] }) == Err(MissingCell({ row: "a", column: "change" }))
+}
+
+## A duplicate key cannot overwrite a suppressed value.
+expect {
+	row = ordered_review.rows.first()?
+	cells = row.cells.append({ column: "change", value: Text("Visible") })
+	Reports.freeze({ ..ordered_review, rows: [{ ..row, cells }] }) == Err(DuplicateCell({ row: "a", column: "change" }))
+}
+
+## A column removed from the review cannot return in an exported row.
+expect {
+	row = ordered_review.rows.first()?
+	cells = row.cells.append({ column: "hidden", value: Text("Private") })
+	Reports.freeze({ ..ordered_review, rows: [{ ..row, cells }] }) == Err(UnknownColumn({ row: "a", column: "hidden" }))
+}
+
+## A repeated row identity prevents an ambiguous attachment.
+expect {
+	row = ordered_review.rows.first()?
+	Reports.freeze({ ..ordered_review, rows: [row, row] }) == Err(DuplicateRow("a"))
+}
+
+## Reject a duplicate heading key even if the headings look different.
+expect {
+	column = ordered_review.columns.first()?
+	Reports.freeze({ ..ordered_review, columns: [column, { ..column, label: "Q3" }] }) == Err(DuplicateColumn("plan"))
+}
+
+## Retain the platform bounds on source text, even for settings.
+expect Reports.freeze({ ..ordered_review, notes: ["bad\u(0001)"] }) == Err(InvalidText("context"))
+
+## Never round an invalid decimal into the approved data.
+expect {
+	row = ordered_review.rows.first()?
+	cells = [{ column: "plan", value: Number({ unscaled: 1, scale: 19 }) }]
+	Reports.freeze({ ..ordered_review, rows: [{ ..row, cells }] }) == Err(InvalidAmount(row.key))
+}
+
+## A number retains its coefficient and scale, including a final zero.
+expect Reports.cell_text(Number({ unscaled: 660, scale: 2 })) == "6.60"
+
+## A unitless column needs no suffix.
+expect Reports.header({ key: "owner", label: "Owner", unit: Unitless }) == "Owner"
+
+## Formula guards also cover whitespace, a byte-order mark and wide triggers.
+expect csv_text(" \u(FEFF) ＝2") == "' \u(FEFF) ＝2"
+
+## One visible input contains punctuation. Neither a hidden operand nor its
+## owner's details may be retained in a redacted snapshot.
+expect {
+	observations = Evidence.evaluate([
+		{ key: "base, plan", label: "Plan", unit: "USD", period: "Q1", origin: Recorded({ unscaled: 80, scale: 2 }) },
+		{ key: "hidden", label: "Other", unit: "USD", period: "Q1", origin: Estimate({ unscaled: 10, scale: 2 }) },
+		{ key: "total", label: "Total", unit: "USD", period: "Q1", origin: Sum(["base, plan", "hidden"]), source: { owner: "Private", reference: "Invoice", as_of: "Friday" } },
+	])?
+	base = observations.first()?
+	total = observations.last()?
+	props = Reports.FreezeProps.{
+		title: "Forecast",
+		revision: 3,
+		columns: [{ key: "cost", label: "Cost", unit: Unit("USD") }],
+		rows: [
+			{ key: "freight", label: "Freight", cells: [{ column: "cost", value: Number({ unscaled: 90, scale: 2 }) }] },
+			{ key: "baseline", label: "Baseline", cells: [{ column: "cost", value: Number({ unscaled: 80, scale: 2 }) }] },
+		],
+		sources: [
+			{ row: "freight", column: "cost", observation: total },
+			{ row: "baseline", column: "cost", observation: base },
+		],
+	}
+	redacted = Reports.freeze(props)?
+	shared = Reports.freeze({ ..props, provenance: IncludeSources })?
+	projected = |snapshot| match snapshot.evidence() {
+		NoEvidence => []
+		Evidence(table) => {
+			var $rows = []
+			for row in table.rows {
+				if row.label == "total" {
+					$rows = $rows.append(
+						row.cells.keep_if(|cell| ["input", "owner", "reference", "as_of"].contains(cell.column)).map(|cell| cell.value),
+					)
+				}
+			}
+			$rows
+		}
+	}
+	{ redacted: projected(redacted), shared: projected(shared) } == {
+		redacted: [
+			[Text("base, plan"), Suppressed, Suppressed, Suppressed],
+			[Suppressed, Suppressed, Suppressed, Suppressed],
+		],
+		shared: [
+			[Text("base, plan"), Text("Invoice"), Text("Private"), Text("Friday")],
+			[Suppressed, Text("Invoice"), Text("Private"), Text("Friday")],
+		],
+	}
+}
+
+## Reject a source with the right number of cents but the wrong currency.
+expect {
+	observations = Evidence.evaluate([
+		{ key: "cost", label: "Cost", unit: "EUR", period: "Q2", origin: Recorded({ unscaled: -125, scale: 2 }) },
+	])?
+	source = Reports.Source.{ row: "a", column: "plan", observation: observations.first()? }
+	Reports.freeze({ ..ordered_review, sources: [source] }) == Err(SourceMismatch("cost"))
 }
