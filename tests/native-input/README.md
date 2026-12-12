@@ -1,33 +1,22 @@
-# Native input fixture
+# Native input and worker scenarios
 
-This fixture exercises mouse capture, paced and ordinary movement, navigation
-keys, mount retirement, and the native trackbar through the behavior runner.
-The bitmap gives each input surface a stable client area. A third spec
-checks that setup reads and carries simulated connection, process and
-job-input fixtures, and that a worker task's random bytes and clocks
-answer what its `job-inputs` fixture pins. A fourth shows a task's own
-random stream and the spec's virtual time without a fixture. A fifth runs
-a sleeping task and another on one worker thread and checks that the
-second answers while the first sleeps. A sixth runs `cmd.exe` from a
-task with `Win.Cmd`, to its end and then line by line, with
-`(live-effects cmd)`. The `cmd-*` specs run on simulated processes:
-the same task against a fixture with exact arguments and a non-zero exit,
-a streaming task following paced lines on virtual time, a program that
-fails to start, a program killed while it runs, and a program with no
-fixture, which is unavailable. The `dial` specs open no real socket: a
-granted endpoint with no fixture is unavailable, and one the grant does
-not list is refused even when the spec scripts a fixture for it.
-Two more follow a streaming task:
-its three paced updates arrive one turn each, in order, before the end;
-a stream that fails part way keeps the updates before the failure; and one
-whose `run!` fails shows that it never started.
+Run the scenarios on Windows from the repository root. The bundle task
+builds the host and stages its link inputs.
 
-From the repository root, prepare the host with `blueprint run bundle`. Then
-run the fixture from its app directory on a Windows desktop.
-
-```sh
+```powershell
+blueprint run bundle
 cd tests/native-input
 roc ../../cli/windows.roc -- test
 ```
 
-Use `test --check` on macOS or Linux to check the Roc source and spec syntax.
+On macOS or Linux, use `test --check` to check Roc source and spec syntax.
+
+| Specs under `tests/specs/` | What they check |
+|---|---|
+| `input.scm`, `uncaptured.scm` | Slider keys, pointer capture, move coalescing, cancellation and removal of a surface during input. The bitmap keeps the input area stable. |
+| `simulated-io.scm`, `job-draws.scm` | Load connection, process and job fixtures. Compare a worker's clock and random bytes with pinned inputs or the spec's virtual clock and random stream. |
+| `sleep.scm` | A second task can finish on the same worker thread while the first sleeps. |
+| `cmd.scm` | `(live-effects cmd)` runs `cmd.exe` for real, reads the output in bulk and line by line, and checks the exit code. |
+| `cmd-*.scm` | Simulate exact arguments and a nonzero exit, paced output, a missing program, termination and a missing fixture. |
+| `dial*.scm` | A granted endpoint without a fixture returns `Unavailable(160)`. An ungranted endpoint returns `NotGranted` even with a fixture. Neither opens a socket. |
+| `stream.scm`, `stream-failure.scm` | Each update gets its own turn. Earlier updates survive a later failure. If `run!` fails before the stream starts, the page sees no updates. |

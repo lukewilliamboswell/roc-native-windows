@@ -1,46 +1,55 @@
-# Run other programs
+# Run programs from worker tasks
 
-Three common ways an app runs another program with `Cmd`, each from a worker task:
+The app in `src/main.roc` grants `Grants.cmd`, which lets it run any
+program with the user's permissions. It also grants access to workers,
+file pickers, the clipboard and single-instance activation.
 
-- **A bundled tool, as it runs.** Run tool starts `assets/progress.exe` with `spawn!`. A streaming task sends each line of its `stdout_lines` to the page as the tool prints it, and then the exit code. Stop ends the job, which ends the tool.
-- **A bundled PowerShell script.** Run script gives `assets/system-report.ps1` to Windows PowerShell with `-File` and `arg_asset`, collects its output with `output!`, and lists the lines.
-- **An installed program, on a file you pick.** Choose a file passes the picked file to `certutil.exe -hashfile <file> SHA256` with `arg_file`, and shows the SHA-256 digest.
+| Action | What the task does |
+|---|---|
+| Run tool | Start `assets/progress.exe` with `spawn!`. Stream lines from `stdout_lines` to the page, then send the exit code. Stop cancels the job and ends the tool. |
+| Run script | Pass `assets/system-report.ps1` to Windows PowerShell with `-File` and `arg_asset`. Collect the output with `output!`. |
+| Choose a file | Pass the selected file to `certutil.exe -hashfile FILE SHA256` with `arg_file` and display its digest. |
 
-The app grants `Grants.cmd`, so it may run any program as the user running it. Read "Run other programs" in the app guide before granting it in your own app.
+`assets.json` gives the bundled tool and script the names `progress` and
+`system-report`. `src/CmdStyle.roc` sets the light and dark themes.
 
-- `src/main.roc` holds the three tasks and the page. `src/CmdStyle.roc` holds the appearance: Fluent's neutral greys with the Windows accent, in light or dark mode.
-- `assets/` holds the tool and the script, and `assets.json` names them `progress` and `system-report`.
-- `tool/progress.c` is the tool's source.
-- `tests/specs/` runs each use, and Stop, on simulated processes. `tests/fixtures/` holds what each program printed.
+## Build the tool and run the specs
 
-Run the checks and the specs from the app directory, and package it as a ZIP:
+`blueprint run check` and `blueprint run build` compile `tool/progress.c`
+for x64. `blueprint run test-native` compiles it for the scenario target.
+Git ignores the resulting `assets/progress.exe`.
 
-```sh
-roc windows.roc -- test --check
-roc windows.roc -- test
-roc windows.roc -- package --target x64mingw --format zip
-```
+To test the fixture directly, run `blueprint run bundle` in the repository
+root, then run the following in `tests/cmd-app` on Windows with Zig 0.17.1
+and Roc 0.1.0 on your path.
 
-From the platform checkout, substitute `../../cli/windows.roc` for `windows.roc`. The executable is named after the folder, so it builds as `cmd-app.exe`.
-
-## The bundled tool
-
-`assets/progress.exe` is built from `tool/progress.c` with the pinned Zig and is never checked in. `blueprint run check`, `build`, and `test-native` build it before they run this fixture. To build it yourself, run this from this directory before `roc windows.roc -- build`:
-
-```sh
+```powershell
 zig cc -target x86_64-windows-gnu -Os -s tool/progress.c -o assets/progress.exe
+roc ../../cli/windows.roc -- test --check
+roc ../../cli/windows.roc -- test --target x64mingw
+roc ../../cli/windows.roc -- package --target x64mingw --format zip
 ```
 
-The example ships this one x64 tool for both targets, to keep a single asset. On ARM64, Windows 11 runs it under its x64 emulation, and its output reaches the ARM64 app the same way. Windows 10 on ARM emulates only 32-bit x86, so there Run tool reports that Windows could not start the program. An app that needs a native ARM64 tool can build one with `zig cc -target aarch64-windows-gnu` and declare one asset for each target.
+The launcher names the app `cmd-app.exe` after the directory. For a native
+ARM64 tool, compile with `-target aarch64-windows-gnu` and pass
+`--target arm64mingw` to the launcher. Windows 11 on Arm can also emulate
+the x64 tool. Windows 10 on Arm cannot start it.
 
-## Specs and fixtures
+## Record process fixtures
 
-No program runs in the specs. Each `process-fixture` in `setup` scripts what its program prints, and the fixture's `wait` lines pace the tool on the spec's virtual clock, so `advance-time` shows each line in turn. `tool.scm` follows the paced lines, `stop.scm` stops the tool part way, `script.scm` lists the script's lines, and `hash.scm` hashes `tests/fixtures/notes.txt`.
+Ordinary specs use `process-fixture` to simulate each program.
+`tool.scm` advances virtual time through the tool's output. `stop.scm`
+cancels it midway. `script.scm` checks the report and `hash.scm` checks
+the digest of `tests/fixtures/notes.txt`.
 
-The fixtures were recorded from the real programs. `everything.scm` asserts only what holds for any machine, so on Windows this command runs the tool, the script and certutil for real and writes all three fixtures:
+`everything.scm` checks results common to the fixtures and the real
+programs. The command below runs all three programs on Windows and
+overwrites their fixtures if the spec passes.
 
-```sh
-roc windows.roc -- record-fixtures tests/specs/everything.scm
+```powershell
+roc ../../cli/windows.roc -- record-fixtures tests/specs/everything.scm
 ```
 
-A recording keeps no time and no comments, and it holds what the programs really printed. After recording, add the `wait` lines back to `progress.run`, and replace the machine facts in `report.run` and the full path certutil repeats in `certutil.run`.
+The recorder omits timing and comments. Restore the `wait` lines in
+`tests/fixtures/progress.run`, remove machine-specific details from
+`report.run` and replace the full path in `certutil.run` before committing.

@@ -3,17 +3,14 @@
 [#observatory]
 == What the observatory records
 
-The observatory records what the host does while an app runs, so you can
-see why a frame was slow. It writes a SQLite file, a capture. A capture
-holds when each UI tick, Roc turn, native sync and paint ran, on which
-thread and for how long. It also holds what the app asked for: the turns
-each handler caused, the view command bytes they returned, the effects
-they started and the memory they allocated. A pack of SQL queries reads
-the capture.
+To investigate a slow frame, record a session and open the capture in
+SQLite. The capture links UI ticks to Roc turns, native syncs and paints.
+It shows which thread ran each operation and how long it took. The SQL
+queries in `observatory/queries/` help you trace a turn to a handler,
+its view commands, the effects it started and its allocations.
 
-Recording is off unless you turn it on. It works in every build,
-including a shipped app, so a user can record a problem and send you the
-file.
+Recording is off by default. A user can turn it on in a shipped app.
+Before sharing a capture, xref:#observatory-privacy[check what it contains].
 
 [#observatory-start]
 == Turn on recording
@@ -23,8 +20,8 @@ flags itself and never passes them to the app.
 
 [source,powershell]
 ----
-.\todos.exe --host-observe
-.\todos.exe --host-observe=C:\captures\todos.db --host-observe-detail=full
+.\starter.exe --host-observe
+.\starter.exe --host-observe=C:\captures\starter.db --host-observe-detail=full
 ----
 
 [cols="1,3",options="header"]
@@ -90,11 +87,15 @@ roc-native-windows: observatory capture saved
   Query it with observatory/queries; see docs/observatory.adoc.
 ----
 
-To print the summary of an existing capture, run
-`ROC_HOST_TEST_SUMMARY=<capture.db> cargo test --manifest-path host/Cargo.toml summary_of -- --nocapture`.
+On Windows, run the host's summary test from the repository root to
+print an existing capture's summary. Give it the absolute path to the
+capture so Cargo can find it from the host directory.
 
-The numbers come from the capture, so they match what the query pack
-reports.
+[source,powershell]
+----
+$env:ROC_HOST_TEST_SUMMARY = "C:\captures\starter.db"
+cargo test --manifest-path host/Cargo.toml summary_of -- --nocapture
+----
 
 Apps are Windows GUI programs and start without a console. When one
 records, runs as a dev build or has the budget sentry forced on, and its
@@ -107,7 +108,7 @@ platform bundles nothing for it. Where that DLL is missing, as under Wine,
 or the file cannot be created, the host prints one line to standard error
 and the app runs unrecorded. Recording never changes what the app does.
 
-The CLI sets the variable for you.
+In a generated app, add `--observe` to a launcher command.
 
 [source,powershell]
 ----
@@ -180,7 +181,7 @@ app threads cannot starve it. A busy app makes millions of Roc
 allocator calls a second, far more than any writer keeps up with, so
 `full` detail records a sample of them (see
 xref:observatory.adoc#observatory-allocations[Read allocations]) and its
-buffer defaults to 256 MiB rather than 16 MiB. In a benchmark of 8
+buffer defaults to 256 MiB. In a benchmark of 8
 million calls a second from 8 threads, the default sample of 1 in 64
 wrote every sampled row with nothing lost and the writer idle most of
 the time, where recording every call lost 87% of them and took a minute
@@ -197,19 +198,21 @@ in a crash skips it, and `metadata.deferred_indexes` says which.
 [#observatory-allocations]
 == Read allocations
 
-Every Roc allocator call is counted, at every detail level, in
-`alloc_totals`: one row per thread per turn or worker job (a job's
-`turn_id` is its job id), with the calls, the bytes allocated and
-released, and the allocations by size class. `turns` and `ticks` carry
-each turn's and tick's totals, and every sample has the live and peak
-Roc heap.
+At every detail level, `alloc_totals` counts Roc allocator calls and
+bytes allocated and released by size class. Each row identifies a thread
+and a turn or worker job. A worker row uses the job ID as `turn_id`.
+Calls outside a turn or job use `turn_id = 0`. The `turns` and `ticks`
+tables also report their own totals. Each sample records the live and
+peak Roc heap.
 
-[IMPORTANT]
-====
-`alloc_totals` stores rows for **both** the `ui` thread and every
-`roc-worker-N` thread. Summing `allocated_bytes` across the whole table
-mixes UI-thread allocation churn with healthy parallel worker throughput.
-Join `threads` and filter `WHERE t.name = 'ui'` when gating UI allocations:
+When comparing specs, record with `roc windows.roc -- test --profile size --observe`.
+The default `dev` profile can allocate much more per turn than a shipping
+build. See xref:apps.adoc#build-profiles[Choose a build profile].
+
+In specs, UI turns run inline on the `ui` thread. Filter by thread and
+exclude rows outside a turn to separate UI allocations from worker jobs.
+Live apps can also run turns on `roc-engine`. Inspect `threads` before
+applying the same filter to a live capture.
 
 [source,sql]
 ----
@@ -219,14 +222,8 @@ SELECT
     ROUND(MAX(a.allocated_bytes) / 1048576.0, 2) AS max_turn_alloc_mib
 FROM alloc_totals a
 JOIN threads t ON t.id = a.thread_id
-WHERE t.name = 'ui';
+WHERE t.name = 'ui' AND a.turn_id <> 0;
 ----
-
-When profiling with `roc windows.roc -- test --observe`, pass
-`--profile size` (see xref:apps.adoc#build-profiles[Choose a build profile]);
-the default `--profile dev` backend allocates substantially more per turn
-than a shipping build.
-====
 
 At `full` detail the `allocations` table adds rows for individual
 calls, for a sample of blocks chosen by a hash of their address: one in
@@ -342,22 +339,19 @@ A turn names its handler by the node and handler ids in the app's view,
 not by name. To find a hot handler, note its node, then look for that
 node's changed paths in `syncs.sql` or reproduce the turn in a spec.
 
-=== Cold-mount syncs vs. steady-state syncs and CI regression gates
+=== Compare startup and interactive work
 
-A window's first sync (`syncs.is_mount = 1`) includes one-time host
-initialization—creating the Direct3D 11 / DirectComposition device
-(`d3d11-init`), loading system and packaged fonts (`font-load`), and baking
-initial shaders (`shader-bake`). On a cold start that single mount sync can
-take hundreds of milliseconds even when steady-state interactive syncs take a
-few milliseconds. Filter `WHERE is_mount = 0` when budgeting interactive sync
-latency, and inspect the `d3d11-init`, `font-load`, and `shader-bake` spans
-in `spans` separately when tracking startup time.
+A window's first sync can take hundreds of milliseconds. Use
+`WHERE is_mount = 0` to measure interactive syncs separately. To
+diagnose startup, look in `spans` for device setup (`d3d11-init`),
+font loading (`font-load`) and shader preparation (`shader-bake`).
 
-A minimal CI regression gate over an `--profile size --observe` capture
-checks five invariants in one query: capture integrity, zero unexpected
-sentry findings, zero crashed or out-of-memory worker jobs, steady-state sync
-latency (`is_mount = 0`), and UI-thread turn and allocation budgets
-(`t.name = 'ui'`):
+This query reports capture health, redraw and paint findings, worker
+failures and timing for a spec recorded with `--profile size --observe`.
+Check that `final_state` is `complete` and `clean_shutdown` is `1`.
+Check `measurement_status` for the families you need before comparing
+timings with your CI limits. A missing measurement can otherwise look
+like a fast run.
 
 [source,sql]
 ----
@@ -370,10 +364,11 @@ SELECT
     (SELECT ROUND(COALESCE(MAX((end_ns - start_ns) / 1e6), 0), 2)
      FROM syncs WHERE is_mount = 0) AS max_steady_sync_ms,
     (SELECT ROUND(COALESCE(MAX((end_ns - start_ns) / 1e6), 0), 2)
-     FROM turns) AS max_ui_turn_ms,
+     FROM turns r JOIN threads t ON t.id = r.thread_id
+     WHERE t.name = 'ui') AS max_ui_turn_ms,
     (SELECT ROUND(COALESCE(SUM(a.allocated_bytes) / 1048576.0, 0), 2)
      FROM alloc_totals a JOIN threads t ON t.id = a.thread_id
-     WHERE t.name = 'ui') AS total_ui_alloc_mib;
+     WHERE t.name = 'ui' AND a.turn_id <> 0) AS total_ui_alloc_mib;
 ----
 
 [#observatory-privacy]

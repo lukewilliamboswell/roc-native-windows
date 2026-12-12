@@ -15,34 +15,32 @@ label. This scenario adds and checks one item in the Starter app.
     (fill (text-field "Title") "Roc guide")
     (click (button "Add"))
     (expect-row-selected (list-view "Titles") "Roc guide")
-    (click (toolbar-button "Mark read"))
-    (expect-visible (text "0 unread"))))
+    (click (button "Mark read"))
+    (expect-status "1 visible" "0 unread")))
 ----
 
-Run `roc windows.roc -- test --check` to check source, run Roc expects,
-and validate test and demo syntax. On a Windows desktop, use
-`roc windows.roc -- test` to build the app and run each test against
-a fresh process. Each failure names the spec and step. The CLI must match
-the runner protocol in the platform bundle. On Windows on Arm, an x64 Roc
-process can test an ARM64 build with `test --target arm64mingw`. Add
-`--skip-expects` when Roc expects run on another machine. Source checks and
-the Win32 scenarios still run. Hosted Windows ARM64 uses this option.
+Run these commands in a generated app. In a repository example, replace
+`windows.roc` with `../../cli/windows.roc`. Use the launcher that matches
+your platform bundle so the runner can read its plans.
 
-`test` runs the specs in `tests/specs/`. `test --specs DIR` runs those in
-another folder instead. Keep specs that need a live server, such as
-`(live-effects tcp)` against a loopback test server, in `tests/live/`, so
-`test` and CI run only the ones that need nothing but the app:
+[cols="2,3",options="header"]
+|===
+| Command | What it checks
+| `roc windows.roc -- test --check` | Check source, run Roc `expect` tests and validate test and demo syntax on any build host.
+| `roc windows.roc -- test` | On Windows, build the scenario executable and run each test in `tests/specs/` in a fresh process. A failure names the spec and step.
+| `roc windows.roc -- test --target arm64mingw` | Run native ARM64 scenarios on Windows on Arm with the x64 compiler under emulation.
+| `roc windows.roc -- test --specs tests/live` | Run a separate directory of specs. Keep tests that depend on a real server here so they only run when requested.
+|===
 
-[source,sh]
-----
-roc windows.roc -- test --specs tests/live
-----
+Add `--skip-expects` if another machine already ran the Roc tests.
+The runner still checks the source and runs the native scenarios.
 
-In an app with build variants, `test`, `record` and `record-fixtures` take
-`--config <name>` as `build` does, and build the spec's app with that
-variant: `release` unless you name one. A spec that needs a grant only a
-dev variant has, such as a loopback test server's, names it:
-`record-fixtures --config dev tests/live/echo.scm`.
+`test`, `record` and `record-fixtures` use the `release` variant by
+default in an app with build variants. Pass `--config dev` for specs
+that need development grants. For example, the TCP app grants access to
+its loopback server in the `dev` variant. Run
+`roc ../../cli/windows.roc -- test --config dev --specs tests/dev`
+from `examples/tcp` to replay its fixtures.
 
 Keyboard and mouse actions use the named controls on the scenario's UI
 thread. Scenario windows ignore queued desktop keyboard and mouse messages,
@@ -333,33 +331,28 @@ first argument:
 (folder (folder-button "Pick Master Folder"))
 ----
 
-Fixture paths are relative to the app.
-`(await-work)` waits for currently queued or running file, Roc worker, image
-and shader work to settle with a real-time bound (returning once every
-remaining job is either finished or parked on virtual time / external input).
-When a single user action triggers a multi-stage chain of effects—for example
-a folder pick whose answer queues file reads, whose answers then dispatch
-worker jobs—`(await-work)` can settle between stages if the event pump drains
-before the follow-up outbox command is queued on a subsequent tick. For demos
-or multi-stage async workflows that need a real-time pause between stages,
-`(wait MS)` pauses the runner for `0` through `30000` milliseconds while
-continuing to pump messages; pair `(wait MS)` with `(await-work)` and keep
-waits short so specs remain fast. Use `(setup (live-effects http))` to
-exercise the real HTTP adapter or `(setup (live-effects time))` for real
-timers. Use a loopback HTTP fixture for an integration test that can run
-independently.
+Fixture paths are relative to the app. `(await-work)` waits for queued
+and running file, Roc worker, image and shader work. It has a real-time
+limit and can return when the remaining jobs are parked on virtual time
+or external input.
 
-In spec mode, worker scheduling and UI turns stay deterministic:
+A folder picker can queue reads whose results start worker jobs on a
+later tick. The queue may empty between those stages. If a demo needs
+a real pause, `(wait MS)` pumps messages for 0 to 30,000 milliseconds.
+Keep the wait short and follow it with `(await-work)`.
 
-* Worker memory budgets default to a fixed 4 GiB when `Program.with_worker_budget`
-  is `Auto` (unless overridden by `ROC_HOST_WORKER_BUDGET_MIB`).
-* Asynchronous clock-based preemption is disabled in spec runs; yields and
-  cancellations are honoured at host-call tails instead, so a pure
-  non-allocating worker job in a spec runs to completion without asynchronous
-  interruption.
-* UI turns run synchronously on the inline turn executor rather than on the
-  live `roc-engine` thread, keeping `(expect-work ...)` step attribution and
-  native sync ordering repeatable across runs.
+Use `(setup (live-effects http))` to exercise the HTTP adapter against
+a loopback server. Use `(setup (live-effects time))` for real timers.
+
+=== Worker scheduling and UI turns
+
+* A worker budget of `Auto` gives specs 4 GiB unless
+  `ROC_HOST_WORKER_BUDGET_MIB` overrides it.
+* Specs disable clock preemption. A worker checks for cancellation as
+  it returns from a host call. A pure loop that never allocates or calls
+  the host can run indefinitely.
+* Specs run UI turns inline, so `expect-work` can measure the turns and
+  native syncs for each step.
 
 Telemetry scenarios require `Grants.telemetry` and always use synthetic
 counters. Call `(advance-time 0)` to collect the first sample. CPU starts
@@ -411,11 +404,18 @@ Use `(await-work)` after a seek to deliver the new status. Use
 by their playback rate. A paused clip stays at its current position.
 Each frame step moves it by 33 ms. Playback stops at the end of the clip.
 
+In the media player, play Afterglow and advance past its end to reach
+the video. Pause half a second into the clip, then seek to 67.5%.
+
 [source,scheme]
 ----
 (await-work)
-(click (button "Play Signal"))
+(click (button "Mute"))
+(click (button "Play Afterglow"))
 (await-work)
+(advance-time 10100)
+(await-work)
+(expect-visible (button "Play Signal"))
 (advance-time 500)
 (expect-visible (text "00:00.5"))
 (click (button "Pause"))
@@ -661,17 +661,15 @@ order, then virtual time.
 
 === Record a fixture
 
-`record-fixtures` runs a test or demo spec on Windows with the programs
-its `process-fixture` forms name started for real, and the endpoints its
-`tcp-fixture` forms name connected to for real, and writes what each did
-to that form's fixture path. A `job-inputs` form names where the jobs'
-random bytes and clock readings are written:
+On Windows, `record-fixtures` starts the programs named by
+`process-fixture` and connects to the endpoints named by `tcp-fixture`.
+It writes their output to the fixture files named in the spec. Back up
+any hand edits first. For example, in `tests/cmd-app`, build the bundled
+tool as described in its README, then run this command.
 
 [source,powershell]
 ----
-roc windows.roc -- record-fixtures tests/specs/cmd-tool.scm
-roc windows.roc -- record-fixtures --target arm64mingw tests/specs/cmd-tool.scm
-roc windows.roc -- record-fixtures tests/live/bind.scm
+roc ../../cli/windows.roc -- record-fixtures tests/specs/everything.scm
 ----
 
 Only the named programs run and only the named endpoints are reached. Any
@@ -701,27 +699,25 @@ records `tls ok`, or the handshake's failure; `start_tls!` records a
 A connect that failed records `connect refused` and the like. No `wait`
 is written: add one by hand where a replay should pause.
 
-A recording holds everything that crossed the wire, passwords included.
-So the recorder connects only to loopback endpoints (`localhost`,
-`127.0.0.0/8` and `::1`), and refuses at setup a `tcp-fixture` for any
-other host unless you name it with `--allow-host`:
+Connection fixtures contain plaintext, including passwords. Use only
+seeded test accounts and review the files before committing them.
+The recorder allows loopback endpoints (`localhost`, `127.0.0.0/8` and
+`::1`) by default. It rejects any other `tcp-fixture` host at setup
+unless you explicitly name that host with `--allow-host`.
+
+To record a local example, start `python tools/local_server.py` in
+`examples/tcp` and run the following in another terminal in the same
+directory.
 
 [source,powershell]
 ----
-roc windows.roc -- record-fixtures --allow-host dc.test.example tests/live/bind.scm
+roc ../../cli/windows.roc -- record-fixtures --config dev tests/dev/reuse.scm
 ----
 
-The TCP example's `tests/dev/` specs were recorded this way, against its
-loopback test server. Record against the test containers, and keep only
-their seeded test accounts in a fixture. The recorder cannot tell a seeded password from a
-real one: that part is yours.
-
-A `job-inputs` form in a recorded spec is written, not read: every random
-byte and clock reading each job took, live or simulated, under its job
-number. Replayed, the jobs draw exactly those values, so an exchange
-built from them, such as an NTLM authenticate message with its client
-challenge and timestamp, replays byte for byte against its connection
-fixture.
+When recording, `job-inputs` saves each job's random bytes and clock
+readings under its job number. On replay, the job draws those same
+values, so a request that includes a timestamp or random challenge
+can match its connection fixture byte for byte.
 
 [#expect-work]
 == Assert native work
@@ -737,43 +733,32 @@ input and all the work it started. `BOUND` is
 
 [source,scheme]
 ----
-(set-slider (slider "Accent hue") 120)
-(expect-work (invalidate >= 1) (redraw = 0) (set-window-pos = 0) (dwm-set <= 2))
+(set-slider (slider "Volume") 80)
+(expect-work (invalidate <= 1) (redraw = 0) (set-window-pos = 0) (dwm-set = 0))
 ----
 
-The host names the counters. Use `set-window-pos`, `frame-changed`,
-`invalidate`, `invalidate-erase`, `redraw`, `redraw-erase`,
-`redraw-frame`, `redraw-all`, `redraw-bulk`, `set-redraw`, `set-text`,
-`repaint-message`, `set-font`,
-`create-brush`, `create-font`, `delete-object`, `dwm-set`, `set-theme`,
-`set-prop`, `set-scroll-info`, `scroll-window` and `measure-text` for
-native calls. Use
-`paint`, `erase` and `nc-paint` for messages the host handled. Use
-`sync-visit`, `style-visit`, `layout-visit` and `arrange` for the host's
-tree walks. Use `tree-scan` and `tree-shift` for the wire tree's own
-child-list searches and moves, `plan-visit` for window plan rebuilds and
-`bridge-visit` for the nodes the raster and buffer bridges check. Use
-`roc-turn` for Roc turns, `command-bytes` for the view command bytes
-they returned, and `raster-queued`, `raster-dropped` and
-`raster-backlog` for image jobs and queue pressure, and `scene-raster`
-and `scene-upload` for the pixels the primitive scene rasterized and the
-bytes it uploaded. Use `buffer-prepare` and `geometry-prepare` for the
-`prim-layer` buffers and the geometry the buffer worker decoded, and
-`layer-cache-hit` and `layer-cache-miss` for canvas frames that reused
-or redrew their cached world layers. Use
-`invalidate-rect` for partial invalidations, and the `list-*`,
-`choice-*`, `tree-*`, `uia-*` and `collection-scan` counters for list
-views, data grids, option lists, tab strips and tree views. The
-contributing guide lists each one. The `set-window-pos-redundant`,
-`set-text-redundant` and `dwm-set-redundant` counters count writes that
-repeat the window's last
-value. Test windows stay hidden unless the spec takes a screenshot, so
-`paint` is usually zero there. Budget the calls that cause painting
-instead. See xref:contributing.adoc#work-budgets[Budget native work].
+This example uses the Volume slider in
+`examples/appearance/tests/specs/preview.scm`. The slider updates a
+progress bar without moving a window or changing the window frame.
 
-A sync visits only what the step changed, so `sync-visit`, `style-visit`
-and `layout-visit` make tight budgets: `(sync-visit <= 2)` holds however
-large the window grows.
+[cols="2,4",options="header"]
+|===
+| What to measure | Counters
+| Work in Roc | `roc-turn`, `command-bytes`
+| Tree edits, window plans and resource updates | `tree-scan`, `tree-shift`, `plan-visit`, `bridge-visit`
+| Window position and redraw requests | `set-window-pos`, `frame-changed`, `invalidate`, `invalidate-erase`, `redraw`, `redraw-all`, `redraw-bulk`
+| Window messages | `paint`, `erase`, `nc-paint`
+| Image jobs | `raster-queued`, `raster-dropped`, `raster-backlog`
+| Scene rendering | `scene-raster` (pixels), `scene-upload` (bytes), `layer-cache-hit` and `layer-cache-miss` (canvas frames)
+| Buffer and geometry decoding | `buffer-prepare`, `geometry-prepare`
+| Virtual lists and dragging | `virtual-window-shift`, `sticky-resolve`, `dnd-hit-test`, `a11y-virtual-nodes`
+|===
+
+`host/src/work.rs` lists every counter. Use `set-window-pos-redundant`,
+`set-text-redundant` and `dwm-set-redundant` to catch writes that repeat
+the previous value. Test windows usually stay hidden until a screenshot,
+so `paint` can stay at zero even when the app requests redraws. Budget
+the requests themselves. See xref:contributing.adoc#work-budgets[Budget native work].
 
 [#work-report]
 === Read the work report

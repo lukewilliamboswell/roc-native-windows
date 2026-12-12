@@ -1,23 +1,27 @@
 = Number and name allocations
 
-This reference table records the stable, non-overlapping ranges of names,
-numbers, result codes, and loopback test ports used across the platform
-and host. Do not reuse a taken number for a new meaning.
+Before adding a host call or assigning a number, check the relevant
+table and record your allocation here. Keep existing meanings stable,
+including retired numbers. Request kinds, answer tags and job failures
+have separate number spaces.
 
 == Hosted function names
 
-Each symbol in the `hosted` block of `platform/main.roc` uses the prefix
-for its subsystem.
+`platform/main.roc` lists the calls the host provides to Roc under
+`hosted` and the engine entry points Roc provides to the host under
+`provides`.
 
 [cols="2,3,4",options="header"]
 |===
 | Subsystem | Prefix | Notes
 | Core file effects | `roc_task_` | Job file effects (`platform/Hosted.roc`).
-| Engine entry points | `roc_engine_` | Provided entry points, not hosted (`roc_engine_register`, the startup pass).
+| Engine entry points | `roc_engine_` | Roc exports these functions, including `roc_engine_register` for startup.
 | Feature registration | `roc_windows_register_` | One per feature, named `roc_windows_register_<feature>` (`roc_windows_register_tcp`, `roc_windows_register_cmd`, etc.).
 | Workers and waits | `roc_wait_` | The wait primitive and `System.sleep!`.
 | Host-owned handles | `roc_handle_` | Typed heap operations and the test-only probe resource.
 | TCP, TLS, and job inputs | `roc_tcp_`, `roc_tls_`, `roc_job_clock_`, `roc_job_random_` | Connections, TLS, and job-side clocks and random bytes.
+| Text measurement | `roc_job_label_` | Measure a batch of label widths with `roc_job_label_widths`.
+| Device access | `roc_device_`, `roc_serial_`, `roc_hid_` | Box device handles and run serial and HID operations.
 | Audio | `roc_audio_` | Open, box and write task-local PCM outputs.
 | SQLite | `roc_sqlite_` | Open, transfer and use worker databases.
 | Interactive consoles (`Pty`) | `roc_pty_` | Console launch, control, output and waits.
@@ -83,8 +87,7 @@ so it is a byte.
 
 === Codes shared by the whole platform
 
-These answer the same way from every effect that can produce them, so
-Roc decodes them to one tag with one name everywhere.
+Roc decodes each shared code to the same tag across effects.
 
 [cols="1,1,4",options="header"]
 |===
@@ -144,7 +147,8 @@ The failure byte of a worker job's answer (`host/src/effects/workers.rs`).
 | Streaming tasks | 48–55 | Stream ended by the host.
 | Spec simulation | 56–59 | Reserved.
 | Build-time values | 60–63 | Reserved.
-| Unassigned | 64–255 |
+| Unassigned | 64–239 |
+| Shared platform codes | 240–255 | Includes `NotGranted` (253) when the app omits `Grants.workers`.
 |===
 
 == Service answer tags
@@ -178,10 +182,7 @@ up to 87 are used by core services (including 87 for `locale_info`).
 
 == Service kinds
 
-The `U16` kind of a service request. Kinds 1–23, 40–65 (including 62
-`locale_info`, 64 `canvas_copy_image`, and 65 `files_save_file`), 120
-(`bind_raster`), 121 (`bind_buffer`), 122 (`scene_scroll`), and 123
-(`canvas_export_png`) are used by core, canvas, and file services.
+The host dispatches each service request by its `U16` kind.
 
 [cols="2,2,4",options="header"]
 |===
