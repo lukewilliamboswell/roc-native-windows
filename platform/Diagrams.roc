@@ -1,3 +1,4 @@
+import DiagramBounds as Bounds
 import DiagramLayout
 import DiagramStrategy
 import DiagramSchedule
@@ -207,7 +208,7 @@ Diagrams := [].{
 		]
 		var $rows = []
 		var $seen = Set.empty()
-		var $boxes = []
+		var $boxes = Bounds.empty(16)
 		var $issues = []
 		for item in props.items {
 			if $seen.contains(item.key) {
@@ -227,10 +228,10 @@ Diagrams := [].{
 			$marks = $marks.append(Viz.Mark.{ key: item.key, label: description, shape: Dot({ x, y, r: 5.0 }), token: group.token })
 			$rows = $rows.append(Viz.Row.{ key: item.key, label: item.label, cells: [item.x.to_str(), item.y.to_str(), group.label] })
 			rect = Viz.Rect.{ x: x - 6.0, y: y - 6.0, w: 12.0, h: 12.0 }
-			if $boxes.any(|other| intersects({ a: rect, b: other })) {
+			if Bounds.blocked($boxes, obstacle(rect), All) {
 				$issues = $issues.append(Viz.Issue.{ key: item.key, code: "overlap", message: "Candidates overlap. Use the table for individual values." })
 			}
-			$boxes = $boxes.append(rect)
+			$boxes = Bounds.insert($boxes, obstacle(rect), item.key)
 		}
 		for item in props.items {
 			x = x_position(item.x)
@@ -246,11 +247,11 @@ Diagrams := [].{
 			match candidates.find_first(
 				|box|
 					box.x >= left and box.x + w <= right and box.y >= top and box.y + h <= bottom
-						and !$boxes.any(|other| intersects({ a: box, b: other })),
+						and !Bounds.blocked($boxes, obstacle(box), All),
 			) {
 				Ok(box) => {
 					$marks = $marks.append(Viz.Mark.{ shape: Text({ x: box.x, y: box.y + 0.5 * h, text: item.label, anchor: Left }), token: "@viz.label" })
-					$boxes = $boxes.append(box)
+					$boxes = Bounds.insert($boxes, obstacle(box), item.key)
 				}
 				Err(_) => {
 					$issues = $issues.append(Viz.Issue.{ key: item.key, code: "table-label", message: "Read this label in the table." })
@@ -765,8 +766,9 @@ valid_axis : Diagrams.Axis -> Bool
 valid_axis = |axis| axis.min.is_finite() and axis.max.is_finite() and (axis.max - axis.min).is_finite()
 	and axis.max > axis.min and axis.threshold >= axis.min and axis.threshold <= axis.max
 
-intersects : { a : Viz.Rect, b : Viz.Rect } -> Bool
-intersects = |{ a, b }| a.x < b.x + b.w and b.x < a.x + a.w and a.y < b.y + b.h and b.y < a.y + a.h
+## Preserve the rounded F32 endpoints used when painting a score label.
+obstacle : Viz.Rect -> DiagramLayout.Rect
+obstacle = |rect| { x: rect.x.to_f64(), y: rect.y.to_f64(), w: (rect.x + rect.w).to_f64() - rect.x.to_f64(), h: (rect.y + rect.h).to_f64() - rect.y.to_f64() }
 
 ## A candidate exactly on the crossing belongs to the high-high quadrant.
 expect {

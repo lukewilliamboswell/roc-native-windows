@@ -2,7 +2,7 @@ import DiagramLayout
 import DiagramGraph
 import Viz
 import Format
-import layout.Route
+import Radix
 
 ## Timelines use UTC milliseconds. The compressed calendar removes weekends
 ## and a caller-supplied set of closed days without altering the raw timestamps.
@@ -36,7 +36,7 @@ DiagramSchedule := [].{
 		if !valid_time(props.start_ms) or !valid_time(props.end_ms) or props.start_ms > props.end_ms {
 			return Err(InvalidInterval("calendar"))
 		}
-		days = closed(props.calendar)?
+		days = ranked(closed(props.calendar)?, [props.start_ms, props.end_ms])
 		Ok(coordinate({ ms: props.end_ms, calendar: props.calendar, days }) - coordinate({ ms: props.start_ms, calendar: props.calendar, days }))
 	}
 
@@ -51,7 +51,7 @@ DiagramSchedule := [].{
 			return Err(TooLarge)
 		}
 		first = props.tasks.first() ? |_| EmptySchedule
-		days = closed(props.calendar)?
+		holidays = closed(props.calendar)?
 		var $min = first.start_ms
 		var $max = first.end_ms
 		var $ids = Dict.empty()
@@ -102,6 +102,7 @@ DiagramSchedule := [].{
 			Cycle(keys) => return Err(DependencyLoop(keys))
 			Acyclic => {}
 		}
+		days = ranked(holidays, if (holidays.is_empty()) [] else props.tasks.join_map(|task| [task.start_ms, task.end_ms]))
 		position = |ms| coordinate({ ms, calendar: props.calendar, days })
 		origin = position($min)
 		extent = position($max) - origin
@@ -125,8 +126,7 @@ DiagramSchedule := [].{
 		]
 		with_progress = props.tasks.any(|task| task.progress != Unknown)
 		var $rows = []
-		var $positions = []
-		var $sizes = []
+		var $bars = []
 		for task in props.tasks {
 			y = 55.F32 + $rows.len().to_f32() * 52.0
 			a = project(task.start_ms)
@@ -172,41 +172,21 @@ DiagramSchedule := [].{
 			}
 			cells = [task.owner, task.start_ms.to_str(), task.end_ms.to_str(), (position(task.end_ms) - position(task.start_ms)).to_str()]
 			$rows = $rows.append(Viz.Row.{ key: task.key, label: task.label, cells: if (with_progress) cells.append(progress) else cells })
-			$positions = $positions.append({ x: middle.to_f64(), y: y.to_f64() })
-			$sizes = $sizes.append({ width: w.to_f64(), height: 16.0 })
+			$bars = $bars.append({ start: middle - w * 0.5, finish: middle + w * 0.5, y })
 		}
 		height = 44.0 + $rows.len().to_f32() * 52.0
-		if !$edges.is_empty() {
-			var $attachments = []
-			var $e = 0.U64
-			for _ in $edges {
-				$attachments = $attachments.append({ edge: $e, endpoint: From, attachment: On(Right) }).append({ edge: $e, endpoint: To, attachment: On(Left) })
-				$e = $e + 1
-			}
-			request = { ..Route.default_input, graph: { nodes: $sizes, edges: $edges }, positions: $positions, attachments: $attachments }
-			result = match Route.layout(request, Route.default_settings) {
-				Ok(value) => value
-				Err(_) => return Err(Unsatisfiable(props.dependencies.map(|link| link.key)))
-			}
-			var $link = 0.U64
-			for route in result.layout.routes {
-				link = props.dependencies.get($link) ? |_| TooLarge
-				pts = match route {
-					Line(start, finish) => [start, finish]
-					Polyline(points) => points
-					Curves(_) => []
-				}
-				if pts.len() >= 2 and pts.all(|pt| pt.x >= left.to_f64() - 19 and pt.x <= props.width.to_f64() and pt.y > 28 and pt.y <= height.to_f64()) {
-					points = pts.map(|pt| Viz.Point.{ x: pt.x.to_f32_wrap(), y: pt.y.to_f32_wrap() })
-					$marks = $marks.append(Viz.Mark.{ key: link.key, label: "${link.source} → ${link.target}", shape: Line(points), token: "@viz.label" })
-					tip = points.last() ? |_| InvalidPort(link.key)
-					$marks = $marks.append(Viz.Mark.{ shape: Line([{ x: tip.x - 5.0, y: tip.y - 3.0 }, tip, { x: tip.x - 5.0, y: tip.y + 3.0 }]), token: "@viz.label" })
-				} else {
-					$issues = $issues.append(Viz.Issue.{ key: link.key, code: "path-in-table", message: "This dependency is listed in the table." })
-				}
-				$rows = $rows.append(Viz.Row.{ key: link.key, label: "${link.source} → ${link.target}", cells: if (with_progress) ["Dependency", "", "", "", ""] else ["Dependency", "", "", ""] })
-				$link = $link + 1
-			}
+
+		var $link = 0.U64
+		for edge in $edges {
+			link = props.dependencies.get($link) ? |_| TooLarge
+			from = $bars.get(edge.from) ? |_| MissingNode(link.source)
+			to = $bars.get(edge.to) ? |_| MissingNode(link.target)
+			points = route(from, to, { right, index: $link })
+			$marks = $marks.append(Viz.Mark.{ key: link.key, label: "${link.source} → ${link.target}", shape: Line(points), token: "@viz.label" })
+			tip = points.last() ? |_| InvalidPort(link.key)
+			$marks = $marks.append(Viz.Mark.{ shape: Line([{ x: tip.x - 5.0, y: tip.y - 3.0 }, tip, { x: tip.x - 5.0, y: tip.y + 3.0 }]), token: "@viz.label" })
+			$rows = $rows.append(Viz.Row.{ key: link.key, label: "${link.source} → ${link.target}", cells: if (with_progress) ["Dependency", "", "", "", ""] else ["Dependency", "", "", ""] })
+			$link = $link + 1
 		}
 		columns = ["Owner", "Start UTC ms", "End UTC ms", "Duration ms"]
 		Ok(
@@ -247,20 +227,73 @@ closed = |calendar| match calendar {
 	}
 }
 
-coordinate : { ms : I64, calendar : DiagramSchedule.Calendar, days : List(I64) } -> I64
+Bar : { start : F32, finish : F32, y : F32 }
+
+## There is one bar per row. Use its right and left ports, turning in the
+## 36 DIP gap between rows. Longer dependencies pass intervening rows
+## outside the last possible milestone. Four tracks separate nearby links.
+route : Bar, Bar, { right : F32, index : U64 } -> List(Viz.Point)
+route = |from, to, { right, index }| {
+	first = Viz.Point.{ x: from.finish, y: from.y }
+	last = Viz.Point.{ x: to.start, y: to.y }
+	offset = if (to.y > from.y) 26.F32 else -26.F32
+	adjacent = from.y + offset == to.y - offset
+	if adjacent and from.finish + 16 < to.start {
+		mid = (from.finish + to.start) * 0.5
+		return [first, { x: mid, y: from.y }, { x: mid, y: to.y }, last]
+	}
+	track = (index % 4).to_f32()
+	exit = from.finish + 6.0 + track
+	enter = to.start - 6.0 - track
+	path = [first, Viz.Point.{ x: exit, y: from.y }, { x: exit, y: from.y + offset }]
+	via = if adjacent {
+		path
+	} else {
+		x = right + 12.0 + track * 3.0
+		path.append({ x, y: from.y + offset }).append({ x, y: to.y - offset })
+	}
+	via.append({ x: enter, y: to.y - offset }).append({ x: enter, y: to.y }).append(last)
+}
+
+Ranks : Dict(I64, { before : I64, closed : Bool })
+
+## Compute holiday prefixes once for all queried dates. Sorting fixed-width
+## day numbers takes a bounded number of byte passes, including before 1970.
+ranked : List(I64), List(I64) -> Ranks
+ranked = |days, times| {
+	if days.is_empty() {
+		return Dict.empty()
+	}
+	holidays = days.fold(Set.empty(), |keys, key| keys.insert(key))
+	dates = Radix.order(days.concat(times.map(day_index)), |d| (d + 719162).to_u64_wrap())
+	var $ranks = Dict.empty()
+	var $before = 0.I64
+	for day in dates {
+		if $ranks.get(day).is_err() {
+			is_holiday = holidays.contains(day)
+			$ranks = $ranks.insert(day, { before: $before, closed: is_holiday })
+			if is_holiday {
+				$before = $before + 1
+			}
+		}
+	}
+	$ranks
+}
+
+coordinate : { ms : I64, calendar : DiagramSchedule.Calendar, days : Ranks } -> I64
 coordinate = |{ ms, calendar, days }| match calendar {
 	Elapsed => ms
 	Workdays(_) => {
 		day = day_index(ms)
 		offset = weekday(day)
 		weeks = (day + 3 - offset) // 7
-		holiday_count = days.count_if(|closed_day| closed_day < day).to_i64_wrap()
-		remainder = if offset >= 5 or days.contains(day) {
+		rank = days.get(day) ?? { before: 0, closed: Bool.False }
+		remainder = if offset >= 5 or rank.closed {
 			0
 		} else {
 			ms - day * day_ms
 		}
-		(weeks * 5 + offset.min(5) - holiday_count) * day_ms + remainder
+		(weeks * 5 + offset.min(5) - rank.before) * day_ms + remainder
 	}
 }
 
@@ -295,4 +328,55 @@ expect {
 	DiagramSchedule.roadmap({ title: "Approval", tasks, dependencies: links }) == Err(DependencyLoop(["intake", "approval", "intake"]))
 		and DiagramSchedule.roadmap({ title: "Approval", tasks, dependencies: [{ key: "intake", source: "intake", target: "approval" }] }) == Err(DuplicateKey("intake"))
 		and DiagramSchedule.roadmap({ title: "Bad progress", tasks: [{ key: "bad", label: "Bad", start_ms: 0, end_ms: 1, progress: Fraction(F32.nan) }] }) == Err(OutOfRange("bad"))
+}
+
+## Test both directions and every gap, including links over a bar spanning
+## the entire timeline. Each path enters its destination from the left.
+expect {
+	bars = [
+		{ start: 90.F32, finish: 180.F32, y: 55.F32 },
+		{ start: 72, finish: 608, y: 107 },
+		{ start: 300, finish: 480, y: 159 },
+		{ start: 520, finish: 580, y: 211 },
+	]
+	var $idx = 0.U64
+	for from in bars {
+		for to in bars {
+			if from != to {
+				points = route(from, to, { right: 600, index: $idx })
+				$idx = $idx + 1
+				if points.first() != Ok(Viz.Point.{ x: from.finish, y: from.y }) or points.last() != Ok(Viz.Point.{ x: to.start, y: to.y }) {
+					crash "Wrong dependency endpoint"
+				}
+				var $last = points.first() ?? crash "Empty dependency path"
+				for p in points.drop_first(1) {
+					if p.x < 60 or p.x > 622 or (p.x != $last.x and p.y != $last.y) {
+						crash "Route outside schedule lanes"
+					}
+					for bar in bars {
+						if p.x.min($last.x) < bar.finish and p.x.max($last.x) > bar.start and p.y.min($last.y) < bar.y + 8 and p.y.max($last.y) > bar.y - 8 {
+							crash "Route crosses task"
+						}
+					}
+					$last = p
+				}
+			}
+		}
+	}
+	$idx == 12
+}
+
+## A shared holiday index counts each closure once in overlapping spans.
+## The first task runs Thursday to Tuesday, the second Tuesday to Friday.
+expect {
+	plan = DiagramSchedule.roadmap({
+		title: "Local closures",
+		tasks: [
+			{ key: "one", label: "Upstream", start_ms: 0, end_ms: 5 * day_ms },
+			{ key: "two", label: "Shipping", start_ms: 5 * day_ms, end_ms: 8 * day_ms },
+			{ key: "both", label: "Release", start_ms: 0, end_ms: 8 * day_ms },
+		],
+		calendar: Workdays({ closed_days: [6 * day_ms, 4 * day_ms, day_ms, 4 * day_ms + 5, 2 * day_ms] }),
+	})?
+	plan.rows.map(|r| r.cells.last()) == [Ok(day_ms.to_str()), Ok((2 * day_ms).to_str()), Ok((3 * day_ms).to_str())]
 }
