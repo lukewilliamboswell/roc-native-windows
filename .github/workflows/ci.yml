@@ -92,6 +92,9 @@ jobs:
         with:
           cache: 'true'
           cache-workload: windows-platform
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
       - name: Check linear growth with roc-star
         run: blueprint run bench-viz -- ${{ matrix.family }}
       - name: Require a verdict for every linear growth limit

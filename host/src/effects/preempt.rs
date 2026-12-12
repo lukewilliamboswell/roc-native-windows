@@ -5189,7 +5189,17 @@ mod tests {
             limit < here && here < base,
             "{limit:#x} < {here:#x} < {base:#x}"
         );
-        assert_eq!(current_committed_stack_bytes(), base - limit);
+        // Calling the helper can cross a guard page and lower StackLimit.
+        // Bracket the call with live reads, then check the now-warm path exactly.
+        let committed = current_committed_stack_bytes();
+        // SAFETY: This thread still owns the same stack and live NT_TIB.
+        let limit_after = unsafe {
+            let tib = teb.cast::<windows_sys::Win32::System::Kernel::NT_TIB>();
+            std::ptr::addr_of!((*tib).StackLimit).read_volatile() as usize
+        };
+        let warm = current_committed_stack_bytes();
+        assert!((base - limit..=base - limit_after).contains(&committed));
+        assert_eq!(warm, base - limit_after);
 
         let fiber_matches = std::thread::spawn(|| {
             // SAFETY: This new thread is not yet a fiber; it converts back
