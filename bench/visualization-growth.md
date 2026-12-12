@@ -8,6 +8,8 @@ Run `blueprint run test-star` for the correctness campaigns. Run `blueprint run 
 
 These measurements used Roc 0.1.0, roc-star 0.9.0 and Linux x64 under Docker. The executable includes debug information and uses no fuzz instrumentation. Setup runs outside the measured function. The growth check exits unsuccessfully on a failed case, an exceeded budget or a superlinear finding. For each workload the runner has to judge the declared limit before we record it as passing.
 
+CI measures each family in one process on a single logical CPU. This keeps successive sizes on the same core when the runner has to use wall time. A crash stops the family. A busy machine can leave the fit unclassified, which fails the check. The report tells you whether instruction counts were available.
+
 ## Read the tables
 
 The first two numbers in each row are the smallest and largest input sizes. Each measurement pair shows the median per call at those endpoints. The runner uses every intermediate size when fitting growth. Retired instructions were available for this run, so the classification uses those counts. The allocation count and total requested bytes help identify copying or capacity growth. A change in allocation size alone can move a workload across a buffer boundary.

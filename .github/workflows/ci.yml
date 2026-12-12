@@ -78,9 +78,7 @@ jobs:
 
   viz-growth:
     name: Visualization growth (${{ matrix.family }})
-    # The hosted Linux VMs do not expose hardware counters. On Apple
-    # Silicon roc-star can query the process via proc_pid_rusage.
-    runs-on: macos-26
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -98,9 +96,13 @@ jobs:
         with:
           version: 0.17.1
       - name: Check linear growth with roc-star
-        run: blueprint run bench-viz -- ${{ matrix.family }}
+        # These VMs lack hardware counters. Keep all cases on the same
+        # logical CPU so migration does not distort the wall-time fit.
+        run: |
+          cpu=$(python3 -c 'import os; print(max(os.sched_getaffinity(0)))')
+          taskset -c "$cpu" blueprint run bench-viz -- ${{ matrix.family }}
       - name: Require a verdict for every linear growth limit
-        shell: python3 {0}
+        shell: python
         env:
           FAMILY: ${{ matrix.family }}
         run: |
