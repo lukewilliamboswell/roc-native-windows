@@ -1,3 +1,4 @@
+import Radix
 import engine.EngineHost
 import Canvas
 import ChartCore
@@ -1177,7 +1178,7 @@ Charts := [].{
 		if finite.is_empty() {
 			return Err(Empty)
 		}
-		sorted = sort_f64_local(finite)
+		sorted = Radix.order(finite, Radix.float)
 		q1 = quantile_local(sorted, 0.25)
 		med = quantile_local(sorted, 0.5)
 		q3 = quantile_local(sorted, 0.75)
@@ -2970,7 +2971,7 @@ BulletComputed : {
 
 compute_bullet : F64, F64, List(F64), F32, F32, Str -> BulletComputed
 compute_bullet = |val, tgt, ranges, w_dip, _h_dip, _tone| {
-	sorted_ranges = sort_f64_local(ranges.keep_if(|r| r.is_finite() and r > 0.0))
+	sorted_ranges = Radix.order(ranges.keep_if(|r| r.is_finite() and r > 0.0), Radix.float)
 	max_r = (sorted_ranges.last() ?? 100.0).max(val.max(tgt)).max(1.0)
 	scale_x = |v| (v.max(0.0).min(max_r) / max_r * w_dip.to_f64()).to_f32_wrap()
 	tokens = ["@viz.seq.3", "@viz.seq.2", "@viz.seq.1"]
@@ -4425,43 +4426,6 @@ curve_to_path_local = |pts, curve| match curve {
 	StepBefore => ChartCore.step_curve(pts, Before)
 	StepAfter => ChartCore.step_curve(pts, After)
 	StepMiddle => ChartCore.step_curve(pts, Middle)
-}
-
-sort_f64_local : List(F64) -> List(F64)
-sort_f64_local = |items| {
-	n = items.len()
-	if n <= 1 {
-		return items
-	}
-	mid = n // 2
-	merge_f64_local(sort_f64_local(items.take_first(mid)), sort_f64_local(items.drop_first(mid)))
-}
-
-merge_f64_local : List(F64), List(F64) -> List(F64)
-merge_f64_local = |a, b| {
-	var $out = List.with_capacity(a.len() + b.len())
-	var $i = 0.U64
-	var $j = 0.U64
-	while $i < a.len() and $j < b.len() {
-		va = a.get($i) ?? 0.0
-		vb = b.get($j) ?? 0.0
-		if va <= vb {
-			$out = $out.append(va)
-			$i = $i + 1
-		} else {
-			$out = $out.append(vb)
-			$j = $j + 1
-		}
-	}
-	while $i < a.len() {
-		$out = $out.append(a.get($i) ?? 0.0)
-		$i = $i + 1
-	}
-	while $j < b.len() {
-		$out = $out.append(b.get($j) ?? 0.0)
-		$j = $j + 1
-	}
-	$out
 }
 
 quantile_local : List(F64), F64 -> F64

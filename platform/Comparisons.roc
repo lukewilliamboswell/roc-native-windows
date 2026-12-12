@@ -1,3 +1,5 @@
+import Radix
+
 ## Validate, order and reconcile financial observations before formatting.
 Comparisons := [].{
 	Error : [InvalidFrame, InvalidKey(Str), DuplicateKey(Str), InvalidNumber(Str), MissingOpening, MissingClosing, UnexpectedStep(Str), Overflow(Str), Mismatch({ key : Str, expected : I64, actual : I64 }), NoRows, InvalidPrecision, InvalidColumns, InvalidRating(Str)]
@@ -54,12 +56,12 @@ Comparisons := [].{
 			p.rows
 		} else {
 			highest = p.order == HighestFirst
-			p.rows.sort_with(
-				|a, b| match (score(a, highest), score(b, highest)) {
-					(Value(x), Value(y)) => if (x > y) Before else if (x < y) After else Same
-					(Value(_), _) => Before
-					(_, Value(_)) => After
-					_ => Same
+			# Numeric keys descend. Unavailable values retain their original order at the end.
+			Radix.order(
+				p.rows,
+				|row| match score(row, highest) {
+					Value(x) => U64.highest - Radix.float(x)
+					_ => U64.highest
 				},
 			)
 		}
