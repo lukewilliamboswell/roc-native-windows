@@ -14,7 +14,7 @@ import pf.Worker
 main : Engine.Program(_)
 main = Engine.program_store({}, |_| store, |_| view()).with_workers([synth.registration()])
 
-grants = Grants.use([Grants.audio, Grants.files, Grants.taskbar, Grants.workers])
+grants = Grants.use([Grants.audio, Grants.direct3d, Grants.files, Grants.taskbar, Grants.workers])
 
 Song : { title : Str, source : Audio.Source }
 
@@ -44,10 +44,10 @@ synth = Worker.task({
 
 bundled : List(Song)
 bundled = [
+	{ title: "Polymorphic Defunctionalization", source: AssetSource("polymorphic") },
 	{ title: "Tidal", source: AssetSource("tidal") },
 	{ title: "Glass", source: AssetSource("glass") },
 	{ title: "Afterglow", source: AssetSource("afterglow") },
-	{ title: "Polymorphic Defunctionalization", source: AssetSource("polymorphic") },
 ]
 
 initial : Queue
@@ -66,6 +66,9 @@ store = Engine.store(
 		session: Engine.cell(Loading),
 		transport: Engine.cell(Stop),
 		state: Engine.cell(stopped),
+		bands: Engine.cell(Player.bands([], 48000)),
+		visual: Engine.cell(Bool.True),
+		reduced: Engine.cell(Bool.False),
 		seek: Engine.cell({ position_ms: 0.U64, serial: 0.U64 }),
 		volume: Engine.cell(70.I32),
 		muted: Engine.cell(Bool.False),
@@ -91,6 +94,7 @@ choose = |queue, action| [
 	cells.session.set(Loading),
 	cells.queue.set({ ..queue, revision: queue.revision + 1 }),
 	cells.state.set(stopped),
+	cells.bands.set(Player.bands([], 48000)),
 	cells.transport.set(action),
 	cells.seek.set({ position_ms: 0, serial: 0 }),
 	cells.problem.set(""),
@@ -138,6 +142,9 @@ playback = |queue, state| match state.status {
 	DecodeFailed => [cells.state.set(state), cells.problem.set("Windows could not decode the rest of this track."), cells.transport.set(Pause)]
 	_ => [cells.state.set(state)]
 }
+
+visualizing : () -> Signal(Engine.StoreRoot(_), Bool)
+visualizing = || { visual: cells.visual.signal(), reduced: cells.reduced.signal(), tab: cells.tab.signal() }.Engine.Signal.map(|v| v.visual and !v.reduced and v.tab == "player")
 
 effects : () -> List(Elem(Engine.StoreRoot(_)))
 effects = || {
@@ -234,18 +241,42 @@ effects = || {
 			},
 			Engine.ignore({}),
 		),
-		Engine.watch_latest(
-			session,
-			|s| match s {
-				Ready(track) => [Audio.watch_playback(track)]
-				Loading => []
-			},
-			Engine.react_by(
-				cells.queue.signal(),
-				|queue, _, result| match result {
-					Ok(state) => playback(queue, state)
-					Err(_) => [cells.problem.set("Playback updates unavailable.")]
+		Engine.when(
+			visualizing(),
+			|| Engine.watch_latest(
+				session,
+				|s| match s {
+					Ready(track) => [Audio.watch_waveform(track)]
+					Loading => []
 				},
+				Engine.react_by(
+					cells.queue.signal(),
+					|queue, _, result| match result {
+						Ok(sample) => {
+							writes = playback(queue, sample.playback)
+							if sample.playback.status == Playing {
+								writes.append(cells.bands.set(Player.bands(sample.samples, sample.sample_rate)))
+							} else {
+								writes
+							}
+						}
+						Err(_) => [cells.problem.set("Playback updates unavailable.")]
+					},
+				),
+			),
+			|| Engine.watch_latest(
+				session,
+				|s| match s {
+					Ready(track) => [Audio.watch_playback(track)]
+					Loading => []
+				},
+				Engine.react_by(
+					cells.queue.signal(),
+					|queue, _, result| match result {
+						Ok(state) => playback(queue, state)
+						Err(_) => [cells.problem.set("Playback updates unavailable.")]
+					},
+				),
 			),
 		),
 		Engine.watch_latest(
@@ -426,32 +457,53 @@ player_panel = || {
 				{ spacing: 8, align: Center },
 				[
 					Ui.text_with("NOW PLAYING", { tone: SecondaryText, style: Caption }),
+					Ui.button(
+						visualizing().map(|on| if (on) "Waveform" else "Visualize"),
+						{ enabled: cells.reduced.signal().map(|reduced| !reduced), on_press: Engine.handle(|_| [cells.visual.update(|on| !on)]) },
+					),
 					Ui.flex(1, Ui.empty()),
 					Ui.badge(state.map(|s| Str.inspect(s.status)), { tone: Engine.const(Accent) }),
 				],
 			),
 			Ui.text_with(queue.map(|q| current(q).title), { style: Title }),
 			Engine.when(
-				queue.map(
-					|q| match current(q).source {
-						AssetSource(_) => Bool.True
-						FileSource(_) => Bool.False
-					},
-				),
-				|| Charts.sparkline({
-					values: queue.map(
+				visualizing(),
+				|| Ui.shader_view({
+					description: Described({ label: "Music visualization responding to bass, midrange and treble" }),
+					shader: Ui.asset("aurora"),
+					width: Fill,
+					height: 174,
+					clock: Animated({ playback: state.map(|s| if (s.status == Playing) Running else Paused), max_fps: Cap(60) }),
+					parameters: cells.bands.signal().map(
+						|v| [
+							{ name: "bass", value: v.bass },
+							{ name: "middle", value: v.middle },
+							{ name: "treble", value: v.treble },
+						],
+					),
+				}),
+				|| Engine.when(
+					queue.map(
 						|q| match current(q).source {
-							AssetSource("tidal") => Peaks.tidal
-							AssetSource("glass") => Peaks.glass
-							AssetSource("polymorphic") => Peaks.polymorphic
-							_ => Peaks.afterglow
+							AssetSource(_) => Bool.True
+							FileSource(_) => Bool.False
 						},
 					),
-					width: Fixed(606),
-					height: 86,
-					show_last_dot: Bool.False,
-				}),
-				|| Ui.text_with("Local library", { tone: SecondaryText }),
+					|| Charts.sparkline({
+						values: queue.map(
+							|q| match current(q).source {
+								AssetSource("tidal") => Peaks.tidal
+								AssetSource("glass") => Peaks.glass
+								AssetSource("polymorphic") => Peaks.polymorphic
+								_ => Peaks.afterglow
+							},
+						),
+						width: Fixed(606),
+						height: 174,
+						show_last_dot: Bool.False,
+					}),
+					|| Ui.text_with("Local library", { tone: SecondaryText }),
+				),
 			),
 			Ui.slider(
 				state.map(
@@ -621,7 +673,8 @@ view = || {
 	)
 	Ui.window(
 		{
-			startup: { position: Centered, size: Size({ width: 960, height: 740 }) },
+			startup: { position: Centered, size: Size({ width: 1024, height: 816 }) },
+			on_system_facts: Handle(Engine.handle(|facts| [cells.reduced.set(facts.reduced_motion)])),
 			taskbar_progress: state.map(
 				|s| if s.status == Playing and s.duration_ms > 0 {
 					Determinate({ completed: s.position_ms, total: s.duration_ms })

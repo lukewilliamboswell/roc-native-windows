@@ -2,5 +2,6 @@
   "tidal": "tracks/tidal.wav",
   "glass": "tracks/glass.mp3",
   "afterglow": "tracks/afterglow.mp3",
-  "polymorphic": "tracks/polymorphic-defunctionalization.mp3"
+  "polymorphic": "tracks/polymorphic-defunctionalization.mp3",
+  "aurora": "shaders/aurora.cso"
 }

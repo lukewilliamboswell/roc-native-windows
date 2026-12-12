@@ -127,6 +127,23 @@ Audio := [].{
 		},
 	)
 
+	## A short snapshot of the track's decoded signal before volume or mute.
+	## Each byte is one mono sample, centered at 128. Samples can be empty
+	## during buffering and when playback is inactive. Windows overlap or
+	## leave gaps depending on the sample rate and delivery interval.
+	Waveform : { playback : PlaybackState, sample_rate : U32, samples : List(U8) }
+
+	## Subscribe to playback plus up to 1,024 samples about every 50 ms.
+	## Use watch_playback when you only need the clock and transport state.
+	watch_waveform : Track -> Engine.Ask(Waveform, [Refused])
+	watch_waveform = |track| EngineHost.service_ask(
+		{ kind: 341, payload: [1], handles: [track.handle], policy: { dispose: Cancel, supersede: Cancel, keep_current: Forbid, delivery: Subscription, exclusive: 0 }, local_refusal: None },
+		|outcome| match outcome {
+			Answered({ tag: 341, payload, handles: [] }) => Ok(decode_waveform(payload) ?? crash "contract: invalid audio waveform")
+			_ => Err(Refused)
+		},
+	)
+
 	## Sample rates from 8,000 through 192,000 Hz.
 	PcmProps := { sample_rate : U32 ?? 48_000, channels : [Mono, Stereo] ?? Stereo, device : Output ?? DefaultDevice }
 
@@ -209,6 +226,16 @@ decode_state = |bytes| {
 	Ok({ status, position_ms, duration_ms })
 }
 
+decode_waveform : List(U8) -> Try(Audio.Waveform, _)
+decode_waveform = |bytes| {
+	playback = decode_state(bytes.take_first(17))?
+	sample_rate = ServiceWire.get_u32(bytes, 17)?
+	if sample_rate < 8000 or sample_rate > 192000 or bytes.len() > 1045 {
+		return Err(InvalidWaveform)
+	}
+	Ok({ playback, sample_rate, samples: bytes.drop_first(21) })
+}
+
 decode_devices : List(U8) -> Try(List(Audio.Device), _)
 decode_devices = |bytes| {
 	count = ServiceWire.get_u32(bytes, 0)?.to_u64()
@@ -249,3 +276,12 @@ expect {
 
 ## An empty device list ends immediately after its count.
 expect decode_devices([0, 0, 0, 0, 0]) == Err(ExtraBytes)
+
+## The waveform follows the usual 17-byte playback header.
+expect {
+	header = ServiceWire.put_u64(ServiceWire.put_u64([1.U8], 50), 1000)
+	bytes = ServiceWire.put_u32(header, 44100)
+	decode_waveform(bytes.concat([1, 128, 255])) == Ok({ playback: { status: Playing, position_ms: 50, duration_ms: 1000 }, sample_rate: 44100, samples: [1, 128, 255] }) and
+		decode_waveform(bytes.concat(List.repeat(0, 1025))) == Err(InvalidWaveform) and
+			decode_waveform(ServiceWire.put_u32(header, 0)) == Err(InvalidWaveform) and decode_waveform(header) == Err(ShortOperand)
+}

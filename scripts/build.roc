@@ -996,7 +996,7 @@ check_linked_features! = |path, example| {
 	if dlls.contains("winhttp.dll") != (example == "http") {
 		return Err(UnexpectedWinHttpImports(path))
 	}
-	if dlls.contains("d3d11.dll") != ["files", "workers-fixture", "app", "shaders"].contains(example) {
+	if dlls.contains("d3d11.dll") != ["files", "workers-fixture", "app", "shaders", "music-player"].contains(example) {
 		return Err(UnexpectedD3dImports(path))
 	}
 	# Sockets and TLS are reached only from `Tcp` / `Grants.tcp` (D11): only the apps

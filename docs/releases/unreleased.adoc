@@ -95,6 +95,8 @@ See link:0.4.0.adoc[the 0.4.0 release notes] for changes in that version.
 * `Ui.shader_view` can animate a precompiled shader with `Grants.direct3d`.
   Use the display refresh rate or set a frame cap, read time and pointer
   coordinates in the shader, and receive frame statistics twice a second.
+  A hollow recording frame such as LICEcap's keeps the shader running.
+  An opaque window covering the whole shader still suspends drawing.
   `Ui.window` now reports display and accessibility preferences through
   `on_system_facts`. Try the four studies in `blueprint run example -- shaders`.
   Specs can advance running views with `(step-shader-clock 16)`.
@@ -115,13 +117,18 @@ See link:0.4.0.adoc[the 0.4.0 release notes] for changes in that version.
   Media Foundation. You can seek, select an output device and subscribe
   to playback updates. Workers can stream generated samples to WASAPI
   through `Audio.open_pcm!`. Specs use a silent output device.
-  Run `blueprint run example -- music-player` to try four bundled tracks,
-  load a music folder or adjust a tone synthesized in a Roc worker.
+  `Audio.watch_waveform` adds a short mono preview to the playback state.
+  When pausing or switching outputs, the player checks how many queued
+  frames the previous endpoint consumed before it stopped.
+  Run `blueprint run example -- music-player` to see the Aurora shader
+  respond to *Polymorphic Defunctionalization* by Luke Boswell. Choose
+  Waveform for a static view or load a folder of your own music.
 
 * `Video.view` plays a local clip with `Grants.video`. Bind playback,
   seek, speed, fit, mute and volume to signals. Media Foundation decodes
   the clip and DirectComposition presents it in the window. The installed
-  Windows codecs determine which files play.
+  Windows codecs determine which files play. The player keeps the last
+  picture and position while the decoder buffers.
   Run `blueprint run example -- video-player` for a ten-second sync test
   with a tone and flash on each second. The clip starts with sound.
 

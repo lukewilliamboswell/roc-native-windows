@@ -256,7 +256,19 @@ enum Control {
     Device(String),
 }
 
+// Only decoded tracks (mono or stereo) can have a playback watch.
+fn preview_samples(queue: &VecDeque<f32>, channels: usize) -> ([f32; 2048], usize) {
+    let mut copy = [0.; 2048];
+    let n = queue.len().min(1024 * channels);
+    let (a, b) = queue.as_slices();
+    let first = n.min(a.len());
+    copy[..first].copy_from_slice(&a[..first]);
+    copy[first..n].copy_from_slice(&b[..n - first]);
+    (copy, n)
+}
+
 struct Watch {
+    waveform: bool,
     output: Arc<Lease>,
     last: Option<(Status, u64)>,
     next: u64,
@@ -286,11 +298,35 @@ impl Pump {
             if watch.last == Some(key) && (now < watch.next || status != Status::Playing) {
                 continue;
             }
-            let mut body = vec![status as u8];
-            body.extend(state.position_ms.to_le_bytes());
-            body.extend(state.duration_ms.to_le_bytes());
+            let (position, duration) = (state.position_ms, state.duration_ms);
+            // Copy a bounded prefix, including frames queued on the endpoint.
+            // Release the audio lock before mixing or formatting the preview.
+            let format = watch.output.0.format;
+            let copy = if watch.waveform && status == Status::Playing {
+                Some(preview_samples(&state.samples, format.channels))
+            } else {
+                None
+            };
+            drop(state);
+            let mut body = Vec::with_capacity(if watch.waveform { 21 + 1024 } else { 17 });
+            body.push(status as u8);
+            body.extend(position.to_le_bytes());
+            body.extend(duration.to_le_bytes());
+            if watch.waveform {
+                body.extend(format.rate.to_le_bytes());
+                if let Some((samples, len)) = copy {
+                    body.extend(samples[..len].chunks_exact(format.channels).map(|frame| {
+                        let x = frame.iter().sum::<f32>() / format.channels as f32;
+                        if x.is_finite() {
+                            (128.0 + x.clamp(-1.0, 1.0) * 127.0).round() as u8
+                        } else {
+                            128
+                        }
+                    }));
+                }
+            }
             watch.last = Some(key);
-            watch.next = now.saturating_add(100);
+            watch.next = now.saturating_add(if watch.waveform { 50 } else { 100 });
             answers.push((id, service_answer(false, WATCH, 0, &body)));
         }
     }
@@ -379,10 +415,18 @@ impl Effects {
             return Ok(());
         };
         if kind == WATCH {
+            let waveform = if reader.done() {
+                false
+            } else if reader.u8()? == 1 && reader.done() {
+                true
+            } else {
+                return Err("invalid audio watch mode".into());
+            };
             if let Some(output) = track_handle(handles).filter(|_| self.audio.0.len() < 128) {
                 self.audio.0.insert(
                     id,
                     Watch {
+                        waveform,
                         output,
                         last: None,
                         next: 0,
@@ -460,6 +504,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn waveform_watch_mixes_without_consuming_or_mutating_the_stereo_queue() {
+        let output = Arc::new(
+            Lease::new(
+                Format {
+                    rate: 44100,
+                    channels: 2,
+                },
+                Some(12000),
+                String::new(),
+            )
+            .unwrap(),
+        );
+        let mut pump = Pump::default();
+        pump.0.insert(
+            7,
+            Watch {
+                waveform: true,
+                output: output.clone(),
+                last: None,
+                next: 0,
+            },
+        );
+        let mut state = output.0.state.lock().unwrap();
+        state.status = Status::Playing;
+        state.muted = true;
+        state
+            .samples
+            .extend([1., -1., 1., 1., -1., -1., f32::NAN, 0.]);
+        state.samples.extend([0.; 2050]);
+        drop(state);
+        let mut answers = Vec::new();
+        pump.poll(0, false, &mut answers);
+        let record = &answers[0].1;
+        let samples = &record[record.len() - 1024..];
+        assert_eq!(&samples[..4], &[128, 255, 1, 128]);
+        assert_eq!(output.0.state.lock().unwrap().samples.len(), 2058);
+        pump.poll(49, false, &mut answers);
+        assert_eq!(answers.len(), 1);
+        output.0.state.lock().unwrap().status = Status::Paused;
+        pump.poll(49, false, &mut answers);
+        assert_eq!(answers[0].1.len(), answers[1].1.len() + 1024);
+    }
+
+    #[test]
     fn playback_tracks_virtual_time_and_recovers_from_missing_devices() {
         let output = Arc::new(
             Lease::new(
@@ -476,6 +564,7 @@ mod tests {
         pump.0.insert(
             8,
             Watch {
+                waveform: false,
                 output: output.clone(),
                 last: None,
                 next: 0,

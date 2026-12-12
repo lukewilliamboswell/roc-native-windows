@@ -1,6 +1,32 @@
 ## Queue navigation, time labels and 48 kHz synthesis.
 Player := [].{
 
+	## Split the mono preview with two low-pass filters at 180 Hz and
+	## 2.4 kHz. Average the magnitude in each band and compress the range.
+	Bands : { bass : F32, middle : F32, treble : F32 }
+
+	bands : List(U8), U32 -> Bands
+	bands = |samples, rate| {
+		slow = 1131.F32 / (rate.to_f32() + 1131)
+		fast = 15080.F32 / (rate.to_f32() + 15080)
+		var $low = 0.F32
+		var $wide = 0.F32
+		var $bass = 0.F32
+		var $middle = 0.F32
+		var $treble = 0.F32
+		for sample in samples {
+			x = (sample.to_f32() - 128) / 128
+			$low = $low + slow * (x - $low)
+			$wide = $wide + fast * (x - $wide)
+			$bass = $bass + $low.abs()
+			$middle = $middle + ($wide - $low).abs()
+			$treble = $treble + (x - $wide).abs()
+		}
+		n = samples.len().max(1).to_f32()
+		level = |sum| sum / (sum + 0.09 * n)
+		{ bass: level($bass), middle: level($middle), treble: level($treble) }
+	}
+
 	## Ended stops at the final item. Manual skips wrap the queue.
 	Step : [Next, Previous, Ended]
 
@@ -114,4 +140,12 @@ expect {
 	first = Player.block({ frequency: 440, wave: Sine }, 0)
 	second = Player.block({ frequency: 440, wave: Sine }, first.phase)
 	first.samples.len() == 480 and first.phase == 19_200 and second.phase == 38_400
+}
+
+## Silence stays dark. Slow and alternating signals light different bands.
+expect Player.bands([], 48000) == Player.bands(List.repeat(128, 512), 48000)
+expect {
+	low = Player.bands(List.repeat(230, 1024), 44100)
+	high = Player.bands(List.repeat([32.U8, 224], 512).join(), 44100)
+	low.bass > low.middle and low.middle > low.treble and high.treble > high.middle and high.middle > high.bass
 }

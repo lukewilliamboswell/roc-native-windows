@@ -23,6 +23,12 @@ verify = |seed| {
 			crash "invalid or overdriven tone"
 		}
 	}
+	bands = Player.bands(block.samples.map(|sample| (128 + sample * 127).to_u8_wrap()), 48000)
+	for amplitude in [bands.bass, bands.middle, bands.treble] {
+		if !(amplitude >= 0 and amplitude <= 1) {
+			crash "invalid music visualization intensity"
+		}
+	}
 	step = (seed % 1000).to_i32_wrap()
 	if Player.seek(seed, step) > Player.seek(seed, step + 1) or Player.seek(seed, step + 1) > seed {
 		crash "non-monotone or out-of-bounds seek"
