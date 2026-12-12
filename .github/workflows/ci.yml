@@ -109,7 +109,13 @@ jobs:
           minimum, sizes = {"charts": (15, 6), "plots": (28, 5), "diagrams": (13, 5)}[family]
           if len({w["name"] for w in workloads}) < minimum:
               raise SystemExit(f"Expected at least {minimum} distinct {family} workloads")
-          dense = {"line scene", "histogram", "box summary"} if family == "charts" else set()
+          # The wider sweeps distinguish fixed setup and cache transitions
+          # from sustained growth on runners without instruction counters.
+          sweeps = {
+              "charts": dict.fromkeys(("line scene", "histogram", "box summary"), (64, 11)),
+              "plots": {"Ranked peers": (8, 10), "Network routes": (8, 9), "Shared domains": (8, 8)},
+              "diagrams": {"Decision labels": (32, 8)},
+          }[family]
           for w in workloads:
               limit = w["max_growth"]
               if limit["declared"] != "Linear" or not limit["judged"] or limit["over"]:
@@ -117,12 +123,13 @@ jobs:
               measured = {c["size"] for c in w["cases"] if c["failed"] is None}
               if len(measured) < sizes:
                   raise SystemExit(f"{w['name']} needs at least {sizes} successful input sizes")
-              if w["name"] in dense:
-                  if not {64 << i for i in range(11)} <= measured:
-                      raise SystemExit(f"Measure {w['name']} at every doubling from 64 to 65,536 points")
-                  dense.remove(w["name"])
-          if dense:
-              raise SystemExit(f"Missing chart workloads: {sorted(dense)}")
+              if w["name"] in sweeps:
+                  first, count = sweeps.pop(w["name"])
+                  missing = {first << i for i in range(count)} - measured
+                  if missing:
+                      raise SystemExit(f"{w['name']} missing sizes: {sorted(missing)}")
+          if sweeps:
+              raise SystemExit(f"Missing {family} workloads: {sorted(sweeps)}")
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

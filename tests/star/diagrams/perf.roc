@@ -90,12 +90,15 @@ regions = |n| {
 
 scores : U64 -> Diagrams.QuadrantProps
 scores = |n| {
-	title: "Priority",
-	width: 1100,
-	height: 740,
-	x_axis: { label: "Value", min: 0, max: 32, threshold: 16 },
-	y_axis: { label: "Effort", min: 0, max: 16, threshold: 8 },
-	items: List.repeat("", n).map_with_index(|_, i| { key: i.to_str(), label: "Site", x: (i % 32).to_f64(), y: (i // 32).to_f64() }),
+	rows = (n // 32).max(16)
+	{
+		title: "Priority",
+		width: 1100,
+		height: 100 + 40 * rows.to_f32(),
+		x_axis: { label: "Value", min: 0, max: 32, threshold: 16 },
+		y_axis: { label: "Effort", min: 0, max: rows.to_f64(), threshold: 8 },
+		items: List.repeat("", n).map_with_index(|_, i| { key: i.to_str(), label: "Site", x: (i % 32).to_f64(), y: (i // 32).to_f64() }),
+	}
 }
 
 workflow : U64 -> Diagrams.Machine.Model
@@ -151,7 +154,7 @@ target = Star.suite([
 	Bench.workload({ name: "Workdays and dependencies", cases: handoffs, setup: shipping, run: |p| plan(Diagrams.roadmap(p)), max_growth: Linear }),
 	Bench.workload({ name: "Alternating messages", cases: cards, setup: handover, run: |p| plan(Diagrams.sequence(p)), max_growth: Linear }),
 	Bench.workload({ name: "Regional coverage", cases: cards, setup: regions, run: |p| plan(Diagrams.capabilities(p)), max_growth: Linear }),
-	Bench.workload({ name: "Decision labels", cases: cards, setup: scores, run: |p| plan(Diagrams.quadrants(p)), max_growth: Linear }),
+	Bench.workload({ name: "Decision labels", cases: cards.concat([1024, 2048, 4096]), setup: scores, run: |p| plan(Diagrams.quadrants(p)), max_growth: Linear }),
 	Bench.workload({ name: "Approval history", cases: cards, setup: workflow, run: replay, max_growth: Linear }),
 ])
 

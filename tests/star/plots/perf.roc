@@ -390,6 +390,10 @@ expect {
 
 cases = [64, 128, 256, 512, 1024]
 
+## Include small inputs to measure fixed setup costs. Keep doubling while
+## all rows fit inside a 100,000-unit frame at the requested spacing.
+extended_cases = [8, 16, 32].concat(cases)
+
 target = Star.suite([
 	Bench.workload({ name: "Forecast envelope", cases: [256, 512, 1024, 2048, 4096], setup: fan, run: |input| valid(Plots.trend(input)), max_growth: Linear }),
 	Bench.workload({ name: "Packed ties", cases, setup: crowd, run: |input| valid(Plots.beeswarm(input)), max_growth: Linear }),
@@ -397,14 +401,14 @@ target = Star.suite([
 	Bench.workload({ name: "Shipments", cases, setup: deliveries, run: |input| valid(Plots.sankey(input)), max_growth: Linear }),
 	Bench.workload({ name: "Region emphasis", cases, setup: territories, run: |input| valid(Plots.choropleth(input)), max_growth: Linear }),
 	Bench.workload({ name: "Market tiles", cases, setup: market, run: |input| valid(Plots.treemap(input)), max_growth: Linear }),
-	Bench.workload({ name: "Ranked peers", cases, setup: peers, run: |input| valid(Plots.scorecard(input)), max_growth: Linear }),
+	Bench.workload({ name: "Ranked peers", cases: extended_cases.concat([2048, 4096]), setup: peers, run: |input| valid(Plots.scorecard(input)), max_growth: Linear }),
 	Bench.workload({ name: "Reading lookup", cases, setup: metrics, run: |input| valid(Plots.scorecard(input)), max_growth: Linear }),
 	Bench.workload({ name: "Strip positions", cases, setup: sample, run: |input| valid(Plots.strip(input)), max_growth: Linear }),
 	Bench.workload({ name: "Cumulative shares", cases, setup: empirical, run: |input| valid(Plots.cumulative(input)), max_growth: Linear }),
 	Bench.workload({ name: "Quantile steps", cases, setup: empirical, run: |input| valid(Plots.quantile(input)), max_growth: Linear }),
 	Bench.workload({ name: "Calendar entries", cases, setup: days, run: |input| valid(Plots.calendar(input)), max_growth: Linear }),
 	Bench.workload({ name: "Shared strata", cases, setup: deliveries, run: |input| valid(Plots.alluvial(input)), max_growth: Linear }),
-	Bench.workload({ name: "Network routes", cases, setup: routes, run: |input| valid(Plots.flow_map(input)), max_growth: Linear }),
+	Bench.workload({ name: "Network routes", cases: extended_cases.append(2048), setup: routes, run: |input| valid(Plots.flow_map(input)), max_growth: Linear }),
 	Bench.workload({ name: "Segment columns", cases, setup: market, run: |input| valid(Plots.marimekko(input)), max_growth: Linear }),
 	Bench.workload({ name: "Nested strips", cases, setup: market, run: |input| valid(Plots.nested_shares(input)), max_growth: Linear }),
 	Bench.workload({ name: "Signed costs", cases, setup: projects, run: |input| valid(Plots.cost_curve(input)), max_growth: Linear }),
@@ -417,6 +421,6 @@ target = Star.suite([
 	Bench.workload({ name: "Survey responses", cases, setup: questions, run: |input| valid(Plots.survey(input)), max_growth: Linear }),
 	Bench.workload({ name: "Pareto shares", cases, setup: causes, run: |input| valid(Plots.pareto(input)), max_growth: Linear }),
 	Bench.workload({ name: "Indicator cards", cases, setup: indicators, run: |input| valid(Plots.kpi_strip(input)), max_growth: Linear }),
-	Bench.workload({ name: "Shared domains", cases, setup: panels, run: |input| valid(Plots.small_multiples(input)), max_growth: Linear }),
+	Bench.workload({ name: "Shared domains", cases: extended_cases, setup: panels, run: |input| valid(Plots.small_multiples(input)), max_growth: Linear }),
 	Bench.workload({ name: "Sparkline history", cases, setup: history, run: |input| valid(Plots.scorecard(input)), max_growth: Linear }),
 ])
