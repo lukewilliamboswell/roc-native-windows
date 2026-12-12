@@ -228,12 +228,16 @@ jobs:
       - name: Run the source checks on Windows
         run: blueprint run check
       - name: Run native Windows scenarios
+        env:
+          ROC_HOST_ANIMATIONS: '1'
         if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           tests/serve-bundle.ps1 -Directory dist/platform
           blueprint run test-native -- --target x64mingw
       - name: Verify native scenarios against a fresh mount
+        env:
+          ROC_HOST_ANIMATIONS: '0'
         if: ${{ !cancelled() }}
         shell: pwsh
         run: |
