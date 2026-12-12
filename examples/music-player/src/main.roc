@@ -47,6 +47,7 @@ bundled = [
 	{ title: "Tidal", source: AssetSource("tidal") },
 	{ title: "Glass", source: AssetSource("glass") },
 	{ title: "Afterglow", source: AssetSource("afterglow") },
+	{ title: "Polymorphic Defunctionalization", source: AssetSource("polymorphic") },
 ]
 
 initial : Queue
@@ -442,6 +443,7 @@ player_panel = || {
 						|q| match current(q).source {
 							AssetSource("tidal") => Peaks.tidal
 							AssetSource("glass") => Peaks.glass
+							AssetSource("polymorphic") => Peaks.polymorphic
 							_ => Peaks.afterglow
 						},
 					),

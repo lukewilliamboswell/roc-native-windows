@@ -262,10 +262,13 @@ mod tests {
         if load().is_none() {
             return;
         }
-        for (name, expected) in [
-            ("tidal.wav", 12000),
-            ("glass.mp3", 8000),
-            ("afterglow.mp3", 16000),
+        for (name, expected, tail, seek_tolerance) in [
+            ("tidal.wav", 12000, 1000, 250),
+            ("glass.mp3", 8000, 1000, 250),
+            ("afterglow.mp3", 16000, 1000, 250),
+            // The VBR song fades to silence in its last two seconds. Media
+            // Foundation seeks about 370 ms late at its midpoint.
+            ("polymorphic-defunctionalization.mp3", 179170, 10000, 500),
         ] {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../examples/music-player/assets/tracks")
@@ -279,7 +282,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("opening {name}: {e}"));
             assert!(reader.duration_ms.abs_diff(expected) < 200);
             let mut samples = Vec::new();
-            for pos in [0, expected / 2, expected - 1000] {
+            for pos in [0, expected / 2, expected - tail] {
                 reader.seek(pos).unwrap();
                 let mut peak = 0f32;
                 let mut count = 0;
@@ -297,7 +300,7 @@ mod tests {
                 let ms =
                     count as u64 * 1000 / reader.format.rate as u64 / reader.format.channels as u64;
                 assert!(
-                    ms.abs_diff(expected - pos) < 250,
+                    ms.abs_diff(expected - pos) < if pos == 0 { 250 } else { seek_tolerance },
                     "{name} at {pos}ms played {ms}ms"
                 );
             }
