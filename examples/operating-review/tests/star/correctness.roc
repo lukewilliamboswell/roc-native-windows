@@ -5,6 +5,7 @@ app [target] {
 }
 import finance.Comparisons
 import finance.Evidence
+import finance.Reports
 import logic.Ledger
 import star.Fuzz
 
@@ -41,8 +42,10 @@ comparison = |seed| {
 		and Comparisons.prepare({ ..data, rows: [a, a] }, Dots) == Err(DuplicateKey(a.key))
 }
 
+## Compare positive, negative and extreme seeds.
 expect comparison(0) and comparison(1) and comparison(U64.highest)
 
+## An overflowing step names the affected driver.
 expect {
 	opening = Comparisons.Step.{ key: "plan", label: "Opening", kind: Opening(9223372036854775807) }
 	adjustment = Comparisons.Step.{ key: "cost", label: "Adjustment", kind: Change(1) }
@@ -82,7 +85,76 @@ evidence = |seed| {
 		and Evidence.evaluate([total, change, budget, cycle]) == Err(Cycle(["total", "change", "forecast", "total"]))
 }
 
+## Scale alignment and half-even rounding cover both signs.
 expect evidence(0) and evidence(1_000_001) and evidence(3_000_003) and evidence(U64.highest)
+
+## Derive a signed amount from private inputs. Vary cell order, formula-like
+## labels and missing or suppressed data. Only the approved delta is visible.
+is_safe_export : U64 -> Bool
+is_safe_export = |seed| {
+	plan = (seed % 1_000_000).to_i128() - 500_000
+	forecast = ((seed // 1_000_000) % 1_000_000).to_i128() - 500_000
+	first = Evidence.Measure.{ key: "private.plan", label: "Plan", unit: "USD", period: "Q1", origin: Recorded({ unscaled: plan, scale: 2 }) }
+	second = { ..first, key: "private.forecast", origin: Estimate({ unscaled: forecast, scale: 2 }) }
+	delta = { ..first, key: "delta", source: { reference: "private.source" }, origin: Difference({ left: second.key, right: first.key }) }
+	measures = if (seed % 2 == 0) [first, second, delta] else [delta, first, second]
+	observations = Evidence.evaluate(measures) ?? crash "is_safe_export: valid forecast rejected"
+	observation = observations.find_first(|value| value.measure.key == "delta") ?? crash "is_safe_export: missing derived measure"
+	prefix = ["+", "-", "=", "@", "＝", "＋", "－", "＠"].get(seed % 8) ?? crash "is_safe_export: missing formula prefix"
+	label = "${prefix}input"
+	amount = { column: "impact", value: Number({ unscaled: forecast - plan, scale: 2 }) }
+	gap = { column: "owner", value: if (seed % 3 == 0) Suppressed else Missing("Invoice") }
+	row : Reports.Row
+	row = { key: "visible", label, cells: if (seed % 2 == 0) [amount, gap] else [gap, amount] }
+	props = Reports.FreezeProps.{
+		title: "Scenario",
+		revision: seed,
+		columns: [
+			{ key: "impact", label: "Impact", unit: Unit("USD") },
+			{ key: "owner", label: "Owner", unit: Unitless },
+		],
+		rows: [row],
+		sources: [{ row: "visible", column: "impact", observation }],
+	}
+	snapshot = Reports.freeze(props) ?? crash "is_safe_export: valid amount rejected"
+	for projected in snapshot.table().rows {
+		if projected.cells != [amount, gap] {
+			return Bool.False
+		}
+	}
+	var $hidden = 0
+	match snapshot.evidence() {
+		NoEvidence => return Bool.False
+		Evidence(table) => {
+			for source in table.rows {
+				for cell in source.cells {
+					if Reports.cell_text(cell.value).contains("private.") {
+						return Bool.False
+					}
+					if cell.column == "input" and cell.value == Suppressed {
+						$hidden = $hidden + 1
+					}
+				}
+			}
+		}
+	}
+	wrong = { ..amount, value: Number({ unscaled: forecast - plan + 1, scale: 2 }) }
+	expected = "visible,'${label},${observation.amount.to_canonical_str()},${Reports.cell_text(gap.value)}"
+	snapshot.revision() == seed and $hidden == 2 and Reports.csv(snapshot).ends_with(expected)
+		and Reports.freeze({ ..props, rows: [{ ..row, cells: [wrong, gap] }] }) == Err(SourceMismatch("delta"))
+}
+
+## Keep fixed replay cases on platforms without the fuzzing backend.
+expect {
+	var $seed = 0.U64
+	while $seed < 128 {
+		if !is_safe_export($seed * 999_999_937) {
+			crash "is_safe_export: lost precision, order or redaction"
+		}
+		$seed = $seed + 1
+	}
+	is_safe_export(U64.highest)
+}
 
 verify : U64 -> Fuzz.Outcome
 verify = |seed| {
@@ -124,6 +196,9 @@ verify = |seed| {
 	}
 	if !evidence(seed) {
 		crash "Derived amount, basis or dependencies disagree"
+	}
+	if !is_safe_export(seed) {
+		crash "verify: report lost precision or exposed private evidence"
 	}
 	Fuzz.keep
 }

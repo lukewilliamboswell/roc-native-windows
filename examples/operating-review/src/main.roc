@@ -1,6 +1,13 @@
-app [grants, main] { logic: "../logic/main.roc", pf: platform "../../../platform/main.roc" }
+app [grants, main] {
+	docx: "https://github.com/lukewilliamboswell/roc-docx/releases/download/0.4.1-rc1/EY14QFEsHsY9G8spny8TttQxXeymi9Gs9NdrEbNLKUbG.tar.zst",
+	logic: "../logic/main.roc",
+	pdf: "https://github.com/lukewilliamboswell/roc-pdf/releases/download/0.7.0/92FuzV6jfMirJt255b2HbswRf1xgAX7XFQQ6DdYosc5J.tar.zst",
+	pf: platform "../../../platform/main.roc",
+	xlsx: "../../../../../roc-xlsx/package/main.roc",
+}
 
 import logic.Ledger
+import pf.Canvas
 import pf.Dashboard
 import pf.Engine exposing [Elem, Signal]
 import pf.Files
@@ -9,6 +16,9 @@ import pf.Reports
 import pf.Ui
 import pf.Viz
 import Review
+import PrintReview
+import Spreadsheet
+import Word
 
 grants = Grants.use([Grants.files])
 
@@ -27,7 +37,7 @@ initial = Entity("freight")
 
 Snapshot : [Draft, Frozen(Review.Frozen)]
 
-Export : [CSV, Excel, Word, PDF, SVG]
+Export : [CSV, Excel, Diagram, Word, PDF, SVG]
 
 Document : { extension : Str, bytes : List(U8) }
 
@@ -43,6 +53,7 @@ store = Engine.store(
 		section: Engine.cell("pairs"),
 		subset: Engine.cell(Bool.False),
 		frozen: Engine.cell(Draft),
+		capture: Engine.cell(Draft),
 		destination: Engine.cell(Idle),
 		status: Engine.cell("Select a driver to inspect its effect on profit."),
 	}.Engine.Cells,
@@ -50,16 +61,90 @@ store = Engine.store(
 
 cells = store.cells()
 
-document : Review.Frozen, Export -> Try(Document, Str)
+document : Review.Frozen, Export -> Try(Document, _)
 document = |frozen, kind| {
-	snapshot = frozen.snapshot
+	snapshot = frozen.snapshot()
 	match kind {
 		CSV => Ok({ extension: "csv", bytes: Reports.csv(snapshot).to_utf8() })
-		Excel => Reports.chart_workbook(snapshot, Columns).map_ok(|bytes| { extension: "xlsx", bytes }).map_err(Str.inspect)
-		Word => Reports.document(snapshot).map_ok(|bytes| { extension: "docx", bytes }).map_err(Str.inspect)
-		PDF => Reports.pdf(snapshot).map_ok(|bytes| { extension: "pdf", bytes }).map_err(Str.inspect)
-		SVG => Ok({ extension: "svg", bytes: Viz.svg(frozen.pairs).to_utf8() })
+		Excel => Ok({ extension: "xlsx", bytes: Spreadsheet.workbook(snapshot) ? SpreadsheetFailed })
+		Diagram => Ok({ extension: "xlsx", bytes: Spreadsheet.diagram(snapshot) ? SpreadsheetFailed })
+		Word => Ok({ extension: "docx", bytes: Word.document(snapshot) ? WordFailed })
+		PDF => Ok({ extension: "pdf", bytes: PrintReview.pdf(snapshot) ? PdfFailed })
+		SVG => Ok({ extension: "svg", bytes: Viz.svg(frozen.chart()).to_utf8() })
 	}
+}
+
+## Start capture only from the frozen comparison. A tab switch, resize
+## to compact or replacement freeze invalidates the outstanding request.
+preview : () -> Elem(Engine.StoreRoot(_))
+preview = || {
+	frozen : Signal(_, Snapshot)
+	frozen = cells.frozen.signal()
+	Engine.when(
+		frozen.map(
+			|s| match s {
+				Draft => Bool.False
+				Frozen(_) => Bool.True
+			},
+		),
+		|| Ui.vstack(
+			{ align: Stretch, spacing: 4 },
+			[
+				Ui.button(
+					"Save Excel preview",
+					{
+						enabled: cells.capture.signal().map(
+							|s| match s {
+								Draft => Bool.True
+								Frozen(_) => Bool.False
+							},
+						),
+						on_press: Engine.handle_by(frozen, |item, _| [cells.capture.set(item)]),
+					},
+				),
+				Viz.view({
+					plan: frozen.map(
+						|s| match s {
+							Frozen(item) => item.chart()
+							Draft => Viz.Plan.{ title: "Unavailable", width: 600, height: 250, marks: [] }
+						},
+					),
+					reference: "frozen-comparison",
+					height: Fixed(230),
+				}),
+			],
+		),
+		|| Ui.text("Freeze the current rows before saving a preview."),
+	)
+}
+
+capture : () -> Elem(Engine.StoreRoot(_))
+capture = || {
+	current = { frozen: cells.frozen.signal(), tab: cells.section.signal(), size: cells.breakpoint.signal() }.Signal
+	Engine.watch(
+		cells.capture.signal(),
+		|request| match request {
+			Draft => []
+			Frozen(_) => [Canvas.export_png({ reference: "frozen-comparison", scale: 2.0 })]
+		},
+		Engine.react_by(
+			current,
+			|state, request, result| {
+				finish = cells.capture.set(Draft)
+				match (request, state.frozen, result) {
+					(Frozen(item), Frozen(mounted), Ok(png)) if state.tab == "frozen" and state.size != Compact => {
+						match Spreadsheet.preview(item, mounted, png) {
+							Ok(bytes) => [finish, cells.destination.set(Write({ extension: "xlsx", bytes }))]
+							Err(StalePreview) => [finish, cells.status.set("The frozen comparison changed. Review it before saving again.")]
+							Err(InvalidPlan) => [finish, cells.status.set("Resolve the comparison errors before saving a preview.")]
+							Err(Workbook(_)) => [finish, cells.status.set("Excel could not include the preview. Check the image and values.")]
+						}
+					}
+					_ => [finish, cells.status.set("Open the frozen comparison and try saving the preview again.")]
+				}
+			},
+		),
+	)
 }
 
 save : () -> Elem(Engine.StoreRoot(_))
@@ -109,7 +194,9 @@ export_button = |label, kind| {
 					Draft => []
 					Frozen(item) => match document(item, kind) {
 						Ok(doc) => [cells.destination.set(Write(doc))]
-						Err(error) => [cells.status.set("Could not create file. ${error}")]
+						Err(SpreadsheetFailed(_)) => [cells.status.set("Excel could not preserve these values and drawing. Check column units and precision.")]
+						Err(WordFailed(_)) => [cells.status.set("Word could not fit the report. Check the table width and text.")]
+						Err(PdfFailed(_)) => [cells.status.set("PDF generation failed. Check the text and available fonts.")]
 					}
 				},
 			),
@@ -151,7 +238,7 @@ exports = |state| {
 						frozen.map(
 							|s| match s {
 								Draft => "Freeze the current rows before exporting."
-								Frozen(item) => item.caption
+								Frozen(item) => item.caption()
 							},
 						),
 						{ tone: SecondaryText },
@@ -159,9 +246,10 @@ exports = |state| {
 				],
 			),
 			Ui.hstack(
-				{ spacing: 8, align: Center, stack_below: 520 },
+				{ spacing: 8, align: Center, stack_below: 680 },
 				[
 					export_button("Excel chart", Excel),
+					export_button("Excel diagram", Diagram),
 					export_button("Word brief", Word),
 					export_button("PDF", PDF),
 					export_button("CSV", CSV),
@@ -299,12 +387,13 @@ graphics = |state| {
 			card(
 				Ui.tabs(
 					{ label: "Comparison", label_visibility: AccessibleOnly, selected: section, on_select: Engine.handle(|key| [cells.section.set(key)]) },
-					[Ui.tab("pairs", "Plan vs forecast"), Ui.tab("bridge", "Profit bridge"), Ui.tab("table", "Ledger")],
+					[Ui.tab("pairs", "Plan vs forecast"), Ui.tab("bridge", "Profit bridge"), Ui.tab("table", "Ledger"), Ui.tab("frozen", "Frozen")],
 					Engine.switch(
 						section,
-						["pairs", "bridge", "table"],
+						["pairs", "bridge", "table", "frozen"],
 						|key| match key {
 							"table" => ledger(state)
+							"frozen" => preview()
 							"bridge" => Engine.when(
 								issue.map(Str.is_empty),
 								|| chart("profit-bridge", state.map(|s| Review.bridge(s) ?? Viz.Plan.{ title: "Unavailable", width: 600, height: 250, marks: [] })),
@@ -348,6 +437,7 @@ view = |breakpoint| {
 		[
 			Dashboard.watch_breakpoint({ initial: breakpoint, on_change: |bp| [cells.breakpoint.set(bp)] }),
 			save(),
+			capture(),
 			Ui.hstack(
 				{ align: Center, spacing: 12, stack_below: 730 },
 				[

@@ -8,7 +8,23 @@ import pf.Viz
 ## Project the quarterly accounts into views and a reviewable export snapshot.
 Review := [].{
 	Filter : [All, Only(Str)]
-	Frozen : { snapshot : Reports.Snapshot, pairs : Viz.Plan, caption : Str }
+
+	## Only freeze can pair an account table with its rendered comparison.
+	Frozen :: { snapshot : Reports.Snapshot, pairs : Viz.Plan, caption : Str }.{
+		is_eq : _
+
+		snapshot : Frozen -> Reports.Snapshot
+		snapshot = |Frozen.(f)| f.snapshot
+
+		chart : Frozen -> Viz.Plan
+		chart = |Frozen.(f)| f.pairs
+
+		caption : Frozen -> Str
+		caption = |Frozen.(f)| f.caption
+	}
+
+	comparison_size : { width : U32, height : U32 }
+	comparison_size = { width: 600, height: 250 }
 
 	tree : Ledger.Review -> Viz.Plan
 	tree = |state| {
@@ -103,18 +119,29 @@ Review := [].{
 					operands = if (row.role == Income) { left: forecast.key, right: plan.key } else { left: plan.key, right: forecast.key }
 					impact = { ..plan, key: "${row.key}.impact", origin: Difference(operands), source: { reference: "Signed profit effect" } }
 					observations = Evidence.evaluate([plan, forecast, impact]) ? InvalidMeasure
-					$rows = $rows.append(Reports.Row.{ key: row.key, label: row.label, values: observations.map(|obs| Number(obs.amount)) })
+					var $cells = []
 					for observation in observations {
 						column = if (observation.measure.key == plan.key) "plan" else if (observation.measure.key == forecast.key) "forecast" else "impact"
+						amount = observation.amount
+						$cells = $cells.append({ column, value: Number({ unscaled: amount.unscaled, scale: amount.scale }) })
 						$sources = $sources.append(Reports.Source.{ row: row.key, column, observation })
 					}
+					$rows = $rows.append({ key: row.key, label: row.label, cells: $cells })
 				}
 				NotReceived => {
 					observations = Evidence.evaluate([plan]) ? InvalidMeasure
 					for observation in observations {
 						$sources = $sources.append(Reports.Source.{ row: row.key, column: "plan", observation })
 					}
-					$rows = $rows.append(Reports.Row.{ key: row.key, label: row.label, values: [Number(decimal(row.plan)), Missing("Invoice"), Missing("Invoice")] })
+					$rows = $rows.append({
+						key: row.key,
+						label: row.label,
+						cells: [
+							{ column: "plan", value: Number({ unscaled: row.plan.to_i128(), scale: 1 }) },
+							{ column: "forecast", value: Missing("Invoice") },
+							{ column: "impact", value: Missing("Invoice") },
+						],
+					})
 				}
 			}
 		}
@@ -126,7 +153,11 @@ Review := [].{
 		snapshot = Reports.freeze({
 			title: "Q2 operating review",
 			revision: state.scenario.revision,
-			columns: [{ key: "plan", label: "Plan", unit: "USD m" }, { key: "forecast", label: "Forecast", unit: "USD m" }, { key: "impact", label: "Profit impact", unit: "USD m" }],
+			columns: [
+				{ key: "plan", label: "Plan", unit: Unit("USD m") },
+				{ key: "forecast", label: "Forecast", unit: Unit("USD m") },
+				{ key: "impact", label: "Profit impact", unit: Unit("USD m") },
+			],
 			rows: $rows,
 			sources: $sources,
 			provenance: IncludeSources,
@@ -135,7 +166,7 @@ Review := [].{
 			notes: if (filter == All) ["Operating profit ${Ledger.display(state.profit)}"] else [],
 			palette: [0x28658B, 0x13836C, 0xB45424],
 		}) ? InvalidReport
-		Ok({ snapshot, pairs: pairs(visible, state.scenario.revision), caption: "${scope}  ·  ${recovery} recovered  ·  Revision ${state.scenario.revision.to_str()}" })
+		Ok(Frozen.({ snapshot, pairs: pairs(visible, state.scenario.revision), caption: "${scope}  ·  ${recovery} recovered  ·  Revision ${state.scenario.revision.to_str()}" }))
 	}
 }
 
@@ -147,8 +178,8 @@ pairs = |rows, revision| {
 	plan = Charts.dumbbell({
 		title: "Plan and forecast",
 		revision,
-		width: 600,
-		height: 250,
+		width: Review.comparison_size.width.to_f32(),
+		height: Review.comparison_size.height.to_f32(),
 		baseline: IncludeZero,
 		rows: rows.map(
 			|row| Charts.Pair.{
@@ -177,76 +208,54 @@ pairs = |rows, revision| {
 	}
 }
 
-## All three projections use the same signed amounts and stable keys.
+## The frozen comparison and CSV keep only the selected driver after sorting.
 expect {
 	state = Ledger.review({ recovery: 9, order: ImpactOrder })
-	match Review.freeze(state, Only("freight")) {
-		Ok(frozen) => {
-			csv = Reports.csv(frozen.snapshot)
-			Review.tree(state).rows.any(|row| row.key == "freight")
-				and Review.bridge(state).is_ok()
-				and frozen.pairs.rows.map(|r| r.key) == ["freight"]
-				and Viz.svg(frozen.pairs).contains("$0.6m over plan") and !Viz.svg(frozen.pairs).contains("Revenue")
-				and Reports.table(frozen.snapshot).context.contains(["Assumption", "Freight recovery $0.9m"])
-				and csv.contains("freight,Freight,6.0,6.6,-0.6") and !csv.contains("revenue")
-				and Review.message(Ledger.review({ source: BadTotal })).contains("Check profit")
-				and Review.message(Ledger.review({ source: MissingFreight })).contains("F04")
-		}
-		Err(_) => Bool.False
+	frozen = Review.freeze(state, Only("freight"))?
+	svg = Viz.svg(frozen.chart())
+	actual = {
+		tree: Review.tree(state).rows.any(|row| row.key == "freight"),
+		bridge: Review.bridge(state).is_ok(),
+		drivers: frozen.chart().rows.map(|row| row.key),
+		overrun: svg.contains("$0.6m over plan"),
+		included_revenue: svg.contains("Revenue"),
+		csv: Reports.csv(frozen.snapshot()),
+	}
+	actual == {
+		tree: Bool.True,
+		bridge: Bool.True,
+		drivers: ["freight"],
+		overrun: Bool.True,
+		included_revenue: Bool.False,
+		csv: "Key,Label,Plan (USD m),Forecast (USD m),Profit impact (USD m)\r\nfreight,Freight,6.0,6.6,-0.6",
 	}
 }
 
-## An incomplete close keeps the approved amount. A bad close blocks export.
+## An incomplete close retains only approved facts and names the missing invoice.
 expect {
 	incomplete = Ledger.review({ source: MissingFreight })
-	bad = Ledger.review({ source: BadTotal })
-	match Review.freeze(incomplete, Only("freight")) {
-		Ok(item) => {
-			table = Reports.table(item.snapshot)
-			table.sources.len() == 2 and Reports.csv(item.snapshot).contains("Missing")
-				and Review.freeze(bad, All).is_err()
-				and Review.freeze(incomplete, Only("other")).is_err()
+	frozen = Review.freeze(incomplete, Only("freight"))?
+	var $columns = []
+	match frozen.snapshot().evidence() {
+		Evidence(table) => {
+			for row in table.rows {
+				for cell in row.cells {
+					if cell.column == "column" {
+						$columns = $columns.append(cell.value)
+					}
+				}
+			}
 		}
-		Err(_) => Bool.False
+		NoEvidence => {}
 	}
+	$columns == [Text("plan")] and Reports.csv(frozen.snapshot()).ends_with("6.0,Missing: Invoice,Missing: Invoice") and Review.message(incomplete).contains("F04")
 }
 
-## Exact signed observations match an integer oracle, regardless of definition
-## order. The public report sees one derived value and no private inputs.
-check_report : U64 -> Bool
-check_report = |seed| {
-	a = (seed % 1_000_000).to_i128() - 500_000
-	b = ((seed // 1_000_000) % 1_000_000).to_i128() - 500_000
-	first = Evidence.Measure.{ key: "private.plan", label: "Plan", unit: "USD", period: "Q1", origin: Recorded({ unscaled: a, scale: 2 }) }
-	second = { ..first, key: "private.forecast", origin: Estimate({ unscaled: b, scale: 2 }) }
-	delta = { ..first, key: "delta", source: { reference: "private.source" }, origin: Difference({ left: second.key, right: first.key }) }
-	measures = if (seed % 2 == 0) [first, second, delta] else [delta, first, second]
-	values = Evidence.evaluate(measures) ?? crash "Valid forecast rejected"
-	obs = values.find_first(|v| v.measure.key == "delta") ?? crash "Missing derived measure"
-	if obs.amount.unscaled != b - a or obs.amount.scale != 2 or obs.basis != Estimated {
-		return Bool.False
-	}
-	prefix = ["+", "-", "=", "@", "＝", "＋", "－", "＠"].get(seed % 8) ?? crash "Invalid prefix"
-	name = "${prefix}input"
-	row = Reports.Row.{ key: "visible", label: name, values: [Number(obs.amount)] }
-	props = Reports.FreezeProps.{ title: "Scenario", revision: seed, columns: [{ key: "impact", label: "Impact", unit: "USD" }], rows: [row], sources: [{ row: "visible", column: "impact", observation: obs }] }
-	snapshot = Reports.freeze(props) ?? crash "Valid amount rejected"
-	table = Reports.table(snapshot)
-	csv = Reports.csv(snapshot)
-	wrong = { ..row, values: [Number({ unscaled: b - a + 1, scale: 2 })] }
-	table.revision == seed
-		and !table.sources.any(|source| source.any(|field| field.contains("private.")))
-		and csv.ends_with("visible,'${name},${obs.amount.to_canonical_str()}")
-		and Reports.freeze({ ..props, rows: [wrong] }) == Err(SourceMismatch("delta"))
-}
-
+## A bad close or a selection outside the ledger cannot replace the prior freeze.
 expect {
-	var $seed = 0.U64
-	while $seed < 128 {
-		if !check_report($seed * 999_999_937) {
-			crash "Report lost precision or exposed hidden evidence"
-		}
-		$seed = $seed + 1
+	bad = Ledger.review({ source: BadTotal })
+	match (Review.freeze(bad, All), Review.freeze(Ledger.review({}), Only("other"))) {
+		(Err(ReconcileFirst), Err(NoSelection)) => Review.message(bad).contains("Check profit")
+		_ => Bool.False
 	}
-	check_report(U64.highest)
 }
