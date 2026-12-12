@@ -12,10 +12,9 @@ DiagramBounds := [].{
 	empty = |size| { size, cells: Dict.empty(), items: [] }
 
 	insert : Index, DiagramLayout.Rect, Str -> Index
-	insert = |index, box, key| {
-		size = index.size
-		var $cells = index.cells
-		var $items = index.items
+	insert = |{ size, cells, items }, box, key| {
+		var $cells = cells
+		var $items = items
 		span = extent(size, box)
 		var $y = span.top
 		while $y <= span.bottom {

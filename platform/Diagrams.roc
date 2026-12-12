@@ -209,6 +209,7 @@ Diagrams := [].{
 		var $rows = []
 		var $seen = Set.empty()
 		var $boxes = Bounds.empty(16)
+		var $occupied = Set.empty()
 		var $issues = []
 		for item in props.items {
 			if $seen.contains(item.key) {
@@ -228,10 +229,17 @@ Diagrams := [].{
 			$marks = $marks.append(Viz.Mark.{ key: item.key, label: description, shape: Dot({ x, y, r: 5.0 }), token: group.token })
 			$rows = $rows.append(Viz.Row.{ key: item.key, label: item.label, cells: [item.x.to_str(), item.y.to_str(), group.label] })
 			rect = Viz.Rect.{ x: x - 6.0, y: y - 6.0, w: 12.0, h: 12.0 }
-			if Bounds.blocked($boxes, obstacle(rect), All) {
+			# Coincident scores keep separate marks and table entries. Only
+			# one copy of their footprint is needed for label placement.
+			location = (x.to_bits(), y.to_bits())
+			duplicate = $occupied.contains(location)
+			if duplicate or Bounds.blocked($boxes, obstacle(rect), All) {
 				$issues = $issues.append(Viz.Issue.{ key: item.key, code: "overlap", message: "Candidates overlap. Use the table for individual values." })
 			}
-			$boxes = Bounds.insert($boxes, obstacle(rect), item.key)
+			if !duplicate {
+				$boxes = Bounds.insert($boxes, obstacle(rect), item.key)
+				$occupied = $occupied.insert(location)
+			}
 		}
 		for item in props.items {
 			x = x_position(item.x)
