@@ -1,7 +1,6 @@
 import DiagramBounds as Bounds
 import DiagramLayout
 import layout.Layered
-import layout.Constrained
 import layout.ForceLayout
 import layout.Route
 import layout.Geom
@@ -342,7 +341,8 @@ DiagramGraph := [].{
 		var $owners = []
 		var $lane_ids = Dict.empty()
 		var $prior = Dict.empty()
-		var $rules = []
+		var $incoming = Dict.empty()
+		var $levels = []
 		var $i = 0.U64
 		for node in graph.nodes {
 			owner = node.owner
@@ -356,11 +356,10 @@ DiagramGraph := [].{
 			}
 			lane = $lane_ids.get(owner) ? |_| MissingOwner(node.key)
 			y = lane.to_f64() * band + band * 0.5 + 8.0
-			$rules = $rules.append(Inside({ axis: Y, nodes: [$i], low: y, high: y }))
+			$levels = $levels.append(y)
 			match $prior.get(owner) {
 				Ok(first) => {
-					gap = row_gap(indexed.graph, { first, second: $i })
-					$rules = $rules.append(Separate({ axis: X, first, second: $i, gap }))
+					$incoming = $incoming.insert($i, [first])
 				}
 				Err(_) => {}
 			}
@@ -376,21 +375,14 @@ DiagramGraph := [].{
 			} else if link.from >= link.to or kind == Feedback {
 				$back = $back.append($e)
 			} else {
-				gap = row_gap(indexed.graph, { first: link.from, second: link.to })
-				$rules = $rules.append(Separate({ axis: X, first: link.from, second: link.to, gap }))
+				before = $incoming.get(link.to) ?? []
+				$incoming = $incoming.remove(link.to)
+				$incoming = $incoming.insert(link.to, before.append(link.from))
 			}
 			$e = $e + 1
 		}
-		settings = { ..Constrained.default_settings, pins: indexed.pins, max_iterations: 32 }
-		input = { graph: indexed.graph, constraints: $rules }
-		result = match Constrained.layout(input, settings, Constrained.default_run) {
-			Err(_) => return Err(Unsatisfiable(indexed.constraints))
-			Ok(out) => out
-		}
-		if !result.unsatisfied.is_empty() {
-			return Err(Unsatisfiable(indexed.constraints))
-		}
-		routes = route(indexed, result.layout.positions)?
+		positions = lane_positions(indexed, $levels, $incoming)?
+		routes = route(indexed, positions)?
 		bounds = routes.layout.bounds
 		top = bounds.y.min(0.0)
 		bottom = (bounds.y + bounds.height).max(band * $owners.len().to_f64())
@@ -922,6 +914,51 @@ expect {
 		and DiagramGraph.directed({ ..chain, edges: [{ key: "port", source: "a", target: "b", output: Fixed({ side: Bottom, offset: -0.1 }) }] }, TopDown) == Err(InvalidPort("port"))
 }
 
+## Every ordering constraint goes from a smaller input index to a larger
+## one. Propagate right-hand limits from pinned successors backwards, then
+## place each step after its predecessors. Feedback adds no constraints.
+lane_positions : Indexed, List(F64), Dict(U64, List(U64)) -> Try(List(DiagramLayout.Point), DiagramGraph.Error)
+lane_positions = |indexed, levels, incoming| {
+	var $limits = Dict.empty()
+	for pin in indexed.pins {
+		$limits = $limits.insert(pin.node, pin.x)
+	}
+	var $i = levels.len()
+	while $i > 0 and !$limits.is_empty() {
+		$i = $i - 1
+		match $limits.get($i) {
+			Err(_) => {}
+			Ok(x) => {
+				for prior in incoming.get($i) ?? [] {
+					bound = x - row_gap(indexed.graph, { first: prior, second: $i })
+					$limits = $limits.insert(prior, bound.min($limits.get(prior) ?? bound))
+				}
+			}
+		}
+	}
+	var $positions = []
+	for vertex in indexed.model.nodes {
+		i = $positions.len()
+		y = levels.get(i) ?? crash "lane_positions: every step has an owner"
+		var $x = (0.F64).min($limits.get(i) ?? 0)
+		for prior in incoming.get(i) ?? [] {
+			position = $positions.get(prior) ?? crash "lane_positions: dependencies precede the step"
+			$x = $x.max(position.x + row_gap(indexed.graph, { first: prior, second: i }))
+		}
+		match vertex.position {
+			Pinned(point) => {
+				if point.y != y or point.x + 0.00001 < $x {
+					return Err(Unsatisfiable(indexed.constraints))
+				}
+				$x = point.x
+			}
+			_ => {}
+		}
+		$positions = $positions.append({ x: $x, y })
+	}
+	Ok($positions)
+}
+
 row_gap : Compact, { first : U64, second : U64 } -> F64
 row_gap = |graph, { first, second }| {
 	width = |i| graph.nodes.get(i).map_ok(|size| size.width) ?? 0.0
@@ -1140,6 +1177,27 @@ expect {
 	match (DiagramGraph.manual(graph), DiagramGraph.architecture(layered, { groups: [{ key: "sales", label: "Sales" }, { key: "ops", label: "Ops" }], direction: LeftToRight })) {
 		(Ok(manual), Ok(grouped)) => manual.links.all(|edge| edge.port_labels.map(|label| label.text) == ["Accepted", "Pending"])
 			and grouped.links.all(|edge| edge.port_labels.len() == 2 or grouped.warnings.contains(LabelInTable(edge.edge.key)))
+		_ => Bool.False
+	}
+}
+
+## A deadline pinned to the left of the origin pulls its predecessors
+## left as well. Two pins closer than the measured clearance conflict.
+expect {
+	final = DiagramGraph.Vertex.{ key: "done", label: "Done", owner: "Ops", position: Pinned({ x: -20, y: 70 }) }
+	input : DiagramGraph.Input
+	input = {
+		nodes: [{ key: "a", label: "Start", owner: "Ops" }, { key: "b", label: "Middle", owner: "Ops" }, final],
+		edges: [],
+	}
+	indexed = index_graph(input)?
+	before = Dict.from_list([(1.U64, [0.U64]), (2, [1])])
+	levels = [70.F64, 70, 70]
+	placed = lane_positions(indexed, levels, before)?
+	first = DiagramGraph.Vertex.{ key: "a", label: "Start", owner: "Ops", position: Pinned({ x: -21, y: 70 }) }
+	conflict = index_graph({ ..input, nodes: input.nodes.set(0, first)? })?
+	match placed {
+		[a, b, c] => c.x == -20 and c.y == 70 and b.x + row_gap(indexed.graph, { first: 1, second: 2 }) <= c.x and a.x + row_gap(indexed.graph, { first: 0, second: 1 }) <= b.x and lane_positions(conflict, levels, before).is_err()
 		_ => Bool.False
 	}
 }
