@@ -215,9 +215,20 @@ impl View {
         self.dirty = false;
         self.next = Instant::now() + Duration::from_millis(80);
         if let Some(driver) = self.driver.as_mut() {
-            self.status = driver
+            let next = driver
                 .poll(self.controls)
                 .unwrap_or_else(|_| Status::new("decode"));
+            // Media Engine can temporarily lose the current frame during
+            // buffering or a seek. Keep the visual attached and the clock
+            // steady until the next sample. load() resets both on a new clip.
+            self.status = if next.state == "loading" {
+                Status {
+                    state: "loading",
+                    ..self.status
+                }
+            } else {
+                next
+            };
             if self.status.width == 0 && self.status.state != "loading" {
                 self.driver = None;
             }
@@ -319,6 +330,49 @@ impl Bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebuffering_keeps_the_last_frame_and_time_until_the_source_changes() {
+        struct Buffering;
+        impl Driver for Buffering {
+            fn pending(&self) -> bool {
+                false
+            }
+            fn poll(&mut self, _: Controls) -> windows_core::Result<Status> {
+                Ok(Status::new("loading"))
+            }
+            fn layer(
+                &mut self,
+                _: (u32, u32),
+                _: Status,
+                _: Fit,
+            ) -> windows_core::Result<IUnknown> {
+                unreachable!()
+            }
+        }
+        let mut view = View::new(Controls {
+            playing: true,
+            muted: true,
+            rate: 1.,
+            volume: 0.,
+            fit: Fit::Contain,
+            seek: Seek::None,
+        });
+        view.driver = Some(Box::new(Buffering));
+        view.status = Status {
+            state: "playing",
+            position: 4567,
+            duration: 10000,
+            width: 1280,
+            height: 720,
+        };
+        assert_eq!(view.poll().as_deref(), Some("loading,4567,10000,1280,720"));
+        assert!(view.busy());
+        view.dirty = true;
+        assert_eq!(view.poll(), None);
+        view.load(Source::Empty, false);
+        assert_eq!(view.poll().as_deref(), Some("idle,0,0,0,0"));
+    }
 
     #[test]
     fn virtual_clock_obeys_rate_pause_and_end() {

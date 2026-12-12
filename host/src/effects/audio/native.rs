@@ -319,23 +319,39 @@ impl Client {
         Ok(())
     }
 
-    // Keep queued frames in the ring until Windows consumes them. A device
-    // change can then restart at the last confirmed playback position.
+    // A few more frames may have played since the last event. Freeze the
+    // endpoint before measuring its final padding so we never replay them
+    // on resume or transfer them to a different device. If Windows has
+    // already invalidated it we can only use the last confirmed position.
+    fn retire(mut self, shared: &Shared, generation: u64, sub_ms: &mut u64) {
+        if !self.started {
+            return;
+        }
+        // SAFETY: This render thread still owns the initialized client.
+        unsafe {
+            if self.audio.Stop().is_ok() {
+                self.started = false;
+                if let Ok(padding) = self.audio.GetCurrentPadding() {
+                    drop(shared.account_frames(
+                        generation,
+                        &mut self.queued,
+                        padding as usize,
+                        sub_ms,
+                    ));
+                }
+            }
+        }
+    }
+
     fn pump(&mut self, shared: &Shared, generation: u64, sub_ms: &mut u64) -> WinResult<()> {
         let Format { rate, channels } = shared.format;
         let padding = unsafe { self.audio.GetCurrentPadding()? } as usize;
-        let consumed = self.queued.saturating_sub(padding);
-        self.queued = self.queued.min(padding);
-        let mut state = shared.state.lock().unwrap();
-        if generation != state.generation {
+        let Some(mut state) = shared.account_frames(generation, &mut self.queued, padding, sub_ms)
+        else {
             return Ok(());
-        }
-        if consumed != 0 {
-            state.samples.drain(..consumed * channels);
-            *sub_ms += consumed as u64 * 1000;
-            state.position_ms = (state.position_ms + *sub_ms / rate as u64).min(state.duration_ms);
-            *sub_ms %= rate as u64;
-            shared.ready.notify_one();
+        };
+        if state.status != Status::Playing {
+            return Ok(());
         }
         if state.eof && state.samples.is_empty() {
             state.status = Status::Ended;
@@ -392,6 +408,34 @@ impl Client {
     }
 }
 
+impl Shared {
+    // Frames queued for WASAPI remain in the ring until the endpoint has
+    // consumed them. A seek owns a new ring even if it races a device switch.
+    fn account_frames(
+        &self,
+        generation: u64,
+        queued: &mut usize,
+        padding: usize,
+        sub_ms: &mut u64,
+    ) -> Option<std::sync::MutexGuard<'_, super::State>> {
+        let mut state = self.state.lock().unwrap();
+        if generation != state.generation {
+            return None;
+        }
+        let consumed = queued.saturating_sub(padding);
+        *queued -= consumed;
+        if consumed != 0 {
+            let rate = self.format.rate as u64;
+            state.samples.drain(..consumed * self.format.channels);
+            *sub_ms += consumed as u64 * 1000;
+            state.position_ms = (state.position_ms + *sub_ms / rate).min(state.duration_ms);
+            *sub_ms %= rate;
+            self.ready.notify_one();
+        }
+        Some(state)
+    }
+}
+
 fn render(shared: &Shared, ready: mpsc::SyncSender<()>) -> WinResult<()> {
     let _apt = Apartment::new()?;
     let changed = Arc::new(AtomicBool::new(false));
@@ -418,7 +462,9 @@ fn render(shared: &Shared, ready: mpsc::SyncSender<()>) -> WinResult<()> {
         if state.device != id || (id.is_empty() && changed.swap(false, Ordering::AcqRel)) {
             id.clone_from(&state.device);
             drop(state);
-            client = None;
+            if let Some(active) = client.take() {
+                active.retire(shared, generation, &mut sub_ms);
+            }
             continue;
         }
         if state.generation != generation {
@@ -433,9 +479,9 @@ fn render(shared: &Shared, ready: mpsc::SyncSender<()>) -> WinResult<()> {
             continue;
         }
         if state.status != Status::Playing {
-            if client.is_some() {
+            if let Some(active) = client.take() {
                 drop(state);
-                client = None;
+                active.retire(shared, generation, &mut sub_ms);
                 continue;
             }
             if state.disconnected {
@@ -479,6 +525,50 @@ fn render(shared: &Shared, ready: mpsc::SyncSender<()>) -> WinResult<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn final_padding_preserves_only_unplayed_stereo_frames_and_ignores_a_stale_client() {
+        let lease = super::Lease::new(
+            super::Format {
+                rate: 44100,
+                channels: 2,
+            },
+            Some(1000),
+            String::new(),
+        )
+        .unwrap();
+        let shared = &lease.0;
+        shared
+            .state
+            .lock()
+            .unwrap()
+            .samples
+            .extend((0..1000).map(|n| n as f32));
+        let mut queued = 480;
+        let mut fraction = 0;
+        drop(
+            shared
+                .account_frames(0, &mut queued, 200, &mut fraction)
+                .unwrap(),
+        );
+        let mut state = shared
+            .account_frames(0, &mut queued, 39, &mut fraction)
+            .unwrap();
+        assert_eq!((state.position_ms, fraction, queued), (10, 0, 39));
+        assert_eq!(state.samples.front(), Some(&882.0));
+        assert_eq!(state.samples.len(), 118);
+        state.reset(500);
+        state.samples.extend([0.25, -0.25]);
+        drop(state);
+        assert!(
+            shared
+                .account_frames(0, &mut queued, 0, &mut fraction)
+                .is_none()
+        );
+        let state = shared.state.lock().unwrap();
+        assert_eq!(state.position_ms, 500);
+        assert_eq!(state.samples.len(), 2);
+    }
+
     #[test]
     fn enumerate_without_starting_a_client() {
         if let Ok(bytes) = super::enumerate() {
