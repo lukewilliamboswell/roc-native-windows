@@ -1498,6 +1498,12 @@ impl App {
             && self.rasters.ready()
             && self.buffers.ready()
             && crate::shader::ready()
+            && self.spec_surfaces().iter().all(|surface| {
+                crate::scene::lookup_host(surface.handle).is_none_or(|host| {
+                    host.try_borrow()
+                        .is_ok_and(|h| !h.scene().has_pending_viewports())
+                })
+            })
     }
 
     /// Queue a real modal shell dialog. A driven (spec or scenario) app never

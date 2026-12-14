@@ -1881,6 +1881,7 @@ fn spec_pinch_wheel_and_drag_drive_a_canvas_like_real_input() {
     host.spec_wheel(canvas, (0.5, 0.5), (0.0, -48.0), true)
         .unwrap();
     assert!(host.scene().has_active_transitions());
+    assert!(host.scene().has_pending_viewports());
     let mut now = host.now_ms();
     while host.scene_mut().step_transitions(now) {
         now += 16;
@@ -1888,6 +1889,7 @@ fn spec_pinch_wheel_and_drag_drive_a_canvas_like_real_input() {
         assert!(now < 10_000, "wheel zoom settled");
     }
     host.collect_scene_events();
+    assert!(!host.scene().has_pending_viewports());
     let wheel = viewport_changes(&mut host);
     assert_eq!(wheel.first().map(|c| c.0.as_str()), Some("begin"));
     let (phase, _, _, zoomed, source) = wheel.last().unwrap().clone();

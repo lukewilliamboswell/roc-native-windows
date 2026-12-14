@@ -197,6 +197,7 @@ and follow its transforms.
 [source,scheme]
 ----
 (ctrl-wheel (test-id "chart") 500 500 2)
+(await-work)
 (pinch (test-id "chart") 250 500 1.5)
 (drag (test-id "chart") 200 500 800 500 10)
 (wheel (test-id "chart") 500 500 0 48)
@@ -334,9 +335,10 @@ first argument:
 ----
 
 Fixture paths are relative to the app. `(await-work)` waits for queued
-and running file, Roc worker, image and shader work. It has a real-time
-limit and can return when the remaining jobs are parked on virtual time
-or external input.
+and running file, Roc worker, image and shader work. It also waits for
+canvas viewport updates to finish. Use it after a wheel zoom before
+checking the final scale or pan. It has a real-time limit and can return
+when the remaining jobs are parked on virtual time or external input.
 
 A folder picker can queue reads whose results start worker jobs on a
 later tick. The queue may empty between those stages. If a demo needs

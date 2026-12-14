@@ -1190,6 +1190,15 @@ impl Scene {
         self.damage.clear();
     }
 
+    /// Whether canvas gestures still owe the app a viewport update or end.
+    /// Unrelated visual transitions need not delay a spec assertion.
+    #[must_use]
+    pub fn has_pending_viewports(&self) -> bool {
+        self.nodes
+            .values()
+            .any(|n| n.viewport.as_ref().is_some_and(|v| v.needs_step()))
+    }
+
     /// True if any node currently has an active property transition, smooth scroll, or drag auto-scroll.
     #[must_use]
     pub fn has_active_transitions(&self) -> bool {
