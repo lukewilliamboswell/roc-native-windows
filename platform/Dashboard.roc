@@ -1,3 +1,4 @@
+import engine.EngineHost
 import Engine exposing [Attr, Elem, HandlerOf, Signal]
 import FluentControls
 import FluentLayout
@@ -1682,6 +1683,12 @@ Dashboard := [].{
 							placeholder: props.placeholder,
 							reference: "dashboard-command-palette-input",
 							layout: Primitive.Layout.{ grow: 1.0, min_w: Px(0.0), min_h_token: "@size.control-h" },
+							style: {
+								color_token: "@text.primary",
+								placeholder_color_token: "@field.placeholder",
+								selection_color_token: "@field.selection",
+								caret_color_token: "@field.caret",
+							},
 							a11y: Primitive.A11y.{ role: Role(TextInput), name: "Command palette search" },
 							on_input,
 							on_key_down: Handle(on_key_close.also(on_key_exec).also(on_key_local)),
@@ -6195,6 +6202,28 @@ expect {
 		and Dashboard.palette_key_closes(enter_key, { shortcut: "k", query: "abc", count: 1 })
 		and !Dashboard.palette_key_closes(enter_key, { shortcut: "k", query: "abc", count: 0 })
 		and Engine.mounts(prog) > 0
+}
+
+## The command palette search field follows the window theme on every overlay mount.
+expect {
+	driver = EngineHost.driver(
+		EngineHost.program_raw(
+			{ max_inflight: 0 },
+			|_| Engine.state(
+				Bool.True,
+				|open| Dashboard.command_palette({
+					open: open.signal(),
+					on_open_change: open.set_value(|_, value| value),
+					commands: Engine.const([{ key: "graphics", title: "Graphics" }]),
+					on_execute: open.set_value(|_, _| Bool.False),
+				}),
+			),
+		),
+	)
+	(_, commands, _) = (driver.init)([])
+	wire = Str.from_utf8_lossy(commands)
+	["@text.primary", "@field.placeholder", "@field.selection", "@field.caret"].all(|token| wire.contains(token))
+		and !wire.contains("#1A1A1AFF")
 }
 
 ## Replacing an action also retires queued copies and fills all free slots in order.

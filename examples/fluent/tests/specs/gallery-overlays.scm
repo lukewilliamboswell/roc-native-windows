@@ -8,8 +8,22 @@
     ; CommandPalette dialog opened from CommandBar
     (click (button "Command Palette"))
     (expect-visible (dialog "Command Palette"))
+    (fill (within (dialog "Command Palette") (text-field "Command palette search")) "Graphics")
+    (expect-text (within (dialog "Command Palette") (text-field "Command palette search")) "Graphics")
+    (screenshot (dialog "Command Palette") "palette-light")
+    (dismiss (dialog "Command Palette"))
+
+    (select (combo-box "Mode") "dark")
+    (select (combo-box "Theme") "iris")
+    (click (button "Command Palette"))
+    (fill (within (dialog "Command Palette") (text-field "Command palette search")) "Graphics")
+    (expect-text (within (dialog "Command Palette") (text-field "Command palette search")) "Graphics")
+    (screenshot (dialog "Command Palette") "palette-dark")
     (dismiss (dialog "Command Palette"))
     (expect-absent (dialog "Command Palette"))
+
+    (select (combo-box "Theme") "default")
+    (select (combo-box "Mode") "light")
 
     ; Theme Inspector slide-over Drawer with PropertyGrid & placement
     (click (button "Inspector"))
