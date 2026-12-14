@@ -201,15 +201,68 @@ fn ctrl_wheel_zooms_about_the_pointer_within_the_zoom_range() {
     assert_eq!(preview(&s).2, 2.0, "clamped to zoom:1..2");
     let burst = changes(&mut s);
     assert_eq!(
-        burst.iter().filter(|c| c.phase == ViewportPhase::Begin).count(),
+        burst
+            .iter()
+            .filter(|c| c.phase == ViewportPhase::Begin)
+            .count(),
         1,
         "rapid wheel burst emits one Begin"
     );
     assert_eq!(
-        burst.iter().filter(|c| c.phase == ViewportPhase::End).count(),
+        burst
+            .iter()
+            .filter(|c| c.phase == ViewportPhase::End)
+            .count(),
         1,
         "rapid wheel burst emits one End after settling"
     );
+}
+
+#[test]
+fn tightening_zoom_limits_mid_wheel_settles_once_at_the_new_limit() {
+    for reduced in [false, true] {
+        let mut s = scene("pan;zoom:1..8;wheel:zoom");
+        s.set_now_ms(0);
+        s.wheel(30.0, 50.0, 0.0, -48.0, Modifiers::default());
+        assert!(s.has_active_transitions());
+        s.set_attr(CANVAS, "canvas-interaction", "pan;zoom:1..1.1;wheel:zoom");
+        if reduced {
+            s.set_reduced_motion(true);
+            assert!(!s.has_active_transitions());
+        }
+        for frame in 1..=60 {
+            s.step_transitions(frame * 16);
+        }
+        assert!(!s.has_active_transitions());
+        assert_eq!(preview(&s).2, 1.1);
+        let reported = changes(&mut s);
+        assert_eq!(reported.first().unwrap().phase, ViewportPhase::Begin);
+        let ends: Vec<_> = reported
+            .iter()
+            .filter(|c| c.phase == ViewportPhase::End)
+            .collect();
+        assert_eq!(ends.len(), 1);
+        assert_eq!(ends[0].viewport.scale_x, 1.1);
+        assert_eq!(ends[0].source, GestureSource::Wheel);
+    }
+}
+
+#[test]
+fn resizing_during_wheel_zoom_keeps_the_target_inside_the_new_bounds() {
+    let mut s = scene("pan;zoom:1..8;wheel:zoom;bounds:clamp");
+    s.set_attr(CANVAS, "canvas-fit", "contain");
+    s.set_now_ms(0);
+    s.wheel(80.0, 50.0, 0.0, -48.0, Modifiers::default());
+    assert!(s.has_active_transitions());
+    // Widen the content box. The original target would now expose a gap on the right.
+    s.set_attr(CANVAS, "layout-w", "120");
+    s.layout(120.0, 100.0, 1.0);
+    s.set_reduced_motion(true);
+    let (tx, _, scale) = preview(&s);
+    assert!((scale - 0.2f64.exp()).abs() < 1e-9);
+    assert!((tx + 100.0 * scale - 110.0).abs() < 1e-9);
+    assert_eq!(changes(&mut s).last().unwrap().phase, ViewportPhase::End);
+    assert!(!s.has_active_transitions());
 }
 
 #[test]
@@ -249,7 +302,10 @@ fn wheel_zoom_reverses_cleanly_and_honors_reduced_motion() {
     assert!(!r.has_active_transitions());
     assert!((preview(&r).2 - 0.2f64.exp()).abs() < 1e-9);
     let reported = changes(&mut r);
-    assert_eq!(phases(&reported), [ViewportPhase::Begin, ViewportPhase::End]);
+    assert_eq!(
+        phases(&reported),
+        [ViewportPhase::Begin, ViewportPhase::End]
+    );
 }
 
 #[test]
@@ -265,7 +321,10 @@ fn wheel_zoom_converges_promptly_with_large_projected_world_coordinates() {
         ("canvas-world", "12000000,-5500000,5500000,4500000"),
         ("canvas-fit", "contain"),
         ("canvas-y", "up"),
-        ("canvas-interaction", "pan;zoom:1..64;bounds:clamp;wheel:zoom"),
+        (
+            "canvas-interaction",
+            "pan;zoom:1..64;bounds:clamp;wheel:zoom",
+        ),
     ] {
         s.set_attr(CANVAS, k, v);
     }
@@ -285,7 +344,10 @@ fn wheel_zoom_converges_promptly_with_large_projected_world_coordinates() {
     let mut now = 80u64;
     while s.step_transitions(now) {
         now += 16;
-        assert!(now < 450, "large-origin wheel zoom must settle promptly (still running at {now}ms)");
+        assert!(
+            now < 450,
+            "large-origin wheel zoom must settle promptly (still running at {now}ms)"
+        );
     }
     assert!((preview(&s).2 - (6.0 * 0.2f64).exp()).abs() < 1e-6);
 }
@@ -363,7 +425,10 @@ fn bounds_clamp_before_first_layout_preserves_rest_for_negative_y_up_world() {
         ("canvas-world", "-2064157.6,-5306986.4,4771620.4,4488377.4"),
         ("canvas-fit", "contain"),
         ("canvas-y", "up"),
-        ("canvas-interaction", "pan;bounds:clamp;zoom:1..256;wheel:zoom;inertia"),
+        (
+            "canvas-interaction",
+            "pan;bounds:clamp;zoom:1..256;wheel:zoom;inertia",
+        ),
     ] {
         s.set_attr(CANVAS, k, v);
     }
@@ -378,7 +443,11 @@ fn bounds_clamp_before_first_layout_preserves_rest_for_negative_y_up_world() {
     let bottom_world = xf.world_to_dip * kurbo::Point::new(0.0, -5_306_986.4);
     let north_pt = xf.world_to_dip * kurbo::Point::new(1_176_309.0, -1_171_999.0);
     let south_pt = xf.world_to_dip * kurbo::Point::new(1_287_504.0, -4_763_684.0);
-    assert!(top_world.y.abs() < 1e-3, "top edge at y=0, got {}", top_world.y);
+    assert!(
+        top_world.y.abs() < 1e-3,
+        "top edge at y=0, got {}",
+        top_world.y
+    );
     assert!(
         (bottom_world.y - 821.0).abs() < 1e-3,
         "bottom edge at y=821, got {}",

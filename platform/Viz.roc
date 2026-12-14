@@ -13,16 +13,26 @@ import MarkIds
 ## **Where to start:** Mount a plan with `Viz.view`. Use its rows for the table
 ## and call `Viz.svg` on that same plan when the user requests an export.
 Viz := [].{
+
+	## Position in the plan’s coordinate system, measured from the top left.
 	Point := { x : F32, y : F32 }.{
 		is_eq : _
 	}
+
+	## The top-left corner and extent of a box in plan coordinates.
 	Rect := { x : F32, y : F32, w : F32, h : F32 }.{
 		is_eq : _
 	}
+
+	## Anchor the label at `(x, y)`. The default centres text at size 12.
 	TextProps := { x : F32, y : F32, text : Str, anchor : Canvas.LabelAnchor ?? Center, size : F32 ?? 12.0 }.{
 		is_eq : _
 	}
+
+	## Use the same geometry for drawing on screen and exporting to SVG.
 	Shape : [Box(Rect), Dot({ x : F32, y : F32, r : F32 }), Line(List(Point)), Polygon(List(Point)), Text(TextProps)]
+
+	## Give a selectable shape the key of its data row. Use `series` and `part` to distinguish marks within that row.
 	Mark := {
 		shape : Shape,
 		key : Str ?? "",
@@ -37,12 +47,18 @@ Viz := [].{
 	}.{
 		is_eq : _
 	}
+
+	## An accessible alternative to a plotted item. List cell text in the same order as the plan’s columns.
 	Row := { key : Str, label : Str, cells : List(Str) }.{
 		is_eq : _
 	}
+
+	## Review these diagnostics before exporting. A key identifies the affected item when one is available.
 	Issue := { key : Str ?? "", code : Str, message : Str, severity : [Warning, Error] ?? Warning }.{
 		is_eq : _
 	}
+
+	## Share a single revision of the geometry, labels and ordered data between the view, table and SVG export.
 	Plan := {
 		width : F32,
 		height : F32,
@@ -56,7 +72,11 @@ Viz := [].{
 	}.{
 		is_eq : _
 	}
+
+	## Select a whole entity, a part of it or a group defined by a query at a particular revision.
 	Pick : [Cleared, Entity(Str), Part({ key : Str, series : Str, part : Str }), Group({ key : Str, query : Str, revision : U64 })]
+
+	## Keep selection local to the view or supply a `Controlled` selection shared with another view.
 	Props(ctx) := {
 		plan : Signal(ctx, Plan),
 		height : Ui.SizeSpec ?? Fixed(360),
@@ -139,10 +159,10 @@ Viz := [].{
 		Group(g) => g.key
 	}
 
-	## Compare the current selection with the complete and filtered datasets.
-	## Keep hidden rows selected. A removed row or an expired aggregate clears
-	## once, so no command is needed on subsequent refreshes.
+	## A filtered selection remains valid. A removed key or expired group loses its selection.
 	SelectionState : [Empty, Visible, Filtered, Removed, Expired]
+
+	## Pass all known keys and the visible subset after a refresh. Keep the returned `value` so filtered rows can reappear and stale groups clear once.
 	reconcile : Pick, { revision : U64, known : Set(Str), visible : Set(Str) } -> { state : SelectionState, value : Pick }
 	reconcile = |pick, data| {
 		k = Viz.key(pick)
@@ -186,6 +206,7 @@ Viz := [].{
 		Str.concat(Str.from_utf8(bytes.take_first($i)) ?? "", "…")
 	}
 
+	## Measure this label at the requested text size. Return widths in the same order as the requests.
 	Metric : { text : Str, size : F32 }
 
 	## One request per distinct label and size. Pass this batch to System.measure_labels! in a worker.
@@ -239,14 +260,15 @@ Viz := [].{
 		{ ..plan, issues: $issues }
 	}
 
-	## Missing widths use estimates. Required keys and unkeyed labels take
-	## priority, followed by focus. Only rows with an accessible alternative
-	## may lose their optional label. Reflow a fresh plan for each page size.
+	## Required and unkeyed labels take priority, followed by the focused item.
+	## Missing widths use estimates.
 	Reflow := {
 		required : Set(Str) ?? Set.empty(),
 		focus : Pick ?? Cleared,
 		widths : List(F32) ?? [],
 	}
+
+	## Fit labels on a fresh plan for each page size. Only labels with an accessible row alternative may be omitted.
 	reflow : Plan, Reflow -> Plan
 	reflow = |plan, options| {
 		{ widths, index } = label_metrics(plan, options.widths)

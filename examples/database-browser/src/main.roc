@@ -570,6 +570,7 @@ result_grid = |width| {
 		},
 	)
 	Ui.data_grid({
+		id: "results",
 		label: "Query results",
 		controller: cells.grid,
 		source: TableSource({

@@ -28,7 +28,10 @@ Pty := [].{
 		rows : U16 ?? 30,
 	}
 
+	## Set the console width and height in character cells, each from 1 to 32,767.
 	Size : { columns : U16, rows : U16 }
+
+	## Creation can fail before the program starts. `InvalidArgument` identifies the argument and `TooManyHandles` reports the limit.
 	SpawnError : [
 		NotGranted,
 		WrongContext,
@@ -41,7 +44,11 @@ Pty := [].{
 		TooManyHandles({ limit : U64 }),
 		Unavailable(U32),
 	]
+
+	## Check whether the session is still open and the requested dimensions are valid. `Unavailable` carries a Windows error code.
 	IoError : [Closed, InvalidSize, WrongContext, Unavailable(U32)]
+
+	## Splitting requires an open session in a worker and room for a control handle. A second split returns `Closed`.
 	SplitError : [Closed, WrongContext, TooManyHandles({ limit : U64 })]
 
 	## Start the program attached to a Windows pseudoconsole. Each dimension

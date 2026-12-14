@@ -94,10 +94,11 @@ the process AUMID and registers it under
 `HKCU\Software\Classes\AppUserModelId\<app_id>`.
 
 Send a reminder with `Notifications.send`. Keep one subscription to
-`Notifications.events({})` for clicks and dismissals. The first handler below
-ignores the send result. In a task manager, check it before marking the
-reminder as sent. Supply your own `mark_done` and `snooze_for_15_minutes`
-handlers for the task IDs carried in `payload`.
+`Notifications.events({})` for clicks and dismissals. Mount both watchers
+in the window body. Start the `notice_status` cell at `Idle` and store
+`Sent` or `SendFailed(Notifications.SendError)` when the request completes.
+Supply `mark_done` and `snooze_for_15_minutes` handlers for the task IDs
+carried in `payload`.
 
 [source,roc]
 ----
@@ -120,7 +121,10 @@ Engine.watch(
 			}),
 		]
 	},
-	Engine.ignore({}),
+	Engine.react(|_, result| match result {
+		Ok({}) => [cells.notice_status.set(Sent)]
+		Err(problem) => [cells.notice_status.set(SendFailed(problem))]
+	}),
 ),
 Engine.watch(
 	Engine.const({}),
@@ -309,12 +313,13 @@ startup_from_boot = |boot|
 	}
 ----
 
-Mount the storage watcher in the window and update the cell on each placement change.
+Initialize `saved_placement` with `Engine.cell("")`. Mount the watcher beside
+`content` so it writes each change to local storage.
 
 [source,roc]
 ----
 # Inside view(boot):
-Engine.watch(
+placement_watch = Engine.watch(
 	cells.saved_placement.signal(),
 	|encoded| if (encoded.is_empty()) [] else [Engine.command(Engine.storage_set(Local, { key: "window-placement", value: encoded }))],
 	Engine.ignore({}),
@@ -325,7 +330,7 @@ Ui.window(
 		startup: startup_from_boot(boot),
 		on_placement_change: Handle(Engine.handle(|p| [cells.saved_placement.set(encode_placement(p))])),
 	},
-	content,
+	Ui.vstack({}, [content, placement_watch]),
 )
 ----
 

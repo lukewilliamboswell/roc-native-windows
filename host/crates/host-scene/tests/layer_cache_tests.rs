@@ -451,7 +451,69 @@ fn zoom_scales_the_cache_across_live_motion_and_refreshes_past_bound() {
         "canvas-viewport",
         &format!("{},{},{},{}", v.tx, v.ty, v.scale_x, v.scale_y),
     );
-    assert_eq!(bgra, plain.render_bgra_premul(w as u16, 120).pixels.as_slice());
+    assert_eq!(
+        bgra,
+        plain.render_bgra_premul(w as u16, 120).pixels.as_slice()
+    );
+}
+
+#[test]
+fn mixed_clips_stay_fixed_during_live_zoom_out() {
+    let mut scene = Scene::new();
+    scene.create_node(CANVAS, NodeKind::Canvas);
+    set_all(
+        &mut scene,
+        CANVAS,
+        &[
+            ("layout-w", "160"),
+            ("layout-h", "120"),
+            ("canvas-world", "0,0,160,120"),
+            ("canvas-interaction", "pan;zoom:1..8"),
+            ("canvas-cache", "auto"),
+        ],
+    );
+    for (layer, clip, fill) in [
+        (BARS, "30,20,100,80", "#FF0000FF"),
+        (LINE, "10,10,12,12", "#00FF00FF"),
+    ] {
+        scene.create_node(layer, NodeKind::Layer);
+        set_all(
+            &mut scene,
+            layer,
+            &[
+                ("layer-kind", "rects"),
+                ("layer-x", "0"),
+                ("layer-y", "0"),
+                ("layer-w", "160"),
+                ("layer-h", "120"),
+                ("layer-fill", fill),
+                ("layer-clip", clip),
+            ],
+        );
+    }
+    scene.set_children(CANVAS, &[BARS, LINE]);
+    scene.set_root(Some(CANVAS));
+    scene.layout(160.0, 120.0, 1.0);
+    let mut r = SceneRenderer::new(160, 120);
+    scene.set_attr(CANVAS, "canvas-viewport", "-80,-60,2,2");
+    r.render_damage_bgra(&mut scene, 160, 120);
+    scene.clear_damage();
+
+    zoom(&mut scene, ViewportPhase::Begin, 1.0);
+    zoom(&mut scene, ViewportPhase::Update, 0.5);
+    let d = r.render_damage_bgra(&mut scene, 160, 120);
+    assert_eq!((d.layer_cache_hits, d.layer_cache_misses), (0, 1));
+    let (_, _, pixels) = r.bgra_frame().unwrap();
+    // A scaled composite leaves holes between the scaled red clip and the backdrop.
+    for x in [45, 115] {
+        assert_eq!(rgba_at(pixels, 160, x, 60), [0, 0, 255, 255]);
+    }
+    assert_eq!(rgba_at(pixels, 160, 15, 15), [0, 255, 0, 255]);
+    assert_eq!(rgba_at(pixels, 160, 15, 60)[3], 0);
+    scene.clear_damage();
+    zoom(&mut scene, ViewportPhase::End, 1.0);
+    let d = r.render_damage_bgra(&mut scene, 160, 120);
+    assert_eq!(d.layer_cache_hits, 1, "an exact hit at rest is safe");
 }
 
 #[test]

@@ -4,16 +4,30 @@ import layout.Tree as Tidy
 ## are device-independent pixels, measured from the top left. Logical keys
 ## survive every change of order, position and expansion.
 DiagramLayout := [].{
+
+	## Position in DIPs from the top-left corner. The y coordinate increases downwards.
 	Point : { x : F64, y : F64 }
+
+	## Top-left position and extent in DIPs, used to place cards and test hits.
 	Rect : { x : F64, y : F64, w : F64, h : F64 }
+
+	## Text width and height in DIPs, before the layout adds card padding.
 	Size : { width : F64, height : F64 }
 
 	## Supply text extents in DIPs when the host has measured the text.
 	## The default reserves a conservative cell per UTF-8 byte.
 	Metrics : [Auto, Measured(Size)]
+
+	## Choose whether children appear to the right of their parent or below it.
 	Direction : [LeftToRight, TopDown]
+
+	## Use `Root` for the one node without a parent. Other nodes name a parent key.
 	Parent : [Root, Parent(Str)]
+
+	## Describe how the child contributes to its parent. Arithmetic tags label the link and leave the calculation to the caller.
 	Relation : [Topic, Add, Subtract, Multiply, Divide, ReportsTo]
+
+	## Give each node a unique, nonempty key. Use `detail` for a second line and `metrics` for measured text extents.
 	Node := {
 		key : Str,
 		label : Str,
@@ -33,6 +47,7 @@ DiagramLayout := [].{
 		collapsed : List(Str) ?? [],
 	}
 
+	## Layout failures identify the offending key where possible. A cycle lists the starting key again at the end.
 	Error : [
 		EmptyKey,
 		DuplicateKey(Str),
@@ -56,9 +71,16 @@ DiagramLayout := [].{
 		Collision(Str),
 	]
 
+	## A labelled rectangle with a stable key for linking the card to a row.
 	Card : { key : Str, label : Str, detail : Str, rect : Rect }
+
+	## Placement of a visible node. `Closed` means its children are hidden, while `Leaf` has none.
 	Branch : { node : Node, rect : Rect, depth : U64, disclosure : [Leaf, Open, Closed] }
+
+	## Follow `points` in order to draw a link between its source and target keys.
 	Connector : { key : Str, source : Str, target : Str, points : List(Point) }
+
+	## Bounds and visible branches after folding. Use the original keys for navigation when branches reopen.
 	Tree : { width : F64, height : F64, branches : List(Branch), connectors : List(Connector) }
 
 	## Measure a card before layout.

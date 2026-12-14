@@ -1,0 +1,69 @@
+app [grants, main] { pf: platform "../../platform/main.roc" }
+
+import pf.Engine
+import pf.Format
+import pf.Forms
+import pf.Grants
+import pf.Notifications
+import pf.System
+import pf.Tcp
+import pf.Ui
+import pf.Worker
+
+# snippet platform/Engine.roc AppStore :=
+# snippet docs/guide-forms-and-formatting.adoc TaskEntry :
+
+# snippet docs/ui.adoc page_title : Ui.TextProps
+# snippet docs/guide-desktop-integration.adoc encode_placement :
+
+ApiExample := [].{
+	# snippet platform/Worker.roc ticks :
+}
+
+ManualExample := [].{
+	# snippet docs/apps.adoc TickError :
+}
+
+bind_request : List(U8)
+bind_request = []
+describe : List(U8) -> Str
+describe = |bytes| Str.inspect(bytes)
+
+# snippet docs/apps.adoc LookupError :
+
+initial_notice : [NoDueNotice, NotifyDue({ id : U64, title : Str })]
+initial_notice = NoDueNotice
+initial_status : [Idle, Sent, SendFailed(Notifications.SendError)]
+initial_status = Idle
+
+demo_store = Engine.store(
+	Demo,
+	{
+		locale: Engine.cell(Format.en_us),
+		due_notice: Engine.cell(initial_notice),
+		notice_status: Engine.cell(initial_status),
+		saved_placement: Engine.cell(""),
+		hidden: Engine.cell(Bool.False),
+	}.Engine.Cells,
+)
+cells = demo_store.cells()
+
+preview : Engine.Elem(Engine.StoreRoot(_))
+preview = {
+	# snippet docs/guide-forms-and-formatting.adoc locale_watch =
+}
+
+view : Engine.Boot -> Engine.Elem(Engine.StoreRoot(_))
+view = |boot| {
+	mark_done = |_id| []
+	snooze_for_15_minutes = |_id| []
+	content = Ui.vstack({}, [
+		heading,
+		preview,
+		# snippet docs/guide-desktop-integration.adoc cells.due_notice.signal()
+	])
+	# snippet docs/guide-desktop-integration.adoc placement_watch =
+}
+
+main : Engine.Program(_)
+main = Engine.program_store({ storage_keys: ["window-placement"] }, |_| demo_store, view).with_workers([ManualExample.ticks.registration(), who.registration()])

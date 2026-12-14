@@ -125,9 +125,8 @@ pub(crate) struct CachePlan {
     /// Shared clip rect across all world layers in layout space, if every
     /// world layer clips to the same inner plot area (e.g. a chart `plot_rect`).
     pub clip_rect: Option<Rect>,
-    /// Whether `Panned` pixel-shift reuse is safe (disabled when a canvas
-    /// mixes clipped and unclipped world layers).
-    pub allow_pan_shift: bool,
+    /// A transformed raster can preserve only one shared world-layer clip.
+    pub allow_transform_reuse: bool,
 }
 
 /// One cached pixmap layer placed for this frame.
@@ -219,8 +218,18 @@ fn exposed_backdrop_rects(
         strips.push(region_dev);
     } else {
         // Top, bottom, left, right strips outside `overlap`.
-        strips.push(Rect::new(region_dev.x0, region_dev.y0, region_dev.x1, overlap.y0));
-        strips.push(Rect::new(region_dev.x0, overlap.y1, region_dev.x1, region_dev.y1));
+        strips.push(Rect::new(
+            region_dev.x0,
+            region_dev.y0,
+            region_dev.x1,
+            overlap.y0,
+        ));
+        strips.push(Rect::new(
+            region_dev.x0,
+            overlap.y1,
+            region_dev.x1,
+            region_dev.y1,
+        ));
         strips.push(Rect::new(region_dev.x0, overlap.y0, overlap.x0, overlap.y1));
         strips.push(Rect::new(overlap.x1, overlap.y0, region_dev.x1, overlap.y1));
     }
@@ -368,7 +377,9 @@ impl LayerCaches {
         let composite_transform = match composite_kind {
             Some(CacheComposite::Scaled) => {
                 let cached_xform = e.canvas_to_device * e.transform.world_to_dip;
-                live_xform * cached_xform.inverse() * Affine::translate((f64::from(ox), f64::from(oy)))
+                live_xform
+                    * cached_xform.inverse()
+                    * Affine::translate((f64::from(ox), f64::from(oy)))
             }
             _ => Affine::translate((f64::from(ox), f64::from(oy))),
         };
@@ -413,8 +424,12 @@ impl LayerCaches {
                 let base_transform = live_xform
                     * base_cached.inverse()
                     * Affine::translate((f64::from(base.origin.0), f64::from(base.origin.1)));
-                let base_bounds =
-                    Rect::new(0.0, 0.0, f64::from(base.width_px), f64::from(base.height_px));
+                let base_bounds = Rect::new(
+                    0.0,
+                    0.0,
+                    f64::from(base.width_px),
+                    f64::from(base.height_px),
+                );
                 let rects =
                     exposed_backdrop_rects(region_dev, primary_dev, base_transform, base_bounds);
                 (!rects.is_empty()).then(|| CompositeBackdrop {
@@ -487,7 +502,7 @@ impl LayerCaches {
         {
             return Some(CacheComposite::Exact);
         }
-        if !plan.live {
+        if !plan.live || !plan.allow_transform_reuse {
             return None;
         }
         let live = plan.canvas_to_device * plan.transform.world_to_dip;
@@ -496,9 +511,6 @@ impl LayerCaches {
         let [a, b, c, d, tx, ty] = delta.as_coeffs();
         let near = |v: f64, to: f64| (v - to).abs() <= 1e-9;
         if e.key == key && near(a, 1.0) && near(b, 0.0) && near(c, 0.0) && near(d, 1.0) {
-            if !plan.allow_pan_shift {
-                return None;
-            }
             let (dx, dy) = (tx.round(), ty.round());
             let (w, h) = (f64::from(e.key.width_px), f64::from(e.key.height_px));
             if dx.abs() >= w || dy.abs() >= h {

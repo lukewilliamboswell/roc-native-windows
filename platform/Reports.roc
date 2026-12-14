@@ -52,9 +52,11 @@ Reports :: [].{
 	Snapshot :: Frozen.{
 		is_eq : _
 
+		## Use the title captured at freeze time, even if the live report has since changed.
 		title : Snapshot -> Str
 		title = |Snapshot.(frozen)| frozen.title
 
+		## Compare this revision to the live data revision before offering an export.
 		revision : Snapshot -> U64
 		revision = |Snapshot.(frozen)| frozen.revision
 
@@ -137,8 +139,10 @@ Reports :: [].{
 		}
 	}
 
-	## An error identifies a field or stable key. Text and amounts stay private.
+	## Row and column keys that identify a cell in the source report.
 	Location : { row : Str, column : Str }
+
+	## A failed freeze identifies the invalid field or key without including cell text or amounts.
 	Error : [
 		InvalidTitle,
 		NoColumns,

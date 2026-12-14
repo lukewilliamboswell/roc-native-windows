@@ -4,15 +4,35 @@ import DiagramLayout
 ## Qualitative comparisons with explicit categories. Columns are ordinary
 ## text measures. No numeric scale or ranking is inferred.
 DiagramStrategy := [].{
+
+	## Identify the same member across sets by key. Its label must agree wherever it appears.
 	Topic : { key : Str, label : Str }
+
+	## Pair the earlier and later descriptions under one row key.
 	Change : { key : Str, label : Str, before : Str, after : Str }
+
+	## Use `before` and `after` to replace the two column headings, for example with review dates.
 	Changes := { title : Str, rows : List(Change), before : Str ?? "Before", after : Str ?? "After", revision : U64 ?? 0 }
+
+	## Use `Unknown` for a missing assessment and `Gap` for an assessed shortfall.
 	Finding : [Available, Partial, Gap, Unknown, NotApplicable]
+
+	## List one finding per column, in column order.
 	Capability : { key : Str, label : Str, ratings : List(Finding) }
+
+	## Name the alternatives in `columns`. A row with a different number of ratings returns `RowWidth`.
 	Capabilities := { title : Str, columns : List(Str), rows : List(Capability), revision : U64 ?? 0 }
+
+	## Give each row a stable key and one text cell per column.
 	Comparison : { key : Str, label : Str, cells : List(Str) }
+
+	## Provide at least one column. Rows retain their input order and must match the column count.
 	Matrix := { title : Str, columns : List(Str), rows : List(Comparison), revision : U64 ?? 0 }
+
+	## A named set of topics. List each member at most once in the set.
 	Segment : { key : Str, label : Str, members : List(Topic) }
+
+	## Supply one or more groups for `ecosystem`, or two or three sets for `overlaps`.
 	Ecosystem := { title : Str, segments : List(Segment), revision : U64 ?? 0 }
 
 	## Compare two descriptions of the same process or decision.

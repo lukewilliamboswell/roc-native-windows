@@ -164,12 +164,13 @@ count = Worker.task({
 	run!: |{}| Ok("Counted"),
 })
 
-TickError : [NoTicksAsked, BrokeAt(U64)]
+TickError : [NoTicksAsked, BrokeAt(U64), WrongContext]
 
 format_tick_error : TickError -> Str
 format_tick_error = |err| match err {
 	NoTicksAsked => "no ticks asked for"
 	BrokeAt(n) => "broke at ${n.to_str()}"
+	WrongContext => "ticks must run in a worker"
 }
 
 ## A streaming task: `wanted` updates, paced by sleeps, then the end. The
@@ -186,12 +187,12 @@ ticks = Worker.stream({
 			0.U64,
 			Ok(wanted),
 			|n| if (n >= wanted) Err(NoMore) else {
-				_ = System.sleep!(100)
-				Ok((n + 1, n + 1))
+				item = System.sleep!(100).map_ok(|_| n + 1)
+				Ok((item, n + 1))
 			},
 		)
 		# A lambda, not a named function: `Stream.map` takes an effectful one.
-		Ok(paced.map(|n| checked(n)))
+		Ok(paced.map(|item| checked(item?)))
 	},
 })
 

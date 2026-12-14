@@ -1123,6 +1123,18 @@ The Documentation workflow builds the manual for pull requests and
 publishes the main branch to
 https://lukewilliamboswell.github.io/roc-native-windows/[GitHub Pages].
 
+Run `roc scripts/build.roc -- check-docs` to check the API reference and
+selected examples locally. This also runs as part of `blueprint run check`.
+It checks generated links to API entries and flags missing descriptions,
+except for derived equality, hash and codec methods.
+
+To cover another example, add a `# snippet` line in
+`scripts/docs-examples.roc.in`. Follow it with the source path and text
+unique to one Roc block in that file. The checker inserts the block at
+that indentation, then type-checks the assembled app. Supply any missing
+state or callbacks in the template. The checker leaves the generated app
+in `build/docs-hygiene/examples.roc` if the type check fails.
+
 The platform examples depend on the local platform through relative
 paths. Keep compiler pins in `scripts/`, keep generated ABI changes
 reviewable, and keep build products out of source control. An example

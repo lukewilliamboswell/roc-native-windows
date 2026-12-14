@@ -101,6 +101,7 @@ view = || Ui.window(
 		{ padding: Uniform(16), spacing: 8 },
 		[
 			Ui.data_grid({
+				id: "virtual",
 				label: "Virtual grid",
 				controller: cells.grid,
 				source: TableSource({

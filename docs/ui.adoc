@@ -170,7 +170,7 @@ in place.
 | `Ui.file_button` | System file picker | Title, `on_files`, and optional `selection`, `filters`, `enabled`, `icon`, `emphasis`, and `tooltip`
 | `Ui.folder_button` | System folder picker | Title, `on_folder`, and optional `enabled`, `icon`, `emphasis`, and `tooltip`
 | `Ui.list_view` | Report list | `label`, `columns`, `on_select`, and a signal of rows and group headers. Supports single or multiple selection, sorting and hover events.
-| `Ui.data_grid` | Editable grid | `label`, `controller`, `source`, `columns`, optional `selection`, `sort`, `on_column_press`, `density`, `height` and `label_visibility`
+| `Ui.data_grid` | Editable grid | `id`, `label`, `controller`, `source`, `columns`, optional `selection`, `sort`, `on_column_press`, `density`, `height` and `label_visibility`
 | `Ui.asset_image` | Packaged image | Asset path, `description`, `width`, `height` and optional `fit`
 | `Ui.image` | Raster image | Raster source signal, `description`, `width`, `height` and optional `fit`
 | `Canvas.view` | Retained vector canvas | World rectangle, `fit`, `y_axis`, optional `on_size`, `interaction` (pan/zoom, `on_mark`, pointer/hover events) / `cache`, and `Canvas.Layer` mark layers (`Rects`, `Lines`, `Shapes`, `Symbols`, `Labels`)
@@ -586,12 +586,13 @@ before the reset is applied.
 [#data-grid]
 == Editable data grids
 
-Use `Ui.data_grid({ label, controller, source, columns })` when a user
-needs to edit cells or resize columns. Store `Ui.GridController.init({})`
+Use `Ui.data_grid({ id, label, controller, source, columns })` when a user
+needs to edit cells or resize columns. Give each grid a stable, nonempty
+`id` unique within its window. Store `Ui.GridController.init({})`
 in an `Engine.cell`. Pass that cell as `controller` and choose `TableSource`
 for a keyed table or `OrderedSource` for a table with an explicit row order.
 See xref:guide-shells-and-grids.adoc#large-collections[Large collections]
-for a complete grid and its query plan.
+for a grid with editable inventory counts and a trend column.
 
 Each column defines how to display its own cell. Columns default to
 `ReadOnly`. To edit a stock count, the Workers fixture uses a `TextCell`
@@ -620,9 +621,8 @@ Enter submits the draft. Escape cancels it. On a validation error, keep
 the committed value and set feedback to `Invalid(message)`. Clear the
 message with `Clear` when the value passes validation.
 
-For rectangular selections, set
-`selection: CellRange({ on_paste: Handle(handler) })`. Hold Shift while
-moving with the arrow keys to extend the selection. Ctrl+V sends
+For TSV paste, set
+`selection: CellRange({ on_paste: Handle(handler) })`. Ctrl+V sends
 `Try(Ui.GridPaste, Ui.GridPasteError)` to the handler. A successful batch
 contains a one-based `first_row`, ordered column keys and rows of values.
 Resolve the batch against the displayed sort, filter and page, validate
@@ -664,10 +664,10 @@ Ui.window(
   also use `surface`.
 * `caption` is `SystemCaption`, `AccentCaption` or `CustomCaption(rgb)`
   for the title bar. Windows 11 draws a custom caption.
-* `font` is `SystemFont` or `PackagedFont(PackagedFontProps)` to apply a
-  packaged static TrueType face across interactive controls and default text
-  labels (with automatic fallback to Segoe UI if unavailable, and `Monospace`
-  preserving Consolas).
+* `font` defaults to `SystemFont`. Choose `PackagedFont` with
+  `Ui.WindowFontProps` to use a packaged face for controls and labels.
+  The window falls back to Segoe UI if the face is unavailable.
+  `Monospace` keeps Consolas.
 * `backdrop` is `Solid`, `Mica`, `MicaAlt`, `Acrylic` or
   `ShaderBackdrop({ shader, parameters })`. See <<window-backdrops>>.
 
@@ -833,16 +833,20 @@ page_title = {
 heading = Ui.text_with("Reading list", page_title)
 ----
 
-`Ui.PackagedFontProps` defaults to `Regular` and also accepts `Bold`,
-`Italic`, or `BoldItalic`. Use a separate asset for each face. The font
-family name can differ from the filename, and the host loads the packaged
-`.ttf`/`.otf` asset directly into the scene's text shaper alongside the
-system UI fallback fonts. The text style supplies the size and fallback
-role. When a face cannot be loaded or lacks glyphs for a script, the
-scene falls back to the system UI font stack. Text elements retain their
-full text as their accessible name. To apply a packaged font across
-interactive controls as well, set `font` on `Ui.AppearanceProps` (with
-safe Segoe UI fallback if the asset cannot be loaded).
+Choose `Regular` (the default), `Bold`, `Italic` or `BoldItalic` for
+`face`. Use a separate file for each face. The family name can differ
+from the filename. Windows uses fallback fonts for missing glyphs.
+
+For a label or table cell, `Ui.PackagedFontProps.size_scale_pct` adjusts
+the optical size as a percentage of the current text style. It defaults
+to 100 and clamps to 50–200. If a face looks too large beside the UI
+font, try `size_scale_pct: 92` inside `PackagedFont({ ... })`.
+Use `cell_font` to apply the face across a list view, tree grid or data
+grid. Set `font` on a column to override it for that column.
+
+To change the face across the window, set `font` on `Ui.AppearanceProps`.
+Its `Ui.WindowFontProps` accepts `asset`, `family` and `face`. Optical
+scaling applies only to individual labels and table cells.
 
 The ordinary build, ZIP, and MSI asset flow carries the font. Check that
 its license permits redistribution and keep the license text alongside

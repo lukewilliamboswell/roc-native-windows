@@ -1240,9 +1240,8 @@ fn paint_world_hover_overlay(
     }
 }
 
-/// Determine whether all world layers share one clip rectangle (enabling
-/// artifact-free `Panned` pixel-shift strictly inside that plot area), have no
-/// clip, or mix different clips (disabling `Panned` shift).
+/// Mixed clips are baked into the raster. Shifting or scaling that raster
+/// would move the clips along with the marks.
 fn world_cache_clip(scene: &Scene, world: &[NodeId], content: Rect) -> (Option<Rect>, bool) {
     let mut first_set = false;
     let mut shared: Option<Rect> = None;
@@ -1404,7 +1403,7 @@ fn paint_canvas_layers(
         dpi,
     };
     let composite = if use_cache && !world.is_empty() {
-        let (clip_rect, allow_pan_shift) = world_cache_clip(scene, &world, content);
+        let (clip_rect, allow_transform_reuse) = world_cache_clip(scene, &world, content);
         let plan = CachePlan {
             content_rev: world_content_rev(scene, &world),
             scale_x,
@@ -1416,7 +1415,7 @@ fn paint_canvas_layers(
             rest_transform,
             content,
             clip_rect,
-            allow_pan_shift,
+            allow_transform_reuse,
         };
         // The raster covers the whole visible content, not just this tile.
         let mut raster =

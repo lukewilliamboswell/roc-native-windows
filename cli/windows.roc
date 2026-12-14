@@ -192,7 +192,7 @@ dev_command : SubCmd.SubcommandParserConfig(Command)
 dev_command =
 	SubCmd.finish(
 		{
-			config: config_option("Build variant: a folder under config/ to copy to config/selected/ before every build, including each Ctrl+R rebuild. Defaults to dev when config/dev/ exists, otherwise release. Ignored by apps without config/."),
+			config: config_option("Copy a variant from config/ to config/selected/ before every build, including Ctrl+R. Defaults to dev if present, otherwise release. Omit --config if the app has no config/ folder."),
 			observe: Opt.maybe({
 				short: "",
 				long: "observe",
@@ -210,7 +210,7 @@ test_command =
 	SubCmd.finish(
 		{
 			check: Opt.flag({ short: "", long: "check", help: "Check source, expects and spec syntax without launching the app." }),
-			config: config_option("Build variant: a folder under config/ to copy to config/selected/ before checking and building. Defaults to release. Ignored by apps without config/."),
+			config: config_option("Copy a variant from config/ to config/selected/ before checking and building. Defaults to release. Omit --config if the app has no config/ folder."),
 			failure_screenshot: Opt.flag({ short: "", long: "screenshot-on-failure", help: "Capture the failed step's window under build/specs/ on Windows." }),
 			observe: Opt.flag({ short: "", long: "observe", help: "Record each spec run to observatory.db in its artifact directory under build/specs/. See docs/observatory.adoc." }),
 			optimization: profile_option(Dev, "Roc build optimization for the scenario executable. Use dev (default) for the fastest build, or size or speed."),
@@ -297,9 +297,9 @@ config_option = |help|
 		default: Value(""),
 	})
 
-shipping_config_help = "Build variant: a folder under config/ to copy to config/selected/ before Roc runs. Defaults to release. Ignored by apps without config/."
+shipping_config_help = "Copy a variant from config/ to config/selected/ before Roc runs. Defaults to release. Omit --config if the app has no config/ folder."
 
-spec_config_help = "Build variant: a folder under config/ to copy to config/selected/ before building the spec's app. Defaults to release. Ignored by apps without config/."
+spec_config_help = "Copy a variant from config/ to config/selected/ before building the spec's app. Defaults to release. Omit --config if the app has no config/ folder."
 
 shipping_profile_option = profile_option(Speed, "Roc build optimization. Use speed (default) for execution speed, size for smaller executables, or dev for the fastest build.")
 

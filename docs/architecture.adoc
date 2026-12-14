@@ -434,7 +434,9 @@ property tests. To check concurrent access with `loom`, run
 `blueprint run check`. It exercises `loom_tests` in
 `host-reactor/src/latch.rs` and `host-handles/tests/loom.rs`.
 `models/README.md` lists all the models, including those for the host
-and Roc controls.
+and Roc controls. For example, `models/grid_columns.qnt` checks that
+dragging a column preserves every key and keeps the active editor on
+the same column.
 
 === Code that needs Windows
 
@@ -469,11 +471,9 @@ into three layers, each testable without the one below it.
   codecs for all eight primitives: `prim-box`, `prim-text`,
   `prim-shape`, `prim-scroll`, `prim-text-edit`, `prim-image`,
   `prim-canvas` and `prim-layer` (layout, paint, text, vector marks,
-  input and `a11y-*` attributes). Zero-waste static primitive builders
-  emit only non-default wire attributes and skip reactive signal
-  allocations for static properties, while semantic `@token` colour
-  references let controls resolve against the window's active Fluent
-  theme in the host without per-control `roc-system-facts` churn.
+  input and `a11y-*` attributes). Static builders omit default attributes
+  and allocate signals only for dynamic properties. The host resolves
+  `@token` colours against the window theme.
 * Six pure-Roc modules compose the Fluent 2 controls from primitives and
   tokens, matching WinUI 3's colours, spacing, motion, keyboard handling,
   and UI Automation properties. A control's look in each state, its

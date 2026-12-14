@@ -339,7 +339,7 @@ normalization.
 
 | Redirects / upgrades
 | Follows up to 20 same-origin redirects. Returns 3xx for another granted origin and `Network` for an ungranted origin.
-| `Tcp.start_tls!` upgrades a granted plain connection. Unread bytes cause `UnreadPlaintext`.
+| `connection.start_tls!()` upgrades a granted plain connection. Unread bytes cause `UnreadPlaintext`.
 |===
 
 The host checks the requested name or address before resolving DNS or
@@ -386,7 +386,7 @@ Shell and batch-file argument injection::
 `Cmd` quotes every argument for the Microsoft C runtime without invoking a shell and refuses `.bat` and `.cmd` targets directly (`BatchFile`), blocking the BatBadBut argument-injection class (xref:architecture.adoc#security-cmd[Other programs]).
 
 Resource exhaustion in host effects::
-Fixed host caps bound origins and endpoints (64), open files (4,096 process-wide, 256 per job), handles per worker message (64), TCP connections (16,384 process-wide, 256 per job), child processes (1,024 app-wide, 64 per job), `Cmd.output!` streams (16 MiB each), and worker memory budgets.
+Fixed host caps bound origins and endpoints (64), open files (4,096 process-wide, 256 per job), handles per worker message (64), TCP connections (16,384 process-wide, 256 per job), child processes (1,024 app-wide, 64 per job), `command.output!()` streams (16 MiB each), and worker memory budgets.
 
 === What still depends on the app and Windows
 

@@ -13,9 +13,17 @@ import Ui
 ## `AssetSource("demo")` or `FileSource(file)`. Picked files
 ## also need `Grants.files`. See `examples/media-player` for transport controls.
 Video := [].{
+
+	## Choose a packaged asset or a picked file. Switch to `NoVideo` to clear the view.
 	Source : [NoVideo, FileSource(Engine.File), AssetSource(Str)]
+
+	## Request playback or pause. Read `Status.state` to see whether playback has actually started.
 	Playback : [Playing, Paused]
+
+	## `Contain` keeps the whole frame visible. `Cover` crops it to fill the view. `Fill` stretches it.
 	Fit : [Contain, Cover, Fill]
+
+	## `NotGranted` means the app lacks permission. A protected clip, unsupported format and decoding failure have separate tags.
 	Error : [NotGranted, Unreadable, UnsupportedFormat, Protected, DecodeFailed, Unavailable]
 
 	## Change the sequence to repeat a seek. Frame steps apply while paused.
@@ -25,6 +33,7 @@ Video := [].{
 		Step({ sequence : U64, direction : [Forward, Backward] }),
 	]
 
+	## Follow playback through `on_status`. Position and duration use milliseconds, and the natural dimensions describe the source frame.
 	Status : {
 		state : [Idle, Loading, Ready, Playing, Paused, Ended, Failed(Error)],
 		position_ms : U64,
@@ -33,12 +42,12 @@ Video := [].{
 		natural_height : U32,
 	}
 
+	## The host clamps `volume` to 0–1 and `playback_rate` to 0.25–4. Both default to 1.0.
+	## Use `mute` to silence playback without changing the volume.
 	ViewProps(ctx) := {
 		description : Ui.GraphicDescription(ctx),
 		source : Signal(ctx, Source),
 		playback : Signal(ctx, Playback),
-
-		## The host limits volume to 0–1 and playback rate to 0.25–4.
 		volume : Signal(ctx, F32) ?? Engine.const(1.0),
 		mute : Signal(ctx, [Muted, Unmuted]) ?? Engine.const(Unmuted),
 		playback_rate : Signal(ctx, F32) ?? Engine.const(1.0),

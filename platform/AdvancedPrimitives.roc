@@ -1039,22 +1039,24 @@ AdvancedPrimitives := [].{
 		Engine.element("prim-scroll", $attrs, children)
 	}
 
-	## Programmatic scroll command (ServiceCommand kind 122) targeting a
-	## `virtual_scroll` by its `target` name.
+	## Name the viewport and a zero-based row. Alignment defaults to `Nearest` and motion to `Instant`.
 	ScrollToIndexProps : Primitive.ScrollToIndexProps
 
+	## Bring a row into view in the virtual scroller named by `target`.
 	scroll_to_index : ScrollToIndexProps -> Engine.Command
 	scroll_to_index = Primitive.scroll_to_index_command
 
-	## Programmatic `f64` pixel scroll command (ServiceCommand kind 122).
+	## Set `x` or `y` to an offset in DIPs. Omitted axes keep their current position.
 	ScrollToOffsetProps : Primitive.ScrollToOffsetProps
 
+	## Move the named viewport to an absolute scroll position.
 	scroll_to_offset : ScrollToOffsetProps -> Engine.Command
 	scroll_to_offset = Primitive.scroll_to_offset_command
 
-	## Programmatic relative `f64` delta scroll command (ServiceCommand kind 122).
+	## Supply signed distances in DIPs. Each axis defaults to zero.
 	ScrollByDeltaProps : Primitive.ScrollByDeltaProps
 
+	## Move the named viewport relative to its current scroll position.
 	scroll_by_delta : ScrollByDeltaProps -> Engine.Command
 	scroll_by_delta = Primitive.scroll_by_delta_command
 

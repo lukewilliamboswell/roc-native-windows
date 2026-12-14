@@ -210,6 +210,15 @@ FluentLayout := [].{
 		is_eq : _
 	}
 
+	format_size_scale_pct : U16 -> Str
+	format_size_scale_pct = |pct| {
+		clamped = pct.max(50).min(200)
+		whole = clamped // 100
+		rem = clamped % 100
+		rem_str = if (rem < 10) "0${rem.to_str()}" else rem.to_str()
+		"${whole.to_str()}.${rem_str}"
+	}
+
 	## Typography for a label. The role supplies size and the Windows fallback.
 	TextFont : [SystemFont, PackagedFont(PackagedFontProps)]
 
@@ -1573,19 +1582,10 @@ text_font_attrs = |font| match font {
 			),
 		]
 		if packaged.size_scale_pct != 100 {
-			$attrs = $attrs.append(Engine.attr("font-size-scale", format_size_scale_pct(packaged.size_scale_pct)))
+			$attrs = $attrs.append(Engine.attr("font-size-scale", FluentLayout.format_size_scale_pct(packaged.size_scale_pct)))
 		}
 		$attrs
 	}
-}
-
-format_size_scale_pct : U16 -> Str
-format_size_scale_pct = |pct| {
-	clamped = pct.max(50).min(200)
-	whole = clamped // 100
-	rem = clamped % 100
-	rem_str = if (rem < 10) "0${rem.to_str()}" else rem.to_str()
-	"${whole.to_str()}.${rem_str}"
 }
 
 scroll_view_static_attrs : {} -> List(Attr(ctx))
@@ -2741,3 +2741,6 @@ expect {
 		and FluentLayout.encode_a11y_announce(t3.current) == "3|assertive|action-aborted|roc.validation.name|Second error"
 		and announce_bytes > 0
 }
+
+## Packaged fonts clamp optical size to 50–200 percent and keep hundredths.
+expect [0, 50, 92, 100, 105, 250].map(FluentLayout.format_size_scale_pct) == ["0.50", "0.50", "0.92", "1.00", "1.05", "2.00"]

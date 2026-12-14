@@ -192,6 +192,7 @@ variant to `config/selected/` and say which:
 ----
 config/
   release/build.txt         committed; the default
+  staging/build.txt         committed
   dev/build.txt             committed
   dev/local.example.txt     committed; copy to local.txt
   dev/local.txt             git-ignored
@@ -222,8 +223,8 @@ build replaces it.
 * Specs and `test --check` use the committed `release` variant unless you
 pass `--config`, so they see the same values on every machine.
 * Add `config/selected/` and every personal file to `.gitignore`.
-* An app without a `config/` folder is built exactly as before. `config/`
-is reserved for variants: every folder in it except `selected` is one.
+* If the app has no `config/` folder, omit `--config`. The launcher treats
+non-hidden folders under `config/` as variants, except for `selected/`.
 
 Tools that do not go through the launcher, such as `roc check`, `roc test`
 and the language server, read `config/selected/` as it is. On a clean
@@ -680,7 +681,7 @@ calculations, file I/O (`Files.build!`, `file.contents!`), `Tcp`, or
 ----
 grants = Grants.use([Grants.workers])
 
-summarise : Worker.Task(Str, U64, Str)
+summarise : Worker.Task(Str, U64, Worker.Never)
 summarise = Worker.task({
 	name: "example.org/orders/summarise",
 	run!: |csv_text| Ok(count_rows(csv_text)),
@@ -702,7 +703,7 @@ reactive input with `Worker.resource` / `Worker.resource_when` (using
 task that cannot fail uses `Worker.Never` as its error type.
 Cached preparations (`Worker.preparation`)::
 When several tasks query the same parsed index or document, declare a
-`Worker.preparation` with a pure `prepare!` function from `init` to `state`,
+`Worker.preparation` with a `prepare!` function from `init` to `state`,
 create tasks from it, and register the preparation alongside its tasks. A
 worker may reuse the prepared `state` across consecutive jobs with an
 identical `init` input. Because matching compares the `init` wire payload
@@ -724,15 +725,14 @@ pool snapshots (`budget`, `reserved`, `committed`, `running`,
 === Size worker payloads and handles
 
 Inputs, outputs, and errors cross between the UI thread and workers through
-compiler-derived `Wire.Sendable` codecs. Every message may nest containers
-at most 128 levels (`TooDeep`) and carry at most 64 handles
-(`MAX_MESSAGE_HANDLES`; exceeding it returns `TooManyFiles` or
-`Lost(ResourceLimit)`).
+compiler-derived `Advanced.Wire.Sendable` codecs. Every message may nest containers
+at most 128 levels (`TooDeep`) and carry at most 64 handles. Exceeding
+that limit returns `TooManyFiles` or `Lost(ResourceLimit)`.
 
 Derived `WireCodec` encodes lists and nested records element by element,
 which can allocate heavily on the UI thread when passing large tables or
 snapshots. For payloads larger than roughly 64 KiB or lists of more than a
-few hundred records, pack the bulk payload into a single `Wire.Bytes` block
+few hundred records, pack the bulk payload into a single `Advanced.Wire.Bytes` block
 (which crosses as one contiguous byte string), or write large binary
 outputs to a scoped `Engine.File` with `Files.build!` and return the handle
 instead.
@@ -740,42 +740,45 @@ instead.
 [#streaming-tasks]
 == Stream updates from a worker task
 
-A worker task answers once. When a job has something to show before it
-ends, such as progress, lines as they are read, or the newest reading of
-something it polls, make it a streaming task with `Worker.stream`. Its
-`run!` answers a builtin `Stream` of updates instead of one output:
+Use `Worker.stream` to show progress or new readings while a job runs.
+Its `run!` function returns a `Stream`. Here the job waits 100 ms between
+ticks. A request for zero ticks fails before the stream starts.
 
 [source,roc]
 ----
-ticks : Worker.StreamTask(U64, U64, Str)
+TickError : [NoTicksAsked, WrongContext]
+
+ticks : Worker.StreamTask(U64, U64, TickError)
 ticks = Worker.stream({
 	name: "example.org/clock/ticks",
 	run!: |wanted| {
-		if (wanted == 0) {
-			return Err("no ticks asked for")
+		if wanted == 0 {
+			return Err(NoTicksAsked)
 		}
-		paced = Stream.custom(0.U64, Ok(wanted), |n| if (n >= wanted) Err(NoMore) else {
-			_ = System.sleep!(100)
-			Ok((n + 1, n + 1))
-		})
-		Ok(paced.map(|n| checked(n)))
+		Ok(
+			Stream.custom(
+				0.U64,
+				Ok(wanted),
+				|n| if (n >= wanted) Err(NoMore) else {
+					item = System.sleep!(100).map_ok(|_| n + 1)
+					Ok((item, n + 1))
+				},
+			),
+		)
 	},
 })
 ----
 
-Register it with `ticks.registration()` in `with_workers`, as for a task.
-The job pulls the stream one item at a time and sends each update to the
-page as it comes. The page sees every update as its own turn, in order,
-and then the end. There is one error type: `run!` answering `Err(error)`
-means the stream never started, and an item that is `Err(error)` ends it
-part way, after the updates before it. Updates, like inputs, are
-`Wire.Sendable`, but they carry bytes only: an update that holds a file
-is a contract error in the job.
+Add `Grants.workers` and register `ticks.registration()` with
+`with_workers`. The app receives each update in a separate turn, in order.
+If `run!` returns an error, the stream never starts. If a stream item
+is an error, the app receives all preceding updates before the stream ends.
+For example, a failed sleep produces `Err(WrongContext)`.
 
-Write `Stream.map` with a lambda, `.map(|n| checked(n))`, not
-`.map(checked)`. `Stream.map` takes an effectful function, and a named
-pure function where an effectful one is expected is a type error. A pure
-lambda is accepted.
+Updates must implement `Advanced.Wire.Sendable` and contain no file handles.
+To transform each item with a pure function, pass a lambda such as
+`.map(|item| item.map_ok(|n| n.to_str()))`. `Stream.map` expects an effectful
+callback, so passing a named pure function directly causes a type error.
 
 Show a stream with `Worker.stream_resource(task, input, body)`, or
 `stream_resource_when` for an input that is `Run(value)` or `Skip`. The
@@ -998,18 +1001,29 @@ A worker task opens a connection with `Tcp`, to an endpoint the app
 granted (<<tcp-endpoints>>). Lead with `connect_tls!`: the connection is
 encrypted and verified from the first byte. The TCP example
 (`examples/tcp`) shows each part of this section in one app.
+The fragment below assumes the app supplies `bind_request` and `describe`.
+It reads one chunk. To read a complete message, follow the protocol’s framing.
 
 [source,roc]
 ----
-grants = Grants.use([Grants.workers, Grants.tcp({ endpoints: [Exact("ldap.example.com", 636)] })])
+grants = Grants.use([
+	Grants.workers,
+	Grants.tcp({ endpoints: [Exact("ldap.example.com", 636)] }),
+])
 
-who : Worker.Task({}, Str, Str)
+LookupError : [
+	Connect(Tcp.ConnectTlsError),
+	Write(Tcp.IoError),
+	Read(Tcp.IoError),
+]
+
+who : Worker.Task({}, Str, LookupError)
 who = Worker.task({
 	name: "example/who",
 	run!: |{}| {
-		connection = Tcp.connect_tls!({ host: "ldap.example.com", port: 636 }) ? |problem| Str.inspect(problem)
-		connection.write!(bind_request) ? |problem| Str.inspect(problem)
-		reply = connection.read!(4096) ? |problem| Str.inspect(problem)
+		connection = Tcp.connect_tls!({ host: "ldap.example.com", port: 636 }) ? Connect
+		connection.write!(bind_request) ? Write
+		reply = connection.read!(4096) ? Read
 		Ok(describe(reply))
 	},
 })
@@ -1125,9 +1139,10 @@ Set app and MSI metadata in `windows.json` at the app root, beside
 [cols="1,3",options="header"]
 |===
 | Field | Requirement and behaviour
-| `id` | Stable reverse-DNS identifier kept across upgrades. The starter generates an example ID from the project name; replace it before publishing.
+| `id` | Stable lowercase reverse-DNS identifier, up to 96 ASCII bytes. The starter generates an example ID from the project name. Replace it before publishing and keep it across upgrades.
 | `version` | Three-part MSI product version (such as `"1.0.0"`).
-| `publisher` | ASCII publisher name embedded in the MSI metadata.
+| `publisher` | Nonempty ASCII publisher name of up to 64 bytes.
+| `aumid` | Optional application user model ID for the Start shortcut and Action Center. Use the same `app_id` as xref:guide-desktop-integration.adoc#action-center-notifications[`Grants.notifications`].
 | `display_name` | Optional Windows-safe ASCII name (up to 64 bytes; defaults to the executable's basename). Sets the initial window title, MSI product name, and Start shortcut label; the ZIP retains the title in the executable resource.
 | `icon` | Optional catalog name or `.ico` path relative to `assets/` used to brand the staged executable on both Windows architectures (reused for both MSI and ZIP). Supply a multi-size `.ico` for the window, Start shortcut, and Explorer; the Reading List scaffold includes a starter icon you can replace.
 |===
@@ -1178,11 +1193,14 @@ roc windows.roc -- build --profile size --target x64mingw
   service) and verify the signature.
 . Package the staged directory (`build/x64mingw`) into an MSI with the
   pinned `roc-windows-msi` packager binary from the matching `msi-<version>`
-  release:
+  release. Create `dist/` if necessary. This example packages `my-app.exe`
+  for an app that declares `Acme.ReadingList`. Substitute the values from
+  `windows.json` and omit `--aumid` and its value if the app has no AUMID.
 +
 [source,powershell]
 ----
-roc-windows-msi x64mingw <app> <id> <version> <publisher> build/x64mingw dist/<app>-x64mingw.msi "<display_name>"
+New-Item -ItemType Directory -Force dist | Out-Null
+roc-windows-msi x64mingw my-app com.example.my-app 1.0.0 Example build/x64mingw dist/my-app-x64mingw.msi "Reading List" --aumid Acme.ReadingList
 ----
 . Sign `dist/<app>-x64mingw.msi` with `signtool.exe` and verify both the
   MSI signature and the installed executable signature.

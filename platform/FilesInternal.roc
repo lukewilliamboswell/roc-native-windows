@@ -65,6 +65,8 @@ FilesInternal := [].{
 
 	## A chosen directory. The display name omits the location.
 	Folder :: { file : Engine.File }.{
+
+		## Show the selected folder’s name without displaying its full path.
 		name : Folder -> Str
 		name = |folder| folder.file.name()
 

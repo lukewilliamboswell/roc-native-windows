@@ -184,8 +184,7 @@ FormsNumber := [].{
 	format_number = |value, fmt, locale| {
 		(neg, int_digits, frac_digits) = match fmt {
 			Percent(UnitFraction) => {
-				scaled = multiply_for_percent(value)
-				number_parts(scaled)
+				percent_parts(value)
 			}
 			_ => number_parts(value)
 		}
@@ -227,42 +226,7 @@ FormsNumber := [].{
 
 	## Parse a single locale-formatted decimal literal (no arithmetic operators).
 	parse_decimal_str : Str, LocaleNumberSpec -> Try(Decimal, NumberParseError)
-	parse_decimal_str = |raw, locale| {
-		trimmed = raw.trim()
-		if trimmed.is_empty() {
-			return Err(Empty)
-		}
-		(is_neg, body) = strip_sign(trimmed, locale.minus_sign)
-		cleaned = strip_grouping(body, locale.group_sep)
-		if cleaned.is_empty() {
-			return Err(SyntaxError)
-		}
-		parts = if locale.decimal_sep.is_empty() {
-			[cleaned]
-		} else {
-			cleaned.split_on(locale.decimal_sep)
-		}
-		(int_part, frac_part) = match parts {
-			[i] => (i, "")
-			[i, f] => (i, f)
-			_ => return Err(SyntaxError)
-		}
-		if (int_part.is_empty() and frac_part.is_empty()) or !all_ascii_digits(int_part) or !all_ascii_digits(frac_part) {
-			return Err(SyntaxError)
-		}
-		frac_len = frac_part.count_utf8_bytes()
-		if frac_len > 18 {
-			return Err(Overflow)
-		}
-		combined = "${int_part}${frac_part}"
-		mag = parse_positive_i128(combined)?
-		unscaled = if is_neg {
-			if (mag == 0) 0 else checked_neg_i128(mag)?
-		} else {
-			mag
-		}
-		Ok(Decimal.{ unscaled, scale: frac_len.to_u8_wrap() })
-	}
+	parse_decimal_str = |raw, locale| parse_literal(raw, locale, 0)
 
 	## Bounded recursive-descent arithmetic expression evaluator (`+`, `-`, `*`, `/`, parens).
 	## Enforces max token count (`128`) and max recursion depth (`32`) with exact `Decimal` math.
@@ -286,30 +250,22 @@ FormsNumber := [].{
 		if trimmed.is_empty() {
 			return Err(Empty)
 		}
-		(accounting_neg, stripped_raw) = strip_format_affixes(trimmed, fmt, locale)
+		stripped_raw = strip_format_affixes(trimmed, fmt, locale)?
 		if stripped_raw.is_empty() {
 			return Err(Empty)
 		}
-		parsed_dec = if accepts_expression {
-			FormsNumber.eval_expression_decimal(stripped_raw, locale)?
-		} else {
-			FormsNumber.parse_decimal_str(stripped_raw, locale)?
+		shift : U8
+		shift = match fmt {
+			Percent(UnitFraction) => 2
+			_ => 0
 		}
-		signed_dec = if accounting_neg {
-			neg_u = checked_neg_i128(parsed_dec.unscaled)?
-			Decimal.{ unscaled: neg_u, scale: parsed_dec.scale }
-		} else {
-			parsed_dec
-		}
-		adjusted = match fmt {
-			Percent(UnitFraction) => {
-				target_s = (signed_dec.scale.to_u16() + 2).min(18).to_u8_wrap()
-				signed_dec.div(Decimal.from_i64(100, 0), target_s, HalfEven) ? |e| match e {
-					DivisionByZero => DivisionByZero
-					Overflow | ScaleOutOfRange => Overflow
-				}
+		adjusted = match parse_literal(stripped_raw, locale, shift) {
+			Ok(value) => value
+			Err(SyntaxError) if accepts_expression => {
+				value = FormsNumber.eval_expression_decimal(stripped_raw, locale)?
+				shift_decimal(value, shift)?
 			}
-			_ => signed_dec
+			Err(e) => return Err(e)
 		}
 		convert_decimal_to_kind(adjusted, kind)
 	}
@@ -919,17 +875,25 @@ parse_windows_grouping = |raw| {
 	$sizes
 }
 
-multiply_for_percent : FormsNumber.NumberValue -> FormsNumber.NumberValue
-multiply_for_percent = |val| match val {
-	IntVal(i) => IntVal(i * 100)
-	FloatVal(f) => FloatVal(f * 100.0)
-	DecVal(d) =>
-		if d.scale >= 2 {
-			DecVal(FormsNumber.Decimal.{ unscaled: d.unscaled, scale: d.scale - 2 })
-		} else {
-			factor = if (d.scale == 0) 100.I128 else 10.I128
-			DecVal(FormsNumber.Decimal.{ unscaled: d.unscaled * factor, scale: 0 })
-		}
+# Shift the decimal point in the display text so even the I128 limits fit.
+percent_parts : FormsNumber.NumberValue -> (Bool, Str, Str)
+percent_parts = |value| {
+	match value {
+		FloatVal(f) => return number_parts(FloatVal(f * 100.0))
+		_ => {}
+	}
+	(negative, whole, fraction) = number_parts(value)
+	digits = fraction.to_utf8()
+	shifted = Str.from_utf8(digits.concat(['0', '0']).take_first(2)) ?? crash "percent_parts: expected decimal digits"
+	tail = Str.from_utf8(digits.drop_first(2)) ?? crash "percent_parts: expected decimal digits"
+	prefix = if whole != "0" {
+		"${whole}${shifted}"
+	} else if shifted.starts_with("0") {
+		shifted.drop_prefix("0")
+	} else {
+		shifted
+	}
+	(negative, prefix, tail)
 }
 
 number_parts : FormsNumber.NumberValue -> (Bool, Str, Str)
@@ -1061,20 +1025,60 @@ strip_grouping = |text, group_sep| {
 all_ascii_digits : Str -> Bool
 all_ascii_digits = |s| s.to_utf8().all(|b| b >= '0' and b <= '9')
 
-parse_positive_i128 : Str -> Try(I128, FormsNumber.NumberParseError)
-parse_positive_i128 = |digits| {
-	var $acc = 0.I128
-	for b in digits.to_utf8() {
-		if b < '0' or b > '9' {
-			return Err(SyntaxError)
-		}
-		d = (b - '0').to_i128()
-		$acc = FixedPoint.append_digit($acc, d) ? |_| Overflow
+parse_literal : Str, FormsNumber.LocaleNumberSpec, U8 -> Try(FormsNumber.Decimal, FormsNumber.NumberParseError)
+parse_literal = |raw, locale, shift| {
+	trimmed = raw.trim()
+	if trimmed.is_empty() {
+		return Err(Empty)
 	}
-	Ok($acc)
+	(is_neg, body) = strip_sign(trimmed, locale.minus_sign)
+	cleaned = strip_grouping(body, locale.group_sep)
+	if cleaned.is_empty() {
+		return Err(SyntaxError)
+	}
+	parts = if locale.decimal_sep.is_empty() {
+		[cleaned]
+	} else {
+		cleaned.split_on(locale.decimal_sep)
+	}
+	(int_part, frac_part) = match parts {
+		[i] => (i, "")
+		[i, f] => (i, f)
+		_ => return Err(SyntaxError)
+	}
+	if (int_part.is_empty() and frac_part.is_empty()) or !all_ascii_digits(int_part) or !all_ascii_digits(frac_part) {
+		return Err(SyntaxError)
+	}
+	frac_len = frac_part.count_utf8_bytes()
+	if frac_len > 18 {
+		return Err(Overflow)
+	}
+	combined = "${int_part}${frac_part}"
+	# Displaying a percentage can append two zeros beyond the I128
+	# limit. Cancel them against the scale before reading the digits.
+	var $digits = combined
+	var $places = shift
+	while $places > 0 and $digits.count_utf8_bytes() > 1 and $digits.ends_with("0") {
+		$digits = $digits.drop_suffix("0")
+		$places = $places - 1
+	}
+	signed = if (is_neg) "-${$digits}" else $digits
+	unscaled = I128.from_str(signed) ? |_| Overflow
+	shift_decimal(FormsNumber.Decimal.{ unscaled, scale: frac_len.to_u8_wrap() }, $places)
 }
 
-strip_format_affixes : Str, FormsNumber.NumberFormat, FormsNumber.LocaleNumberSpec -> (Bool, Str)
+shift_decimal : FormsNumber.Decimal, U8 -> Try(FormsNumber.Decimal, [Overflow])
+shift_decimal = |value, places| {
+	limit = 18 - places
+	short = if value.scale > limit {
+		value.rescale(limit, HalfEven) ? |_| Overflow
+	} else {
+		value
+	}
+	Ok(FormsNumber.Decimal.{ unscaled: short.unscaled, scale: short.scale + places })
+}
+
+strip_format_affixes : Str, FormsNumber.NumberFormat, FormsNumber.LocaleNumberSpec -> Try(Str, [SyntaxError])
 strip_format_affixes = |trimmed, fmt, locale| {
 	var $neg = Bool.False
 	var $s = trimmed
@@ -1088,8 +1092,31 @@ strip_format_affixes = |trimmed, fmt, locale| {
 				LocaleCurrency => locale.currency_symbol
 				CustomSymbol(custom_s) => custom_s
 			}
+			# A sign can sit inside or outside the currency symbol.
+			minus = locale.minus_sign
+			trailing = [3, 6, 7, 10, 11, 13].contains(locale.currency_neg_pattern)
+			if !minus.is_empty() and $s.starts_with(minus) {
+				if $neg {
+					return Err(SyntaxError)
+				}
+				$neg = Bool.True
+				$s = $s.drop_prefix(minus).trim()
+			} else if trailing and !minus.is_empty() and $s.ends_with(minus) {
+				if $neg {
+					return Err(SyntaxError)
+				}
+				$neg = Bool.True
+				$s = $s.drop_suffix(minus).trim()
+			}
 			if !sym.is_empty() {
-				$s = $s.replace_each(sym, "").trim()
+				$s = if ($s.starts_with(sym)) $s.drop_prefix(sym).trim() else $s.drop_suffix(sym).trim()
+			}
+			if trailing and !minus.is_empty() and $s.ends_with(minus) {
+				if $neg {
+					return Err(SyntaxError)
+				}
+				$neg = Bool.True
+				$s = $s.drop_suffix(minus).trim()
 			}
 		}
 		Percent(_) => {
@@ -1109,7 +1136,14 @@ strip_format_affixes = |trimmed, fmt, locale| {
 		}
 		Plain | Grouped => {}
 	}
-	($neg, $s)
+	if $neg {
+		if $s.starts_with("-") or $s.starts_with("+") or (!locale.minus_sign.is_empty() and $s.starts_with(locale.minus_sign)) {
+			return Err(SyntaxError)
+		}
+		Ok("-${$s}")
+	} else {
+		Ok($s)
+	}
 }
 
 ExprToken : [Num(FormsNumber.Decimal), Plus, Minus, Star, Slash, LParen, RParen]
@@ -1313,7 +1347,9 @@ number_value_to_f64 = |val| match val {
 compare_number_values : FormsNumber.NumberValue, FormsNumber.NumberValue -> [Lt, Eq, Gt]
 compare_number_values = |a, b| match (a, b) {
 	(IntVal(x), IntVal(y)) => if (x < y) Lt else if (x > y) Gt else Eq
-	(DecVal(x), DecVal(y)) => FormsNumber.Decimal.compare(x, y)
+	(DecVal(x), DecVal(y)) => x.compare(y)
+	(IntVal(x), DecVal(y)) => FormsNumber.Decimal.from_i64(x, 0).compare(y)
+	(DecVal(x), IntVal(y)) => x.compare(FormsNumber.Decimal.from_i64(y, 0))
 	(FloatVal(x), FloatVal(y)) => if (x < y) Lt else if (x > y) Gt else Eq
 	_ => {
 		fa = number_value_to_f64(a)
@@ -1506,4 +1542,32 @@ expect {
 		),
 	)
 	bytes > 0
+}
+
+## Each Windows negative currency layout parses back to the original amount.
+expect {
+	patterns : List(U8)
+	patterns = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+	patterns.all(
+		|pattern| {
+			locale = FormsNumber.LocaleNumberSpec.{ currency_neg_pattern: pattern }
+			text = FormsNumber.format_number(IntVal(-12), Currency({}), locale)
+			FormsNumber.parse_number(text, Int, Currency({}), locale, Bool.False) == Ok(IntVal(-12))
+		},
+	)
+}
+
+## Currency symbols between digits and repeated negative signs are invalid.
+expect {
+	locale = FormsNumber.LocaleNumberSpec.en_us
+	["1$2", "(-$12)"].all(|text| FormsNumber.parse_number(text, Int, Currency({}), locale, Bool.False) == Err(SyntaxError))
+}
+
+## The minimum signed decimal can be read and displayed as a percentage.
+expect {
+	value = FormsNumber.parse_decimal_str(i128_min.to_str(), FormsNumber.LocaleNumberSpec.en_us)?
+	locale = FormsNumber.LocaleNumberSpec.en_us
+	text = FormsNumber.format_number(DecVal(value), Percent(UnitFraction), locale)
+	reparsed = FormsNumber.parse_number(text, Decimal({ scale: 0, rounding: HalfEven }), Percent(UnitFraction), locale, Bool.False)?
+	value.unscaled == i128_min and percent_parts(DecVal(value)) == (Bool.True, "17014118346046923173168730371588410572800", "") and reparsed == DecVal(value)
 }

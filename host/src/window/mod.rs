@@ -8,6 +8,7 @@ use crate::effects::{Effects, SpecOptions};
 use crate::media_query::MediaSnapshot;
 use crate::modal;
 use crate::raster_bridge::{Attachment, Bridge as RasterBridge, Update as RasterUpdate};
+use crate::surface_input::native::modifiers;
 use crate::surfaces::{OwnedWindow, SpecSurface, SurfaceRegistry};
 use crate::taskbar::native::Taskbar;
 use crate::win32::resources::{APP_NAME, ExecutionMode, embedded_app_data, execution_mode};
@@ -32,8 +33,7 @@ use windows_sys::Win32::UI::Controls::{
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, GetKeyboardState, SetFocus, SetKeyboardState, VK_CONTROL, VK_ESCAPE,
-    VK_F4, VK_MENU, VK_RETURN, VK_SHIFT,
+    GetFocus, GetKeyboardState, SetFocus, SetKeyboardState, VK_ESCAPE, VK_F4, VK_RETURN,
 };
 use windows_sys::Win32::UI::Shell::HDROP;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -1719,6 +1719,30 @@ impl App {
         event_name: &str,
         value: String,
     ) -> Result<Option<Event>> {
+        // A payload mapper cannot decline a write. Route edit actions before
+        // ordinary key bubbling so moving the caret never submits the field.
+        let event_name = if event_name == "key-down" && self.tree.contains(key) {
+            let edit = self.tree.node(key);
+            match value.as_str() {
+                "Enter|" if edit.listens("edit-submit") => "edit-submit",
+                "Escape|"
+                    if edit.listens("edit-clear")
+                        && edit.attr("value").is_some_and(|v| !v.is_empty()) =>
+                {
+                    "edit-clear"
+                }
+                _ => event_name,
+            }
+        } else {
+            event_name
+        };
+        if matches!(event_name, "edit-submit" | "edit-clear") && self.tree.contains(key) {
+            let edit = self.tree.node(key);
+            if edit.attr("enabled") == Some("false") || edit.attr("edit-read-only") == Some("true")
+            {
+                return Ok(None);
+            }
+        }
         let Some((node, listener)) = self.tree.event(key, event_name) else {
             return Ok(None);
         };
@@ -1740,6 +1764,7 @@ impl App {
                 bytes.extend_from_slice(&h.to_le_bytes());
                 bytes
             }
+            // Engine.Click uses the keyboard layout (Ctrl, Alt, Shift, Meta).
             10 => vec![modifiers(), 0],
             kind => return Err(format!("unsupported {event_name} listener kind {kind}")),
         };
@@ -2176,15 +2201,6 @@ fn effect_event(payload: Vec<u8>) -> Event {
         node: EFFECT_NODE,
         handler: 0,
         payload,
-    }
-}
-
-fn modifiers() -> u8 {
-    // SAFETY: These are documented virtual-key constants.
-    unsafe {
-        u8::from(GetKeyState(i32::from(VK_SHIFT)) < 0)
-            | u8::from(GetKeyState(i32::from(VK_CONTROL)) < 0) << 1
-            | u8::from(GetKeyState(i32::from(VK_MENU)) < 0) << 2
     }
 }
 
@@ -2708,7 +2724,7 @@ fn reload_requested(message: &MSG) -> bool {
     message.message == WM_KEYDOWN
         && message.wParam == usize::from(b'R')
         && message.lParam & (1 << 30) == 0
-        && modifiers() == 2
+        && modifiers() == 1 // Ctrl alone
         && APP.with(|state| {
             state
                 .borrow()
@@ -5757,6 +5773,8 @@ mod turn_tests {
             .element(531, 530, 0, "prim-text-edit")
             .attr(531, "value", Some("hello"))
             .listen_with(531, 1005, "input", 1, 0)
+            .listen_with(531, 1015, "edit-submit", 1, 0)
+            .listen_with(531, 1016, "edit-clear", 1, 0)
             // Pure-Roc MenuButton (540) with overlay-kind="menu" surface (541) and item (542)
             .element(540, 3, 0, "prim-box")
             .attr(540, "spec-kind", Some("menu-button"))
@@ -5878,7 +5896,18 @@ mod turn_tests {
         assert_eq!(received.borrow().last(), Some(&(1005, b"rust".to_vec())));
         app.deliver_control_event(edit_key, "key-down", "Enter|".into())
             .unwrap();
-        assert_eq!(received.borrow().last(), Some(&(1006, b"Enter|".to_vec())));
+        assert_eq!(received.borrow().last(), Some(&(1015, b"Enter|".to_vec())));
+        for key in ["ArrowLeft|", "Enter|ctrl", "Escape|alt"] {
+            app.deliver_control_event(edit_key, "key-down", key.into())
+                .unwrap();
+            assert_eq!(
+                received.borrow().last(),
+                Some(&(1006, key.as_bytes().to_vec()))
+            );
+        }
+        app.deliver_control_event(edit_key, "key-down", "Escape|".into())
+            .unwrap();
+        assert_eq!(received.borrow().last(), Some(&(1016, b"Escape|".to_vec())));
 
         // 3. Pure-Roc MenuButton opens via OverlayBridge on RocSceneOverlay,
         //    dispatches menu item click back to Roc, and dismisses cleanly on Escape.

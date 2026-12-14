@@ -8,6 +8,8 @@ import layout.Geom
 ## Typed adapters for roc-graph-layout. Resolve keys once, let the layout
 ## package work on compact indices, and restore keys on every result.
 DiagramGraph := [].{
+
+	## A card identified by `key`. `Pinned` fixes its position and `Hint` suggests an initial position for network layout.
 	Vertex := {
 		key : Str,
 		label : Str,
@@ -22,7 +24,10 @@ DiagramGraph := [].{
 		parser_for : _
 	}
 
+	## Choose the side where a link meets a card. `Fixed` places it at a fraction from 0 to 1 along that side.
 	Port : [Automatic, On([Top, Right, Bottom, Left]), Fixed({ side : [Top, Right, Bottom, Left], offset : F64 })]
+
+	## Connect two vertex keys. Use `Feedback` for a return path or `Secondary` for an additional relationship.
 	Edge := {
 		key : Str,
 		source : Str,
@@ -38,11 +43,23 @@ DiagramGraph := [].{
 		encoder_for : _
 		parser_for : _
 	}
+
+	## Use unique keys for nodes and links. Each edge must name two existing endpoints.
 	Input : { nodes : List(Vertex), edges : List(Edge) }
+
+	## A routed edge with its labels. `InTable` leaves the caption in the data row when it cannot fit on the route.
 	Connection : { edge : Edge, port_labels : List({ text : Str, at : DiagramLayout.Point }), points : List(DiagramLayout.Point), caption : [Unlabelled, At(DiagramLayout.Point), InTable], feedback : Bool }
+
+	## The rectangle assigned to a vertex after placement, in diagram coordinates.
 	Station : { vertex : Vertex, rect : DiagramLayout.Rect }
+
+	## Bounds of a group of cards, with its key and display label.
 	Region : { key : Str, label : Str, rect : DiagramLayout.Rect }
+
+	## A drawing can still be displayed if a route needs attention, a label moved to the table or placement reached its iteration limit.
 	Warning : [Reroute(Str), LabelInTable(Str), IterationLimit]
+
+	## Reuse these placements and routes to change highlights or build a minimap without running layout again.
 	Drawing : {
 		cards : List(Station),
 		links : List(Connection),
@@ -52,6 +69,8 @@ DiagramGraph := [].{
 		height : F64,
 		warnings : List(Warning),
 	}
+
+	## Invalid graph input or a constraint that prevents placement. `Unsatisfiable` lists the affected keys.
 	Error : DiagramLayout.Error
 
 	## A breadth-first trace includes the chosen vertex. A cycle visits
@@ -220,6 +239,7 @@ DiagramGraph := [].{
 		assemble(indexed, { layout: routed.layout, labels: routed.label_anchors, backwards: [], groups: [], warnings: [] })
 	}
 
+	## A secondary reporting line between two existing people. Keep its key distinct from employee and primary link keys.
 	ReportingLink : { key : Str, employee : Str, manager : Str, label : Str }
 
 	## Place one card per employee by their primary reporting line. Then route
@@ -280,8 +300,13 @@ DiagramGraph := [].{
 		manual({ nodes: $cards, edges: $edges })
 	}
 
+	## Elapsed milliseconds for one step. Omit the observation when the wait is unknown.
 	Wait : { key : Str, ms : U64 }
+
+	## A step with its observed wait. `longest` marks every tie for the largest positive wait.
 	OwnerStep : { vertex : Vertex, wait : [Missing, Observed(U64)], longest : Bool }
+
+	## Steps for one owner in source order, ready for a table beside the diagram.
 	OwnerGroup : { owner : Str, steps : List(OwnerStep) }
 
 	## Build the step list even when the lane constraints cannot be satisfied.
@@ -398,6 +423,7 @@ DiagramGraph := [].{
 		assemble(indexed, { layout, labels: routes.label_anchors, backwards: $back, groups, warnings: [] })
 	}
 
+	## Repeat a layout with the same seed and inputs. The iteration limit defaults to 64 and cannot exceed 512.
 	NetworkProps := { seed : U32 ?? 0, iterations : U64 ?? 64 }
 
 	## Seeded placement with a bounded iteration budget. For large models,
@@ -463,6 +489,7 @@ DiagramGraph := [].{
 		Ok({ nodes: $nodes, edges: $edges })
 	}
 
+	## Group cards by owner key. Set `parent` to nest a team or subsystem inside another group.
 	Container := { key : Str, label : Str, parent : DiagramLayout.Parent ?? Root }
 
 	## Coordinate a layered drawing across nested group boundaries. Owner

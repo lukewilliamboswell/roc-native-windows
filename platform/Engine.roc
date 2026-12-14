@@ -211,11 +211,9 @@ Engine := [].{
 	## Engine.handle_by(key, |id, _| [todos.update(|table| table.update(id, Todo.toggle)), edits.update(|n| n + 1)])
 	## ```
 	##
-	## `table_view` draws a filtered, sorted window of the table from that
-	## changes, at the cost of the rows written, never of the table. A write
-	## that leaves another table in the cell than the one it held (a `set`
-	## of a new one from `Table.from_list`, a copy kept from earlier) is a
-	## whole rewrite: every view of the cell rebuilds.
+	## `table_view` updates the filtered, sorted window when rows change.
+	## Replacing the table rebuilds every view of that cell, even if the
+	## replacement is a copy you saved earlier.
 	##
 	## Read one row or the count with the cell's `signal`
 	## (`todos.signal().map(|table| table.len())`). Such a reader is
@@ -300,30 +298,33 @@ Engine := [].{
 		where [ctx.store : () -> Reach(ctx, st), k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher, q.is_eq : q, q -> Bool, s.order_relative_to : s, s -> [Before, Same, After]]
 	table_view = SharedEngine.table_view
 
-	## `table_view_counted(table, props, name, template)` is a `table_view`
-	## that also sets the attribute `name` of its parent element to the
-	## number of rows its query keeps, in decimal:
+	## Show one window of a table and report the full filtered row count
+	## to its parent. For a virtual scroller, update `window` in `on_window`
+	## and use the same row height for every row.
 	##
-	## ```
-	## Engine.element(
-	##     "ul",
-	##     [],
-	##     [Engine.table_view_counted(todos, { query, plan: Todo.plan, window }, "data-count", |key, todo| Todo.row(key, todo))],
+	## ```roc
+	## Advanced.Primitives.virtual_scroll(
+	##     {
+	##         row_height: Engine.const(32.0),
+	##         window_start: window.map(|w| w.start),
+	##         total_count: FromCountedChild,
+	##         on_window,
+	##     },
+	##     [
+	##         Engine.table_view_counted(
+	##             todos,
+	##             { query, plan: Todo.plan, window },
+	##             "virtual-count",
+	##             |key, todo| Todo.row(key, todo),
+	##         ),
+	##     ],
 	## )
 	## ```
 	##
-	## Use it for a long list drawn through a small `window`, when the page
-	## must know how many rows there are in all, to size a scroller or to
-	## say "12 of 3,400". The attribute is set at mount and again in each
-	## turn that changes the number, which the view already holds, so
-	## counting costs nothing per row; a reader of the table that counted
-	## the rows itself would pass over the table on every write.
-	##
-	## The view must sit directly inside an element of your view, outside
-	## the rows of an `each` or another table view: a counted view with no
-	## such parent stops the app when it mounts, naming the site. The
-	## attribute belongs to the view: do not also set it on the element,
-	## or the two overwrite each other.
+	## The view writes the count on mount and whenever it changes. Keep
+	## the view directly inside its parent, outside any `each` or table
+	## rows. A missing parent stops the app at mount. Leave the count
+	## attribute to this view so two writers cannot overwrite each other.
 	table_view_counted : Cell(st, Table(k, v)), TableViewProps(ctx, q, k, v, s), AttrName, (Signal(ViewRow(ctx, k), k), State(ViewRow(ctx, k), v) -> Elem(ViewRow(ctx, k))) -> Elem(ctx)
 		where [ctx.store : () -> Reach(ctx, st), k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher, q.is_eq : q, q -> Bool, s.order_relative_to : s, s -> [Before, Same, After]]
 	table_view_counted = SharedEngine.table_view_counted
@@ -422,13 +423,14 @@ Engine := [].{
 	## `program_store`.
 	Store(st, h) : SharedEngine.Store(st, h)
 
-	## The store the cells `d` describe, named by `tag`: a value of
-	## a type declared for this store, usually the one tag of the module
-	## that builds it:
+	## Give each store its own tag and declare its cells together.
 	##
-	## ```
+	## ```roc
 	## AppStore := [Conduit].{
-	##     store = Engine.store(AppStore.Conduit, { session: Engine.cell(Anonymous), .. }.Engine.Cells)
+	##     store = Engine.store(
+	##         AppStore.Conduit,
+	##         { count: Engine.cell(0.U64), name: Engine.cell("") }.Engine.Cells,
+	##     )
 	## }
 	## ```
 	##
@@ -484,7 +486,7 @@ Engine := [].{
 	## a payload of type `p`. An attach function chooses the payload kind, so
 	## text and received files use the same reducers, decisions and composition. Make one with the [State] methods for local state, or
 	## with `handle` for the store's cells, and attach it with `on`,
-	## `on_click` or an `Html` control. A handler runs once per event, in the
+	## `on_click` or a `Ui` control. A handler runs once per event, in the
 	## turn that delivers it.
 	HandlerOf(ctx, p) : SharedEngine.HandlerOf(ctx, p)
 
@@ -634,7 +636,7 @@ Engine := [].{
 	## ...) and reactions (`on_result`). A write marks the state changed and its
 	## readers refresh; equality pruning happens where the value is read (text,
 	## attributes, rows, `derive`), not at the state, so a reducer that returns an
-	## equal value still costs a refresh pass but emits no DOM commands. Reducers
+	## equal value still costs a refresh pass but emits no scene updates. Reducers
 	## receive the value uniquely owned, so list and record updates happen in place.
 	State(ctx, s) : SharedEngine.State(ctx, s)
 
@@ -806,11 +808,11 @@ Engine := [].{
 	## registered is a contract error. Apps use the typed API, `Worker`,
 	## which builds it.
 	##
-	## `ReadBytes` and `ReadUtf8` read a file into the page (`File.read_bytes`,
-	## `File.read_utf8`) and deliver one `FileBytes`, `FileText` or
-	## `FileFailed`. `Sha256` digests a file and `ObjectUrl` makes a URL that
-	## shows it (`File.sha256`, `File.object_url`), delivering `Digest`,
-	## `FileUrl` or `FileFailed`. Like a timer these belong to their site.
+	## Use `file.read_bytes({})` or `file.read_utf8({})` for small files.
+	## Both default to an 8 MiB read limit. Use `file.sha256()` to compute
+	## a digest without loading the bytes into the UI. Windows returns
+	## `Err(Unavailable)` for `file.object_url()`. Disposing the requesting
+	## element cancels these operations.
 	## `Upload` is an HTTP request whose body is a file (`File.upload`): it is
 	## answered and kept as `Http` is.
 	##
@@ -841,26 +843,17 @@ Engine := [].{
 	## The result of an awaited request, consumed by typed service asks.
 	Result : SharedEngine.Result
 
-	## Why an operation on a file produced nothing. One closed type for every
-	## operation on a file, each of which says which arms it can produce:
+	## File operations report the reason a request failed.
 	##
-	## - `Unreadable`: the user's file changed or went away since it was given;
-	## - `TooLarge`: it is more than the operation accepts: a page read past
-	##   its `max_bytes` or the page's `maxFileBytes` mount option, a digest of
-	##   a range past `maxFileBytes`, or a URL for a 17th range of one file
-	##   (a builder's bound is `Files.BuildError`'s `TooLarge`, which says
-	##   how far it would go);
-	## - `InvalidUtf8`: text was asked for and the bytes are not UTF-8;
-	## - `Unavailable`: the host cannot perform the operation (for example,
-	##   hashing or reading when the underlying Windows API is unavailable);
-	## - `Refused`: the in-flight bound turned the request away, as the typed
-	##   asks report
-	##   it (a raw result is `Refused` itself);
-	## - `OutsideFile`: in a task's job, a `read!` of a range that does not
-	##   lie within the file (`File.slice` answers it too).
+	## - `Unreadable` means the host could no longer read the file.
+	## - `TooLarge` means the operation exceeded its limit. For UI reads,
+	##   `max_bytes` defaults to 8 MiB and the host also enforces a ceiling.
+	## - `InvalidUtf8` means a text read encountered invalid UTF-8.
+	## - `Unavailable` includes object URLs on Windows.
+	## - `Refused` means the app reached its in-flight request limit.
+	## - `OutsideFile` means a read or slice extends past the file.
 	##
-	## A task's job reads files with effects that answer it too, and a task
-	## that passes it on answers `Worker.Error`'s `Failed`.
+	## A worker that propagates a file error reports it as `Failed(error)`.
 	FileError : FileInternal.FileError
 
 	## Why a `Work` request produced no answer: the worker's instance faulted
@@ -1191,8 +1184,7 @@ Engine := [].{
 	text : Str -> Elem(ctx)
 	text = SharedEngine.text
 
-	## A text node whose content follows a value; the DOM is written only when
-	## the text changes.
+	## Follow a text signal and update the scene only when the text changes.
 	text_s : Signal(ctx, Str) -> Elem(ctx)
 	text_s = SharedEngine.text_s
 
@@ -1341,7 +1333,7 @@ Engine := [].{
 
 	## Name this element from a signal, including a row key. An empty name
 	## registers nothing; two live elements with one name are a contract error
-	## checked at the end of the turn. Changing a name emits no DOM command.
+	## checked at the end of the turn. Changing a name leaves the scene unchanged.
 	ref_s : Signal(ctx, Str) -> Attr(ctx)
 	ref_s = SharedEngine.ref_s
 
@@ -1355,11 +1347,9 @@ Engine := [].{
 	on_click_with : Policy, HandlerOf(ctx, Click) -> Attr(ctx)
 	on_click_with = SharedEngine.on_click_with
 
-	## Receive handles from `Change` on a file picker, `Drop` on a drop target,
-	## or `Paste`. `Drop` prevents the host's default handling for drop and
-	## dragover on that target. An occurrence with no files runs no handler. Build
-	## the handler with the same generic decisions and reducers as a text handler;
-	## see `Ui.file_button` and `Ui.drop_zone`.
+	## Receive files from a picker, a drop or a paste. An event without
+	## files skips the handler. For a picker or Explorer drop, declare
+	## `Grants.files` and use `Ui.file_button` or `Ui.file_drop_target`.
 	on_files : [Change, Drop, Paste], FilesHandler(ctx) -> Attr(ctx)
 	on_files = FileInternal.on_files
 
@@ -1386,8 +1376,8 @@ Engine := [].{
 	## constructors refuse query/fragment facts and spellings needing repair.
 	EntryPath : SharedEngine.EntryPath
 
-	## Declared mount identity and an optional fallback entry path. Defaults
-	## describe an HTML div and refuse unknown paths instead of selecting home.
+	## Choose a mount and an optional fallback entry path. By default
+	## the app rejects an unknown path.
 	EntryProps : SharedEngine.EntryProps
 
 	## An immutable finite route catalogue reused by build enumeration, initial

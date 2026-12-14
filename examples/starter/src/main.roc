@@ -143,7 +143,7 @@ view = |boot| {
 			[
 				change(Toggle(item.title)),
 				cells.last_undo.set(UndoToggle(item.title)),
-				cells.toasts.update(|q| q.push({ title: toast_title, message: item.title, severity: Success, action: Action({ key: "undo", label: "Undo" }) }).0),
+				cells.toasts.update(|q| q.dismiss_action("undo").push({ duration: Sticky, title: toast_title, message: item.title, severity: Success, action: Action({ key: "undo", label: "Undo" }) }).0),
 			]
 		}
 		Err(_) => []
@@ -153,15 +153,15 @@ view = |boot| {
 			change(Remove(item.title)),
 			cells.selected.set(NoSelection),
 			cells.last_undo.set(UndoRemove(item)),
-			cells.toasts.update(|q| q.push({ title: "Removed title", message: item.title, severity: Info, action: Action({ key: "undo", label: "Undo" }) }).0),
+			cells.toasts.update(|q| q.dismiss_action("undo").push({ duration: Sticky, title: "Removed title", message: item.title, severity: Info, action: Action({ key: "undo", label: "Undo" }) }).0),
 		]
 		Err(_) => []
 	}
 	on_toast_action = Engine.handle_by(
-		cells.last_undo.signal(),
-		|undo_op, { id, action_key }| {
+		{ undo_op: cells.last_undo.signal(), queue: cells.toasts.signal() }.Signal,
+		|{ undo_op, queue }, { id, action_key }| {
 			dismiss = cells.toasts.update(|q| q.dismiss(id))
-			if action_key != "undo" {
+			if action_key != "undo" or !queue.visible_items().any(|t| t.id == id) {
 				return [dismiss]
 			}
 			match undo_op {
@@ -174,6 +174,7 @@ view = |boot| {
 				UndoRemove(item) => [
 					cells.items.update(
 						|all| {
+							if (ReadingList.find(all, item.title).is_ok()) return all
 							added = ReadingList.update(all, Add(item.title))
 							if (item.read) ReadingList.update(added, Toggle(item.title)) else added
 						},

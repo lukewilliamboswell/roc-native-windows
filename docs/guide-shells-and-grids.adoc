@@ -49,8 +49,12 @@ a toast or interact with the rest of the window while it stays visible.
 and 20 waiting (`max_queued`). With `duration: Auto`, `Info` and `Success`
 expire after four seconds, `Warning` after six. `Critical` stays `Sticky`
 until dismissed. Hovering pauses the countdown. When the pointer leaves,
-the user has at least 1,200 ms left. The stack runs one timer while any
-visible toast is counting down.
+the user has at least 1,200 ms left. Each visible timed toast has its own
+timer. Queued messages start counting down when they appear.
+
+If an app supports one Undo operation, call `queue.dismiss_action("undo")`
+before pushing the next card with that action key. This also removes
+older Undo cards still waiting in the queue.
 
 [source,roc]
 ----
@@ -86,7 +90,7 @@ Ui.window(
 				initial: initial_bp,
 				on_change: |bp| [cells.breakpoint.set(bp)],
 			}),
-			Dashboard.auto_dismiss_toasts(cells.toasts.signal(), |q| [cells.toasts.set(q)]),
+			Dashboard.auto_dismiss_toasts(cells.toasts),
 			Dashboard.navigation_view(
 				{
 					selected: cells.route.signal(),
@@ -215,11 +219,13 @@ filtered count. `Ui.data_grid` mounts just the visible rows plus six
 extra rows above and below. The host handles small scrolls and asks
 Roc for a new window as the user reaches the three-row margin.
 
+Give each grid a stable, nonempty `id` that no other grid in its window uses.
 Keep one `Ui.GridController` per grid in an `Engine.cell`. It tracks the
 visible `Engine.Window`, sort order, column widths and positions,
 pinning (`Unpinned`, `PinLeft`, `PinRight`), header filters, selection and
 inline edits. Click a sortable header to cycle through `Asc`, `Desc` and
-`Unsorted`. Use `Shift+Click` to add a secondary sort.
+`Unsorted`. Use `Shift+Click` to add a secondary sort. When you drag a
+column to a new position, its selected cells and active editor move with it.
 
 [cols="2,4",options="header"]
 |===
@@ -231,14 +237,17 @@ inline edits. Click a sortable header to cycle through `Asc`, `Desc` and
 |===
 
 Set `selection` on the grid. Choose `NoSelection`, `SingleRow` or
-`MultiRow` for row operations. For rectangular selection with
-`Shift+Arrow`, choose `CellRange` and handle TSV paste in `on_paste`.
+`MultiRow` for row operations. For TSV paste, choose `CellRange` and
+handle the batch in `on_paste`.
 This inventory grid uses an `Engine.Table(k, {})` to track the checked
-rows independently of their positions.
+rows independently of their positions. Its `on_toggle_all` handler receives
+`Bool.True` to select every row or `Bool.False` to clear the selection.
+Apply that change to the entire source, including rows outside the window.
 
 [source,roc]
 ----
 Ui.data_grid({
+	id: "inventory",
 	label: Engine.const("Inventory"),
 	controller: cells.grid,
 	resizable_columns: Bool.True,

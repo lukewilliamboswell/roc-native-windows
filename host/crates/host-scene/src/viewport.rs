@@ -908,7 +908,17 @@ impl ViewportState {
 
     /// Re-clamp after the policy or the frame changed.
     pub fn reclamp(&mut self, policy: &Interaction, frame: &ViewportFrame) {
-        self.preview = clamp_viewport(self.preview, policy, frame);
+        let current = match &mut self.gesture {
+            GestureState::Idle => self.committed,
+            GestureState::WheelZooming { target, .. } => {
+                // The next frame (or an immediate reduced-motion settlement)
+                // must aim at a reachable viewport.
+                *target = clamp_viewport(*target, policy, frame);
+                self.preview
+            }
+            _ => self.preview,
+        };
+        self.preview = clamp_viewport(current, policy, frame);
     }
 
     /// Apply one gesture at `now_ms`. Returns whether the preview moved.
@@ -1084,11 +1094,22 @@ impl ViewportState {
             // direction (preserving exact +N/-N symmetry for short reversals),
             // and pivot from `preview` when reversing against a large backlog.
             let axis_ok = |zooms: bool, f: f64, cand: f64, cur: f64| {
-                !zooms || (f > 1.0 && cand > cur) || (f < 1.0 && cand < cur) || (f - 1.0).abs() <= 1e-12
+                !zooms
+                    || (f > 1.0 && cand > cur)
+                    || (f < 1.0 && cand < cur)
+                    || (f - 1.0).abs() <= 1e-12
             };
-            if axis_ok(policy.zooms_x(), fx, from_target.scale_x, self.preview.scale_x)
-                && axis_ok(policy.zooms_y(), fy, from_target.scale_y, self.preview.scale_y)
-            {
+            if axis_ok(
+                policy.zooms_x(),
+                fx,
+                from_target.scale_x,
+                self.preview.scale_x,
+            ) && axis_ok(
+                policy.zooms_y(),
+                fy,
+                from_target.scale_y,
+                self.preview.scale_y,
+            ) {
                 from_target
             } else {
                 clamp_viewport(
@@ -1220,6 +1241,7 @@ impl ViewportState {
                 last_step_ms,
                 last_input_ms,
             } => {
+                let target = clamp_viewport(target, policy, frame);
                 if motion.reduced {
                     self.preview = target;
                     self.velocity = Vec2::ZERO;

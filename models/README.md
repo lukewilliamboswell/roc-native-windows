@@ -21,6 +21,35 @@ runs its witness tests, then checks `allInvariants` in random simulations.
 The defaults are 2,000 samples and 40 steps. With Roc 0.1.0 on your path,
 you can also run `roc scripts/models.roc --` directly.
 
+### Replay the canvas witnesses against the host
+
+Use `--trace-dir` to save an ITF file for each named witness. The runner
+prefixes each filename with the model name. Use `--seed` to repeat a
+simulation with the same Quint version, backend and sample count.
+
+```powershell
+roc scripts/models.roc -- --seed 815656 --trace-dir build/quint-traces scene_canvas grid_columns toast_timers
+```
+
+When you include `scene_canvas` with `--trace-dir`, the runner invokes
+Cargo with `ROC_WINDOWS_QUINT_TRACES` set to the absolute path of that
+directory. The Rust tests use Node.js to read the two canvas
+witnesses and compare each host step's zoom state, events and cache counts
+with Quint. Ordinary test runs check the same sequences against the
+expected values in Rust.
+
+### Check zoom, clipping and column order with Apalache
+
+```powershell
+quint verify models/scene_canvas.qnt --init=wheelCacheInit --step=wheelCacheStep --invariant=wheelCacheInvariants --max-steps=6 --apalache-config=models/apalache-after.json
+quint verify models/grid_columns.qnt --init=allOrdersInit --invariant=allInvariants --max-steps=1 --apalache-config=models/apalache-after.json
+```
+
+The canvas check covers six transitions in the wheel and cache model.
+The grid check starts in each of the six column orders with each of the
+three editor positions. Every edit or drop must preserve the permutation
+and keep the editor attached to its column key.
+
 ## Write a model
 
 Match each `models/<subsystem>.qnt` filename to its module. Use doc comments
@@ -54,6 +83,8 @@ lock-free handle and reactor protocols.
 | `host_handles.qnt` | `host-handles` | `host-handles/tests/model.rs` | `host-handles/tests/loom.rs` |
 | `scene_input.qnt` | `host-scene` | `host-scene/tests/scene_input_model.rs` | none |
 | `scene_canvas.qnt` | `host-scene` (`canvas.rs`, `buffer.rs`, `viewport.rs`) | `host-scene/tests/scene_canvas_model.rs` | none |
+| `grid_columns.qnt` | `FluentDataGrid.roc` | Header, editor, row and export tests in `platform/FluentDataGrid.roc` | none |
+| `toast_timers.qnt` | `Dashboard.roc` | `examples/fluent/tests/specs/toast-lifetime.scm` | none |
 | `scene_collections.qnt` | `host-scene` | `host-scene/tests/virtual_scroll_model.rs`, `host-scene/tests/sticky_layout_model.rs` | none |
 | `scene_dnd.qnt` | `host-scene` | `host-scene/tests/drag_drop_model.rs` | none |
 
@@ -79,18 +110,12 @@ For bounded symbolic verification with Apalache, run
 
 `scene_overlay.qnt` and `scene_collections.qnt` are checked with Apalache
 to the depth that finishes in about ten minutes, with invariants checked
-once per step rather than after every candidate transition. Save this as
-an Apalache configuration file outside the repository, for example
-`apalache-after.json`:
-
-```json
-{ "checker": { "tuning": { "search.invariant.mode": "after" } } }
-```
+once per step. Both commands use the checked-in [Apalache configuration](apalache-after.json).
 
 | Model | Command | Depth | Time | Peak JVM memory |
 |---|---|---|---|---|
-| `scene_overlay.qnt` | `quint verify models/scene_overlay.qnt --invariant=allInvariants --max-steps=7 --apalache-config=apalache-after.json` | 7 steps | 5.5 min | 0.65 GB |
-| `scene_collections.qnt` | `quint verify models/scene_collections.qnt --invariant=allInvariants --max-steps=2 --apalache-config=apalache-after.json` | 2 steps | 1.3 min | 0.70 GB |
+| `scene_overlay.qnt` | `quint verify models/scene_overlay.qnt --invariant=allInvariants --max-steps=7 --apalache-config=models/apalache-after.json` | 7 steps | 5.5 min | 0.65 GB |
+| `scene_collections.qnt` | `quint verify models/scene_collections.qnt --invariant=allInvariants --max-steps=2 --apalache-config=models/apalache-after.json` | 2 steps | 1.3 min | 0.70 GB |
 
 Every conjunct of `allInvariants` holds in every state up to that depth.
 One step deeper does not fit: `scene_overlay.qnt` more than doubles per
@@ -109,6 +134,7 @@ in the current directory; delete it afterwards.
 | `models/window_ownership.qnt` | `SurfaceRegistry`, managed/legacy windows, owned `Ui.dialog` owner-disable balance, `Calendar` popups, focus restoration, and `close-request` draining (`host/src/surfaces.rs`, `host/src/modal.rs`, `host/src/window/mod.rs`) | `invOwnerDisableBalanced`, `invNoOrphanedModal`, `invNoOrphanedCalendar`, `invFocusOnLiveEnabledWindow`, `invCloseRequestsValid`, `invLastWindowClosesApp` |
 | `models/effect_pool.qnt` | Shared non-worker effect pool admission (`MAX_THREADS`, `WORKER_LIMIT`), queued-job cancellation, `Stop` handle abort protocol, streaming/one-shot delivery, and `raster_bridge` byte/job accounting; Roc worker jobs run on dedicated threads (`models/worker_preempt.qnt`) (`host/src/effects.rs`, `host/src/effects/{pool,http}.rs`, `host/src/raster_bridge.rs`) | `invThreadCeilingRespected`, `invNoSlotLeak`, `invStopProtocolSafe`, `invNoStaleAnswerAfterCancel`, `invAtMostOneTerminalOutcome`, `invRasterAccountingExact` |
 | `models/data_grid.qnt` | DataGrid active cell & rectangular selection, in-place editor row-identity tracking across sync mutations, queued Ctrl+V paste validation, and UIA table snapshot parity (`platform/FluentDataGrid.roc`, `host/crates/host-a11y/`) | `invSelectionInBounds`, `invEditorOnLiveEditableCell`, `invEditorFollowsRowIdentity`, `invPasteAtomic`, `invUiaSnapshotMatchesGrid` |
+| `models/grid_columns.qnt` | `GridController.move_column` in `platform/FluentDataGrid.roc`. Drop a column before or after another while editing. Use `--init=allOrdersInit --max-steps=1` to check every three-column order and editor position. | `allInvariants` checks that each key still appears once and the editor follows its key. |
 | `models/surface_input.qnt` | Pointer capture (`CaptureOnPress`, `WM_CAPTURECHANGED`), `LatestMove` coalescing, zone coordinate freshness, and IME composition vs controlled `value` sync & `ApplyValue` (`host/src/surface_input.rs`, `host/src/window/input_runtime.rs`, `host/src/view/focus.rs`, `host/crates/host-scene/src/text_edit.rs`) | `invCaptureNeverStuck`, `invCaptureTerminalProtocol`, `invCoalescingOrderAndFreshness`, `invImeCompositionSafe`, `invFocusAndRoutingValid` |
 | `models/shader_worker.qnt` | Background D3D11 shader worker, monotonic Hardware → WARP → fallback → diagnostic ladder on device loss, dynamic resize/texture-swap freshness, and `shader::ready()` semantics (`host/src/shader/{native,worker,d3d}.rs`) | `invFallbackLadderMonotonic`, `invFrameFreshness`, `invReadySemantics`, `invCleanUnmountAndShutdown`, `invBoundedCoalescing` |
 | `models/http_policy.qnt` | Exact `(scheme, host, port)` origin allowlist across redirects, header/body/redirect ceilings, fail-closed denial, WinHTTP child-before-parent handle closure vs `Stop`, and streaming/terminal delivery order (crate `host-policy`; its shell is `host/src/effects/http.rs`, and the origins are the grant sealed by `host/src/grants.rs`) | `invOriginAllowlistAndNoCredentialLeak`, `invCeilingsEnforced`, `invFailClosedDenial`, `invHandleLifetimeSafe`, `invStreamingAndTerminalOrder` |

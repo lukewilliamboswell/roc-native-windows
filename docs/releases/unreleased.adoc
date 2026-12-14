@@ -5,6 +5,29 @@
 
 See link:0.4.0.adoc[the 0.4.0 release notes] for changes in that version.
 
+== Update grids, text fields and toast timers
+
+* Give each `Ui.data_grid` a stable `id` unique within its window, such as
+  `id: "inventory"`. Two grids can now reuse row keys without sharing
+  accessibility cells. Dragging a column moves its heading, values and
+  summary together. CSV export follows the displayed order.
+* Use `on_submit` for Enter in `Ui.text_field` and
+  `Forms.masked_text_field`. Remove the old `on_commit` field on these
+  controls. A masked field submits a `MaskResult`. Moving the caret no
+  longer submits a value.
+* Pass the store cell directly to `Dashboard.auto_dismiss_toasts(cells.toasts)`.
+  Remove calls to `tick_elapsed` and `next_timeout_ms`. Each visible card
+  has its own timer. Use `queue.set_paused({ id, paused })` for custom
+  hover handling and `queue.dismiss_action("undo")` to retire a previous
+  Undo action. In Win32 specs, `advance-time` now delivers due one-shot timers.
+* Use `Ui.WindowFontProps` for a window's packaged font. Set
+  `size_scale_pct` on individual text or cell fonts to adjust their size.
+
+Canvas wheel zoom now settles when the zoom limits change mid-gesture.
+Zooming a layer with several clips preserves the clipped content. Decimal
+division reports overflow at the signed limit, and formatting large
+numbers preserves fractional digits.
+
 == Update chart selection handlers
 
 `Charts.ChartBehavior.on_select_mark` now receives

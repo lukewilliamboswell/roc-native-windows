@@ -232,17 +232,25 @@ push_toast : Str, Str, Dashboard.ToastSeverity -> Engine.Write(_)
 push_toast = |title, message, severity|
 	cells.toasts.update(|q| q.push({ title, message, severity }).0)
 
-push_undoable_theme_toast : Str -> Engine.Write(_)
-push_undoable_theme_toast = |label|
-	cells.toasts.update(
-		|q|
-			q.push({
-				title: "Applied ${label} theme",
-				message: "All Fluent 2 surface and @viz.* tokens updated.",
-				severity: Success,
-				action: Action({ key: "undo-theme", label: "Undo" }),
-			}).0,
-	)
+## Every theme command replaces the one available Undo action.
+apply_theme : Str, Str -> List(Engine.Write(_))
+apply_theme = |previous, theme| {
+	if (theme == previous) return []
+	label = GalleryData.find_theme(theme).label
+	[
+		cells.prev_theme.set(previous),
+		cells.appearance.update(|a| { ..a, theme }),
+		cells.toasts.update(
+			|q|
+				q.dismiss_action("undo-theme").push({
+					title: "Applied ${label} theme",
+					message: "All Fluent 2 surface and @viz.* tokens updated.",
+					severity: Success,
+					action: Action({ key: "undo-theme", label: "Undo" }),
+				}).0,
+		),
+	]
+}
 
 announce_polite : Str -> Engine.Write(_)
 announce_polite = |text|
@@ -292,8 +300,8 @@ shell_keymap = Engine.Keymap.prevent([
 	shortcut_forest,
 ])
 
-apply_palette_command : Str -> List(Engine.Write(_))
-apply_palette_command = |key| match key {
+apply_palette_command : GalleryData.AppearanceChoice, Str -> List(Engine.Write(_))
+apply_palette_command = |cur, key| match key {
 	"cat:tokens" => [cells.category.set("tokens"), announce_polite("Navigated to Tokens & Themes")]
 	"cat:basic-input" => [cells.category.set("basic-input"), announce_polite("Navigated to Basic Input")]
 	"cat:text-pickers" => [cells.category.set("text-pickers"), announce_polite("Navigated to Text & Pickers")]
@@ -301,12 +309,12 @@ apply_palette_command = |key| match key {
 	"cat:layout" => [cells.category.set("layout"), announce_polite("Navigated to Layout & Navigation")]
 	"cat:status-overlays" => [cells.category.set("status-overlays"), announce_polite("Navigated to Status & Overlays")]
 	"cat:graphics" => [cells.category.set("graphics"), announce_polite("Navigated to Graphics & Surfaces")]
-	"theme:default" => [cells.appearance.update(|a| { ..a, theme: "default" }), push_undoable_theme_toast("Windows 11 Default")]
-	"theme:iris" => [cells.appearance.update(|a| { ..a, theme: "iris" }), push_undoable_theme_toast("Iris")]
-	"theme:forest" => [cells.appearance.update(|a| { ..a, theme: "forest" }), push_undoable_theme_toast("Forest")]
-	"theme:amber" => [cells.appearance.update(|a| { ..a, theme: "amber" }), push_undoable_theme_toast("Amber")]
-	"theme:rose" => [cells.appearance.update(|a| { ..a, theme: "rose" }), push_undoable_theme_toast("Rose")]
-	"theme:slate" => [cells.appearance.update(|a| { ..a, theme: "slate" }), push_undoable_theme_toast("Slate")]
+	"theme:default" => apply_theme(cur.theme, "default")
+	"theme:iris" => apply_theme(cur.theme, "iris")
+	"theme:forest" => apply_theme(cur.theme, "forest")
+	"theme:amber" => apply_theme(cur.theme, "amber")
+	"theme:rose" => apply_theme(cur.theme, "rose")
+	"theme:slate" => apply_theme(cur.theme, "slate")
 	"mode:light" => [cells.appearance.update(|a| { ..a, mode: "light" }), push_toast("Light mode active", "Switched color scheme to Light.", Info)]
 	"mode:dark" => [cells.appearance.update(|a| { ..a, mode: "dark" }), push_toast("Dark mode active", "Switched color scheme to Dark.", Info)]
 	"density:compact" => [cells.appearance.update(|a| { ..a, density: "compact" }), push_toast("Compact density", "28 DIP compact spacing active.", Info)]
@@ -361,7 +369,7 @@ view = |initial_bp| {
 							key: "tray-iris",
 							label: Engine.const("Switch to Iris Theme"),
 							icon: IconGlyph(Star),
-							on_select: Engine.handle(|_| [cells.tray_menu_open.set(Bool.False), cells.appearance.update(|a| { ..a, theme: "iris" }), push_undoable_theme_toast("Iris")]),
+							on_select: Engine.handle_by(appearance, |cur, _| apply_theme(cur.theme, "iris").append(cells.tray_menu_open.set(Bool.False))),
 						}),
 						MenuSeparator,
 						MenuAction({
@@ -403,11 +411,12 @@ view = |initial_bp| {
 					queue: cells.toasts.signal(),
 					on_queue_change: Engine.handle(|q| [cells.toasts.set(q)]),
 					on_action: Engine.handle_by(
-						cells.prev_theme.signal(),
-						|prev, ev|
-							if ev.action_key == "undo-theme" {
+						{ prev: cells.prev_theme.signal(), queue: cells.toasts.signal() }.Signal,
+						|{ prev, queue }, ev|
+							if ev.action_key == "undo-theme" and queue.visible_items().any(|t| t.id == ev.id) {
 								[
 									cells.appearance.update(|a| { ..a, theme: prev }),
+									cells.toasts.update(|q| q.dismiss(ev.id)),
 									cells.overlay_status.set("Restored previous theme from toast."),
 									announce_polite("Restored previous theme"),
 								]
@@ -433,27 +442,15 @@ view = |initial_bp| {
 						appearance,
 						|cur, ev|
 							if ev.heard == shortcut_light {
-								apply_palette_command("mode:light")
+								apply_palette_command(cur, "mode:light")
 							} else if ev.heard == shortcut_dark {
-								apply_palette_command("mode:dark")
+								apply_palette_command(cur, "mode:dark")
 							} else if ev.heard == shortcut_inspector {
-								apply_palette_command("action:inspector")
+								apply_palette_command(cur, "action:inspector")
 							} else if ev.heard == shortcut_iris {
-								[
-									cells.prev_theme.set(cur.theme),
-									cells.appearance.update(|a| { ..a, theme: "iris" }),
-									cells.overlay_status.set("Shortcut: Applied Iris theme."),
-									push_undoable_theme_toast("Iris"),
-									announce_polite("Applied Iris theme"),
-								]
+								apply_theme(cur.theme, "iris").concat([cells.overlay_status.set("Shortcut: Applied Iris theme."), announce_polite("Applied Iris theme")])
 							} else if ev.heard == shortcut_forest {
-								[
-									cells.prev_theme.set(cur.theme),
-									cells.appearance.update(|a| { ..a, theme: "forest" }),
-									cells.overlay_status.set("Shortcut: Applied Forest theme."),
-									push_undoable_theme_toast("Forest"),
-									announce_polite("Applied Forest theme"),
-								]
+								apply_theme(cur.theme, "forest").concat([cells.overlay_status.set("Shortcut: Applied Forest theme."), announce_polite("Applied Forest theme")])
 							} else {
 								[]
 							},
@@ -495,7 +492,7 @@ view = |initial_bp| {
 						},
 					),
 				),
-				Dashboard.auto_dismiss_toasts(cells.toasts.signal(), |q| [cells.toasts.set(q)]),
+				Dashboard.auto_dismiss_toasts(cells.toasts),
 				Ui.announce(cells.announcement.signal()),
 				top_bar(),
 				Ui.divider({}),
@@ -516,7 +513,7 @@ view = |initial_bp| {
 					open: cells.palette_open.signal(),
 					on_open_change: Engine.handle(|open| [cells.palette_open.set(open)]),
 					commands: Engine.const(GalleryData.palette_commands),
-					on_execute: Engine.handle(apply_palette_command),
+					on_execute: Engine.handle_by(appearance, apply_palette_command),
 					placeholder: "Jump to a category, theme, density, or shell command...",
 				}),
 				content_dialog(),
@@ -594,11 +591,10 @@ top_bar = || {
 										{
 											label: "Theme",
 											selected: appearance.map(|a| Selected(a.theme)),
-											on_select: Engine.handle_by(
-												appearance,
-												|cur, sel| match sel {
+											on_select: Engine.handle(
+												|sel| match sel {
 													Selected(theme) => [
-														cells.prev_theme.set(cur.theme),
+														cells.toasts.update(|q| q.dismiss_action("undo-theme")),
 														cells.appearance.update(|a| { ..a, theme }),
 													]
 													NoSelection => []
@@ -686,27 +682,23 @@ top_bar = || {
 							icon: IconGlyph(Star),
 							on_press: Engine.handle_by(
 								appearance,
-								|cur, _| [
-									cells.prev_theme.set(cur.theme),
-									cells.appearance.update(|a| { ..a, theme: "iris" }),
-									push_undoable_theme_toast("Iris"),
-								],
+								|cur, _| apply_theme(cur.theme, "iris"),
 							),
 							items: [
 								MenuAction({
 									key: "split-forest",
 									label: Engine.const("Forest Theme"),
-									on_select: Engine.handle_by(appearance, |cur, _| [cells.prev_theme.set(cur.theme), cells.appearance.update(|a| { ..a, theme: "forest" }), push_undoable_theme_toast("Forest")]),
+									on_select: Engine.handle_by(appearance, |cur, _| apply_theme(cur.theme, "forest")),
 								}),
 								MenuAction({
 									key: "split-amber",
 									label: Engine.const("Amber Theme"),
-									on_select: Engine.handle_by(appearance, |cur, _| [cells.prev_theme.set(cur.theme), cells.appearance.update(|a| { ..a, theme: "amber" }), push_undoable_theme_toast("Amber")]),
+									on_select: Engine.handle_by(appearance, |cur, _| apply_theme(cur.theme, "amber")),
 								}),
 								MenuAction({
 									key: "split-default",
 									label: Engine.const("Windows 11 Default"),
-									on_select: Engine.handle_by(appearance, |cur, _| [cells.prev_theme.set(cur.theme), cells.appearance.update(|a| { ..a, theme: "default" }), push_undoable_theme_toast("Windows 11 Default")]),
+									on_select: Engine.handle_by(appearance, |cur, _| apply_theme(cur.theme, "default")),
 								}),
 							],
 						}),
@@ -2153,6 +2145,7 @@ collections_page = || {
 						],
 					),
 					Ui.data_grid({
+						id: "gallery",
 						label: "Component quality metrics",
 						controller: cells.metrics_grid,
 						source: TableSource({
@@ -2892,10 +2885,10 @@ status_overlays_page = || {
 										"Theme actions",
 										{ tooltip: Engine.const("Open dropdown action menu") },
 										[
-											MenuAction({ key: "iris", label: Engine.const("Switch to Iris"), shortcut: "Ctrl+1", on_select: Engine.handle(|_| [cells.appearance.update(|a| { ..a, theme: "iris" }), cells.overlay_status.set("Menu: Applied Iris theme."), push_undoable_theme_toast("Iris"), announce_polite("Applied Iris theme")]) }),
-											MenuAction({ key: "forest", label: Engine.const("Switch to Forest"), shortcut: "Ctrl+2", on_select: Engine.handle(|_| [cells.appearance.update(|a| { ..a, theme: "forest" }), cells.overlay_status.set("Menu: Applied Forest theme."), push_undoable_theme_toast("Forest"), announce_polite("Applied Forest theme")]) }),
+											MenuAction({ key: "iris", label: Engine.const("Switch to Iris"), shortcut: "Ctrl+1", on_select: Engine.handle_by(cells.appearance.signal(), |cur, _| apply_theme(cur.theme, "iris").concat([cells.overlay_status.set("Menu: Applied Iris theme."), announce_polite("Applied Iris theme")])) }),
+											MenuAction({ key: "forest", label: Engine.const("Switch to Forest"), shortcut: "Ctrl+2", on_select: Engine.handle_by(cells.appearance.signal(), |cur, _| apply_theme(cur.theme, "forest").concat([cells.overlay_status.set("Menu: Applied Forest theme."), announce_polite("Applied Forest theme")])) }),
 											MenuSeparator,
-											MenuAction({ key: "reset", label: Engine.const("Reset to Windows 11 Default"), on_select: Engine.handle(|_| [cells.appearance.set(initial_appearance), cells.overlay_status.set("Menu: Restored Windows 11 Default."), announce_polite("Restored Windows 11 Default theme")]) }),
+											MenuAction({ key: "reset", label: Engine.const("Reset to Windows 11 Default"), on_select: Engine.handle(|_| [cells.appearance.set(initial_appearance), cells.toasts.update(|q| q.dismiss_action("undo-theme")), cells.overlay_status.set("Menu: Restored Windows 11 Default."), announce_polite("Restored Windows 11 Default theme")]) }),
 										],
 									),
 									Ui.button(

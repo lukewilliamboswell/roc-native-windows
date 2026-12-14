@@ -4,7 +4,7 @@ Build desktop apps for Windows x64 and ARM64 in Roc. [Roc Signals](https://githu
 
 ## Create a Reading List app
 
-You can build the installer on Windows, macOS or Linux. Install [Roc 0.1.0](https://github.com/roc-lang/roc/releases/tag/0.1.0) as `roc`. On the [platform releases page](https://github.com/lukewilliamboswell/roc-native-windows/releases), copy the link to the CLI bundle whose name starts with `windows-` and ends in `.tar.zst`.
+You can build the installer on Windows, macOS or Linux. Install [Roc 0.1.0](https://github.com/roc-lang/roc/releases/tag/0.1.0) as `roc`. Find the matching [platform release](https://github.com/lukewilliamboswell/roc-native-windows/releases) and copy its `windows-VERSION-HASH.tar.zst` link.
 
 Run these commands in PowerShell. Paste the link when prompted.
 
@@ -70,17 +70,17 @@ To try an example on Windows, follow the [checkout setup](docs/contributing.adoc
   </tr>
   <tr>
     <td width="33%" valign="top">
-      <a href="examples/operating-review/"><img src="docs/images/operating-review.png" width="100%" alt="Trace a freight overrun from the forecast to operating profit."></a><br>
+      <a href="examples/operating-review/"><img src="docs/images/operating-review.png" width="100%" alt="Operating Review source"></a><br>
       <a href="examples/operating-review/"><strong>Operating Review</strong></a><br>
       Trace a freight overrun from the forecast to operating profit.
     </td>
     <td width="33%" valign="top">
-      <a href="examples/portfolio-review/"><img src="docs/images/portfolio-review.png" width="100%" alt="Follow 3,100 parcels through two depots and inspect a selected route."></a><br>
+      <a href="examples/portfolio-review/"><img src="docs/images/portfolio-review.png" width="100%" alt="Portfolio Review source"></a><br>
       <a href="examples/portfolio-review/"><strong>Portfolio Review</strong></a><br>
       Follow 3,100 parcels through two depots and inspect a selected route.
     </td>
     <td width="33%" valign="top">
-      <a href="examples/service-operations/"><img src="docs/images/service-operations.png" width="100%" alt="Trace a stock recount and the hand-off to dispatch."></a><br>
+      <a href="examples/service-operations/"><img src="docs/images/service-operations.png" width="100%" alt="Service Operations source"></a><br>
       <a href="examples/service-operations/"><strong>Service Operations</strong></a><br>
       Trace a stock recount and the hand-off to dispatch.
     </td>

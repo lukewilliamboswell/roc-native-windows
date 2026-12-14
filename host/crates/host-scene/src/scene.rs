@@ -237,6 +237,9 @@ pub struct SceneNode {
     pub abs_rect: Rect,
     /// Active sticky offset applied relative to `base_abs_rect` (and ancestor sticky shifts).
     pub sticky_offset: (f64, f64),
+    /// Width of the synchronized cells pinned between this cell and its edge.
+    /// Used only for an automatic horizontal inset.
+    grid_pin_inset: f64,
     /// Whether this sticky node is currently clamped against each edge.
     pub is_stuck_top: bool,
     pub is_stuck_bottom: bool,
@@ -331,6 +334,7 @@ impl SceneNode {
             base_abs_rect: Rect::ZERO,
             abs_rect: Rect::ZERO,
             sticky_offset: (0.0, 0.0),
+            grid_pin_inset: 0.0,
             is_stuck_top: false,
             is_stuck_bottom: false,
             is_stuck_left: false,
@@ -3053,9 +3057,7 @@ impl Scene {
         self.emit_size_events(&taffy, &id_map);
     }
 
-    /// Re-clamp idle `bounds:clamp` canvases against their updated content
-    /// rects after layout (handles initial mount before first layout as well as
-    /// window/split-pane resizes).
+    /// A new content rect can move the pan bounds even during a wheel zoom.
     fn reclamp_canvas_viewports(&mut self, id_map: &HashMap<NodeId, taffy::NodeId>) {
         let mut canvases: Vec<NodeId> = id_map
             .keys()
@@ -3069,7 +3071,7 @@ impl Scene {
         canvases.sort_unstable();
         for id in canvases {
             self.with_viewport(id, |state, policy, _, frame, _, _| {
-                if !frame.has_layout() || state.gesture.is_live() {
+                if !frame.has_layout() {
                     return false;
                 }
                 let before = state.preview;
@@ -3503,6 +3505,7 @@ impl Scene {
             };
             node.local_rect = local;
             node.base_abs_rect = abs;
+            node.grid_pin_inset = 0.0;
             node.sticky_offset = (0.0, 0.0);
             node.is_stuck_top = false;
             node.is_stuck_bottom = false;
@@ -3826,6 +3829,32 @@ impl Scene {
             enclosing_scroll
         };
 
+        // The final layout includes intrinsic sizes, resize overrides and flex
+        // distribution. Cache the two prefix sums here so scrolling remains
+        // linear in sticky descendants, even with many pinned columns.
+        if self.nodes[&node_id].has_sticky_children
+            && self.nodes[&node_id].layout_props.is_grid()
+            && enclosing_scroll.is_some_and(|id| self.nodes[&id].layout_props.grid_sync)
+        {
+            let mut left = 0.0;
+            let mut right = 0.0;
+            for id in &children {
+                if let Some(cell) = self.nodes.get_mut(id)
+                    && cell.layout_props.sticky.left
+                {
+                    cell.grid_pin_inset = left;
+                    left += cell.local_rect.width();
+                }
+            }
+            for id in children.iter().rev() {
+                if let Some(cell) = self.nodes.get_mut(id)
+                    && cell.layout_props.sticky.right
+                {
+                    cell.grid_pin_inset = right;
+                    right += cell.local_rect.width();
+                }
+            }
+        }
         for cid in children {
             self.collect_sticky_dfs(cid, next_scroll, scroll_nodes);
         }
@@ -3882,12 +3911,13 @@ impl Scene {
         // 2. Clamp in pre-order (ancestors like sticky-top header resolve before
         // sticky-left cells inside them).
         for (sid, old_off) in prev_offsets {
-            let Some((sticky, inset, base, parent_id)) = self.nodes.get(&sid).map(|n| {
+            let Some((sticky, inset, base, parent_id, pin_inset)) = self.nodes.get(&sid).map(|n| {
                 (
                     n.layout_props.sticky,
                     n.layout_props.inset,
                     n.abs_rect,
                     n.parent,
+                    n.grid_pin_inset,
                 )
             }) else {
                 continue;
@@ -3904,17 +3934,16 @@ impl Scene {
                 None => scroll_cb,
             };
 
-            let resolve_inset = |lpa: taffy::style::LengthPercentageAuto, ref_len: f64| -> f64 {
-                use taffy::MaybeResolve;
-                f64::from(
+            let resolve_inset =
+                |lpa: taffy::style::LengthPercentageAuto, ref_len: f64, auto: f64| {
+                    use taffy::MaybeResolve;
                     lpa.maybe_resolve(Some(ref_len as f32), |_, _| 0.0)
-                        .unwrap_or(0.0),
-                )
-            };
-            let inset_top = resolve_inset(inset[0], scroll_v.height());
-            let inset_right = resolve_inset(inset[1], scroll_v.width());
-            let inset_bottom = resolve_inset(inset[2], scroll_v.height());
-            let inset_left = resolve_inset(inset[3], scroll_v.width());
+                        .map_or(auto, f64::from)
+                };
+            let inset_top = resolve_inset(inset[0], scroll_v.height(), 0.0);
+            let inset_right = resolve_inset(inset[1], scroll_v.width(), pin_inset);
+            let inset_bottom = resolve_inset(inset[2], scroll_v.height(), 0.0);
+            let inset_left = resolve_inset(inset[3], scroll_v.width(), pin_inset);
 
             let mut sticky_dy = 0.0_f64;
             if sticky.top {
@@ -5818,8 +5847,9 @@ impl Scene {
             .collect();
         for id in canvases {
             self.with_viewport(id, |state, _, _, _, _, out| {
+                let before = state.preview;
                 state.set_reduced_motion(on, out);
-                false
+                before != state.preview
             });
         }
     }
@@ -8164,11 +8194,7 @@ fn classify_sync_track(track: taffy::style::TrackSizingFunction, avail_w: f32) -
     }
 }
 
-fn hash_sync_spec(
-    tracks: &[taffy::style::TrackSizingFunction],
-    scale: f32,
-    font_rev: u64,
-) -> u64 {
+fn hash_sync_spec(tracks: &[taffy::style::TrackSizingFunction], scale: f32, font_rev: u64) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     tracks.len().hash(&mut h);
@@ -8313,11 +8339,7 @@ fn measure_subtree_max_content_width(
 
 /// Resolve synchronized pixel track widths from column kinds, watermarks, and
 /// available inner width `avail_w`.
-fn distribute_synced_columns(
-    kinds: &[SyncColTrack],
-    watermarks: &[f32],
-    avail_w: f32,
-) -> Vec<f32> {
+fn distribute_synced_columns(kinds: &[SyncColTrack], watermarks: &[f32], avail_w: f32) -> Vec<f32> {
     let n = kinds.len();
     let mut widths = vec![0.0f32; n];
     let mut sum_fixed_and_fit = 0.0f32;
@@ -8363,10 +8385,13 @@ fn distribute_synced_columns(
                 if total_fr <= 0.0 || active.is_empty() {
                     break;
                 }
+                // All shares in one pass use the same budget and total weight.
+                // Deducting a minimum early would bias the later columns.
+                let budget = remaining;
                 let mut locked_any = false;
                 active.retain(|&j| {
                     if let SyncColTrack::Flex { min_px, fr } = kinds[j] {
-                        let share = remaining * (fr / total_fr);
+                        let share = budget * (fr / total_fr);
                         if share < min_px {
                             widths[j] = min_px;
                             remaining = (remaining - min_px).max(0.0);
@@ -8465,9 +8490,14 @@ fn resolve_synced_grid_columns(
             .iter()
             .map(|&t| classify_sync_track(t, avail_w))
             .collect();
-        if !kinds
-            .iter()
-            .any(|k| matches!(k, SyncColTrack::FitContent { .. }))
+        let scrolls_x = matches!(
+            nodes[&scope_id].scroll_props.axis,
+            ScrollAxis::X | ScrollAxis::Both
+        );
+        if !scrolls_x
+            && !kinds
+                .iter()
+                .any(|k| matches!(k, SyncColTrack::FitContent { .. }))
         {
             continue;
         }
@@ -8523,6 +8553,12 @@ fn resolve_synced_grid_columns(
                 && let Ok(mut style) = taffy.style(tid).cloned()
             {
                 style.grid_template_columns = locked_tracks.clone();
+                // Scroll extent comes from the row box, not its overflowing
+                // children. Include the full track width in horizontal grids.
+                if scrolls_x {
+                    style.min_size.width =
+                        taffy::style_helpers::length(resolved.iter().sum::<f32>());
+                }
                 let _ = taffy.set_style(tid, style);
                 any_changed = true;
             }
@@ -10059,6 +10095,77 @@ mod state_paint_tests {
     }
 
     #[test]
+    fn synced_grid_flex_minimum_does_not_bias_later_columns() {
+        let fit = SyncColTrack::FitContent {
+            min_px: 20.0,
+            max_px: None,
+        };
+        let fill = |min_px| SyncColTrack::Flex { min_px, fr: 1.0 };
+        for wide in 1..=3 {
+            let mut tracks = [fit, fill(80.0), fill(80.0), fill(80.0)];
+            tracks[wide] = fill(180.0);
+            let mut expected = [100.0, 90.0, 90.0, 90.0];
+            expected[wide] = 180.0;
+            assert_eq!(
+                distribute_synced_columns(&tracks, &[100.0], 460.0),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn synced_grid_pins_stack_at_measured_widths_across_header_body_and_summary() {
+        let mut scene = Scene::new();
+        let viewport = NodeId(1);
+        scene.create_node(viewport, NodeKind::Scroll);
+        scene.set_attr(viewport, "scroll-axis", "both");
+        scene.set_attr(viewport, "scrollbar-mode", "hidden");
+        scene.set_attr(viewport, "layout-grid-sync", "true");
+        scene.set_attr(viewport, "layout-dir", "column");
+        scene.set_attr(viewport, "layout-w", "350");
+        scene.set_attr(viewport, "layout-h", "140");
+        let rows = [NodeId(10), NodeId(20), NodeId(30)];
+        for row in rows {
+            scene.create_node(row, NodeKind::Box);
+            scene.set_attr(row, "layout-display", "grid");
+            scene.set_attr(
+                row,
+                "layout-grid-tracks",
+                "minmax(83px,max-content) 40px 400px 54px 72px",
+            );
+            scene.set_attr(row, "layout-w", "100%");
+            scene.set_attr(row, "layout-h", "32");
+            let cells = [1, 2, 3, 4, 5].map(|i| NodeId(row.0 + i));
+            for (cell, pin) in cells
+                .into_iter()
+                .zip(["left", "left", "", "right", "right"])
+            {
+                scene.create_node(cell, NodeKind::Box);
+                scene.set_attr(cell, "layout-sticky", pin);
+            }
+            scene.set_children(row, &cells);
+        }
+        scene.set_attr(rows[0], "layout-sticky", "top");
+        scene.set_attr(rows[2], "layout-sticky", "bottom");
+        scene.set_children(viewport, &rows);
+        scene.set_root(Some(viewport));
+        scene.layout(350.0, 140.0, 1.0);
+        scene.scroll_to(viewport, 150.0, 0.0);
+        assert_eq!(
+            scene.node(viewport).unwrap().scroll_x,
+            150.0,
+            "viewport {:?}, content {}, row {:?}",
+            scene.node(viewport).unwrap().abs_rect,
+            scene.node(viewport).unwrap().content_w,
+            scene.node(rows[0]).unwrap().abs_rect
+        );
+        for row in rows {
+            let x = |i| scene.node(NodeId(row.0 + i)).unwrap().abs_rect.x0;
+            assert_eq!([x(1), x(2), x(4), x(5)], [0.0, 83.0, 224.0, 278.0]);
+        }
+    }
+
+    #[test]
     fn synced_grid_columns_fit_pills_align_header_and_rows_and_clamp_narrow() {
         let mut scene = Scene::new();
         let viewport = NodeId(1);
@@ -10190,7 +10297,10 @@ mod state_paint_tests {
         // Narrow viewport clamps fit-content columns cleanly without exceeding 200 DIP.
         scene.layout(200.0, 200.0, 1.0);
         let h2_narrow = scene.node(h2).unwrap().abs_rect;
-        assert!(h2_narrow.x1 <= 200.5, "narrow table stays within viewport: {h2_narrow:?}");
+        assert!(
+            h2_narrow.x1 <= 200.5,
+            "narrow table stays within viewport: {h2_narrow:?}"
+        );
     }
 
     #[test]
@@ -10347,7 +10457,10 @@ mod state_paint_tests {
         // Outer window scroll has 696 DIP (720 - 24 status bar) and ZERO vertical overflow.
         let scroll_rect = scene.node(scroll).unwrap().abs_rect;
         assert!((scroll_rect.height() - 696.0).abs() < 0.5);
-        assert_eq!(Scene::scroll_max_offsets(scene.node(scroll).unwrap()).1, 0.0);
+        assert_eq!(
+            Scene::scroll_max_offsets(scene.node(scroll).unwrap()).1,
+            0.0
+        );
 
         // Canvas and micro-footer fit completely inside the visible 696 DIP workspace.
         let canvas_rect = scene.node(canvas).unwrap().abs_rect;

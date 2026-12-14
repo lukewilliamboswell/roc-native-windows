@@ -113,13 +113,11 @@ Worker := [].{
 	##   `Lost(ResourceLimit)` includes file attachment limits on a request or job.
 	Error(error) : [Failed(error), NotGranted, Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)]
 
-	## The error of a task that cannot fail: a type with no values.
-	## `Worker.Task(Str, U64, Worker.Never)` declares a task that always
-	## answers `Ok`, and a `match` on its `result` needs no `Failed` arm.
-	## (The empty union `[]` says the same, but `Wire` derives no codec for
-	## it, so a task's error is never `[]`.)
 	# TODO: remove handwritten codecs once upstream `Wire` (roc-signals) /
 	# compiler derivation supports the empty union `[]` directly.
+	## Use this error type when the task always returns `Ok`. For instance,
+	## `Worker.Task(Str, U64, Worker.Never)` needs no `Failed` branch.
+	## Platform failures such as `Timeout` can still occur.
 	Never := [].{
 
 		## Equal, vacuously: there are no values to compare.
@@ -341,11 +339,11 @@ Worker := [].{
 		read_capacity_outcome,
 	)
 
-	## How a resource that follows a task stands, in one match: no job asked
-	## for yet (`Unasked`), a job `Working`, its answer, or why there is
-	## none: the task's own error (`Failed`) beside the platform's.
 	# Tracking upstream roc-signals support for per-job Waiting([Cpu, Memory]) /
 	# Running states in resources: https://github.com/lukewilliamboswell/roc-signals/issues/327
+	## Follow a job from `Unasked` through `Working` to its result.
+	## `Failed(error)` carries the task's error. Platform failures such
+	## as `Timeout` and `NotGranted` have their own tags.
 	Status(output, error) : [Unasked, Working, Answered(output), Failed(error), NotGranted, Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)]
 
 	## A worker resource's value as a [Status], so a view matches one flat union
@@ -454,24 +452,27 @@ Worker := [].{
 		result = |t, res| frame_of(WorkerRuntime.stream_outcome(res), t.receive_update, t.receive)
 	}
 
-	## The streaming task a props record describes:
+	## Create a task that sends a sequence of updates. This one counts from zero.
 	##
 	## ```roc
+	## ticks : Worker.StreamTask(U64, U64, Worker.Never)
 	## ticks = Worker.stream({
 	## 	name: "example.org/clock/ticks",
-	## 	run!: |count| {
-	## 		ticking = Stream.custom(0.U64, Ok(count), |n| if (n >= count) Err(NoMore) else Ok((Ok(n), n + 1)))
-	## 		# A lambda, not a named function: `map` takes an effectful one.
-	## 		Ok(ticking.map(|tick| labelled(tick)))
-	## 	},
+	## 	run!: |count| Ok(
+	## 		Stream.custom(
+	## 			0.U64,
+	## 			Ok(count),
+	## 			|n| if (n >= count) Err(NoMore) else Ok((Ok(n), n + 1)),
+	## 		),
+	## 	),
 	## })
 	## ```
 	##
-	## A job runs `run!` on its input and then pulls the stream it answers
-	## one item at a time, inside the job, sending each update to the page
-	## as it comes. The stream running out ends the job. The input, the
-	## updates and the error must be `Wire.Sendable`; an update carries no
-	## files (one that holds a file is a contract error in the job).
+	## Register `ticks.registration()` with `with_workers` and grant
+	## `Grants.workers`. The job sends each item to the app in order and
+	## ends when the stream runs out or returns an error. Inputs, updates
+	## and errors must implement `Advanced.Wire.Sendable`. Sending a file
+	## handle in an update stops the job with a contract error.
 	stream : StreamProps(input, update, error) -> StreamTask(input, update, error)
 		where [input.Wire.Sendable, update.Wire.Sendable, error.Wire.Sendable]
 	stream = |props| {

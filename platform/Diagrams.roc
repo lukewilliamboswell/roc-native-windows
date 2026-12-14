@@ -107,10 +107,12 @@ Diagrams := [].{
 		)
 	}
 
-	## Follow the primary organisation tree, then place dashed reporting
-	## relationships on the same cards. Reserve the reports-to/ key prefix
-	## for primary relationships. Data rows list people first, then links.
+	## Organisations grow downwards by default. Reserve the `reports-to/`
+	## key prefix for primary reporting lines.
 	OrganisationProps := { title : Str, root : Str, nodes : List(DiagramLayout.Node), secondary : List(DiagramGraph.ReportingLink) ?? [], collapsed : List(Str) ?? [], direction : DiagramLayout.Direction ?? TopDown, revision : U64 ?? 0 }
+
+	## Draw the primary hierarchy and overlay dashed secondary links. The table lists people before links.
+	## A secondary link naming an unknown person returns `MissingNode`.
 	organisation : OrganisationProps -> Try(Viz.Plan, Error)
 	organisation = |props| {
 		layout = DiagramGraph.reporting({ root: props.root, nodes: props.nodes, direction: props.direction, collapsed: props.collapsed }, props.secondary)?
@@ -127,8 +129,14 @@ Diagrams := [].{
 	## A threshold belongs to the upper interval. The range is closed at
 	## both ends, including a threshold set to the maximum.
 	Axis : { label : Str, min : F64, max : F64, threshold : F64 }
+
+	## Use the same key for the plotted point and the row it represents.
 	Candidate : { key : Str, label : Str, x : F64, y : F64 }
+
+	## The first half names the x band and the second names the y band. A value on a threshold counts as high.
 	Quadrant : [LowLow, LowHigh, HighLow, HighHigh]
+
+	## Set a threshold for each axis. Use `Measured` for observations or keep `Judgement` for assessments.
 	QuadrantProps := {
 		title : Str,
 		items : List(Candidate),
@@ -296,6 +304,7 @@ Diagrams := [].{
 		Ok(drawing(result, { title: props.title, highlight: props.highlight, revision: props.revision }))
 	}
 
+	## Highlight keys from an impact trace and keep the existing layout.
 	DrawingProps := { title : Str, highlight : List(Str) ?? [], revision : U64 ?? 0 }
 
 	## Call separately to highlight an impact trace without relaying out
@@ -404,10 +413,8 @@ Diagrams := [].{
 		Viz.Plan.{ title: props.title, width: placed.width.to_f32_wrap(), height: placed.height.to_f32_wrap(), revision: props.revision, description: "${placed.cards.len().to_str()} steps and ${placed.links.len().to_str()} links. Dashed arrows show return paths or secondary relationships.", rows: $rows, columns: ["Role", "Owner", "Detail"], marks: $marks, issues }
 	}
 
-	## Map each step to the lane named by its owner. Return links travel
-	## against source order. Supply waits in milliseconds to group the table
-	## by team and highlight every tie for the longest observed wait.
-	## Use Graph.owner_steps for a list when the full diagram cannot fit.
+	## Supply waits in milliseconds to group rows by team and highlight
+	## every tie for the longest positive wait.
 	SwimlaneProps := {
 		title : Str,
 		nodes : List(DiagramGraph.Vertex),
@@ -417,6 +424,8 @@ Diagrams := [].{
 		revision : U64 ?? 0,
 	}
 
+	## Arrange steps by owner in order of first appearance. A step without an owner returns `MissingOwner`.
+	## If placement fails, `Graph.owner_steps` can still supply the ordered list.
 	swimlanes : SwimlaneProps -> Try(Viz.Plan, Error)
 	swimlanes = |props| {
 		graph = { nodes: props.nodes, edges: props.edges }
@@ -462,6 +471,7 @@ Diagrams := [].{
 		revision : U64 ?? 0,
 	}
 
+	## Draw subsystems as nested groups. An unknown parent or card owner returns `MissingOwner`.
 	architecture : ArchitectureProps -> Try(Viz.Plan, Error)
 	architecture = |props| {
 		result = DiagramGraph.architecture({ nodes: props.nodes, edges: props.edges }, { groups: props.groups, direction: props.direction })?
@@ -481,6 +491,7 @@ Diagrams := [].{
 		revision : U64 ?? 0,
 	}
 
+	## Lay out the network after collapsing the requested owners. More than 2,048 nodes, 8,192 edges or 512 iterations returns `TooLarge`.
 	network : NetworkProps -> Try(Viz.Plan, Error)
 	network = |props| {
 		input = { nodes: props.nodes, edges: props.edges }
@@ -521,6 +532,8 @@ Diagrams := [].{
 
 	## Replay accepted transitions to drive an event list or an inspector.
 	Machine : DiagramState
+
+	## List accepted transition keys in order, including repeats. An empty history starts at the initial state.
 	TransitionProps := {
 		title : Str,
 		model : DiagramState.Model,
@@ -560,10 +573,13 @@ Diagrams := [].{
 		Ok({ ..plan, rows, columns: plan.columns.append("Status"), issues: plan.issues.concat(issues), description: "Current state ${current}. ${run.available.len().to_str()} possible transitions. Dashed arrows indicate return paths." })
 	}
 
-	## A sequence is already in chronological order. Set a time string to
-	## show local timestamps or leave it blank for ordinal event numbers.
+	## A named lifeline. Use its key as a message source or destination.
 	Participant : { key : Str, label : Str }
+
+	## Set `time` to show a timestamp in place of the event number. `Reply` draws a dashed arrow.
 	Message := { key : Str, source : Str, target : Str, label : Str, time : Str ?? "", style : [Call, Reply] ?? Call }
+
+	## List up to 512 participants in display order and up to 8,192 messages in chronological order.
 	SequenceProps := { title : Str, participants : List(Participant), messages : List(Message), revision : U64 ?? 0 }
 
 	## Lifelines follow participant order. Arrows preserve message direction
@@ -654,10 +670,10 @@ Diagrams := [].{
 		)
 	}
 
-	## Reuse Gantt task identifiers as decimal business keys. Group numbers
-	## become lane owners. The schedule uses the original UTC timestamps.
+	## Use the elapsed calendar by default or supply a working calendar for the roadmap.
 	GanttInput := { title : Str, tasks : List(Charts.GanttTask), dependencies : List(Charts.GanttDependency) ?? [], calendar : DiagramSchedule.Calendar ?? Elapsed }
 
+	## Convert numeric task IDs to decimal keys and group numbers to owners. Timestamps stay in UTC milliseconds.
 	from_gantt : GanttInput -> DiagramSchedule.Props
 	from_gantt = |props| {
 		tasks = props.tasks.map(

@@ -59,7 +59,7 @@ SystemFacts := {
 	## High Contrast wire field decoding error.
 	HighContrastError : [InvalidFormat(Str), WrongColorCount(U64), InvalidColor(PaletteSlot, RgbaError)]
 
-	## Wire decoding error for [SystemFacts].
+	## Why the current Windows appearance settings could not be decoded.
 	DecodeError : [
 		WrongFieldCount(U64),
 		UnknownScheme(Str),
@@ -132,7 +132,7 @@ SystemFacts := {
 		"${scheme_word};${hc_word};${accent_word};${dpi_word};${motion_word};${font_word}"
 	}
 
-	## Decode the host wire format back into [SystemFacts].
+	## Read `SystemFacts` from the appearance event. Invalid fields return a typed error.
 	decode : Str -> Try(SystemFacts, DecodeError)
 	decode = |wire| {
 		parts = wire.split_on(";")

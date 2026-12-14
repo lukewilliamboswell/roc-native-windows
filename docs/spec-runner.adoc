@@ -297,9 +297,11 @@ and answers it explicitly.
 Held effects are numbered in issue order, starting at one. Use
 `expect-pending-effects` and `expect-cancelled` to inspect them.
 Use `fail-http` to stage a failure. Advance virtual time with
-`advance-time` to exercise HTTP timeouts. Trigger a one-shot timer or
-matching interval with `fire-timer` or `tick-interval`. Inspect a period
-with `expect-interval`.
+`advance-time` to exercise HTTP timeouts and deliver all one-shot timers
+due on the monotonic clock. Each timer counts from its own start. Timers
+created while handling a delivery wait for the next advance. Use
+`fire-timer` to trigger the first matching timer early. Use `tick-interval`
+to deliver interval ticks and `expect-interval` to inspect a period.
 
 `(tick-interval 1000)` delivers each live 1000 ms interval's tick and
 pumps after each one, so every tick is its own turn and its own native

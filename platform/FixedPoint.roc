@@ -61,7 +61,7 @@ FixedPoint := [].{
 			Ok(Decimal.{ unscaled: diff, scale: target })
 		}
 
-		## Exact checked multiplication, rounding to `max(a.scale, b.scale)` if combined scale exceeds 18.
+		## Exact checked multiplication, rounding to 18 places if the combined scale exceeds 18.
 		mul : Decimal, Decimal, RoundingMode -> Try(Decimal, [Overflow])
 		mul = |a, b, mode| {
 			prod = checked_mul_i128(a.unscaled, b.unscaled)?
@@ -91,6 +91,9 @@ FixedPoint := [].{
 					return Err(Overflow)
 				}
 				num = scale_up_i128(a.unscaled, shift.to_u8_wrap()) ? |_| Overflow
+				if num == i128_min and b.unscaled == -1 {
+					return Err(Overflow)
+				}
 				Ok(Decimal.{ unscaled: div_round_i128(num, b.unscaled, mode), scale: target_scale })
 			} else {
 				den_shift = (0 - shift).to_u8_wrap()
@@ -115,17 +118,16 @@ FixedPoint := [].{
 					} else {
 						Eq
 					}
-				Err(_) => {
-					fa = a.to_f64()
-					fb = b.to_f64()
-					if fa < fb {
-						Lt
-					} else if fa > fb {
+				# Only the lower-scale operand needed multiplication. Its scaled
+				# value now lies beyond the entire range of the other operand.
+				Err(Overflow) =>
+					if a.scale < b.scale {
+						if (a.unscaled < 0) Lt else Gt
+					} else if b.unscaled < 0 {
 						Gt
 					} else {
-						Eq
+						Lt
 					}
-				}
 			}
 		}
 
@@ -144,9 +146,6 @@ FixedPoint := [].{
 		is_eq = |a, b| a.unscaled == b.unscaled and a.scale == b.scale
 	}
 
-	## Accumulate one validated digit when parsing a positive magnitude.
-	append_digit : I128, I128 -> Try(I128, [Overflow])
-	append_digit = |value, digit| checked_add_i128(checked_mul_i128(value, 10)?, digit)
 }
 
 i128_max : I128
@@ -227,12 +226,13 @@ div_round_i128 = |num, den, mode| {
 		return q
 	}
 	neg_res = (num < 0) != (den < 0)
-	abs_r = if (r < 0) 0 - r else r
-	abs_d = if (den < 0) 0 - den else den
-	# Compare 2 * abs_r vs abs_d without overflow: abs_r >= abs_d - abs_r
-	cmp = if abs_r > abs_d - abs_r {
+	# Keep both magnitudes negative so the minimum I128 is representable.
+	# Compare |r| to |den| - |r| without doubling the remainder.
+	neg_r = if (r > 0) 0 - r else r
+	neg_d = if (den > 0) 0 - den else den
+	cmp = if neg_r < neg_d - neg_r {
 		Gt
-	} else if abs_r < abs_d - abs_r {
+	} else if neg_r > neg_d - neg_r {
 		Lt
 	} else {
 		Eq
@@ -306,4 +306,21 @@ abs_i128_digits = |n| {
 		$out = $out.append($rev.get($idx) ?? '0')
 	}
 	Str.from_utf8($out) ?? "0"
+}
+
+## Division reports an unrepresentable quotient and rounds tiny negative ratios to zero.
+expect {
+	minimum = FixedPoint.Decimal.from_parts({ unscaled: i128_min, scale: 0 })?
+	one = FixedPoint.Decimal.from_i64(1, 0)
+	tiny = one.div(minimum, 0, HalfEven)?
+	tiny.unscaled == 0 and minimum.div(FixedPoint.Decimal.from_i64(-1, 0), 0, HalfEven) == Err(Overflow)
+}
+
+## Scale alignment preserves the ordering of adjacent values on both sides of zero.
+expect {
+	a = FixedPoint.Decimal.from_parts({ unscaled: 17014118346046923173168730371588410573, scale: 0 })?
+	b = FixedPoint.Decimal.from_parts({ unscaled: i128_max, scale: 1 })?
+	c = FixedPoint.Decimal.from_parts({ unscaled: 0 - a.unscaled, scale: 0 })?
+	d = FixedPoint.Decimal.from_parts({ unscaled: i128_min, scale: 1 })?
+	[a.compare(b), b.compare(a), c.compare(d), d.compare(c)] == [Gt, Lt, Lt, Gt]
 }

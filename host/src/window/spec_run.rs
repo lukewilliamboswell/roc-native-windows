@@ -1142,6 +1142,10 @@ impl App {
                     }
                     spec.simulated.mono
                 };
+                let timers = self.effects.spec_mut()?.simulated.take_due_timers();
+                for reply in timers {
+                    self.effects.send_simulated(reply);
+                }
                 while self.effects.expire_simulated_http() {
                     self.poll()?;
                 }

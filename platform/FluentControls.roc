@@ -331,7 +331,6 @@ FluentControls := [].{
 		on_focus : [Ignore, Handle(HandlerOf(ctx, {}))] ?? Ignore,
 		on_focus_change : [Ignore, Handle(HandlerOf(ctx, Bool))] ?? Ignore,
 		on_submit : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
-		on_commit : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
 		on_system_facts : [NoHandler, Handle(Handler(ctx))] ?? NoHandler,
 	}
 
@@ -3566,7 +3565,7 @@ FluentControls := [].{
 	## Self-hosted Fluent 2 single-line text field wrapped in a single outer `prim-box`
 	## element, driven by host `@field.*` and `@text.*` tokens with optional leading/trailing
 	## adornments, `PasswordRevealMode`, clear button, `max_length` character counter,
-	## 4-tone feedback chrome, `on_blur`, and `on_commit`.
+	## 4-tone feedback chrome, `on_blur`, and `on_submit`.
 	hosted_text_field : Signal(ctx, Str), TextFieldProps(ctx) -> Elem(ctx)
 	hosted_text_field = |value, props| {
 		is_invalid = props.feedback.map(|fb| FluentControls.is_feedback_invalid(fb))
@@ -4732,34 +4731,7 @@ FluentControls := [].{
 			label_id = label_l.map(|l| text_field_a11y_id(l, "search-label"))
 			has_label = label_l.map(|l| !l.is_empty())
 
-			on_escape = on_input_l.from_payload_by(
-				{ value: value_l, enabled: enabled_l }.Engine.Signal,
-				|{ value: current, enabled }, ev| match ev {
-					Ok(key_ev) if enabled =>
-						match search_box_key_action(current, key_ev) {
-							ClearInput => ""
-							_ => current
-						}
-					_ => current
-				},
-			)
-			key_handler = match props.on_submit {
-				Ignore => on_escape
-				Handle(submit_h) => {
-					on_enter = submit_h.lift().from_payload_by(
-						{ value: value_l, enabled: enabled_l }.Engine.Signal,
-						|{ value: current, enabled }, ev| match ev {
-							Ok(key_ev) if enabled =>
-								match search_box_key_action(current, key_ev) {
-									Submit(query) => query
-									_ => current
-								}
-							_ => current
-						},
-					)
-					on_escape.also(on_enter)
-				}
-			}
+			key_attrs = search_keys(value_l, on_input_l, props.on_submit)
 			on_clear_raw = on_input_l.from_payload_by(
 				{ value: value_l, enabled: enabled_l }.Engine.Signal,
 				|{ value: current, enabled }, _| if (enabled) "" else current,
@@ -4992,7 +4964,7 @@ FluentControls := [].{
 								a11y: edit_a11y,
 								on_input: on_input_l,
 								on_focus_change: Handle(on_focus),
-								on_key_down: Handle(key_handler),
+								extra_attrs: key_attrs,
 							}),
 							clear_btn,
 						],
@@ -6384,18 +6356,12 @@ FluentControls := [].{
 		}
 	}
 
-	## Classify a key press inside `FluentControls.search_box` (`Escape` clears non-empty text, `Enter` submits).
-	search_box_key_action : Str, Primitive.KeyEvent -> [ClearInput, Submit(Str), Ignored]
-	search_box_key_action = |current, key_ev|
-		if key_ev.mods.ctrl or key_ev.mods.alt or key_ev.mods.meta {
-			Ignored
-		} else if key_ev.key == "Escape" and !current.is_empty() {
-			ClearInput
-		} else if key_ev.key == "Enter" {
-			Submit(current)
-		} else {
-			Ignored
-		}
+	## Listen for unmodified Enter on an enabled, editable field.
+	submit_attrs : Signal(Engine.In(ctx, local), a), [Ignore, Handle(HandlerOf(ctx, a))] -> List(Attr(Engine.In(ctx, local)))
+	submit_attrs = |value, callback| match callback {
+		Ignore => []
+		Handle(handler) => [Engine.on("edit-submit", handler.lift().from_payload_by(value, |current, _| current))]
+	}
 
 	## Convert a Segoe Fluent Icons `Glyph` into its single-character UTF-8 string.
 	glyph_to_str : IconInternal.Glyph -> Str
@@ -6748,18 +6714,6 @@ text_field_view = |value, props, emit_spec_root, tokens| Engine.state(
 			Ignore => on_focus_local
 			Handle(handler) => on_focus_local.also(handler.lift())
 		}
-		on_key_down = match props.on_submit {
-			Ignore => NoHandler
-			Handle(submit_h) => Handle(
-				submit_h.lift().from_payload_by(
-					{ value: value_l, enabled: enabled_l }.Engine.Signal,
-					|{ value: current, enabled }, ev| match ev {
-						Ok(key_ev) if enabled and !props.read_only and key_ev.key == "Enter" and !key_ev.mods.ctrl and !key_ev.mods.alt and !key_ev.mods.meta => current
-						_ => current
-					},
-				),
-			)
-		}
 		focus_event_attrs = (
 			match props.on_focus {
 				Ignore => []
@@ -6992,8 +6946,7 @@ text_field_view = |value, props, emit_spec_root, tokens| Engine.state(
 							a11y: edit_a11y,
 							on_input: on_input_l,
 							on_focus_change: Handle(on_focus),
-							on_key_down,
-							extra_attrs: focus_event_attrs,
+							extra_attrs: focus_event_attrs.concat(FluentControls.submit_attrs(value_l, props.on_submit)),
 						}),
 						clear_btn,
 					],
@@ -9155,20 +9108,6 @@ hosted_text_field_body = |value, props| Engine.state(
 			Ignore => on_focus_local
 			Handle(handler) => on_focus_local.also(handler.lift())
 		}
-		enter_value_handler = |h|
-			h.lift().from_payload_by(
-				{ value: value_l, enabled: enabled_l }.Engine.Signal,
-				|{ value: current, enabled }, ev| match ev {
-					Ok(key_ev) if enabled and !props.read_only and key_ev.key == "Enter" and !key_ev.mods.ctrl and !key_ev.mods.alt and !key_ev.mods.meta => current
-					_ => current
-				},
-			)
-		on_key_down = match (props.on_submit, props.on_commit) {
-			(Ignore, Ignore) => NoHandler
-			(Handle(submit_h), Ignore) => Handle(enter_value_handler(submit_h))
-			(Ignore, Handle(commit_h)) => Handle(enter_value_handler(commit_h))
-			(Handle(submit_h), Handle(commit_h)) => Handle(enter_value_handler(submit_h).also(enter_value_handler(commit_h)))
-		}
 		focus_event_attrs = (
 			match props.on_focus {
 				Ignore => []
@@ -9495,7 +9434,6 @@ hosted_text_field_body = |value, props| Engine.state(
 							a11y: { role: Role(TextInput), required: props.required },
 							on_input: on_input_l,
 							on_focus_change: Handle(on_focus),
-							on_key_down,
 							extra_attrs: [
 								Engine.attr_s("color", enabled_l.map(|en| if (en) "@text.primary" else "@text.disabled")),
 								Engine.attr_s("placeholder-color", enabled_l.map(|en| if (en) "@field.placeholder" else "@text.disabled")),
@@ -9508,7 +9446,7 @@ hosted_text_field_body = |value, props| Engine.state(
 								Engine.attr_presence("a11y-described-by", described_by),
 							]
 								.concat(dynamic_input_mode_attrs)
-								.concat(focus_event_attrs),
+								.concat(focus_event_attrs).concat(FluentControls.submit_attrs(value_l, props.on_submit)),
 						}),
 						clear_btn,
 						reveal_btn,
@@ -10125,6 +10063,10 @@ hosted_radio_item_view = |item, selected, group_enabled, items_enabled, on_selec
 	)
 }
 
+search_keys : Signal(Engine.In(ctx, local), Str), HandlerOf(Engine.In(ctx, local), Str), [Ignore, Handle(HandlerOf(ctx, Str))] -> List(Attr(Engine.In(ctx, local)))
+search_keys = |value, on_input, callback|
+	FluentControls.submit_attrs(value, callback).append(Engine.on("edit-clear", on_input.from_payload_by(Engine.const({}), |_, _| "")))
+
 hosted_search_box_body : Signal(ctx, Str), FluentControls.SearchBoxProps(ctx) -> Elem(ctx)
 hosted_search_box_body = |value, props| Engine.state(
 	Bool.False,
@@ -10138,34 +10080,7 @@ hosted_search_box_body = |value, props| Engine.state(
 		label_id = label_l.map(|l| FluentControls.text_field_a11y_id(l, "search-label"))
 		has_label = label_l.map(|l| !l.is_empty())
 
-		on_escape = on_input_l.from_payload_by(
-			{ value: value_l, enabled: enabled_l }.Engine.Signal,
-			|{ value: current, enabled }, ev| match ev {
-				Ok(key_ev) if enabled =>
-					match FluentControls.search_box_key_action(current, key_ev) {
-						ClearInput => ""
-						_ => current
-					}
-				_ => current
-			},
-		)
-		key_handler = match props.on_submit {
-			Ignore => on_escape
-			Handle(submit_h) => {
-				on_enter = submit_h.lift().from_payload_by(
-					{ value: value_l, enabled: enabled_l }.Engine.Signal,
-					|{ value: current, enabled }, ev| match ev {
-						Ok(key_ev) if enabled =>
-							match FluentControls.search_box_key_action(current, key_ev) {
-								Submit(query) => query
-								_ => current
-							}
-						_ => current
-					},
-				)
-				on_escape.also(on_enter)
-			}
-		}
+		key_attrs = search_keys(value_l, on_input_l, props.on_submit)
 		on_clear_raw = on_input_l.from_payload_by(
 			{ value: value_l, enabled: enabled_l }.Engine.Signal,
 			|{ value: current, enabled }, _| if (enabled) "" else current,
@@ -10403,15 +10318,14 @@ hosted_search_box_body = |value, props| Engine.state(
 							a11y: { role: Role(TextInput) },
 							on_input: on_input_l,
 							on_focus_change: Handle(on_focus),
-							on_key_down: Handle(key_handler),
-							extra_attrs: [
+							extra_attrs: key_attrs.concat([
 								Engine.attr_s("color", enabled_l.map(|en| if (en) "@text.primary" else "@text.disabled")),
 								Engine.attr_s("placeholder-color", enabled_l.map(|en| if (en) "@field.placeholder" else "@text.disabled")),
 								Engine.attr_s("caret-color", enabled_l.map(|en| if (en) "@field.caret" else "@text.disabled")),
 								Engine.attr_presence("a11y-name", optional_str_sig(label_l)),
 								Engine.attr_presence("a11y-disabled", disabled_presence(enabled_l)),
 								Engine.attr_presence("a11y-labelled-by", labelled_by),
-							],
+							]),
 						}),
 						clear_btn,
 					],
@@ -11057,7 +10971,7 @@ expect {
 		and FluentControls.text_field_a11y_id("  ", "feedback") == "field-feedback"
 }
 
-## Pure control helpers handle checkbox toggling, wrapping radio keys, single-thumb slider stepping/a11y, and search box keys.
+## Checkboxes toggle, radio keys wrap and slider keys respect the bounds.
 expect {
 	checks = [
 		FluentControls.next_check_value(Unchecked),
@@ -11094,11 +11008,6 @@ expect {
 	sa_set = FluentControls.apply_a11y_single_slider_action(20, SetValue(37.0), d)
 	sa_clk = FluentControls.apply_a11y_single_slider_action(20, Click, d)
 
-	sb_esc_nonempty = FluentControls.search_box_key_action("hello", key("Escape"))
-	sb_esc_empty = FluentControls.search_box_key_action("", key("Escape"))
-	sb_enter = FluentControls.search_box_key_action("hello", key("Enter"))
-	sb_other = FluentControls.search_box_key_action("hello", key("a"))
-
 	checks == [Bool.True, Bool.True, Bool.False]
 		and glyphs_ok
 		and r_next == Ok("system")
@@ -11118,10 +11027,6 @@ expect {
 		and sa_dec == Ok(15)
 		and sa_set == Ok(37)
 		and sa_clk == Err(Ignored)
-		and sb_esc_nonempty == ClearInput
-		and sb_esc_empty == Ignored
-		and sb_enter == Submit("hello")
-		and sb_other == Ignored
 }
 
 ## Every Fluent control (including form inputs and `with_system_facts`) composes and mounts cleanly via Engine.mounts.
@@ -11762,6 +11667,8 @@ expect {
 	)
 	bars = hosted_histogram_bars([1, 100, 0, 50], { low: 25, high: 75 }, FluentControls.normalize_range({ min: 0, max: 100 }, 1), Bool.True)
 	wire_contains(sb_bytes, "@field.rest.fill")
+		and wire_contains(sb_bytes, "edit-submit")
+		and wire_contains(sb_bytes, "edit-clear")
 		and wire_contains(sb_bytes, "@field.selection")
 		and wire_contains(sb_bytes, "\u(E721)")
 		and wire_contains(sb_bytes, "\u(E894)")

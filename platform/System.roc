@@ -72,6 +72,7 @@ System := [].{
 		is_eq : Mark, Mark -> Bool
 		is_eq = |Mark.(first), Mark.(second)| first == second
 
+		## Measure `later.elapsed_ms_since(earlier)`. Reversing the marks returns `Err(OutOfOrder)`.
 		elapsed_ms_since : Mark, Mark -> Try(U64, [OutOfOrder])
 		elapsed_ms_since = |Mark.(later), Mark.(earlier)|
 			if (later < earlier) Err(OutOfOrder) else Ok(later - earlier)

@@ -135,7 +135,7 @@ Ui := [].{
 		accent : [SystemAccent, CustomAccent(Rgb)] ?? SystemAccent,
 		palette : [SystemPalette, CustomPalette({ light : Tokens, dark : Tokens })] ?? SystemPalette,
 		caption : [SystemCaption, AccentCaption, CustomCaption(Rgb)] ?? SystemCaption,
-		font : TextFont ?? SystemFont,
+		font : [SystemFont, PackagedFont(WindowFontProps)] ?? SystemFont,
 		border : [SystemBorder, AccentBorder, CustomBorder(Rgb), NoBorder] ?? SystemBorder,
 		corners : [SystemCorners, Rounded, SmallRounded, Square] ?? SystemCorners,
 		density : Density ?? Standard,
@@ -329,6 +329,8 @@ Ui := [].{
 
 	## Uniform, axis-paired or per-edge padding in device-independent pixels.
 	Padding := [Uniform(U32), Axes({ x : U32, y : U32 }), Edges({ top : U32, right : U32, bottom : U32, left : U32 })].{
+
+		## A literal such as `12` applies 12 DIPs to every edge.
 		from_numeral : Numeral -> Try(Padding, [InvalidNumeral(Str)])
 		from_numeral = |numeral| {
 			dip = U32.from_numeral(numeral)?
@@ -347,6 +349,8 @@ Ui := [].{
 
 	## A horizontal dimension in device-independent pixels, or all available width.
 	Width := [Fixed(U32), Fill].{
+
+		## Use a nonnegative integer literal for a fixed width in DIPs.
 		from_numeral : Numeral -> Try(Width, [InvalidNumeral(Str)])
 		from_numeral = |numeral| {
 			dip = U32.from_numeral(numeral)?
@@ -459,10 +463,10 @@ Ui := [].{
 		on_focus : [Ignore, Handle(HandlerOf(ctx, {}))] ?? Ignore,
 		on_focus_change : [Ignore, Handle(HandlerOf(ctx, Bool))] ?? Ignore,
 		on_submit : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
-		on_commit : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
 	}
 
-	## A single-line editable text field.
+	## A single-line editable field. Enter submits the current value through
+	## `on_submit` when the field is enabled and editable.
 	text_field : Signal(ctx, Str), TextFieldProps(ctx) -> Elem(ctx)
 	text_field = |value, props| FluentControls.hosted_text_field(
 		value,
@@ -491,7 +495,6 @@ Ui := [].{
 			on_focus: props.on_focus,
 			on_focus_change: props.on_focus_change,
 			on_submit: props.on_submit,
-			on_commit: props.on_commit,
 		},
 	)
 
@@ -503,7 +506,7 @@ Ui := [].{
 	## Border style of a panel: none, a decorative hairline or a high-contrast outline.
 	PanelBorder : [NoBorder, Subtle, Outline]
 
-	## A padded surface for grouping related content.
+	## The default inset surface has 12 DIPs of padding, no border and natural dimensions.
 	PanelProps := {
 		surface : PanelSurface ?? Inset,
 		border : PanelBorder ?? NoBorder,
@@ -516,6 +519,7 @@ Ui := [].{
 		radius : U32 ?? 0,
 	}
 
+	## Group related content on a single surface. For multiple children, put a stack or grid inside the panel.
 	panel : PanelProps, Elem(ctx) -> Elem(ctx)
 	panel = |props, content| FluentLayout.hosted_panel(
 		{
@@ -706,14 +710,18 @@ Ui := [].{
 	windows = |declarations| Engine.element("ui-windows", [], [declarations])
 
 	## A static TrueType (.ttf) or OpenType CFF (.otf) face in the app's assets directory.
-	PackagedFontProps := {
+	WindowFontProps := {
 		asset : Str,
 		family : Str,
 		face : [Regular, Bold, Italic, BoldItalic] ?? Regular,
 	}
 
-	## Typography for a label. The role supplies size and the Windows fallback.
-	TextFont := [SystemFont, PackagedFont(PackagedFontProps)]
+	## A packaged face for text or cells. Optical size defaults to 100% of
+	## the chosen text style. Values outside 50–200% clamp to those limits.
+	PackagedFontProps : FluentLayout.PackagedFontProps
+
+	## Use the system face or a packaged face for one label.
+	TextFont : FluentLayout.TextFont
 
 	## Wrapped text or a single line with an ellipsis when it does not fit.
 	TextProps := {
@@ -805,6 +813,7 @@ Ui := [].{
 	## Presentation progress for work with optional measurable counts.
 	Progress := [Idle, Indeterminate, Determinate({ completed : U64, total : U64 })]
 
+	## Name the task for screen readers. The bar is 16 DIPs high by default.
 	ProgressBarProps(ctx) := {
 		label : Signal(ctx, Str),
 		height : U32 ?? 16,
@@ -822,6 +831,7 @@ Ui := [].{
 		},
 	)
 
+	## Use `label` to name the operation. `size` sets the diameter in DIPs.
 	ProgressRingProps(ctx) := {
 		label : Signal(ctx, Str),
 		size : U32 ?? 32,
@@ -843,6 +853,7 @@ Ui := [].{
 	## Live-region politeness for persistent status text: `Quiet`, `Polite`, or `Assertive`.
 	Announcement : FluentLayout.Announcement
 
+	## Choose `Quiet` for changes that should remain silent. The default is `Polite`.
 	StatusTextProps := { announcement : Announcement ?? Polite, text : TextProps ?? {} }
 
 	## Persistent feedback that can announce a changed message without moving focus.
@@ -872,6 +883,7 @@ Ui := [].{
 	## Width preset for a modal Fluent 2 ContentDialog.
 	DialogSize : FluentOverlays.DialogSize
 
+	## Keep `open` in app state and update it in `on_close_request`. Clicking outside leaves the dialog open by default.
 	DialogProps(ctx) := {
 		title : Signal(ctx, Str),
 		open : Signal(ctx, Bool),
@@ -1063,6 +1075,7 @@ Ui := [].{
 		tooltip : Signal(ctx, Str) ?? Engine.const(""),
 	}
 
+	## Combine commands from `Ui.toolbar_button` with `ToolbarSeparator` to group related actions.
 	ToolbarItem(ctx) := [ToolbarCommand(FluentControls.ToolbarButtonItem(ctx)), ToolbarSeparator]
 
 	## A Fluent 2 command toolbar.
@@ -1272,6 +1285,7 @@ Ui := [].{
 	## The rendered state of an aggregate check box.
 	CheckState : [Unchecked, Checked, Mixed]
 
+	## Derive `state` from the selected items. Apply the requested Boolean to the whole group in `on_change`.
 	AggregateCheckboxProps(ctx) := {
 		state : Signal(ctx, CheckState),
 		on_change : HandlerOf(ctx, Bool),
@@ -1289,6 +1303,7 @@ Ui := [].{
 		},
 	)
 
+	## Set the bounds and keyboard step for an integer slider. The default range is 0 to 100 in steps of 1.
 	SliderProps(ctx) := {
 		label : Signal(ctx, Str),
 		label_visibility : LabelVisibility ?? Visible,
@@ -1328,6 +1343,7 @@ Ui := [].{
 	## Inclusive 64-bit floating-point bounds for `Ui.range_slider_f64`.
 	RangeF64 : FluentControls.RangeF64
 
+	## Set integer bounds for both handles. Optional `bins` show the distribution behind the selected range.
 	RangeSliderProps(ctx) := {
 		reference : Str ?? "",
 		label : Signal(ctx, Str) ?? Engine.const(""),
@@ -1382,6 +1398,7 @@ Ui := [].{
 		)
 	}
 
+	## Set the floating-point step and precision. Supply `format_value` to customise the text on each handle.
 	RangeSliderF64Props(ctx) := {
 		reference : Str ?? "",
 		label : Signal(ctx, Str) ?? Engine.const(""),
@@ -1432,6 +1449,7 @@ Ui := [].{
 	## technology and specs only.
 	LabelVisibility : [Visible, AccessibleOnly]
 
+	## Keep the selected option key in `selected` and update it in `on_select`. Set a placeholder for `NoSelection`.
 	ComboBoxProps(ctx) := {
 		label : Signal(ctx, Str),
 		selected : Signal(ctx, Selection),
@@ -1462,6 +1480,7 @@ Ui := [].{
 		choices,
 	)
 
+	## Keep the selected key in app state. With `AutoRows`, the list reserves space for six options by default.
 	ListBoxProps(ctx) := {
 		label : Signal(ctx, Str),
 		selected : Signal(ctx, Selection),
@@ -1489,8 +1508,10 @@ Ui := [].{
 	## and availability that can change.
 	Radio(ctx) := { key : Str, label : Signal(ctx, Str), enabled : Signal(ctx, Bool) }
 
+	## Disable an individual choice by passing a signal that returns `Bool.False`.
 	RadioProps(ctx) := { enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True) }
 
+	## Use the key of one radio as `selected`. The group reports the new key through `on_select`.
 	RadioGroupProps(ctx) := {
 		label : Signal(ctx, Str),
 		selected : Signal(ctx, Str),
@@ -1563,6 +1584,7 @@ Ui := [].{
 	## Display and editing precision of a time picker (`Minutes` or `Seconds`).
 	TimePrecision : FluentPickers.TimePrecision
 
+	## Set `min` and `max` to bound the calendar, or use `is_date_disabled` to exclude particular days.
 	DatePickerProps(ctx) := {
 		label : Signal(ctx, Str),
 		on_change : HandlerOf(ctx, DateSelection),
@@ -1615,6 +1637,8 @@ Ui := [].{
 
 	## A local clock reading with optional second precision (`second` defaults to `0`).
 	CivilTime := { hour : U8, minute : U8, second : U8 ?? 0 }.{
+
+		## Accept hours 0–23 and minutes and seconds 0–59. Other values return `InvalidClockTime`.
 		from_parts : CivilTimeParts -> Try(CivilTime, [InvalidClockTime])
 		from_parts = |fields|
 			if fields.hour < 24 and fields.minute < 60 and fields.second < 60 {
@@ -1623,6 +1647,7 @@ Ui := [].{
 				Err(InvalidClockTime)
 			}
 
+		## Read a 24-hour clock time with seconds, independent of the picker’s display format.
 		parts : CivilTime -> { hour : U8, minute : U8, second : U8 }
 		parts = |time| { hour: time.hour, minute: time.minute, second: time.second }
 
@@ -1649,6 +1674,7 @@ Ui := [].{
 	## An optional time of day without a timezone or offset.
 	TimeSelection : [NoTime, Time(CivilTime)]
 
+	## The picker uses a 24-hour clock and one-minute steps by default. Use `Seconds` precision to include seconds.
 	TimePickerProps(ctx) := {
 		label : Signal(ctx, Str),
 		on_change : HandlerOf(ctx, TimeSelection),
@@ -1901,7 +1927,7 @@ Ui := [].{
 		MultiMode({ selected : Signal(ctx, Set(Str)), on_select : HandlerOf(ctx, Set(Str)) }),
 	]
 
-	## Props for the pure-Roc virtualized `Ui.list_view`.
+	## Provide a label, column definitions and an `on_select` handler. By default the list shows eight rows.
 	ListViewProps(ctx) := {
 		label : Signal(ctx, Str),
 		columns : List(Column),
@@ -1920,9 +1946,8 @@ Ui := [].{
 		label_visibility : LabelVisibility ?? Visible,
 	}
 
-	## Pure-Roc virtualized report list view built on `Advanced.Primitives.virtual_scroll`.
-	## Scales to 100,000+ rows with sticky sortable headers, grouping (`Ui.list_group`),
-	## single or multi-select, row icons, hover tracking, and keyboard navigation.
+	## Show rows in the order supplied and keep their keys stable when sorting.
+	## Use `on_column_press` to reorder the rows and set `sort` to show the active column.
 	list_view : ListViewProps(ctx), Signal(ctx, List(ListItem)) -> Elem(ctx)
 	list_view = |props, items| {
 		selection = match props.multi_selection {
@@ -1971,8 +1996,8 @@ Ui := [].{
 	list_cell : Str, ListCellProps -> ListCell
 	list_cell = |value, props| FluentCollections.ListCell.{ text: value, tone: props.tone, presentation: props.presentation, tooltip: props.tooltip }
 
-	## Opaque controller for a pure-Roc virtualized `Ui.data_grid`. Hold one in
-	## an `Engine.cell(Ui.GridController.init({}))` inside your store.
+	## Keep the grid’s viewport, sorting and edit state in a dedicated
+	## `Engine.cell(Ui.GridController.init({}))` in the store.
 	GridController : FluentDataGrid.GridController
 
 	## Initial configuration for `Ui.GridController.init`.
@@ -2060,12 +2085,11 @@ Ui := [].{
 	## `Forms.Check`).
 	Feedback : FluentControls.Feedback
 
-	## Props for the pure-Roc virtualized `Ui.data_grid`.
+	## Give each grid its own controller cell and a stable, nonempty `id` unique within its window.
 	DataGridProps(st, ctx, q, k, v, s) : FluentDataGrid.DataGridProps(st, ctx, q, k, v, s)
 
-	## Pure-Roc virtualized Fluent 2 DataGrid built on `Advanced.Primitives.virtual_scroll`,
-	## CSS Grid tracks, sticky headers/columns/footers, and in-scene drag-and-drop.
-	## Requires zero grants and scales to 100,000+ rows.
+	## Edit a keyed table with pinned columns and a scrolling window of rows.
+	## Supply `TableSource` for a query or `OrderedSource` to preserve explicit row order.
 	data_grid : DataGridProps(st, ctx, q, k, v, s) -> Elem(ctx)
 		where [
 			ctx.store : () -> Engine.Reach(ctx, st),
@@ -2091,14 +2115,17 @@ Ui := [].{
 	## A flat hierarchical grid row ready for `Ui.tree_grid`.
 	TreeGridNode : FluentCollections.TreeGridNode
 
+	## Choose whether a branch shows or hides its children.
 	Expansion : [Expanded, Collapsed]
 
+	## Use the key and requested state in `on_expand` to update the set of open branches.
 	TreeExpansion : { key : Str, expansion : Expansion }
 
 	## A nested tree written in the program: a branch has a key, a label
 	## and children, and a leaf a key and a label.
 	TreeLiteral := [Branch(Str, Str, List(TreeLiteral)), Leaf(Str, Str)]
 
+	## Keep selection and expansion in app state. With `AutoRows`, the tree reserves space for eight rows by default.
 	TreeViewProps(ctx) := {
 		label : Signal(ctx, Str),
 		selected : Signal(ctx, Selection),
@@ -2111,7 +2138,7 @@ Ui := [].{
 		label_visibility : LabelVisibility ?? Visible,
 	}
 
-	## Pure-Roc virtualized tree with controlled selection and expansion.
+	## Display a hierarchy with a selection and a set of expanded branches.
 	## Pass items from `Ui.tree_nodes`, `Ui.tree_literal`, or a `Signal(ctx, List(Ui.TreeItem))`.
 	tree_view : TreeViewProps(ctx), Signal(ctx, List(TreeItem)) -> Elem(ctx)
 	tree_view = |props, items| FluentCollections.tree_view(
@@ -2151,7 +2178,7 @@ Ui := [].{
 	tree_literal : List(TreeLiteral), Signal(ctx, Set(Str)) -> Signal(ctx, List(TreeItem))
 	tree_literal = |items, expanded| tree_nodes(Engine.const(flatten_tree(items, Root)), expanded)
 
-	## Props for the pure-Roc virtualized multi-column `Ui.tree_grid`.
+	## Supply columns, the selected key and handlers for selection and branch expansion.
 	TreeGridProps(ctx) := {
 		label : Signal(ctx, Str),
 		columns : List(Column),
@@ -2169,8 +2196,8 @@ Ui := [].{
 		label_visibility : LabelVisibility ?? Visible,
 	}
 
-	## Pure-Roc virtualized multi-column hierarchical grid (`a11y-role="tree-grid"`),
-	## with sticky sortable headers, expand/collapse chevrons, indentation, and keyboard navigation.
+	## Show a hierarchy with multiple columns. Update the nodes in response to
+	## `on_expand` and keep each row’s key stable when its position changes.
 	tree_grid : TreeGridProps(ctx), Signal(ctx, List(TreeGridNode)) -> Elem(ctx)
 	tree_grid = |props, nodes| FluentCollections.tree_grid(
 		{
@@ -2243,6 +2270,7 @@ Ui := [].{
 		)
 	}
 
+	## Handle the chosen folder in `on_folder`. A disabled button cannot open the picker.
 	FolderButtonProps(ctx) := {
 		on_folder : HandlerOf(ctx, Files.FolderSelection),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
@@ -2302,6 +2330,7 @@ Ui := [].{
 	## Describe an informative graphic or omit a decorative graphic from accessibility views.
 	GraphicDescription(ctx) := [Described(GraphicDescriptionProps(ctx)), Decorative]
 
+	## Give the graphic a short accessible name. Add `details` when the label alone cannot convey the data.
 	GraphicDescriptionProps(ctx) := {
 		label : Signal(ctx, Str),
 		details : Signal(ctx, [NoDetails, Details(Str)]) ?? Engine.const(NoDetails),
@@ -2310,11 +2339,13 @@ Ui := [].{
 	## Read-only surfaces stay out of keyboard traversal by default.
 	SurfaceInput(ctx) := [ReadOnly, Interactive(SurfaceInputProps(ctx))]
 
+	## Enable pointer and keyboard input independently. Both are off by default.
 	SurfaceInputProps(ctx) := {
 		pointer : [NoPointer, Pointer(PointerProps(ctx))] ?? NoPointer,
 		keys : [NoKeys, FocusedKeys(FocusedKeyProps(ctx))] ?? NoKeys,
 	}
 
+	## Set `CaptureOnPress` to follow drags outside the zone. `LatestMove` coalesces motion events.
 	PointerProps(ctx) := {
 		zone : Str,
 		down : [NoHandler, Handle(HandlerOf(ctx, Engine.Pointer))] ?? NoHandler,
@@ -2325,6 +2356,7 @@ Ui := [].{
 		move_policy : [EveryMove, LatestMove] ?? EveryMove,
 	}
 
+	## Describe the keys to listen for while the surface has focus and handle each match.
 	FocusedKeyProps(ctx) := { key : Engine.KeyProps(ctx), handle : HandlerOf(ctx, Engine.Key) }
 
 	## An image's accessible label and dimensions in device-independent pixels.
@@ -2352,10 +2384,13 @@ Ui := [].{
 	## the host could not run it.
 	RasterError : [InvalidDimensions, InvalidBytes, TooLarge, UnsupportedFormat, Unreadable, DecodeFailed, Unavailable, TimedOut, Refused]
 
+	## Supply four bytes per pixel in RGBA order, starting at the top left and reading across each row.
 	RasterProps : { width : U32, height : U32, rgba : List(U8) }
 
+	## Use `NoImage` to clear the surface or `RasterImage` to display pixel data.
 	ImageSource : [NoImage, RasterImage(Raster)]
 
+	## Set the display dimensions in DIPs. `Contain` preserves the aspect ratio and `Stretch` fills the box.
 	ImageProps(ctx) := {
 		description : GraphicDescription(ctx),
 		width : U32,
@@ -2417,6 +2452,7 @@ Ui := [].{
 	## Texture input for a shader's t0 or t1 slot.
 	ShaderTexture := [NoTexture, AssetTexture(Str), RasterTexture(Raster)]
 
+	## Match a shader uniform by name. An explicit value takes precedence over the corresponding built-in value.
 	ShaderParameter := { name : Str, value : F32 }
 
 	## A running shader advances while visible. A cap limits presentations per
@@ -2429,6 +2465,7 @@ Ui := [].{
 	## Average frame rate and interval over the last half second of playback.
 	ShaderStats : { frames_per_sec : F32, frame_duration_ms : F32 }
 
+	## Give the packaged shader an accessible description and a display size. The default clock is static and filtering is linear.
 	ShaderViewProps(ctx) := {
 		clock : [Static, Animated(ShaderAnimation(ctx))] ?? Static,
 		pointer_uniforms : [Disabled, Enabled] ?? Disabled,
@@ -3617,10 +3654,7 @@ fluent_text_props = |props| {
 	tone: props.tone,
 	align: props.align,
 	numerals: props.numerals,
-	font: match props.font {
-		SystemFont => SystemFont
-		PackagedFont(f) => PackagedFont({ asset: f.asset, family: f.family, face: f.face })
-	},
+	font: props.font,
 	width: props.width,
 }
 
@@ -4042,6 +4076,7 @@ expect {
 			{},
 			|_| store,
 			|_| Ui.data_grid({
+				id: "example",
 				label: Engine.const("Orders"),
 				controller: cells.grid,
 				source: TableSource({
@@ -4725,4 +4760,13 @@ expect {
 		and ui_wire_contains(lv_bytes, "monospace")
 		and ui_wire_contains(packaged_bytes, "fonts/FiraCode-Regular.ttf")
 		and ui_wire_contains(packaged_bytes, "Fira Code")
+}
+
+## A label preserves the requested optical size when it reaches the layout engine.
+expect {
+	props = fluent_text_props({ font: PackagedFont({ family: "Example", asset: "test.ttf", size_scale_pct: 92 }) })
+	match props.font {
+		PackagedFont(face) => face.size_scale_pct == 92
+		SystemFont => Bool.False
+	}
 }

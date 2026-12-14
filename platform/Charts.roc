@@ -30,9 +30,17 @@ Charts := [].{
 
 	## Why a comparison was refused. Mismatches point to the first inconsistent balance.
 	ComparisonError : ComparisonPlots.Error
+
+	## Two observations for one key. Use a missing value for an unavailable endpoint to keep it out of the change calculation.
 	Pair : ComparisonPlots.Pair
+
+	## Label both endpoints and select the row order. The default labels are `Plan` and `Forecast`.
 	PairProps : ComparisonPlots.PairProps
+
+	## Express an opening balance, signed change, subtotal or closing balance in integer minor units.
 	BridgeStep : ComparisonPlots.Step
+
+	## List steps in calculation order. Set `decimals` to the number of fractional digits in the displayed amount.
 	BridgeProps : ComparisonPlots.BridgeProps
 
 	## Prepare a keyed paired-dot comparison for Viz.view or Viz.svg.

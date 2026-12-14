@@ -1999,15 +1999,6 @@ collection_density_word = |density| match density {
 	Comfortable => "comfortable"
 }
 
-format_cell_size_scale_pct : U16 -> Str
-format_cell_size_scale_pct = |pct| {
-	clamped = pct.max(50).min(200)
-	whole = clamped // 100
-	rem = clamped % 100
-	rem_str = if (rem < 10) "0${rem.to_str()}" else rem.to_str()
-	"${whole.to_str()}.${rem_str}"
-}
-
 cell_font_attrs : FluentCollections.CellFont -> List(Attr(ctx))
 cell_font_attrs = |font| match font {
 	Default => [Engine.attr("text-style", "body")]
@@ -2021,7 +2012,7 @@ cell_font_attrs = |font| match font {
 			$attrs = $attrs.append(Engine.attr("font-family", pf.family))
 		}
 		if pf.size_scale_pct != 100 {
-			$attrs = $attrs.append(Engine.attr("font-size-scale", format_cell_size_scale_pct(pf.size_scale_pct)))
+			$attrs = $attrs.append(Engine.attr("font-size-scale", FluentLayout.format_size_scale_pct(pf.size_scale_pct)))
 		}
 		match pf.face {
 			Regular => $attrs

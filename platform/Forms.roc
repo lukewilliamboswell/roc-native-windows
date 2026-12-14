@@ -746,18 +746,19 @@ Forms := [].{
 	## Props for `Forms.masked_text_field`.
 	MaskedTextFieldProps(ctx) : FormsMask.MaskedTextFieldProps(ctx)
 
-	## Fluent 2 pattern-masked text field with caret-preserving mid-string edits,
-	## literal-skipping `Backspace`, and formatted or unformatted paste.
+	## Edit masked text, skip literals with Backspace and paste raw or
+	## formatted values. Enter sends the current [MaskResult] to `on_submit`.
 	masked_text_field : Signal(ctx, Str), MaskedTextFieldProps(ctx) -> Elem(ctx)
 	masked_text_field = FormsMask.masked_text_field
 
 	## Compile a mask pattern string using `"_"` as the prompt character (`#` digit,
-	## `A` letter, `U` uppercase, `L` lowercase, `*` alphanumeric, `H` hex, `?` any,
+	## `A` letter, `U` uppercase, `L` lowercase, `*` alphanumeric, `H` hex, `?` printable ASCII,
 	## `\` literal escape).
 	compile_mask : Str -> Try(MaskPattern, MaskError)
 	compile_mask = FormsMask.compile_mask
 
-	## Compile a mask pattern string with a custom placeholder prompt character.
+	## Compile a mask with a custom prompt. Supply exactly one Unicode scalar
+	## or the result is `Err(InvalidPrompt)`.
 	compile_mask_with_prompt : Str, Str -> Try(MaskPattern, MaskError)
 	compile_mask_with_prompt = FormsMask.compile_mask_with_prompt
 

@@ -14,9 +14,8 @@
  * The buffer, visibility, hover, pick and mark-focus actions describe
  * `Scene`, the viewport actions `ViewportState` (`viewport.rs`) and the
  * cache actions `SceneRenderer`'s world-layer cache (`layer_cache.rs`), as
- * built; the property test mirrors them. The renderer is stricter than
- * `cacheUsable` at rest: it reuses pixels only for the exact mapping it
- * rasterized, so the model's at-rest hits are an upper bound.
+ * built. The property test mirrors them. A quiet wheel frame advances one
+ * abstract level toward its target. Rust checks the actual time to settle.
  *
  * Abstractions:
  * - Only the horizontal pan `tx` is modelled; `ty` is symmetric.
@@ -111,7 +110,7 @@ module scene_canvas {
   type Viewport = { tx: int, level: int }
 
   /// `canvas-interaction` policy plus the OS reduced-motion flag.
-  type Policy = { clampToWorld: bool, inertia: bool, reducedMotion: bool }
+  type Policy = { clampToWorld: bool, inertia: bool, reducedMotion: bool, maxLevel: int }
 
   /// `ViewportGesture` phase as input and `viewport-change` phase as output.
   type GesturePhase =
@@ -125,6 +124,7 @@ module scene_canvas {
     | Idle
     | Active
     | Coasting
+    | WheelZooming(Viewport)
     | Settling(int) // syncs seen since `end` / `cancel` without a commit
 
   /// Last `SceneEvent::ViewportChange` emitted.
@@ -142,7 +142,7 @@ module scene_canvas {
 
   /// `LayerCacheKey`: `(content_rev, scale_bucket, width_px x height_px, dpi_bits)`;
   /// `level` is the exact raster scale, its `scaleBucket` the 2x bucket.
-  type CacheKey = { contentRev: int, level: int, size: int, dpi: int }
+  type CacheKey = { contentRev: int, tx: int, level: int, size: int, dpi: int, mixedClips: bool }
 
   /// The renderer's cached entry for one canvas (`LayerCaches`).
   type CacheState =
@@ -251,7 +251,7 @@ module scene_canvas {
   // --- World-layer raster cache (`LayerCache`) ---
 
   /// Canvas size class and DPI class (`Scene::layout`).
-  var surface: { size: int, dpi: int }
+  var surface: { size: int, dpi: int, mixedClips: bool }
 
   /// The cached world-layer `Pixmap` key (`LayerCacheKey`).
   var cache: CacheState
@@ -306,14 +306,19 @@ module scene_canvas {
   /// `Viewport::clamp`: `scale` into `[min_zoom, max_zoom]`, then `(tx, ty)`
   /// into the world bounds when `bounds:clamp` is active.
   pure def clampVp(p: Policy, v: Viewport): Viewport =
-    val lvl = clampInt(v.level, MIN_LEVEL, MAX_LEVEL)
+    val lvl = clampInt(v.level, MIN_LEVEL, p.maxLevel)
     {
       level: lvl,
       tx: if (p.clampToWorld) clampInt(v.tx, -txBound(lvl), txBound(lvl)) else v.tx,
     }
 
-  /// Whether the host owns the preview (gesture or inertia coast in progress).
-  pure def isLive(g: GestureState): bool = g == Active or g == Coasting
+  pure def isWheel(g: GestureState): bool = match g {
+    | WheelZooming(_) => true
+    | _ => false
+  }
+
+  /// Whether the host owns the preview.
+  pure def isLive(g: GestureState): bool = g == Active or g == Coasting or isWheel(g)
 
   /// Momentum decay toward rest (`v * exp(-dt / tau)`, stop below threshold).
   pure def decay(v: int): int =
@@ -405,9 +410,7 @@ module scene_canvas {
     if (old == new) []
     else match new { | NoMark => [] | SomeMark(m) => [MarkFocus(m)] }
 
-  /// Cache compatibility of the world-layer raster cache: same content, size and DPI,
-  /// exact scale at rest, or within two 2x buckets (4x live scale ratio) during a live
-  /// zoom gesture (scaled composite).
+  /// Only a shared clip can stay fixed while the raster underneath it moves.
   pure def cacheUsable(cached: CacheState, cur: CacheKey, live: bool): bool =
     match cached {
       | NoCache => false
@@ -415,11 +418,10 @@ module scene_canvas {
           k.contentRev == cur.contentRev
             and k.size == cur.size
             and k.dpi == cur.dpi
-            and (
-              (k.level == cur.level and scaleBucket(k.level) == scaleBucket(cur.level))
-                or (live and scaleBucket(k.level) - scaleBucket(cur.level) >= -2
-                    and scaleBucket(k.level) - scaleBucket(cur.level) <= 2)
-            )
+            and k.mixedClips == cur.mixedClips
+            and ((k.level == cur.level and k.tx == cur.tx)
+              or (live and not(cur.mixedClips) and absInt(k.level - cur.level) <= 4
+                and absInt(scaleBucket(k.level) - scaleBucket(cur.level)) <= 2))
     }
 
   /// Current shown marks.
@@ -490,7 +492,7 @@ module scene_canvas {
     lastEvents' = [],
     lastPress' = NoPick,
     lastClick' = NoPick,
-    policy' = { clampToWorld: clampToWorld, inertia: inertia, reducedMotion: reducedMotion },
+    policy' = { clampToWorld: clampToWorld, inertia: inertia, reducedMotion: reducedMotion, maxLevel: MAX_LEVEL },
     committed' = { tx: 0, level: REST_LEVEL },
     preview' = { tx: 0, level: REST_LEVEL },
     gesture' = Idle,
@@ -498,7 +500,7 @@ module scene_canvas {
     emitted' = Set(),
     lastCommit' = NoCommit,
     lastViewportEvent' = NoViewportEvent,
-    surface' = { size: 1, dpi: 1 },
+    surface' = { size: 1, dpi: 1, mixedClips: false },
     cache' = NoCache,
     cacheHits' = 0,
     cacheMisses' = 0,
@@ -887,20 +889,78 @@ module scene_canvas {
     }
   }
 
-  /// `Scene::set_reduced_motion(on)`: turning it on ends any coast at once.
+  /// A wheel burst starts or extends one gesture. The first frame advances
+  /// one level and the remaining distance is covered by animation ticks.
+  action wheelTick(delta: int): bool = all {
+    not(policy.reducedMotion),
+    gesture != Active,
+    val base = match gesture { | WheelZooming(t) => t | _ => preview }
+    val candidate = clampVp(policy, { ...base, level: base.level + delta })
+    val target =
+      if ((candidate.level - preview.level) * delta > 0) candidate
+      else clampVp(policy, { ...preview, level: preview.level + delta })
+    val moved = clampVp(policy, { ...preview, level: preview.level + clampInt(target.level - preview.level, -1, 1) })
+    all {
+      target != preview or isWheel(gesture),
+      setViewport(committed, moved, WheelZooming(target), 0, emitted.union(Set(preview, moved)),
+        if (isLive(gesture)) lastViewportEvent else ViewportChange({ phase: PhaseBegin, vp: preview })),
+      keepBuffers,
+      keepInput,
+      keepCache,
+    }
+  }
+
+  /// A frame after the quiet window must either make progress or emit End.
+  action stepWheel: bool = all {
+    isWheel(gesture),
+    val target = match gesture { | WheelZooming(t) => t | _ => preview }
+    val nextLevel = preview.level + clampInt(target.level - preview.level, -1, 1)
+    val moved = clampVp(policy, { ...target, level: nextLevel })
+    val done = moved == target
+    all {
+      setViewport(committed, moved, if (done) Settling(0) else gesture, 0, emitted.union(Set(moved)),
+        ViewportChange({ phase: if (done) PhaseEnd else PhaseUpdate, vp: moved })),
+      keepBuffers,
+      keepInput,
+      keepCache,
+    }
+  }
+
+  /// `canvas-interaction` can change before the next animation frame.
+  action setZoomLimit(limit: int): bool = all {
+    limit >= REST_LEVEL and limit <= MAX_LEVEL,
+    limit != policy.maxLevel,
+    val newPolicy = { ...policy, maxLevel: limit }
+    all {
+      policy' = newPolicy,
+      committed' = committed,
+      preview' = clampVp(newPolicy, if (gesture == Idle) committed else preview),
+      gesture' = match gesture { | WheelZooming(t) => WheelZooming(clampVp(newPolicy, t)) | _ => gesture },
+      velocity' = velocity,
+      emitted' = emitted,
+      lastCommit' = lastCommit,
+      lastViewportEvent' = lastViewportEvent,
+      keepBuffers,
+      keepInput,
+      keepCache,
+    }
+  }
+
+  /// Turning reduced motion on ends a coast or wheel zoom at once.
   action setReducedMotion(on: bool): bool = all {
     policy.reducedMotion != on,
-    val stopCoast = on and gesture == Coasting
+    val stop = on and (gesture == Coasting or isWheel(gesture))
+    val finalVp = match gesture { | WheelZooming(t) => t | _ => preview }
     all {
       policy' = { ...policy, reducedMotion: on },
       committed' = committed,
-      preview' = preview,
-      gesture' = if (stopCoast) Settling(0) else gesture,
-      velocity' = if (stopCoast) 0 else velocity,
-      emitted' = if (stopCoast) emitted.union(Set(preview)) else emitted,
+      preview' = finalVp,
+      gesture' = if (stop) Settling(0) else gesture,
+      velocity' = if (stop) 0 else velocity,
+      emitted' = if (stop) emitted.union(Set(finalVp)) else emitted,
       lastCommit' = lastCommit,
       lastViewportEvent' =
-        if (stopCoast) ViewportChange({ phase: PhaseEnd, vp: preview }) else lastViewportEvent,
+        if (stop) ViewportChange({ phase: PhaseEnd, vp: finalVp }) else lastViewportEvent,
       keepBuffers,
       keepInput,
       keepCache,
@@ -924,11 +984,14 @@ module scene_canvas {
       | Coasting =>
           if (echo) { preview: preview, gesture: Coasting, velocity: velocity }
           else { preview: target, gesture: Idle, velocity: 0 }
+      | WheelZooming(_) =>
+          if (echo) { preview: preview, gesture: gesture, velocity: 0 }
+          else { preview: target, gesture: Idle, velocity: 0 }
       | Settling(_) => { preview: target, gesture: Idle, velocity: 0 }
     }
     // An explicit jump during a live gesture forgets older in-flight previews.
     val nextEmitted = if (isLive(gesture) and not(echo)) Set() else emitted
-    val stoppedCoast = gesture == Coasting and res.gesture == Idle
+    val stopped = isLive(gesture) and res.gesture == Idle
     all {
       policy' = policy,
       committed' = v,
@@ -943,7 +1006,7 @@ module scene_canvas {
         previewAfter: res.preview,
       }),
       lastViewportEvent' =
-        if (stoppedCoast) ViewportChange({ phase: PhaseEnd, vp: res.preview }) else lastViewportEvent,
+        if (stopped) ViewportChange({ phase: PhaseEnd, vp: res.preview }) else lastViewportEvent,
       keepBuffers,
       keepInput,
       keepCache,
@@ -963,6 +1026,7 @@ module scene_canvas {
       | Idle => keepViewport
       | Active => keepViewport
       | Coasting => keepViewport
+      | WheelZooming(_) => keepViewport
     },
     keepBuffers,
     keepInput,
@@ -975,7 +1039,10 @@ module scene_canvas {
   /// cached world-layer `Pixmap` when usable (`Op::LayerCacheHit`), otherwise
   /// re-rasterize and refresh the key (`Op::LayerCacheMiss`).
   action paint: bool = all {
-    val cur = { contentRev: contentRev, level: preview.level, size: surface.size, dpi: surface.dpi }
+    val cur = {
+      contentRev: contentRev, level: preview.level, tx: preview.tx,
+      size: surface.size, dpi: surface.dpi, mixedClips: surface.mixedClips,
+    }
     val live = isLive(gesture)
     val hit = cacheUsable(cache, cur, live)
     all {
@@ -994,8 +1061,8 @@ module scene_canvas {
   action resize(sizeClass: int, dpi: int): bool = all {
     sizeClass.in(SIZES),
     dpi.in(DPIS),
-    surface != { size: sizeClass, dpi: dpi },
-    surface' = { size: sizeClass, dpi: dpi },
+    sizeClass != surface.size or dpi != surface.dpi,
+    surface' = { ...surface, size: sizeClass, dpi: dpi },
     cache' = cache,
     cacheHits' = cacheHits,
     cacheMisses' = cacheMisses,
@@ -1003,6 +1070,31 @@ module scene_canvas {
     keepBuffers,
     keepInput,
     keepViewport,
+  }
+
+  action toggleClips: bool = all {
+    surface' = { ...surface, mixedClips: not(surface.mixedClips) },
+    cache' = cache,
+    cacheHits' = cacheHits,
+    cacheMisses' = cacheMisses,
+    lastPaint' = lastPaint,
+    keepBuffers,
+    keepInput,
+    keepViewport,
+  }
+
+  /// Focused transitions for bounded checking without unrelated pointer and buffer actions.
+  action wheelCacheInit = initWith(true, false, false)
+  action wheelCacheStep: bool = any {
+    wheelTick(2),
+    wheelTick(-2),
+    stepWheel,
+    nondet limit = REST_LEVEL.to(MAX_LEVEL).oneOf()
+    setZoomLimit(limit),
+    setReducedMotion(true),
+    toggleClips,
+    paint,
+    sync,
   }
 
   /// Top-level nondeterministic step grouped by subsystem for balanced sampling.
@@ -1044,6 +1136,11 @@ module scene_canvas {
       viewportGesture(PhaseUpdate, dx, dl),
       viewportGesture(PhaseEnd, 0, 0),
       viewportGesture(PhaseCancel, 0, 0),
+      wheelTick(2),
+      wheelTick(-2),
+      stepWheel,
+      nondet limit = REST_LEVEL.to(MAX_LEVEL).oneOf()
+      setZoomLimit(limit),
       stepInertia,
       nondet on = Set(true, false).oneOf()
       setReducedMotion(on),
@@ -1063,6 +1160,7 @@ module scene_canvas {
     // Paint and the raster cache
     any {
       paint,
+      toggleClips,
       nondet sz = SIZES.oneOf()
       nondet d = DPIS.oneOf()
       resize(sz, d),
@@ -1097,6 +1195,8 @@ module scene_canvas {
       | Idle => preview == clampVp(policy, committed) and emitted == Set()
       | Active => true
       | Coasting => true
+      | WheelZooming(target) =>
+          not(policy.reducedMotion) and target == clampVp(policy, target) and velocity == 0
     },
     match lastCommit {
       | NoCommit => true
@@ -1110,7 +1210,7 @@ module scene_canvas {
   /// within the bounds when `bounds:clamp` is active.
   val invViewportClamped: bool = all {
     preview.level >= MIN_LEVEL,
-    preview.level <= MAX_LEVEL,
+    preview.level <= policy.maxLevel,
     policy.clampToWorld implies absInt(preview.tx) <= txBound(preview.level),
   }
 
@@ -1140,10 +1240,7 @@ module scene_canvas {
     },
   }
 
-  /// The cached `Pixmap` is composited only when content, size and DPI match
-  /// A composited cache matches the current content, size and DPI, exact at
-  /// rest or within two 2x buckets while live; a cache is never newer than the
-  /// content.
+  /// A mixed clip or settled viewport requires the exact raster mapping.
   val invCacheValidity: bool = all {
     match lastPaint {
       | NoPaint => true
@@ -1154,11 +1251,10 @@ module scene_canvas {
                 k.contentRev == p.current.contentRev
                   and k.size == p.current.size
                   and k.dpi == p.current.dpi
-                  and (
-                    (k.level == p.current.level and scaleBucket(k.level) == scaleBucket(p.current.level))
-                      or (p.live and scaleBucket(k.level) - scaleBucket(p.current.level) >= -2
-                          and scaleBucket(k.level) - scaleBucket(p.current.level) <= 2)
-                  )
+                  and k.mixedClips == p.current.mixedClips
+                  and ((not(p.live) or p.current.mixedClips) implies k == p.current)
+                  and absInt(k.level - p.current.level) <= 4
+                  and absInt(scaleBucket(k.level) - scaleBucket(p.current.level)) <= 2
           }
     },
     match cache { | NoCache => true | Cached(k) => k.contentRev <= contentRev },
@@ -1171,14 +1267,18 @@ module scene_canvas {
       | SomeMark(m) => shown.contains(m)
     }
 
+  val wheelCacheInvariants: bool = all {
+    invViewportPreviewReconciles,
+    invViewportClamped,
+    invCacheValidity,
+  }
+
   /// Combined invariant checked by `quint run --invariant=allInvariants`.
   val allInvariants: bool = all {
     invBufferRevisionsMonotonic,
-    invViewportPreviewReconciles,
-    invViewportClamped,
+    wheelCacheInvariants,
     invHoverPairing,
     invPickConsistency,
-    invCacheValidity,
     invMarkFocusValid,
   }
 
@@ -1186,13 +1286,43 @@ module scene_canvas {
   // 6. Deterministic Witness Tests (`quint test`)
   // =========================================================================
 
+  run wheelLimitSettlementTest =
+    initWith(true, false, false)
+      .then(paint)
+      .then(wheelTick(2))
+      .expect(gesture == WheelZooming({ tx: 0, level: 4 }) and preview.level == 3)
+      .then(setZoomLimit(3))
+      .expect(gesture == WheelZooming(preview) and allInvariants)
+      .then(paint)
+      .expect(cacheHits == 1)
+      .then(stepWheel)
+      .expect(gesture == Settling(0) and lastViewportEvent == ViewportChange({ phase: PhaseEnd, vp: preview }))
+      .then(paint)
+      .expect(cacheMisses == 2 and allInvariants)
+      .then(sync)
+      .then(sync)
+      .expect(gesture == Idle and preview == committed and allInvariants)
+
+  run mixedClipsWheelTest =
+    initWith(true, false, false)
+      .then(toggleClips)
+      .then(paint)
+      .then(wheelTick(-2))
+      .then(paint)
+      .expect(cacheHits == 0 and cacheMisses == 2 and allInvariants)
+      .then(setReducedMotion(true))
+      .expect(gesture == Settling(0) and preview.level == 0 and allInvariants)
+      .then(paint)
+      .then(paint)
+      .expect(cacheHits == 1 and cacheMisses == 3 and allInvariants)
+
   /// Pinch zoom composites the cache scaled within its bucket, inertia coasts
   /// to rest, and the first paint at rest is a crisp re-raster (cache miss).
   run pinchInertiaSettleCrispRerasterTest =
     initWith(true, true, false)
       .then(attachBuffer(1, SLOT_GEOMETRY, 1))
       .then(paint)
-      .expect(cacheMisses == 1 and cache == Cached({ contentRev: 1, level: 2, size: 1, dpi: 1 }))
+      .expect(cacheMisses == 1 and cache == Cached({ contentRev: 1, level: 2, tx: 0, size: 1, dpi: 1, mixedClips: false }))
       .then(viewportGesture(PhaseBegin, 0, 0))
       .then(viewportGesture(PhaseUpdate, 2, 1))
       .expect(preview == { tx: 2, level: 3 } and allInvariants)
@@ -1212,7 +1342,7 @@ module scene_canvas {
       .expect(
         cacheHits == 1
           and cacheMisses == 2
-          and cache == Cached({ contentRev: 1, level: 3, size: 1, dpi: 1 })
+          and cache == Cached({ contentRev: 1, level: 3, tx: 3, size: 1, dpi: 1, mixedClips: false })
           and allInvariants
       )
       .then(commitViewport({ tx: 3, level: 3 }))

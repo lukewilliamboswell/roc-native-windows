@@ -7,7 +7,11 @@ import Radix
 ## Timelines use UTC milliseconds. The compressed calendar removes weekends
 ## and a caller-supplied set of closed days without altering the raw timestamps.
 DiagramSchedule := [].{
+
+	## `Elapsed` preserves wall time. `Workdays` skips weekends and any UTC day named by a Unix millisecond timestamp in `closed_days`.
 	Calendar : [Elapsed, Workdays({ closed_days : List(I64) })]
+
+	## Supply start and end in UTC milliseconds. A task must end after it starts. For a milestone, use the same time for both.
 	Task := {
 		key : Str,
 		label : Str,
@@ -19,7 +23,11 @@ DiagramSchedule := [].{
 	}.{
 		is_eq : _
 	}
+
+	## The source task must finish before the target starts. Give the link a key distinct from all task keys.
 	Dependency : { key : Str, source : Str, target : Str }
+
+	## Provide 1 to 2,048 tasks and up to 4,096 dependencies. The default timeline spans 760 DIPs and uses elapsed time.
 	Props := {
 		title : Str,
 		tasks : List(Task),

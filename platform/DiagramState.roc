@@ -6,10 +6,20 @@ import DiagramLayout
 ## Guards describe the business conditions. The caller decides which event
 ## the system accepted before adding its key to the history.
 DiagramState := [].{
+
+	## The `terminal` flag ends a path. A terminal state cannot have outgoing transitions.
 	State := { key : Str, label : Str, owner : Str ?? "", terminal : Bool ?? Bool.False }
+
+	## Name the event and both state keys. `guard` labels a condition the app checks before recording the transition.
 	Transition := { key : Str, source : Str, target : Str, event : Str, guard : Str ?? "", feedback : Bool ?? Bool.False }
+
+	## Set `initial` to a state key. The order of transitions determines the order of available actions.
 	Model := { initial : Str, states : List(State), transitions : List(Transition) }
+
+	## The path includes the initial state and any revisits. `available` lists outgoing transition keys at `current`.
 	Replay : { graph : DiagramGraph.Input, current : Str, visited : List(Str), available : List(Str), unreachable : List(Str) }
+
+	## `InvalidTransition` identifies the rejected transition and the state where it failed.
 	Error : DiagramLayout.Error
 
 	## Return the exact state path, possible outgoing transition keys and

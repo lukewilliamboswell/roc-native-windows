@@ -140,7 +140,7 @@ format_build_error = |err| match err {
 	Usage(TestAccessibility) => "Usage: scripts/build.roc -- test-accessibility [run.ps1 options]\n       scripts/build.roc -- test-accessibility --target TARGET --stage DIR"
 	Usage(TestNativeVerify) => "Usage: scripts/build.roc -- test-native-verify [--target TARGET] [--skip-expects]"
 	Usage(RunExample) => "Usage: scripts/build.roc -- run <name> [--dev] [--skip-host] [--target x64mingw|arm64mingw] [--config CONFIG]\nExamples: ${Str.join_with(examples, ", ")}"
-	Usage(General) => "Usage: scripts/build.roc -- check | test-star | prepare-star | bench-viz [charts|plots|diagrams] | build | bundle | run <name> [--dev] [--skip-host] [--target TARGET] [--config CONFIG] | test-native [--target TARGET] [--skip-expects] | test-native-verify [--target TARGET] [--skip-expects] | test-accessibility"
+	Usage(General) => "Usage: scripts/build.roc -- check | check-docs | test-star | prepare-star | bench-viz [charts|plots|diagrams] | build | bundle | run <name> [--dev] [--skip-host] [--target TARGET] [--config CONFIG] | test-native [--target TARGET] [--skip-expects] | test-native-verify [--target TARGET] [--skip-expects] | test-accessibility"
 	WindowsOnly(TestNative) => "Run the test-native task on Windows"
 	WindowsOnly(TestAccessibility) => "Run test-accessibility in an interactive Windows desktop session"
 	WindowsOnly(RunExample) => "Run an example on Windows"
@@ -198,6 +198,7 @@ main! = |args| {
 dispatch! : List(Str), Str => Try({}, BuildError)
 dispatch! = |args, roc| match args {
 	["check"] => check!(roc)
+	["check-docs"] => check_docs_hygiene!(roc)
 	["test-star"] => test_star!(roc)
 	["prepare-star"] => stage_star!()
 	["bench-viz"] => bench_viz!(roc, star_families)
@@ -874,9 +875,7 @@ expect hygiene_issues("host/src/scene/mod.rs", "See ${design_fluent_prefix}/x.md
 
 ui_internal_leaks = ["encode_a11y_announce", "announce_attr", "with_raster_binding", "surface_input"]
 
-# Run `roc docs` with the curated search config and enforce docs UX invariants:
-# zero empty modules, zero dead exposed-module aliases, mandatory module headers,
-# and zero internal plumbing helpers leaked on `Ui`.
+# Check the same generated pages that carry the curated search index.
 check_docs_hygiene! = |roc| {
 	out_dir = "build/docs-hygiene"
 	out_path = Path.utf8(out_dir)
@@ -901,13 +900,140 @@ check_docs_hygiene! = |roc| {
 	if modules.is_empty() {
 		$problems = $problems.append("  no exposed module documentation directories were generated")
 	}
+	var $targets = Set.empty()
+	var $links = Set.empty()
 	for mod_name in modules {
 		page_path = "${out_dir}/${mod_name}/index.html"
 		html = Path.read_utf8!(Path.utf8(page_path)) ? |error| FsFailed({ action: "Could not read ${page_path}", detail: Str.inspect(error) })
 		$problems = $problems.concat(docs_module_issues(mod_name, html, modules))
+		$problems = $problems.concat(docs_entry_issues(mod_name, html))
+		for id in docs_attributes(html, "id") {
+			$targets = $targets.insert("${mod_name}/#${id}")
+		}
+		for link in docs_fragment_links(mod_name, html) {
+			$links = $links.insert(link)
+		}
 	}
+	for link in $links.to_list() {
+		if !$targets.contains(link) {
+			$problems = $problems.append("  no generated documentation target for ${link}")
+		}
+	}
+	if (!$problems.is_empty()) return Err(DocsHygieneFailed($problems))
+	check_docs_examples!(roc, out_dir)?
 	Path.delete_all!(out_path) ? |error| FsFailed({ action: "Could not clean ${out_dir}", detail: Str.inspect(error) })
-	if ($problems.is_empty()) Ok({}) else Err(DocsHygieneFailed($problems))
+	Ok({})
+}
+
+# Read examples directly from the manual and doc comments. The template
+# supplies imports, state and callbacks for blocks that are fragments.
+check_docs_examples! = |roc, out_dir| {
+	template = read_docs_source!("scripts/docs-examples.roc.in")?
+	var $lines = []
+	for line in template.split_on("\n") {
+		match line.split_on("# snippet ") {
+			[indent, selector] => {
+				parts = selector.split_on(" ")
+				path = parts.first() ?? ""
+				needle = Str.join_with(parts.drop_first(1), " ")
+				source = read_docs_source!(path)?
+				block = docs_example(source, path.ends_with(".roc"), needle) ? |_| DocsHygieneFailed(["  expected one Roc example in ${path} containing '${needle}'"])
+				$lines = $lines.append("${indent}${block.replace_each("\n", "\n${indent}")}")
+			}
+			_ => {
+				$lines = $lines.append(line)
+			}
+		}
+	}
+	app_path = "${out_dir}/examples.roc"
+	write_text!(app_path, Str.join_with($lines, "\n"))?
+	step!(roc, ["check", app_path])
+}
+
+read_docs_source! = |path| {
+	raw = Path.read_utf8!(Path.utf8(path)) ? |error| FsFailed({ action: "Could not read ${path}", detail: Str.inspect(error) })
+	Ok(raw.replace_each("\r\n", "\n"))
+}
+
+docs_example : Str, Bool, Str -> Try(Str, [MissingOrAmbiguous])
+docs_example = |source, is_comment, needle| {
+	(text, opening, closing) = if is_comment {
+		(source.replace_each("\t## ", ""), "```roc\n", "\n```")
+	} else {
+		(source, "[source,roc]\n----\n", "\n----")
+	}
+	var $found = []
+	for rest in text.split_on(opening).drop_first(1) {
+		match rest.split_on(closing) {
+			[block, _, ..] if block.contains(needle) => {
+				$found = $found.append(block)
+			}
+			_ => {}
+		}
+	}
+	match $found {
+		[one] => Ok(one)
+		_ => Err(MissingOrAmbiguous)
+	}
+}
+
+## Reject ambiguous selectors and exclude prose outside the fences.
+expect {
+	block = "[source,roc]\n----\nvalue = 42\n----\nprose"
+	comment = "\t## ```roc\n\t## value = 42\n\t## ```"
+	docs_example(comment, Bool.True, "value") == Ok("value = 42")
+		and docs_example(block, Bool.False, "prose") == Err(MissingOrAmbiguous)
+		and docs_example("${block}\n${block}", Bool.False, "value") == Err(MissingOrAmbiguous)
+}
+
+docs_attributes : Str, Str -> List(Str)
+docs_attributes = |html, name|
+	html.split_on(" ${name}=\"").drop_first(1).map(|rest| rest.split_on("\"").first() ?? "")
+
+docs_fragment_links : Str, Str -> List(Str)
+docs_fragment_links = |mod_name, html| {
+	var $links = []
+	for href in docs_attributes(html, "href") {
+		if href.starts_with("#") {
+			$links = $links.append("${mod_name}/${href}")
+		} else if href.starts_with("../") and href.contains("/#") {
+			$links = $links.append(href.drop_prefix("../"))
+		}
+	}
+	$links
+}
+
+# Splitting at each opening article keeps a nested method's description
+# from counting as documentation for its parent type.
+docs_entry_issues : Str, Str -> List(Str)
+docs_entry_issues = |mod_name, html| {
+	entries = html.split_on("<article class=\"entry ").drop_first(1)
+	if (entries.is_empty()) return ["  ${mod_name}: could not find roc docs entries"]
+	var $issues = []
+	for entry in entries {
+		id = docs_attributes(entry, "id").first() ?? ""
+		derived = [".is_eq", ".to_hash", ".encoder_for", ".parser_for"].any(|suffix| id.ends_with(suffix))
+		if id.is_empty() {
+			$issues = $issues.append("  ${mod_name}: generated entry has no id")
+		} else if !derived and !entry.contains("<div class=\"entry-doc\">") {
+			$issues = $issues.append("  ${id}: add a ## description")
+		}
+	}
+	$issues
+}
+
+## Local and sibling links use the same path as their generated targets.
+expect {
+	html = "<a href=\"#A.x\"></a><a href=\"../B/#B.y\"></a><a href=\"https://example.org/#z\"></a>"
+	docs_fragment_links("A", html) == ["A/#A.x", "B/#B.y"]
+}
+
+## A documented method cannot mask its undocumented type. Skip compiler-generated methods.
+expect {
+	parent = "<article class=\"entry entry-type\" id=\"A.T\">"
+	child = "<article class=\"entry entry-value\" id=\"A.T.make\"><div class=\"entry-doc\">Create.</div></article>"
+	derived = "<article class=\"entry entry-value\" id=\"A.T.is_eq\"></article>"
+	docs_entry_issues("A", "${parent}${child}${derived}</article>") == ["  A.T: add a ## description"]
 }
 
 docs_module_issues : Str, Str, List(Str) -> List(Str)

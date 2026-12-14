@@ -44,7 +44,7 @@ FormsMask := [].{
 	}
 
 	## Error returned by `compile_mask`.
-	MaskError : [EmptyPattern, NoInputSlots, DanglingEscape]
+	MaskError : [EmptyPattern, NoInputSlots, DanglingEscape, InvalidPrompt]
 
 	## Edit reconciliation result.
 	MaskResult : {
@@ -66,64 +66,45 @@ FormsMask := [].{
 	## `H` HexDigit, `?` Any, `\` escapes the next character as `Literal`.
 	compile_mask_with_prompt : Str, Str -> Try(MaskPattern, MaskError)
 	compile_mask_with_prompt = |pattern, prompt_char| {
-		bytes = pattern.to_utf8()
-		len = bytes.len()
-		if len == 0 {
+		if pattern.is_empty() {
 			return Err(EmptyPattern)
 		}
-		var $slots = List.with_capacity(len)
+		if FluentControls.count_unicode_scalars(prompt_char) != 1 {
+			return Err(InvalidPrompt)
+		}
+		var $slots = []
 		var $has_input = Bool.False
-		var $i = 0.U64
-		while $i < len {
-			b = bytes.get($i) ?? 0
-			if b == '\\' {
-				if $i + 1 >= len {
-					return Err(DanglingEscape)
-				}
-				next_b = bytes.get($i + 1) ?? 0
-				lit = Str.from_utf8([next_b]) ?? ""
-				$slots = $slots.append(Literal(lit))
-				$i = $i + 2
+		var $escaped = Bool.False
+		for scalar in scalars(pattern) {
+			if $escaped {
+				$slots = $slots.append(Literal(scalar))
+				$escaped = Bool.False
+			} else if scalar == "\\" {
+				$escaped = Bool.True
 			} else {
-				slot = match b {
-					'#' => {
-						$has_input = Bool.True
-						Digit
-					}
-					'A' => {
-						$has_input = Bool.True
-						Letter
-					}
-					'U' => {
-						$has_input = Bool.True
-						UpperLetter
-					}
-					'L' => {
-						$has_input = Bool.True
-						LowerLetter
-					}
-					'*' => {
-						$has_input = Bool.True
-						AlphaNum
-					}
-					'H' => {
-						$has_input = Bool.True
-						HexDigit
-					}
-					'?' => {
-						$has_input = Bool.True
-						Any
-					}
-					_ => Literal(Str.from_utf8([b]) ?? "")
+				slot = match scalar {
+					"#" => Digit
+					"A" => Letter
+					"U" => UpperLetter
+					"L" => LowerLetter
+					"*" => AlphaNum
+					"H" => HexDigit
+					"?" => Any
+					_ => Literal(scalar)
+				}
+				if !is_literal_slot(slot) {
+					$has_input = Bool.True
 				}
 				$slots = $slots.append(slot)
-				$i = $i + 1
 			}
+		}
+		if $escaped {
+			return Err(DanglingEscape)
 		}
 		if !$has_input {
 			Err(NoInputSlots)
 		} else {
-			Ok(MaskPattern.{ slots: $slots, prompt_char: if (prompt_char.is_empty()) "_" else prompt_char })
+			Ok(MaskPattern.{ slots: $slots, prompt_char })
 		}
 	}
 
@@ -190,7 +171,7 @@ FormsMask := [].{
 	## Apply `pattern` to raw or already-formatted input text (e.g. initial value or paste).
 	apply_mask : MaskPattern, Str, Bool -> MaskResult
 	apply_mask = |pattern, input, show_prompt| {
-		raw_bytes = extract_raw_bytes(pattern, input)
+		raw_bytes = extract_raw_bytes(pattern, scalars(input), show_prompt)
 		format_from_raw(pattern, raw_bytes, raw_bytes.len(), show_prompt)
 	}
 
@@ -201,14 +182,16 @@ FormsMask := [].{
 	## - Computes the next Unicode-scalar caret position advancing past intervening literals.
 	reconcile_mask_edit : MaskPattern, Str, U64, Str, Bool -> MaskResult
 	reconcile_mask_edit = |pattern, prev_display, prev_caret, next_text, show_prompt| {
-		prev_raw = extract_raw_bytes(pattern, prev_display)
-		next_raw_initial = extract_raw_bytes(pattern, next_text)
-		prev_len = prev_display.count_utf8_bytes()
-		next_len = next_text.count_utf8_bytes()
+		before = scalars(prev_display)
+		after = scalars(next_text)
+		prev_raw = extract_raw_bytes(pattern, before, show_prompt)
+		next_raw_initial = extract_raw_bytes(pattern, after, show_prompt)
+		prev_len = before.len()
+		next_len = after.len()
 
 		# Backspace on a literal separator: display got shorter by 1, raw stayed identical,
 		# and caret was right after a literal -> remove the raw slot immediately before prev_caret!
-		raw_before_caret = count_raw_before_display_index(pattern, prev_display, prev_caret)
+		raw_before_caret = extract_raw_bytes(pattern, before.take_first(prev_caret), show_prompt).len()
 		is_literal_backspace = next_len + 1 == prev_len and next_raw_initial == prev_raw and raw_before_caret > 0
 		(final_raw, target_raw_caret) = if is_literal_backspace {
 			del_idx = raw_before_caret - 1
@@ -217,7 +200,7 @@ FormsMask := [].{
 		} else {
 			# Estimate how many raw chars sit before the edit point in next_text.
 			prefix_len = if (next_len >= prev_len) prev_caret + (next_len - prev_len) else prev_caret - (prev_len - next_len).min(prev_caret)
-			raw_caret = count_raw_in_prefix(pattern, next_text, prefix_len).min(next_raw_initial.len())
+			raw_caret = extract_raw_bytes(pattern, after.take_first(prefix_len), show_prompt).len().min(next_raw_initial.len())
 			(next_raw_initial, raw_caret)
 		}
 		format_from_raw(pattern, final_raw, target_raw_caret, show_prompt)
@@ -259,7 +242,7 @@ FormsMask := [].{
 		a11y_described_by : Str ?? "",
 		on_change : HandlerOf(ctx, Str),
 		on_blur : [NoHandler, Handle(HandlerOf(ctx, {}))] ?? NoHandler,
-		on_commit : [NoHandler, Handle(HandlerOf(ctx, MaskResult))] ?? NoHandler,
+		on_submit : [Ignore, Handle(HandlerOf(ctx, MaskResult))] ?? Ignore,
 	}
 
 	## Fluent 2 pattern-masked text field wired to `selection-range` and
@@ -321,18 +304,7 @@ FormsMask := [].{
 				},
 			)
 			on_focus_change = local.set_value(|s, focused| { ..s, focused, requested_caret: Unset })
-			on_key_down = match props.on_commit {
-				NoHandler => NoHandler
-				Handle(commit_h) => Handle(
-					commit_h.lift().from_payload_by(
-						{ current: current_result, enabled: enabled_l }.Engine.Signal,
-						|{ current, enabled }, ev| match ev {
-							Ok(key_ev) if enabled and !props.read_only and key_ev.key == "Enter" => current
-							_ => current
-						},
-					),
-				)
-			}
+			submit_attrs = FluentControls.submit_attrs(current_result, props.on_submit)
 			blur_attrs = match props.on_blur {
 				NoHandler => []
 				Handle(h) => [Engine.on("blur", h.lift().from_payload_by(Engine.const({}), |_, _| {}))]
@@ -452,7 +424,6 @@ FormsMask := [].{
 								},
 								on_input,
 								on_focus_change: Handle(on_focus_change),
-								on_key_down,
 								on_selection_change: Handle(on_selection_change),
 								reference: props.reference,
 								extra_attrs: [
@@ -461,7 +432,7 @@ FormsMask := [].{
 									Engine.attr_presence("a11y-invalid", is_invalid.map(|bad| if (bad) Present("true") else Absent)),
 									Engine.attr_presence("a11y-labelled-by", labelled_by),
 									Engine.attr_presence("a11y-described-by", described_by),
-								].concat(blur_attrs),
+								].concat(blur_attrs).concat(submit_attrs),
 							}),
 							Primitive.static_box(
 								{
@@ -499,7 +470,7 @@ FormsMask := [].{
 }
 
 must_compile : Str -> FormsMask.MaskPattern
-must_compile = |pat| FormsMask.compile_mask(pat) ?? FormsMask.MaskPattern.{ slots: [Digit], prompt_char: "_" }
+must_compile = |pat| FormsMask.compile_mask(pat) ?? crash "must_compile: invalid built-in mask"
 
 is_literal_slot : FormsMask.MaskSlot -> Bool
 is_literal_slot = |slot| match slot {
@@ -545,58 +516,52 @@ accept_slot_byte = |slot, b| match slot {
 	Literal(_) => Err(Reject)
 }
 
-extract_raw_bytes : FormsMask.MaskPattern, Str -> List(U8)
-extract_raw_bytes = |pattern, input| {
-	prompt_byte = pattern.prompt_char.to_utf8().first() ?? '_'
-	in_bytes = input.to_utf8()
-	slots = pattern.slots
-	var $raw = List.with_capacity(slots.len())
-	var $slot_idx = 0.U64
-	var $in_idx = 0.U64
+# Split only at UTF-8 scalar boundaries. The Windows text selection API
+# counts scalars, including literal separators and prompt characters.
+scalars : Str -> List(Str)
+scalars = |text| {
+	bytes = text.to_utf8()
+	var $parts = []
+	var $start = 0.U64
+	for i in 0..<bytes.len() {
+		next = i + 1
+		if next == bytes.len() or ((bytes.get(next) ?? 0).bitwise_and(0xc0) != 0x80) {
+			segment = bytes.sublist({ start: $start, len: next - $start })
+			$parts = $parts.append(Str.from_utf8(segment) ?? crash "scalars: invalid scalar boundary")
+			$start = next
+		}
+	}
+	$parts
+}
 
-	while $in_idx < in_bytes.len() and $slot_idx < slots.len() {
-		ch = in_bytes.get($in_idx) ?? 0
-		if ch == prompt_byte {
-			$in_idx = $in_idx + 1
-		} else {
-			match slots.get($slot_idx) {
-				Ok(Literal(lit)) => {
-					lit_byte = lit.to_utf8().first() ?? 0
-					if ch == lit_byte {
-						$in_idx = $in_idx + 1
+extract_raw_bytes : FormsMask.MaskPattern, List(Str), Bool -> List(U8)
+extract_raw_bytes = |pattern, input, prompts| {
+	var $raw = List.with_capacity(pattern.slots.len())
+	var $index = 0.U64
+	for slot in pattern.slots {
+		match slot {
+			Literal(lit) => if input.get($index) == Ok(lit) {
+				$index = $index + 1
+			}
+			_ => {
+				while $index < input.len() {
+					ch = input.get($index) ?? crash "extract_raw_bytes: input index out of bounds"
+					$index = $index + 1
+					match ch.to_utf8() {
+						[b] if !prompts or ch != pattern.prompt_char => match accept_slot_byte(slot, b) {
+							Ok(norm) => {
+								$raw = $raw.append(norm)
+								break
+							}
+							Err(Reject) => {}
+						}
+						_ => {}
 					}
-					$slot_idx = $slot_idx + 1
 				}
-				Ok(editable_slot) =>
-					match accept_slot_byte(editable_slot, ch) {
-						Ok(norm) => {
-							$raw = $raw.append(norm)
-							$slot_idx = $slot_idx + 1
-							$in_idx = $in_idx + 1
-						}
-						Err(Reject) => {
-							$in_idx = $in_idx + 1
-						}
-					}
-				Err(_) => break
 			}
 		}
 	}
 	$raw
-}
-
-count_raw_before_display_index : FormsMask.MaskPattern, Str, U64 -> U64
-count_raw_before_display_index = |pattern, display, caret| {
-	bytes = display.to_utf8()
-	prefix = Str.from_utf8(bytes.sublist({ start: 0, len: caret.min(bytes.len()) })) ?? ""
-	extract_raw_bytes(pattern, prefix).len()
-}
-
-count_raw_in_prefix : FormsMask.MaskPattern, Str, U64 -> U64
-count_raw_in_prefix = |pattern, text, prefix_len| {
-	bytes = text.to_utf8()
-	prefix = Str.from_utf8(bytes.sublist({ start: 0, len: prefix_len.min(bytes.len()) })) ?? ""
-	extract_raw_bytes(pattern, prefix).len()
 }
 
 format_from_raw : FormsMask.MaskPattern, List(U8), U64, Bool -> FormsMask.MaskResult
@@ -604,6 +569,7 @@ format_from_raw = |pattern, raw_bytes, raw_caret, show_prompt| {
 	total_slots = FormsMask.slot_count(pattern)
 	raw_len = raw_bytes.len()
 	var $display = ""
+	var $position = 0.U64
 	var $raw_idx = 0.U64
 	var $caret_pos = 0.U64
 	var $caret_locked = Bool.False
@@ -613,8 +579,9 @@ format_from_raw = |pattern, raw_bytes, raw_caret, show_prompt| {
 			Literal(lit) =>
 				if show_prompt or $raw_idx < raw_len {
 					$display = "${$display}${lit}"
+					$position = $position + 1
 					if !$caret_locked and $raw_idx <= raw_caret {
-						$caret_pos = $display.count_utf8_bytes()
+						$caret_pos = $position
 					}
 				} else if $raw_idx == raw_len and raw_len > 0 {
 					# Do not emit trailing literal separators past the last filled slot unless show_prompt.
@@ -622,21 +589,23 @@ format_from_raw = |pattern, raw_bytes, raw_caret, show_prompt| {
 				}
 			_ =>
 				if $raw_idx < raw_len {
-					ch_str = Str.from_utf8([raw_bytes.get($raw_idx) ?? ' ']) ?? ""
+					ch_str = Str.from_utf8([raw_bytes.get($raw_idx) ?? crash "format_from_raw: missing slot"]) ?? crash "format_from_raw: non-ASCII slot"
 					$display = "${$display}${ch_str}"
+					$position = $position + 1
 					$raw_idx = $raw_idx + 1
 					if !$caret_locked and $raw_idx == raw_caret {
-						$caret_pos = $display.count_utf8_bytes()
+						$caret_pos = $position
 						$caret_locked = Bool.True
 					} else if !$caret_locked and $raw_idx < raw_caret {
-						$caret_pos = $display.count_utf8_bytes()
+						$caret_pos = $position
 					}
 				} else if show_prompt {
 					if !$caret_locked and $raw_idx == raw_caret {
-						$caret_pos = $display.count_utf8_bytes()
+						$caret_pos = $position
 						$caret_locked = Bool.True
 					}
 					$display = "${$display}${pattern.prompt_char}"
+					$position = $position + 1
 				}
 		}
 	}
@@ -644,10 +613,10 @@ format_from_raw = |pattern, raw_bytes, raw_caret, show_prompt| {
 	final_caret = if raw_caret == 0 {
 		first_editable_display_pos(pattern, $display)
 	} else {
-		$caret_pos.min($display.count_utf8_bytes())
+		$caret_pos.min($position)
 	}
 	{
-		raw: Str.from_utf8(raw_bytes) ?? "",
+		raw: Str.from_utf8(raw_bytes) ?? crash "format_from_raw: invalid slot bytes",
 		display: $display,
 		caret: final_caret,
 		complete: raw_len == total_slots,
@@ -656,12 +625,12 @@ format_from_raw = |pattern, raw_bytes, raw_caret, show_prompt| {
 
 first_editable_display_pos : FormsMask.MaskPattern, Str -> U64
 first_editable_display_pos = |pattern, display| {
-	max_pos = display.count_utf8_bytes()
+	max_pos = FluentControls.count_unicode_scalars(display)
 	var $pos = 0.U64
 	for slot in pattern.slots {
 		match slot {
-			Literal(lit) => {
-				$pos = ($pos + lit.count_utf8_bytes()).min(max_pos)
+			Literal(_) => {
+				$pos = ($pos + 1).min(max_pos)
 			}
 			_ => break
 		}
@@ -739,4 +708,18 @@ expect {
 		),
 	)
 	bytes > 0
+}
+
+## Multi-byte literals, escaped literals and prompts occupy one caret position each.
+expect {
+	pattern = FormsMask.compile_mask_with_prompt("€##\\🌱##", "·")?
+	masked = FormsMask.apply_mask(pattern, "123", Bool.True)
+	edited = FormsMask.reconcile_mask_edit(pattern, "€12🌱", 4, "€12", Bool.False)
+	masked.display == "€12🌱3·" and masked.caret == 5 and edited.raw == "1"
+}
+
+## A prompt must be one scalar. The default underscore is input when prompts are hidden.
+expect {
+	pattern = FormsMask.compile_mask("?")?
+	FormsMask.apply_mask(pattern, "_", Bool.False).raw == "_" and FormsMask.compile_mask_with_prompt("#", "xx") == Err(InvalidPrompt)
 }

@@ -386,6 +386,7 @@ process_grid = || {
 				],
 			),
 			Ui.data_grid({
+				id: "processes",
 				label: "Running processes",
 				controller: cells.controller,
 				source: TableSource({

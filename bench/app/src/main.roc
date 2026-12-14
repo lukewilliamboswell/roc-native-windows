@@ -157,6 +157,7 @@ scenario = |config| match config.scenario {
 		),
 	)
 	Grid => Ui.data_grid({
+		id: "cells",
 		label: "Cells",
 		controller: cells.grid,
 		source: TableSource({
@@ -346,6 +347,7 @@ scenario = |config| match config.scenario {
 virtual_summary_grid = |size, with_summary| {
 	summary_total = if (with_summary) Summary(Engine.const("Rows: ${Format.integer(size.to_i64_wrap(), {})}")) else NoSummary
 	Ui.data_grid({
+		id: "virtual",
 		label: Engine.const("Virtual cells"),
 		controller: cells.virtual_grid,
 		source: TableSource({

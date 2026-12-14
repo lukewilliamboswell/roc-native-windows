@@ -117,9 +117,16 @@ with a due time must also have a due date. At submit time, call
 
 [source,roc]
 ----
-validate_task = |raw_title, due_date, due_time|
+TaskEntry : {
+	title : Str,
+	due_date : Ui.DateSelection,
+	due_time : Ui.TimeSelection,
+}
+
+validate_task : TaskEntry -> Forms.Check(TaskEntry)
+validate_task = |{ title, due_date, due_time }|
 	{
-		title: Forms.Check.required("title", "ref-title", "Enter a task title.", raw_title)
+		title: Forms.Check.required("title", "ref-title", "Enter a task title.", title)
 			.and_then(|t| Forms.Check.min_len("title", "ref-title", 2, t)),
 		due_date: Forms.Check.ok(due_date),
 		due_time: Forms.Check.ok(due_time),
@@ -174,11 +181,11 @@ Choose the input that accepts the value you need to store.
 |===
 | Control | Behavior and key props
 | `Forms.number_box` | Typed numeric input for `Int`, exact fixed-point `Decimal({ scale, rounding })` (`I128` mantissa, scale `0..=18`), or `Float`. Supports `NumberFormat` (`Plain`, `Grouped`, `Currency`, `Percent`, `Unit`), locale parsing via `Forms.LocaleNumberSpec`, optional `accepts_expression: Bool.True` (`+`, `-`, `*`, `/`, parens), `spin_buttons` (`Inline`, `Compact`, `Hidden`), and `clamp_policy` (`Clamp`, `RejectOutOfRange`, `Wrap`).
-| `Forms.auto_suggest_box` | Free-text search box backed by `SuggestionSource`: `Local` (`Contains`, `StartsWith`, `Fuzzy`, or `Custom` over `List(LookupOption(k))`) or debounced `Async` via `Engine.watch_latest` (`debounce_ms` default 150, `min_chars` default 1). `on_submit` reports `SubmittedText(Str)` or `ChosenOption(LookupOption(k))`.
+| `Forms.auto_suggest_box` | Use `Local` to filter a list. By default, `Async` waits 150 ms after the last edit and skips empty queries. `on_submit` reports typed text (`SubmittedText`) or a selected option (`ChosenOption`).
 | `Forms.searchable_combo_box` | Single-select dropdown (`ComboSelection(k)`: `NoSelection` or `Selected(k)`) sharing the same `Local` and `Async` `SuggestionSource` as `auto_suggest_box`.
 | `Forms.tag_picker` | Multi-select token input (`List(TagItem(k))`) with inline removable chips, delimiter paste splitting (`delimiters` default `[",", ";"]` plus newlines), optional `AllowFreeform`, `max_tags`, and `backspace_mode` (`SelectThenDelete` or `ImmediateDelete`).
 | `Forms.date_range_picker`, `date_time_picker` | `date_range_picker` edits an inclusive `DateRange` (`start <= end`) with built-in presets (`Today`, `Yesterday`, `Last7Days`, `Last30Days`, `ThisMonth`, `LastMonth`, `MonthToDate`, `PreviousMonth`, `QuarterToDate`, `YearToDate`, plus `CustomDays`/`CustomRange`), `min_span_days`/`max_span_days`, `first_day_of_week`, and `AutoResponsive` dual/single-month calendar. `date_time_picker` pairs a calendar and clock in one flyout.
-| `Forms.masked_text_field` | Pattern-enforced input with caret-preserving mid-string edits and paste. Slot tokens are `#` (digit), `A` (letter), `U` (upper), `L` (lower), `*` (alnum), `H` (hex), `?` (any), and `\` (escape). Includes presets `mask_us_phone`, `mask_au_mobile`, `mask_us_postal`, `mask_iso_date`, `mask_sku`, `mask_iban_gb`, `mask_card_number`, and `mask_mac_address`. Emits raw slot characters by default (`emit_formatted: Bool.False`).
+| `Forms.masked_text_field` | Pattern-enforced input with caret-preserving mid-string edits and paste. Slot tokens are `#` (digit), `A` (letter), `U` (upper), `L` (lower), `*` (alnum), `H` (hex), `?` (printable ASCII), and `\` (escape). Includes presets `mask_us_phone`, `mask_au_mobile`, `mask_us_postal`, `mask_iso_date`, `mask_sku`, `mask_iban_gb`, `mask_card_number`, and `mask_mac_address`. By default, `on_change` receives the raw slot characters. Enter sends the current `MaskResult` to `on_submit`. Literal characters and the single-character prompt may use Unicode.
 | `Forms.range_slider_i64`, `range_slider_f64`, `paired_range_slider_f64` | Dual-thumb `I64` and `F64` sliders (plus single-thumb `slider_i64`/`slider_f64`) with `on_change` during drags, `on_change_committed` on release, `Escape` cancel, tick marks, and value tooltips. `paired_range_slider_f64` adds synchronized Min and Max `number_box` inputs below the track.
 |===
 
@@ -263,10 +270,13 @@ guard prefixes the value with an apostrophe and quotes the field.
 This also affects formatted negative numbers. If you need typed numeric
 cells, see xref:visual-reviews.adoc#review-export[spreadsheet export].
 
+Initialize `cells.locale` with `Engine.cell(Format.en_us)`. The watcher below
+keeps that fallback if Windows cannot supply a locale. Mount it beside the
+CSV preview so the text updates when the request succeeds.
+
 [source,roc]
 ----
-# Query Windows locale once at startup (zero grants):
-Engine.watch(
+locale_watch = Engine.watch(
 	Engine.const({}),
 	|_| [System.locale_info({})],
 	Engine.react(
@@ -277,20 +287,28 @@ Engine.watch(
 	),
 )
 
-# Format synchronously everywhere using the stored LocaleInfo:
-revenue_text = Format.currency(84250.75, { locale, decimals: locale.currency_decimals })
-transfer_size = Format.bytes(6_815_744, { locale, base: BinaryIec, decimals: 1 })
-elapsed_text = Format.duration_ms(4120, {})
-csv_body = Format.csv_table(
-	["SKU", "Revenue", "Size"],
-	[["FL-2040", revenue_text, transfer_size]],
-	{
-		delimiter: LocaleListSep(locale),
-		line_ending: CrLf,
-		excel_formula_guard: Bool.True,
-	},
-)
-number_locale = Forms.LocaleNumberSpec.from_locale_info(locale)
+csv_body = cells.locale.signal().map(|locale| {
+	revenue = Format.currency(84250.75, { locale, decimals: locale.currency_decimals })
+	size = Format.bytes(
+		6_815_744,
+		{
+			locale,
+			base: BinaryIec,
+			decimals: 1,
+		},
+	)
+	Format.csv_table(
+		["SKU", "Revenue", "Size"],
+		[["FL-2040", revenue, size]],
+		{
+			delimiter: LocaleListSep(locale),
+			line_ending: CrLf,
+			excel_formula_guard: Bool.True,
+		},
+	)
+})
+
+Ui.vstack({}, [locale_watch, Ui.text(csv_body)])
 ----
 
 [#forms-and-formatting-examples]

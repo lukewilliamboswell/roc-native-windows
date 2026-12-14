@@ -6,6 +6,7 @@ import FluentTokens
 import Geometry
 import IconInternal
 import Primitive
+import System
 import Ui
 
 ## Adapt a window's layout and navigation to its width.
@@ -913,7 +914,7 @@ Dashboard := [].{
 							on_key_down: Handle(on_key_open),
 						},
 						extra_attrs: [
-							Engine.attr("spec-kind", "split-button-primary"),
+							Engine.attr("spec-kind", "button"),
 							Engine.attr_s("a11y-name", title_l),
 							Engine.attr_s("a11y-disabled", enabled_l.map(|en| bool_word(!en))),
 						],
@@ -967,7 +968,7 @@ Dashboard := [].{
 							on_key_down: Handle(on_key_open),
 						},
 						extra_attrs: [
-							Engine.attr("spec-kind", "split-button-chevron"),
+							Engine.attr("spec-kind", "button"),
 							Engine.attr_s("a11y-name", menu_label_l),
 							Engine.attr_s("a11y-expanded", open_sig.map(bool_word)),
 							Engine.attr_s("a11y-disabled", enabled_l.map(|en| bool_word(!en))),
@@ -1538,17 +1539,11 @@ Dashboard := [].{
 			and !key_ev.mods.alt
 			and !key_ev.mods.meta
 
-	## True when `key_ev` is the `Ctrl+K` command-palette toggle shortcut.
-	is_palette_toggle_key : Primitive.KeyEvent -> Bool
-	is_palette_toggle_key = |key_ev|
-		Dashboard.is_palette_shortcut_key("k", key_ev)
-
-	## Whether a key press inside an open [Dashboard.command_palette] should
-	## close the palette (`Enter` with results, `Escape` on an empty query, or
-	## `Ctrl+K` when `register_shortcut` is `True`).
-	palette_key_closes : Bool, Str, U64, Primitive.KeyEvent -> Bool
-	palette_key_closes = |register_shortcut, query, count, key_ev|
-		(register_shortcut and Dashboard.is_palette_toggle_key(key_ev))
+	## Close on the configured shortcut, Enter with a result or Escape
+	## with an empty query. An empty shortcut disables the chord.
+	palette_key_closes : Primitive.KeyEvent, { shortcut : Str, query : Str, count : U64 } -> Bool
+	palette_key_closes = |key_ev, { shortcut, query, count }|
+		Dashboard.is_palette_shortcut_key(shortcut, key_ev)
 			or (key_ev.key == "Enter" and count > 0)
 			or (key_ev.key == "Escape" and query.is_empty())
 
@@ -1647,7 +1642,7 @@ Dashboard := [].{
 				on_key_close = on_open_l.from_payload_by(
 					{ query: query_sig, count: count_sig }.Engine.Signal,
 					|{ query, count }, ev| match ev {
-						Ok(key_ev) if (props.register_shortcut and Dashboard.is_palette_shortcut_key(props.shortcut_key, key_ev)) or (key_ev.key == "Enter" and count > 0) or (key_ev.key == "Escape" and query.is_empty()) => Bool.False
+						Ok(key_ev) if Dashboard.palette_key_closes(key_ev, { shortcut: if (props.register_shortcut) props.shortcut_key else "", query, count }) => Bool.False
 						_ => Bool.True
 					},
 				)
@@ -2109,7 +2104,7 @@ Dashboard := [].{
 		message : Str,
 		severity : ToastSeverity,
 		action : [NoAction, Action(ToastAction)],
-		remaining_ms : [Sticky, Remaining(U32)],
+		duration_ms : [Sticky, Timed(U32)],
 		paused : Bool,
 		assertive : Bool,
 	}.{
@@ -2122,9 +2117,8 @@ Dashboard := [].{
 		max_queued : U32 ?? 20,
 	}
 
-	## Opaque toast notification queue enforcing stacking caps, FIFO promotion,
-	## pause-on-hover remaining-time accounting (with 1200 ms resume grace floor),
-	## and deterministic expiry.
+	## Limit the number of visible cards and promote queued cards in order.
+	## Mount [Dashboard.auto_dismiss_toasts] to time visible cards.
 	ToastQueue :: {
 		next_id : ToastId,
 		max_visible : U32,
@@ -2160,7 +2154,7 @@ Dashboard := [].{
 				message: input.message,
 				severity: input.severity,
 				action: input.action,
-				remaining_ms: toast_initial_remaining(input.severity, input.duration),
+				duration_ms: toast_duration(input.severity, input.duration),
 				paused: Bool.False,
 				assertive: input.assertive or input.severity == Critical,
 			}
@@ -2197,19 +2191,18 @@ Dashboard := [].{
 
 		## Dismiss a toast by id and promote the next queued toast if a slot opens.
 		dismiss : ToastQueue, ToastId -> ToastQueue
-		dismiss = |queue, id| {
-			kept_visible = queue.visible.drop_if(|t| t.id == id)
-			kept_backlog = queue.backlog.drop_if(|t| t.id == id)
-			promote_backlog(
-				ToastQueue.{
-					next_id: queue.next_id,
-					max_visible: queue.max_visible,
-					max_queued: queue.max_queued,
-					visible: kept_visible,
-					backlog: kept_backlog,
-				},
-			)
-		}
+		dismiss = |queue, id| remove_toasts(queue, |item| item.id == id)
+
+		## Retire every visible and pending card for an action, for example
+		## when a new edit replaces the only available Undo operation.
+		dismiss_action : ToastQueue, Str -> ToastQueue
+		dismiss_action = |queue, key| remove_toasts(
+			queue,
+			|item| match item.action {
+				Action(act) => act.key == key
+				NoAction => Bool.False
+			},
+		)
 
 		## Dismiss every visible and queued toast.
 		dismiss_all : ToastQueue -> ToastQueue
@@ -2221,137 +2214,11 @@ Dashboard := [].{
 			backlog: [],
 		}
 
-		## Freeze a visible toast's countdown after `elapsed_ms` have elapsed.
-		pause : ToastQueue, ToastId, U32 -> ToastQueue
-		pause = |queue, id, elapsed_ms| {
-			updated = fresh_map(
-				queue.visible,
-				|item|
-					if item.id == id {
-						next_rem = match item.remaining_ms {
-							Sticky => Sticky
-							Remaining(ms) => Remaining(if (ms > elapsed_ms) ms - elapsed_ms else 0)
-						}
-						ToastItem.{
-							id: item.id,
-							title: item.title,
-							message: item.message,
-							severity: item.severity,
-							action: item.action,
-							remaining_ms: next_rem,
-							paused: Bool.True,
-							assertive: item.assertive,
-						}
-					} else {
-						item
-					},
-			)
-			ToastQueue.{
-				next_id: queue.next_id,
-				max_visible: queue.max_visible,
-				max_queued: queue.max_queued,
-				visible: updated,
-				backlog: queue.backlog,
-			}
-		}
-
-		## Resume a paused toast with a 1200 ms minimum grace floor so it never
-		## vanishes immediately when the pointer leaves.
-		resume : ToastQueue, ToastId -> ToastQueue
-		resume = |queue, id| {
-			updated = fresh_map(
-				queue.visible,
-				|item|
-					if item.id == id {
-						next_rem = match item.remaining_ms {
-							Sticky => Sticky
-							Remaining(ms) => Remaining(ms.max(1200))
-						}
-						ToastItem.{
-							id: item.id,
-							title: item.title,
-							message: item.message,
-							severity: item.severity,
-							action: item.action,
-							remaining_ms: next_rem,
-							paused: Bool.False,
-							assertive: item.assertive,
-						}
-					} else {
-						item
-					},
-			)
-			ToastQueue.{
-				next_id: queue.next_id,
-				max_visible: queue.max_visible,
-				max_queued: queue.max_queued,
-				visible: updated,
-				backlog: queue.backlog,
-			}
-		}
-
-		## Advance all non-paused visible toasts by `elapsed_ms`, expiring finished
-		## toasts and promoting queued items.
-		tick_elapsed : ToastQueue, U32 -> ToastQueue
-		tick_elapsed = |queue, elapsed_ms| {
-			var $remaining = List.with_capacity(queue.visible.len())
-			for item in queue.visible {
-				if item.paused {
-					$remaining = $remaining.append(item)
-				} else {
-					match item.remaining_ms {
-						Sticky => {
-							$remaining = $remaining.append(item)
-						}
-						Remaining(ms) => {
-							if ms > elapsed_ms {
-								$remaining = $remaining.append(
-									ToastItem.{
-										id: item.id,
-										title: item.title,
-										message: item.message,
-										severity: item.severity,
-										action: item.action,
-										remaining_ms: Remaining(ms - elapsed_ms),
-										paused: item.paused,
-										assertive: item.assertive,
-									},
-								)
-							}
-						}
-					}
-				}
-			}
-			promote_backlog(
-				ToastQueue.{
-					next_id: queue.next_id,
-					max_visible: queue.max_visible,
-					max_queued: queue.max_queued,
-					visible: $remaining,
-					backlog: queue.backlog,
-				},
-			)
-		}
-
-		## Next countdown delay in milliseconds for the soonest expiring non-paused
-		## visible toast, or `NoTimer` when idle or all visible toasts are sticky/paused.
-		next_timeout_ms : ToastQueue -> [NoTimer, AfterMs(U32)]
-		next_timeout_ms = |queue| {
-			var $best = NoTimer
-			for item in queue.visible {
-				if !item.paused {
-					match item.remaining_ms {
-						Sticky => {}
-						Remaining(ms) => {
-							$best = match $best {
-								NoTimer => AfterMs(ms)
-								AfterMs(cur) => AfterMs(cur.min(ms))
-							}
-						}
-					}
-				}
-			}
-			$best
+		## Suspend or resume a card's timer when the pointer enters or leaves.
+		set_paused : ToastQueue, { id : ToastId, paused : Bool } -> ToastQueue
+		set_paused = |queue, { id, paused }| {
+			items = fresh_map(queue.visible, |item| if (item.id == id) ToastItem.{ id, title: item.title, message: item.message, severity: item.severity, action: item.action, duration_ms: item.duration_ms, paused, assertive: item.assertive } else item)
+			ToastQueue.{ next_id: queue.next_id, max_visible: queue.max_visible, max_queued: queue.max_queued, visible: items, backlog: queue.backlog }
 		}
 
 		## Currently visible toasts in display order.
@@ -2395,7 +2262,7 @@ Dashboard := [].{
 			)
 			on_hover = props.on_queue_change.lift_row().from_payload_by(
 				{ q: props.queue.lift_row(), item: item_sig }.Engine.Signal,
-				|{ q, item }, hovered| if (hovered) q.pause(item.id, 0) else q.resume(item.id),
+				|{ q, item }, hovered| q.set_paused({ id: item.id, paused: hovered }),
 			)
 			on_act = props.on_action.lift_row().from_payload_by(
 				item_sig,
@@ -2528,25 +2395,73 @@ Dashboard := [].{
 		)
 	}
 
-	## Mount a single on-demand `Engine.timer` driving automatic dismissal for a
-	## store-backed [ToastQueue] (zero timers when the queue is empty or all
-	## visible toasts are sticky/paused).
-	auto_dismiss_toasts : Signal(ctx, ToastQueue), (ToastQueue -> List(Engine.Write(st))) -> Elem(ctx)
+	## Mount once beside the stack. Each timed card starts when it becomes
+	## visible. Hovering pauses its clock and leaving gives at least 1200 ms.
+	## Dismissal cancels that card's timer. Sticky cards start no timer.
+	auto_dismiss_toasts : Engine.Cell(st, ToastQueue) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	auto_dismiss_toasts = |queue_sig, write_queue| Engine.watch_latest(
-		queue_sig.map(|q| q.next_timeout_ms()),
-		|delay| match delay {
-			NoTimer => []
-			AfterMs(ms) => [Engine.timer(ms)]
-		},
-		Engine.react_by(
-			queue_sig,
-			|q, delay, res| match (delay, res) {
-				(AfterMs(ms), Ok(_)) => write_queue(q.tick_elapsed(ms))
-				_ => []
-			},
-		),
-	)
+	auto_dismiss_toasts = |queue| {
+		timed = queue.signal().map(
+			|q| Engine.Rows.distinct(
+				q.visible_items().keep_oks(
+					|item| match item.duration_ms {
+						Sticky => Err(Sticky)
+						Timed(ms) => Ok({ id: item.id, ms, paused: item.paused })
+					},
+				),
+				|t| t.id.to_str(),
+			),
+		)
+		Engine.each(
+			timed,
+			|row| Primitive.static_box(
+				{ layout: Primitive.Layout.{ pos: Absolute, w: Px(0.0), h: Px(0.0) } },
+				[
+					Engine.state(
+						fresh_clock,
+						|clock| {
+							card = row.item().lift()
+							sample = Engine.watch_latest(
+								card,
+								|_| [System.monotonic({})],
+								clock.on_result(
+									|prior, item, sample_result| match sample_result {
+										Ok(now) => sample_clock(prior, { now, paused: item.paused, ms: item.ms })
+										Err(_) => prior
+									},
+								),
+							)
+							alarm = Engine.watch_latest(
+								{ item: card, clock: clock.signal() }.Engine.Signal.map(
+									|{ item, clock: state }|
+										if item.paused {
+											NoTimer
+										} else {
+											ms = match state {
+												Fresh => item.ms
+												Running(_, left) | Paused(left) => left
+											}
+											AfterMs({ id: item.id, ms })
+										},
+								),
+								|delay| match delay {
+									NoTimer => []
+									AfterMs({ ms, .. }) => [Engine.timer(ms)]
+								},
+								Engine.react(
+									|delay, result| match (delay, result) {
+										(AfterMs({ id, .. }), Ok(_)) => [queue.update(|q| q.dismiss(id))]
+										_ => []
+									},
+								),
+							)
+							Primitive.static_box({}, [sample, alarm])
+						},
+					),
+				],
+			),
+		)
+	}
 
 	# --- Skeleton ---
 
@@ -5432,15 +5347,35 @@ recent_rank_bonus = |key, recents| {
 	0
 }
 
-# --- ToastQueue & ToastStack Internals ---
+# A clock belongs to the keyed row. Its lifetime starts at promotion,
+# so a queued card never loses time while waiting for a visible slot.
+ToastClock : [Fresh, Running(System.Mark, U32), Paused(U32)]
 
-toast_initial_remaining : Dashboard.ToastSeverity, Dashboard.ToastDuration -> [Sticky, Remaining(U32)]
-toast_initial_remaining = |severity, duration| match duration {
+fresh_clock : ToastClock
+fresh_clock = Fresh
+
+sample_clock : ToastClock, { now : System.Mark, paused : Bool, ms : U32 } -> ToastClock
+sample_clock = |prior, { now, paused, ms }| match (prior, paused) {
+	(Fresh, Bool.False) => Running(now, ms)
+	(Fresh, Bool.True) => Paused(ms)
+	(Running(start, remaining), Bool.True) => {
+		elapsed = now.elapsed_ms_since(start) ?? 0
+		Paused(resume_delay(remaining, elapsed))
+	}
+	(Paused(remaining), Bool.False) => Running(now, remaining.max(1200))
+	_ => prior
+}
+
+resume_delay : U32, U64 -> U32
+resume_delay = |remaining, elapsed| (remaining - elapsed.min(remaining.to_u64()).to_u32_wrap()).max(1200)
+
+toast_duration : Dashboard.ToastSeverity, Dashboard.ToastDuration -> [Sticky, Timed(U32)]
+toast_duration = |severity, duration| match duration {
 	Sticky => Sticky
-	DurationMs(ms) => Remaining(ms.max(500))
+	DurationMs(ms) => Timed(ms.max(500))
 	Auto => match severity {
-		Info | Success => Remaining(4000)
-		Warning => Remaining(6000)
+		Info | Success => Timed(4000)
+		Warning => Timed(6000)
 		Critical => Sticky
 	}
 }
@@ -5462,6 +5397,17 @@ evict_oldest_non_critical = |items| {
 		items.drop_first(1)
 	}
 }
+
+remove_toasts : Dashboard.ToastQueue, (Dashboard.ToastItem -> Bool) -> Dashboard.ToastQueue
+remove_toasts = |queue, matches| promote_backlog(
+	Dashboard.ToastQueue.{
+		next_id: queue.next_id,
+		max_visible: queue.max_visible,
+		max_queued: queue.max_queued,
+		visible: queue.visible.drop_if(matches),
+		backlog: queue.backlog.drop_if(matches),
+	},
+)
 
 promote_backlog : Dashboard.ToastQueue -> Dashboard.ToastQueue
 promote_backlog = |queue| {
@@ -5903,24 +5849,21 @@ expect {
 	filtered.len() == 2 and (filtered.first().map_ok(|c| c.key) == Ok("b"))
 }
 
-## ToastQueue enforces max_visible, FIFO promotion, eviction, pause/resume grace floor, and expiry.
+## Dismissing a timed toast promotes the next ID even at identical durations.
 expect {
-	q0 = Dashboard.ToastQueue.empty({ max_visible: 2, max_queued: 2 })
-	(q1, id1) = q0.push({ title: "Saved", severity: Success })
-	(q2, id2) = q1.push({ title: "Warning", severity: Warning })
-	(q3, id3) = q2.push({ title: "Queued Info", severity: Info })
-	# 2 visible, 1 in backlog; soonest timeout is 4000 ms (Success).
-	step1 = q3.visible_items().len() == 2 and q3.len() == 3 and q3.next_timeout_ms() == AfterMs(4000)
-	# Pause id1 after 3500 ms -> remaining 500 ms; resume enforces 1200 ms grace floor.
-	q4 = q3.pause(id1, 3500).resume(id1)
-	step2 = q4.next_timeout_ms() == AfterMs(1200)
-	# Tick 1200 ms expires id1 and promotes id3 into visible.
-	q5 = q4.tick_elapsed(1200)
-	step3 = q5.visible_items().len() == 2 and q5.len() == 2 and (q5.visible_items().any(|t| t.id == id3))
-	# Dismiss id2 and id3 leaves empty idle queue with NoTimer.
-	q6 = q5.dismiss(id2).dismiss(id3)
-	step1 and step2 and step3 and q6.next_timeout_ms() == NoTimer and q6.len() == 0
+	q0 = Dashboard.ToastQueue.empty({ max_visible: 2 })
+	(q1, first) = q0.push({ title: "First" })
+	(q2, second) = q1.push({ title: "Second" })
+	(q3, third) = q2.push({ title: "Third" })
+	q4 = q3.set_paused({ id: second, paused: Bool.True }).dismiss(first)
+	q4.visible_items().map(|item| { id: item.id, paused: item.paused }) == [
+		{ id: second, paused: Bool.True },
+		{ id: third, paused: Bool.False },
+	]
 }
+
+## Hover time is excluded and the user gets a grace period even after a late sample.
+expect [resume_delay(4000, 100), resume_delay(4000, 3500), resume_delay(4000, 5000)] == [3900, 1200, 1200]
 
 ## Critical toasts default to Sticky (NoTimer) and are preserved over Info during backlog eviction.
 expect {
@@ -5929,7 +5872,7 @@ expect {
 	(q2, id_info) = q1.push({ title: "Info", severity: Info })
 	(q3, id_crit2) = q2.push({ title: "Critical 2", severity: Critical })
 	q4 = q3.dismiss(1)
-	q1.next_timeout_ms() == NoTimer
+	q1.visible_items().first().map_ok(|item| item.duration_ms) == Ok(Sticky)
 		and q4.visible_items().len() == 1
 		and (q4.visible_items().first().map_ok(|t| t.id) == Ok(id_crit2))
 		and !(q4.visible_items().any(|t| t.id == id_info))
@@ -6239,15 +6182,26 @@ expect {
 		),
 	)
 
-	Dashboard.is_palette_toggle_key(ctrl_k_lower)
-		and Dashboard.is_palette_toggle_key(ctrl_k_upper)
-		and !Dashboard.is_palette_toggle_key(plain_k)
-		and !Dashboard.is_palette_toggle_key(ctrl_alt_k)
-		and Dashboard.palette_key_closes(Bool.True, "query", 0, ctrl_k_lower)
-		and !Dashboard.palette_key_closes(Bool.False, "query", 0, ctrl_k_lower)
-		and Dashboard.palette_key_closes(Bool.True, "", 0, esc_key)
-		and !Dashboard.palette_key_closes(Bool.True, "abc", 1, esc_key)
-		and Dashboard.palette_key_closes(Bool.True, "abc", 1, enter_key)
-		and !Dashboard.palette_key_closes(Bool.True, "abc", 0, enter_key)
+	Dashboard.palette_key_closes(ctrl_k_lower, { shortcut: "K", query: "text", count: 0 })
+		and !Dashboard.palette_key_closes(ctrl_k_lower, { shortcut: "j", query: "", count: 0 })
+		and Dashboard.is_palette_shortcut_key("k", ctrl_k_lower)
+		and Dashboard.is_palette_shortcut_key("k", ctrl_k_upper)
+		and !Dashboard.is_palette_shortcut_key("k", plain_k)
+		and !Dashboard.is_palette_shortcut_key("k", ctrl_alt_k)
+		and Dashboard.palette_key_closes(ctrl_k_lower, { shortcut: "k", query: "query", count: 0 })
+		and !Dashboard.palette_key_closes(ctrl_k_lower, { shortcut: "", query: "query", count: 0 })
+		and Dashboard.palette_key_closes(esc_key, { shortcut: "k", query: "", count: 0 })
+		and !Dashboard.palette_key_closes(esc_key, { shortcut: "k", query: "abc", count: 1 })
+		and Dashboard.palette_key_closes(enter_key, { shortcut: "k", query: "abc", count: 1 })
+		and !Dashboard.palette_key_closes(enter_key, { shortcut: "k", query: "abc", count: 0 })
 		and Engine.mounts(prog) > 0
+}
+
+## Replacing an action also retires queued copies and fills all free slots in order.
+expect {
+	q = Dashboard.ToastQueue.empty({ max_visible: 1 })
+	old = Dashboard.ToastInput.{ title: "Old", action: Action({ key: "undo", label: "Undo" }) }
+	queued = q.push(old).0.push(old).0.push({ title: "Notice" }).0
+	kept = queued.dismiss_action("undo")
+	kept.len() == 1 and kept.visible_items().map(|t| t.title) == ["Notice"] and kept.push(old).1 == 4
 }

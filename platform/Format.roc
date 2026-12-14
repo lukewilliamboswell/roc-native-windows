@@ -832,7 +832,14 @@ format_abs_decimal = |abs_val, min_d, max_d, mode| {
 	scale_u = pow10_u64(max_d)
 	scale_f = scale_u.to_f64()
 	scaled = abs_val * scale_f
-	if scaled < 9_000_000_000_000_000.0 {
+	if scaled >= 9_000_000_000_000_000.0 and abs_val < 9_000_000_000_000_000.0 {
+		# Scaling the whole number can erase the fraction. Round the fraction
+		# separately and carry a full unit into the integral part.
+		whole = floor_non_neg_u64(abs_val)
+		fraction = round_non_neg_u64((abs_val - whole.to_f64()) * scale_f, mode)
+		digits = pad_left_zeros((fraction % scale_u).to_str(), max_d.to_u64())
+		((whole + fraction // scale_u).to_str(), trim_trailing_zeros(digits, min_d.to_u64()), Bool.False)
+	} else if scaled < 9_000_000_000_000_000.0 {
 		rounded = round_non_neg_u64(scaled, mode)
 		if rounded == 0 {
 			zeros = repeat_char('0', min_d.to_u64())
@@ -1269,3 +1276,12 @@ expect {
 		and Format.csv_table(["Name", "Value"], [["Alpha", "10"], ["Beta, Jr", "20"]], { line_ending: Lf }) == "Name,Value\nAlpha,10\n\"Beta, Jr\",20"
 		and Format.tsv_table(["K", "V"], [["x", "1"]]) == "K\tV\nx\t1"
 }
+
+## Number formatting keeps fractions across the whole-number scaling threshold.
+expect {
+	values = [8999.25, 9000.25, 12345.25, -12345.75]
+	values.map(|x| Format.number(x, { max_decimals: 12 })) == ["8,999.25", "9,000.25", "12,345.25", "-12,345.75"]
+}
+
+## Currency preserves all requested places on a five-digit amount.
+expect Format.currency(12345.75, { decimals: 12 }) == "$12,345.750000000000"
