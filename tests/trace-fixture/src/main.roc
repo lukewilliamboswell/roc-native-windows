@@ -60,7 +60,6 @@ store = Engine.store(
 		counting: Engine.cell(Bool.False),
 		booming: Engine.cell(Bool.False),
 		presses: Engine.cell(0.U64),
-		events: Engine.cell(Trace.log({})),
 	}.Engine.Cells,
 )
 
@@ -70,7 +69,7 @@ cells = store.cells()
 pressed : Str -> List(Engine.Write(_))
 pressed = |label| [
 	cells.presses.update(|presses| presses + 1),
-	cells.events.update(|log| Trace.write(log, [Trace.event("fixture.pressed", { button: label })])),
+	Trace.event("fixture.pressed", { button: label }),
 ]
 
 view = || {
@@ -79,7 +78,6 @@ view = || {
 		Ui.vstack(
 			{ padding: 16 },
 			[
-				Trace.record(cells.events.signal()),
 				Ui.text(cells.presses.signal().map(|presses| "Pressed ${presses.to_str()}")),
 				Ui.button("Nap", { on_press: Engine.handle(|_| pressed("Nap").append(cells.napping.set(Bool.True))) }),
 				Ui.button("Wake", { on_press: Engine.handle(|_| pressed("Wake").append(cells.napping.set(Bool.False))) }),

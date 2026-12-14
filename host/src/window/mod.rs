@@ -762,8 +762,26 @@ impl App {
         Ok(())
     }
 
+    /// A pump tick the spec runner takes without waiting for the timer.
+    ///
+    /// It runs only while the timer is armed, so the runner brings forward
+    /// a tick the timer was about to deliver and never one a live run would
+    /// not have: work that reaches the host without waking the pump stays
+    /// where it is, and the spec that needs it fails as the live app would
+    /// stall. The trace says so with a `spec.tick` record, which the pump's
+    /// machine checks against the timer's state.
+    pub(super) fn spec_tick(&mut self) -> Result<()> {
+        if !self.pump_armed {
+            return Ok(());
+        }
+        if trace::debug() {
+            trace::point("spec.tick").debug().emit();
+        }
+        self.poll()
+    }
+
     /// Start the pump's timer if it stopped while idle.
-    fn wake(&mut self) {
+    pub(super) fn wake(&mut self) {
         self.idle_ticks = 0;
         if !self.pump_armed {
             // SAFETY: The pump HWND lives as long as the app.
@@ -1010,12 +1028,10 @@ impl App {
                         if !handles.is_empty() {
                             return Err("a trace event takes no handles".into());
                         }
-                        let name = body.string()?.to_owned();
-                        let value = body.string()?;
-                        recording::app_event(name, value);
-                        if !body.done() {
-                            return Err("trailing bytes in a trace event".into());
-                        }
+                        let Some((name, value)) = crate::effects::trace_event(command) else {
+                            return Err("a trace event is a name and a value".into());
+                        };
+                        recording::app_event(name.to_owned(), value);
                         if let Some(commands) = &mut commands {
                             commands.add(opcode, start.len() - reader.rest().len());
                         }
@@ -1613,7 +1629,7 @@ impl App {
             && self.pending_events.is_empty()
             && self.private.is_empty()
             && self.effects.work_settled()
-            && !self.videos.busy()
+            && !self.videos.unsettled()
             && self.rasters.ready()
             && self.buffers.ready()
             && crate::shader::ready()
@@ -2568,7 +2584,7 @@ fn run() -> Result<i32> {
         match crate::single_instance::acquire_or_forward(false, &raw_args, &launch_policy)? {
             crate::single_instance::StartupRole::Primary(guard) => Some((declarations, guard)),
             crate::single_instance::StartupRole::SecondaryForwarded => {
-                stop_recording(mode, &Ok(0));
+                stop_recording_as(mode, &Ok(0), "forwarded");
                 return Ok(0);
             }
         }
@@ -2614,12 +2630,29 @@ fn run() -> Result<i32> {
 /// Finish the observatory's capture as `run` ends. A failed spec is a
 /// finished run; any other error ends the app like a crash.
 fn stop_recording(mode: ExecutionMode, result: &Result<i32>) {
-    use crate::observe::{Ending, LogLevel, Record};
+    stop_recording_as(mode, result, "closed");
+}
+
+/// As `stop_recording`; `closed` is the reason the trace gives for a live
+/// run that ended in the ordinary way.
+fn stop_recording_as(mode: ExecutionMode, result: &Result<i32>, closed: &'static str) {
+    use crate::observe::{Ending, LogLevel, Record, RunEnd};
+    let scenario = mode == ExecutionMode::Scenario;
+    // `main` returns 1 for any error.
+    let end = match result {
+        Ok(RELOAD_EXIT) if mode == ExecutionMode::Development => {
+            RunEnd::exit(Some(RELOAD_EXIT), "reload")
+        }
+        Ok(code) if scenario => RunEnd::exit(Some(*code), "spec_passed"),
+        Ok(code) => RunEnd::exit(Some(*code), closed),
+        // The runner stopped the run at the step that failed.
+        Err(_) if scenario => RunEnd::interrupted(Some(1), "spec_failed"),
+        Err(_) => RunEnd::error(Some(1), "host_error"),
+    };
     let ending = match result {
         Ok(RELOAD_EXIT) if mode == ExecutionMode::Development => Ending::Reload,
         Ok(_) => Ending::Normal,
         Err(error) => {
-            let scenario = mode == ExecutionMode::Scenario;
             if crate::observe::on() {
                 crate::observe::emit(Record::Log {
                     at: crate::work::ticks(),
@@ -2638,7 +2671,7 @@ fn stop_recording(mode: ExecutionMode, result: &Result<i32>) {
             }
         }
     };
-    crate::observe::stop(ending);
+    crate::observe::stop_as(ending, end);
 }
 
 /// Record a host panic and finish the capture before the process ends.
@@ -2663,7 +2696,10 @@ fn install_panic_hook() {
             }
             previous(info);
             if cfg!(panic = "abort") || crate::abi::on_main_thread() {
-                crate::observe::stop(crate::observe::Ending::Crashed);
+                crate::observe::stop_as(
+                    crate::observe::Ending::Crashed,
+                    crate::observe::RunEnd::crash(None, "host_panic"),
+                );
             }
         }));
     });
@@ -2773,21 +2809,7 @@ unsafe fn dispatch_loop_message(mode: ExecutionMode, message: &MSG) -> Result<Op
     if mode == ExecutionMode::Development && reload_requested(message) {
         return Ok(Some(RELOAD_EXIT));
     }
-    // Timers (the pump's own, and caret blinks), paints, and passive
-    // cursor/hit-test traffic leave no work for the pump; pointer
-    // handlers and turns rearm it directly when work is queued.
-    if !matches!(
-        message.message,
-        WM_TIMER
-            | WM_SYSTIMER
-            | WM_PAINT
-            | WM_MOUSEMOVE
-            | WM_NCHITTEST
-            | WM_SETCURSOR
-            | WM_NCMOUSEMOVE
-            | WM_MOUSEHOVER
-            | WM_MOUSELEAVE
-    ) {
+    if wakes_pump(message.message) {
         wake_app();
     }
     let (owner, native, handled) = route_key(message)?;
@@ -2848,9 +2870,29 @@ unsafe fn dispatch(message: &MSG) {
     }
 }
 
+/// Whether a message from the loop wakes the pump. Timers (the pump's own,
+/// and caret blinks), paints, and passive cursor/hit-test traffic leave no
+/// work for it; pointer handlers and turns rearm it directly when work is
+/// queued. A spec run's loop asks the same question of the messages it
+/// dispatches, so the pump wakes there for what wakes it in a live run.
+pub(super) fn wakes_pump(message: u32) -> bool {
+    !matches!(
+        message,
+        WM_TIMER
+            | WM_SYSTIMER
+            | WM_PAINT
+            | WM_MOUSEMOVE
+            | WM_NCHITTEST
+            | WM_SETCURSOR
+            | WM_NCMOUSEMOVE
+            | WM_MOUSEHOVER
+            | WM_MOUSELEAVE
+    )
+}
+
 /// Any message may leave work for the pump: input to drain, a paced move,
 /// a notification. Rearm it unless the app is busy in a nested call.
-fn wake_app() {
+pub(super) fn wake_app() {
     APP.with(|state| {
         if let Ok(mut state) = state.try_borrow_mut()
             && let Some(app) = &mut *state

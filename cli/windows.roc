@@ -44,7 +44,7 @@ asset_manifest = "assets.json"
 
 AssetCatalog : Dict(Str, Str)
 
-TestOptions : { check : Bool, config : Str, failure_screenshot : Bool, observe : Bool, optimization : Optimization, skip_expects : Bool, specs : Str, stage_native : Bool, target : Str }
+TestOptions : { check : Bool, config : Str, expect_failure : Bool, failure_screenshot : Bool, observe : Bool, optimization : Optimization, skip_expects : Bool, specs : Str, stage_native : Bool, target : Str, validate : Bool }
 
 ## `observe` is "" to leave recording alone, "1" for the default capture
 ## path, or a capture path.
@@ -153,6 +153,8 @@ description =
 	\\
 	\\Add --observe to dev or test to record the app's performance to a
 	\\SQLite capture. docs/observatory.adoc has the queries that read it.
+	\\Use test --validate to record each spec run and check the recording
+	\\against the host's trace suites and the app's own in tests/star/.
 	\\
 	\\An app with build variants keeps one folder per variant in config/.
 	\\Build, dev, test, record, record-fixtures and package copy one to
@@ -211,6 +213,7 @@ test_command =
 		{
 			check: Opt.flag({ short: "", long: "check", help: "Check source, expects and spec syntax without launching the app." }),
 			config: config_option("Build variant: a folder under config/ to copy to config/selected/ before checking and building. Defaults to release. Ignored by apps without config/."),
+			expect_failure: Opt.flag({ short: "", long: "expect-failure", help: "The specs end their run abnormally by design, such as a crash: a spec that fails passes, and one that passes fails. Use it with --validate to check the recording of such a run." }),
 			failure_screenshot: Opt.flag({ short: "", long: "screenshot-on-failure", help: "Capture the failed step's window under build/specs/ on Windows." }),
 			observe: Opt.flag({ short: "", long: "observe", help: "Record each spec run to observatory.db in its artifact directory under build/specs/. See docs/observatory.adoc." }),
 			optimization: profile_option(Dev, "Roc build optimization for the scenario executable. Use dev (default) for the fastest build, or size or speed."),
@@ -218,6 +221,7 @@ test_command =
 			specs: Opt.str({ short: "", long: "specs", help: "Run the .scm specs in this folder instead of tests/specs/, such as tests/live/ for specs that need a live server.", default: Value("") }),
 			stage_native: Opt.flag({ short: "", long: "stage-native", help: "Build the scenario executable and write its plans for a separate Windows test runner. Requires --target." }),
 			target: target_option,
+			validate: Opt.flag({ short: "", long: "validate", help: "Record each spec run and check the recording against the host's trace suites and the app's own in tests/star/. Fails when a recording is not accepted. See docs/observatory.adoc." }),
 		}.Cli,
 		{ name: "test", description: "Run Roc expects and the app's Win32 behaviour specs.", mapper: |options| Test(options) },
 	)
@@ -715,23 +719,180 @@ test! = |options| {
 
 	target = if (options.target.is_empty()) own else options.target
 	program = spec_executable!(target, options.optimization, variant)?
+	suites = if (options.validate) trace_suites!(entry)? else []
+	capture = if (options.validate) Checked else if (options.observe) Recorded else NotRecorded
 	var $failed = 0.U64
+	var $recordings = 0.U64
+	var $accepted = 0.U64
+	var $refused = 0.U64
 	for scenario in tests {
-		match run_scenario!(program, scenario, "", options.failure_screenshot, options.observe, Replaying) {
+		outcome = run_scenario!(program, scenario, "", options.failure_screenshot, capture, Replaying)
+		artifacts = match outcome {
 			Ok(output) => {
-				Stdout.line!("PASS ${scenario.path}")?
+				if options.expect_failure {
+					$failed = $failed + 1
+					Stderr.line!("FAIL ${scenario.path}\n  The spec passed, and --expect-failure says its run ends abnormally.")?
+				} else {
+					Stdout.line!("PASS ${scenario.path}")?
+				}
 				if !output.is_empty() {
 					Stdout.line!("  Artifacts in ${output}")?
 				}
+				output
+			}
+			Err(ScenarioFailed({ directory, status, explanation: _, artifact_note: _ })) if options.expect_failure => {
+				Stdout.line!("PASS ${scenario.path} (failed as expected: ${status})\n  Artifacts in ${directory}")?
+				directory
 			}
 			Err(problem) => {
 				$failed = $failed + 1
 				Stderr.line!("FAIL ${scenario.path}\n  ${format_scenario_run_error(problem)}")?
+				match problem {
+					ScenarioFailed({ directory, .. }) => directory
+					_ => ""
+				}
 			}
+		}
+		if options.validate {
+			$recordings = $recordings + 1
+			checked = check_recording!(suites, artifacts)?
+			$accepted = $accepted + checked.accepted
+			$refused = $refused + checked.refused
 		}
 	}
 	Stdout.line!("Executed ${tests.len().to_str()} Win32 scenarios. ${$failed.to_str()} failed.")?
-	if ($failed == 0) Ok({}) else Err(SpecSuiteFailed($failed))
+	if options.validate {
+		names = Str.join_with(suites.map(|suite| suite.name), ", ")
+		Stdout.line!("Checked ${$recordings.to_str()} recordings against ${suites.len().to_str()} trace suites (${names}): ${$accepted.to_str()} accepted, ${$refused.to_str()} not accepted.")?
+	}
+	if $failed != 0 {
+		Err(SpecSuiteFailed($failed))
+	} else if $refused != 0 {
+		Err(TraceCheckFailed($refused))
+	} else {
+		Ok({})
+	}
+}
+
+## A trace suite: a roc-star app whose `validate` command reads a capture
+## with the SQL in `query` and checks the run against a machine.
+TraceSuite : { name : Str, source : Str, query : Str, program : Path.Path }
+
+## Where `test --validate` finds an app's own trace suites.
+app_suite_dir = "tests/star"
+
+## The folder of the host's trace suites, which check any app's run: the
+## one ROC_WINDOWS_TRACE_SUITES names, or `tests/star/observatory` in the
+## checkout whose platform the app's entry file builds against. Empty
+## when the app builds against a bundle.
+host_suite_dir : Str, Str -> Str
+host_suite_dir = |entry, source| {
+	named = (source.split_on("platform \"").get(1) ?? "").split_on("\"").first() ?? ""
+	if named.starts_with("http") or !named.ends_with("platform/main.roc") {
+		""
+	} else {
+		"${entry.drop_suffix("main.roc")}${named.drop_suffix("platform/main.roc")}tests/star/observatory"
+	}
+}
+
+## The suites in `dir`: each `NAME.roc` with a `queries/NAME.sql` beside
+## it. Other roc-star apps in the folder are not trace suites.
+find_suites! : Str, Str => Try(List({ name : Str, source : Str, query : Str }), _)
+find_suites! = |dir, prefix| {
+	if (dir.is_empty() or !(Path.is_dir!(Path.utf8(dir)) ?? Bool.False)) return Ok([])
+	files = Path.list!(Path.utf8(dir))?.map(Path.display).keep_if(|path| path.ends_with(".roc")).sort_with(compare_name_text)
+	var $found = []
+	for file in files {
+		stem = scenario_filename(file).drop_suffix(".roc")
+		query = "${dir}/queries/${stem}.sql"
+		if Path.is_file!(Path.utf8(query)) ?? Bool.False {
+			$found = $found.append({ name: "${prefix}${stem}", source: "${dir}/${stem}.roc", query })
+		}
+	}
+	Ok($found)
+}
+
+## Build the host's trace suites and the app's own into build/traces/.
+## Each suite's header names the roc-star platform it builds against.
+trace_suites! : Str => Try(List(TraceSuite), _)
+trace_suites! = |entry| {
+	configured = env!("ROC_WINDOWS_TRACE_SUITES")
+	host_dir = if (configured.is_empty()) host_suite_dir(entry, Path.read_utf8!(Path.utf8(entry))?) else configured
+	host = find_suites!(host_dir, "host-")?
+	if host.is_empty() {
+		Stdout.line!("The host's trace suites are not beside this app's platform. Set ROC_WINDOWS_TRACE_SUITES to their folder to check the host as well.")?
+	}
+	found = host.concat(find_suites!(app_suite_dir, "")?)
+	if (found.is_empty()) return Err(NoTraceSuites)
+	ensure_dir!("build/traces")?
+	override = env!("ROC_WINDOWS_ROC")
+	compiler = if (override.is_empty()) "roc" else override
+	var $suites = []
+	for suite in found {
+		program = Path.absolute!(Path.utf8("build/traces/${suite.name}.exe"))?
+		Stdout.line!("Building trace suite ${suite.name} from ${suite.source}")?
+		built = Cmd.new(OsStr.from_str(compiler)).args(["build", "--fuzz", suite.source, "--output=${program.display()}"].map(OsStr.from_str)).inherit_stdio().run!()?
+		check_exit(built.status, "trace suite build")?
+		$suites = $suites.append({ name: suite.name, source: suite.source, query: suite.query, program })
+	}
+	Ok($suites)
+}
+
+## Check the recording in a spec run's artifact directory against every
+## suite. Each reads a copy under `trace/`, with the write-ahead log of a
+## run the host could not finish: reading a capture writes beside it.
+check_recording! : List(TraceSuite), Str => Try({ accepted : U64, refused : U64 }, _)
+check_recording! = |suites, directory| {
+	recording = Path.utf8(if (directory.is_empty()) "." else directory).join("observatory.db")
+	if directory.is_empty() or !(Path.is_file!(recording) ?? Bool.False) {
+		Stderr.line!("  trace: the run left no recording to check")?
+		return Ok({ accepted: 0, refused: suites.len() })
+	}
+	work = Path.utf8(directory).join("trace")
+	Path.create_all!(work)?
+	copy = work.join("capture.db")
+	_ = Path.copy!(recording, copy)?
+	log = Path.utf8("${recording.display()}-wal")
+	if Path.is_file!(log) ?? Bool.False {
+		_ = Path.copy!(log, Path.utf8("${copy.display()}-wal"))?
+	}
+	var $accepted = 0.U64
+	var $refused = 0.U64
+	for suite in suites {
+		args = ["validate", copy.display(), "--query-file=${suite.query}", "--report-dir=${work.join(suite.name).display()}"]
+		ran = Cmd.new(suite.program.to_os_str())
+			.args(args.map(OsStr.from_str))
+			.stdin(Null)
+			.stdout(Capture)
+			.stderr(Capture)
+			.timeout(Duration.seconds(120))
+			.output_limit(MaxBytes(1_000_000))
+			.run!()
+		match ran {
+			Ok(outcome) if outcome.status == Exited(0) => {
+				$accepted = $accepted + 1
+				Stdout.line!("  trace ${suite.name}: ${validate_line(Str.from_utf8_lossy(outcome.stdout_bytes))}")?
+			}
+			Ok(outcome) => {
+				$refused = $refused + 1
+				said = [Str.from_utf8_lossy(outcome.stdout_bytes).trim(), Str.from_utf8_lossy(outcome.stderr_bytes).trim()].drop_if(Str.is_empty)
+				Stderr.line!("  trace ${suite.name}: NOT ACCEPTED (${Str.inspect(outcome.status)})\n    ${Str.join_with(said, "\n").replace_each("\n", "\n    ")}")?
+			}
+			Err(issue) => {
+				$refused = $refused + 1
+				Stderr.line!("  trace ${suite.name}: NOT CHECKED (${Str.inspect(issue)})")?
+			}
+		}
+	}
+	Ok({ accepted: $accepted, refused: $refused })
+}
+
+## The verdict line of `validate`'s output: its verdict and row count.
+validate_line : Str -> Str
+validate_line = |output| match output.trim().split_on("\n").first().map_ok(|line| line.trim().split_on("\t")) {
+	Ok([verdict, _, rows, ..]) => "${verdict}, ${rows}"
+	Ok([verdict, ..]) if !verdict.is_empty() => verdict
+	_ => "no verdict"
 }
 
 ## Where `test` finds an app's specs unless `--specs` names another folder.
@@ -766,7 +927,7 @@ record! = |{ path, format, config, target: requested }| {
 	if (own.is_empty()) return Err(RecordRequiresWindows)
 	target = if (requested.is_empty()) own else requested
 	program = spec_executable!(target, Dev, choose_variant!(config, Bool.False)?)?
-	output = run_scenario!(program, scenario, if (format == Gif) "gif" else "png", Bool.False, Bool.False, Replaying) ? |detail| SpecProblem(path, format_scenario_run_error(detail))
+	output = run_scenario!(program, scenario, if (format == Gif) "gif" else "png", Bool.False, NotRecorded, Replaying) ? |detail| SpecProblem(path, format_scenario_run_error(detail))
 	Stdout.line!("Recorded ${scenario.name} in ${output}.")
 }
 
@@ -787,7 +948,7 @@ record_fixtures! = |{ path, config, target: requested, allow_host }| {
 	if (own.is_empty()) return Err(RecordRequiresWindows)
 	target = if (requested.is_empty()) own else requested
 	program = spec_executable!(target, Dev, choose_variant!(config, Bool.False)?)?
-	output = run_scenario!(program, scenario, "", Bool.False, Bool.False, Recording(allow_host)) ? |detail| SpecProblem(path, format_scenario_run_error(detail))
+	output = run_scenario!(program, scenario, "", Bool.False, NotRecorded, Recording(allow_host)) ? |detail| SpecProblem(path, format_scenario_run_error(detail))
 	for fixture in fixtures {
 		copied = match recorded_fixture_source(output, fixture) {
 			Ok(recorded) if Path.is_file!(recorded) ?? Bool.False => {
@@ -846,7 +1007,7 @@ ScenarioRunError : [
 	RunFailed({ detail : Str, artifact_note : Str }),
 	InspectRecordingFailed(Str),
 	MissingRecordingArtifact,
-	ScenarioFailed({ status : Str, explanation : Str, artifact_note : Str }),
+	ScenarioFailed({ status : Str, explanation : Str, artifact_note : Str, directory : Str }),
 ]
 
 format_scenario_run_error : ScenarioRunError -> Str
@@ -858,15 +1019,17 @@ format_scenario_run_error = |err| match err {
 	RunFailed({ detail, artifact_note }) => "Could not complete the native run: ${detail}${artifact_note}"
 	InspectRecordingFailed(detail) => "Could not inspect the recording: ${detail}"
 	MissingRecordingArtifact => "Recording finished without producing the expected artifact"
-	ScenarioFailed({ status, explanation, artifact_note }) => "Native scenario failed (${status}): ${explanation}${artifact_note}"
+	ScenarioFailed({ status, explanation, artifact_note, directory: _ }) => "Native scenario failed (${status}): ${explanation}${artifact_note}"
 }
 
-## With `observe`, the run records to observatory.db in its artifact
-## directory; see docs/observatory.adoc.
+## With `capture` `Recorded`, the run records to observatory.db in its
+## artifact directory; see docs/observatory.adoc. `Checked` also records
+## the host's own steps (trace detail `debug`), which the host's trace
+## suites read.
 ## `record_fixtures` is `Replaying`, or `Recording(hosts)` for
 ## `record-fixtures`, with the non-loopback hosts it may record.
-run_scenario! : Path.Path, Scenario, Str, Bool, Bool, [Replaying, Recording(Str)] => Try(Str, ScenarioRunError)
-run_scenario! = |program, scenario, record_format, failure_screenshot, observe, record_fixtures| {
+run_scenario! : Path.Path, Scenario, Str, Bool, [NotRecorded, Recorded, Checked], [Replaying, Recording(Str)] => Try(Str, ScenarioRunError)
+run_scenario! = |program, scenario, record_format, failure_screenshot, capture, record_fixtures| {
 	(recording, allow_hosts) = match record_fixtures {
 		Replaying => ("", "")
 		Recording(hosts) => ("1", hosts)
@@ -889,11 +1052,11 @@ run_scenario! = |program, scenario, record_format, failure_screenshot, observe, 
 		.env("ROC_WINDOWS_SPEC_RECORD_ALLOW", OsStr.from_str(allow_hosts))
 	# Without `observe`, clear any inherited ROC_HOST_OBSERVE so a test run
 	# never records into the default observatory under %LOCALAPPDATA%.
-	recorded =
-		if (observe)
-			base.env("ROC_HOST_OBSERVE", absolute.join("observatory.db").to_os_str())
-		else
-			base.env("ROC_HOST_OBSERVE", OsStr.from_str("")).env("ROC_HOST_OBSERVE_DETAIL", OsStr.from_str(""))
+	recorded = match capture {
+		Recorded => base.env("ROC_HOST_OBSERVE", absolute.join("observatory.db").to_os_str())
+		Checked => base.env("ROC_HOST_OBSERVE", absolute.join("observatory.db").to_os_str()).env("ROC_HOST_OBSERVE_TRACE", OsStr.from_str("debug"))
+		NotRecorded => base.env("ROC_HOST_OBSERVE", OsStr.from_str("")).env("ROC_HOST_OBSERVE_DETAIL", OsStr.from_str(""))
+	}
 	result = recorded
 		.stdin(Null)
 		.stdout(Capture)
@@ -927,7 +1090,7 @@ run_scenario! = |program, scenario, record_format, failure_screenshot, observe, 
 			} else {
 				Str.join_with(details, "\n  ")
 			}
-			Err(ScenarioFailed({ status: Str.inspect(outcome.status), explanation, artifact_note }))
+			Err(ScenarioFailed({ status: Str.inspect(outcome.status), explanation, artifact_note, directory: if (entries.is_empty()) "" else absolute.display() }))
 		}
 	}
 }
@@ -3045,6 +3208,8 @@ explain = |problem|
 		MissingEntry => "Expected src/main.roc or main.roc in the current directory."
 		SpecProblem(location, detail) => "${location}: ${detail}"
 		SpecSuiteFailed(count) => "${count.to_str()} native scenarios failed."
+		TraceCheckFailed(count) => "${count.to_str()} trace checks did not accept their recording."
+		NoTraceSuites => "Found no trace suites to validate with: expected ${app_suite_dir}/NAME.roc with ${app_suite_dir}/queries/NAME.sql, or the host's beside the platform."
 		ScenarioStageUsage => "Use --stage-native with --target and without --check."
 		RecordRequiresWindows => "Recording requires a Windows x64 or ARM64 machine."
 		MissingFuzz => "Expected a roc-fuzz app at tests/fuzz/main.roc."
@@ -3234,20 +3399,31 @@ expect {
 	}
 }
 expect parse_text(["test", "--observe=build/cap.db"]).is_err()
+expect {
+	match parse_text(["test", "--validate", "--specs", "tests/abnormal", "--expect-failure"]) {
+		Ok(Test(options)) => options.validate and options.expect_failure and !options.observe
+		_ => Bool.False
+	}
+}
+expect host_suite_dir("src/main.roc", "app [main!] { pf: platform \"../../../platform/main.roc\" }") == "src/../../../tests/star/observatory"
+expect host_suite_dir("main.roc", "app [main!] {\n\tpf: platform \"platform/main.roc\",\n}") == "tests/star/observatory"
+expect host_suite_dir("src/main.roc", "app [main!] { pf: platform \"https://example.test/windows.tar.zst\" }") == ""
+expect validate_line("accepted\tcapture\t56 rows\n") == "accepted, 56 rows"
+expect validate_line("") == "no verdict"
 expect observe_path("C:/caps/cap.db", 1) == "C:/caps/cap.db"
 expect observe_path("C:/caps/cap.db", 3) == "C:/caps/cap-3.db"
 expect observe_path("1", 3) == "1"
-expect parse_text(["test"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, specs: "", stage_native: Bool.False, target: "" }))
-expect parse_text(["test", "--check"]) == Ok(Test({ check: Bool.True, config: "", failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, specs: "", stage_native: Bool.False, target: "" }))
-expect parse_text(["test", "--target", "arm64mingw", "--skip-expects"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.True, specs: "", stage_native: Bool.False, target: "arm64mingw" }))
-expect parse_text(["test", "--target", "arm64mingw", "--stage-native"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, specs: "", stage_native: Bool.True, target: "arm64mingw" }))
-expect parse_text(["test", "--stage-native", "--profile", "speed", "--target", "x64mingw"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.False, observe: Bool.False, optimization: Speed, skip_expects: Bool.False, specs: "", stage_native: Bool.True, target: "x64mingw" }))
+expect parse_text(["test"]) == Ok(Test({ check: Bool.False, config: "", expect_failure: Bool.False, failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, specs: "", stage_native: Bool.False, target: "", validate: Bool.False }))
+expect parse_text(["test", "--check"]) == Ok(Test({ check: Bool.True, config: "", expect_failure: Bool.False, failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, specs: "", stage_native: Bool.False, target: "", validate: Bool.False }))
+expect parse_text(["test", "--target", "arm64mingw", "--skip-expects"]) == Ok(Test({ check: Bool.False, config: "", expect_failure: Bool.False, failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.True, specs: "", stage_native: Bool.False, target: "arm64mingw", validate: Bool.False }))
+expect parse_text(["test", "--target", "arm64mingw", "--stage-native"]) == Ok(Test({ check: Bool.False, config: "", expect_failure: Bool.False, failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, specs: "", stage_native: Bool.True, target: "arm64mingw", validate: Bool.False }))
+expect parse_text(["test", "--stage-native", "--profile", "speed", "--target", "x64mingw"]) == Ok(Test({ check: Bool.False, config: "", expect_failure: Bool.False, failure_screenshot: Bool.False, observe: Bool.False, optimization: Speed, skip_expects: Bool.False, specs: "", stage_native: Bool.True, target: "x64mingw", validate: Bool.False }))
 expect parse_text(["record", "tests/specs/demo.scm", "--format", "png"]) == Ok(Record({ path: "tests/specs/demo.scm", format: Png, config: "", target: "" }))
-expect parse_text(["test", "--target", "arm64mingw", "--screenshot-on-failure"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.True, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, specs: "", stage_native: Bool.False, target: "arm64mingw" }))
+expect parse_text(["test", "--target", "arm64mingw", "--screenshot-on-failure"]) == Ok(Test({ check: Bool.False, config: "", expect_failure: Bool.False, failure_screenshot: Bool.True, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, specs: "", stage_native: Bool.False, target: "arm64mingw", validate: Bool.False }))
 expect parse_text(["record", "--target", "arm64mingw", "tests/specs/demo.scm"]) == Ok(Record({ path: "tests/specs/demo.scm", format: Gif, config: "", target: "arm64mingw" }))
 expect parse_text(["record-fixtures", "tests/specs/tool.scm"]) == Ok(RecordFixtures({ path: "tests/specs/tool.scm", config: "", target: "", allow_host: "" }))
 expect parse_text(["record-fixtures", "--target", "arm64mingw", "tests/specs/tool.scm"]) == Ok(RecordFixtures({ path: "tests/specs/tool.scm", config: "", target: "arm64mingw", allow_host: "" }))
-expect parse_text(["test", "--specs", "tests/live"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, specs: "tests/live", stage_native: Bool.False, target: "" }))
+expect parse_text(["test", "--specs", "tests/live"]) == Ok(Test({ check: Bool.False, config: "", expect_failure: Bool.False, failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, specs: "tests/live", stage_native: Bool.False, target: "", validate: Bool.False }))
 expect parse_text(["record", "--config", "dev", "tests/specs/demo.scm"]) == Ok(Record({ path: "tests/specs/demo.scm", format: Gif, config: "dev", target: "" }))
 expect parse_text(["record-fixtures", "--config", "dev", "tests/live/echo.scm"]) == Ok(RecordFixtures({ path: "tests/live/echo.scm", config: "dev", target: "", allow_host: "" }))
 expect parse_text(["record-fixtures", "--allow-host", "dc.example.test", "tests/specs/bind.scm"]) == Ok(RecordFixtures({ path: "tests/specs/bind.scm", config: "", target: "", allow_host: "dc.example.test" }))

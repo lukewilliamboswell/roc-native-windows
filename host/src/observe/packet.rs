@@ -1640,7 +1640,7 @@ pub(crate) mod tests {
                 kind: 0,
                 bytes: 13,
                 outcome: "".into(),
-                payload: r#"{"value":{"Add":"Résumé"}}"#.into(),
+                payload: r#"{"Add":"Résumé"}"#.into(),
             })),
             Record::Span(SpanRecord {
                 span: Span::Sync,

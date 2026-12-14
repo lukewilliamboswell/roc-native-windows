@@ -421,14 +421,14 @@ fn end_turn_slow(applied: bool) {
 }
 
 /// The app's own record, from `Trace.event` in a turn's results: a point
-/// with scope `app` under the app's `name`, inside the turn's span. `json`
-/// is the value as the app encoded it.
+/// with scope `app` under the app's `name`, inside the turn's span. `value`
+/// is the value as the app encoded it, in JSON.
 #[inline]
-pub(super) fn app_event(name: String, json: &str) {
+pub(super) fn app_event(name: String, value: &str) {
     if observe::on() {
         observe::trace::app_point(name)
-            .bytes(json.len() as u64)
-            .payload(observe::json::Object::new().data_json("value", json))
+            .bytes(value.len() as u64)
+            .app_value(value)
             .emit();
     }
 }

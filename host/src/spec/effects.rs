@@ -48,7 +48,10 @@ impl Simulated {
         });
     }
 
-    pub(crate) fn cancel(&mut self, id: u32) {
+    /// Cancel the effect the spec holds under `id`. Returns whether it
+    /// held one that was still waiting, as a live cancel finds a flight.
+    pub(crate) fn cancel(&mut self, id: u32) -> bool {
+        let mut found = false;
         if let Some((_, _, status)) = self
             .random
             .iter_mut()
@@ -56,6 +59,7 @@ impl Simulated {
             .find(|(candidate, _, status)| *candidate == id && *status == Status::Pending)
         {
             *status = Status::Cancelled;
+            found = true;
         }
         if let Some(entry) = self
             .effects
@@ -64,7 +68,9 @@ impl Simulated {
             .find(|entry| entry.id == id && entry.status == Status::Pending)
         {
             entry.status = Status::Cancelled;
+            found = true;
         }
+        found
     }
 
     pub(crate) fn hold_random(&mut self, id: u32, count: u64) {
@@ -198,6 +204,19 @@ impl Simulated {
             .count()
     }
 
+    /// Whether the app waits on anything held here: a request, a timer, an
+    /// interval or random bytes that only a later step can answer. It is
+    /// work in hand, as a flight or a wall-clock timer is in a live run.
+    pub(crate) fn holds_work(&self) -> bool {
+        self.effects
+            .iter()
+            .any(|entry| entry.status == Status::Pending)
+            || self
+                .random
+                .iter()
+                .any(|(_, _, status)| *status == Status::Pending)
+    }
+
     pub(crate) fn cancelled(&self, number: usize) -> Result<bool> {
         Ok(self.entry(number)?.status == Status::Cancelled)
     }
@@ -234,7 +253,9 @@ mod tests {
     fn random_replies_use_request_identity_and_wall_jumps_do_not_advance_monotonic_time() {
         let mut sim = Simulated::default();
         sim.hold_random(7, 2);
-        sim.cancel(7);
+        // A cancel finds what the spec holds once.
+        assert!(sim.cancel(7));
+        assert!(!sim.cancel(7));
         sim.hold_random(8, 2);
         assert!(sim.random_cancelled(1).unwrap());
         assert!(sim.answer_random(1, Ok(vec![1, 2])).is_err());
@@ -307,7 +328,14 @@ mod tests {
         assert_eq!(sim.timers(10, true), [3]);
         assert_eq!(sim.tick_interval(3), Some((3, tick(10, true))));
         assert_eq!(sim.pending(), 0);
+        // The interval still ticks: the app waits on it.
+        assert!(sim.holds_work());
         sim.cancel(3);
         assert_eq!(sim.tick_interval(3), None);
+        assert!(!sim.holds_work());
+        sim.hold_random(4, 2);
+        assert!(sim.holds_work());
+        sim.answer_random(1, Ok(vec![1, 2])).unwrap();
+        assert!(!sim.holds_work());
     }
 }

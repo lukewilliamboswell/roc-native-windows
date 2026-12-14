@@ -46,7 +46,19 @@ test_apps = [
 	"tests/cmd-app",
 	"tests/workers-fixture",
 	"tests/todos-fixture",
+	trace_fixture,
 ]
+
+# The app whose runs end badly on purpose, for the trace suites: a job
+# cancelled, an exit with a job running, a job that crashes and, in
+# tests/abnormal, a page that crashes.
+trace_fixture = "tests/trace-fixture"
+
+# Where the trace suites (tests/star/observatory and an app's own in
+# tests/star) find their roc-star platform: their headers name this folder.
+# It holds a copy of a roc-star checkout's `platform` folder until a
+# roc-star release has `validate`, when the headers take its URL instead.
+star_trace_platform = "build/roc-star-trace/platform"
 
 windows_targets = [
 	{ roc: "x64mingw", rust: "x86_64-pc-windows-gnullvm", zig: "x86_64-windows-gnu" },
@@ -97,7 +109,8 @@ RunOptions := {
 
 BuildError : [
 	Usage([General, TestNative, TestNativeVerify, TestAccessibility, RunExample]),
-	WindowsOnly([TestNative, TestAccessibility, RunExample]),
+	WindowsOnly([TestNative, TestTraces, TestAccessibility, RunExample]),
+	MissingStarTrace,
 	UnknownExample(Str),
 	UnknownTarget(Str),
 	MissingTargetInputs({ target : Str, missing : List(Str) }),
@@ -140,8 +153,10 @@ format_build_error = |err| match err {
 	Usage(TestAccessibility) => "Usage: scripts/build.roc -- test-accessibility [run.ps1 options]\n       scripts/build.roc -- test-accessibility --target TARGET --stage DIR"
 	Usage(TestNativeVerify) => "Usage: scripts/build.roc -- test-native-verify [--target TARGET] [--skip-expects]"
 	Usage(RunExample) => "Usage: scripts/build.roc -- run <name> [--dev] [--skip-host] [--target x64mingw|arm64mingw] [--config CONFIG]\nExamples: ${Str.join_with(examples, ", ")}"
-	Usage(General) => "Usage: scripts/build.roc -- check | test-star | prepare-star | bench-viz [charts|plots|diagrams] | build | bundle | run <name> [--dev] [--skip-host] [--target TARGET] [--config CONFIG] | test-native [--target TARGET] [--skip-expects] | test-native-verify [--target TARGET] [--skip-expects] | test-accessibility"
+	Usage(General) => "Usage: scripts/build.roc -- check | test-star | test-traces | prepare-star | bench-viz [charts|plots|diagrams] | build | bundle | run <name> [--dev] [--skip-host] [--target TARGET] [--config CONFIG] | test-native [--target TARGET] [--skip-expects] | test-native-verify [--target TARGET] [--skip-expects] | test-accessibility"
 	WindowsOnly(TestNative) => "Run the test-native task on Windows"
+	WindowsOnly(TestTraces) => "Run the test-traces task on Windows"
+	MissingStarTrace => "The trace suites need a roc-star platform that has `validate`: copy a roc-star checkout's platform folder to ${star_trace_platform}"
 	WindowsOnly(TestAccessibility) => "Run test-accessibility in an interactive Windows desktop session"
 	WindowsOnly(RunExample) => "Run an example on Windows"
 	UnknownExample(name) => "Unknown example \"${name}\". Valid examples: ${Str.join_with(examples, ", ")}"
@@ -199,6 +214,7 @@ dispatch! : List(Str), Str => Try({}, BuildError)
 dispatch! = |args, roc| match args {
 	["check"] => check!(roc)
 	["test-star"] => test_star!(roc)
+	["test-traces"] => test_traces!(roc)
 	["prepare-star"] => stage_star!()
 	["bench-viz"] => bench_viz!(roc, star_families)
 	["bench-viz", family] if star_families.contains(family) => bench_viz!(roc, [family])
@@ -637,6 +653,31 @@ test_native! = |roc, options, verify| {
 		spec_tool!(roc, test_app, ["test"].concat(options), mode)?
 	}
 	Ok({})
+}
+
+# Run every app's specs as test-native does, record each run and check the
+# recording against the host's trace suites and the app's own (`test
+# --validate`, docs/observatory.adoc). The fixture's abnormal specs end
+# their run in a crash by design, and their recordings are checked too.
+test_traces! = |roc| {
+	match System.target!().os() {
+		Windows(_) => {}
+		_ => return Err(WindowsOnly(TestTraces))
+	}
+	if !(Path.is_file!(Path.utf8("${star_trace_platform}/main.roc")) ?? Bool.False) {
+		return Err(MissingStarTrace)
+	}
+	cmd_tool!("x86_64-windows-gnu")?
+	for example in examples {
+		spec_tool!(roc, "examples/${example}", ["test", "--validate"], "")?
+	}
+	for (dir, specs, variant) in variant_specs {
+		spec_tool!(roc, dir, ["test", "--validate", "--config", variant, "--specs", specs], "")?
+	}
+	for test_app in test_apps {
+		spec_tool!(roc, test_app, ["test", "--validate"], "")?
+	}
+	spec_tool!(roc, trace_fixture, ["test", "--validate", "--specs", "tests/abnormal", "--expect-failure"], "")
 }
 
 # Build every app's scenario executable and plans for `target` without

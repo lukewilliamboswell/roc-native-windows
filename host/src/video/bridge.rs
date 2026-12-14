@@ -130,6 +130,7 @@ impl View {
         if !self.simulated {
             return;
         }
+        let before = self.status;
         let status = &mut self.status;
         if seek {
             status.position = match self.controls.seek {
@@ -154,8 +155,12 @@ impl View {
         } else {
             "paused"
         };
-        self.placeholder = true;
-        self.dirty = true;
+        // Time that passes over a paused clip changes nothing, so it leaves
+        // nothing for a tick to report.
+        if seek || self.status != before {
+            self.placeholder = true;
+            self.dirty = true;
+        }
     }
 
     pub(crate) fn layer(&mut self, bounds: (u32, u32)) -> Option<Layer> {
@@ -201,11 +206,20 @@ impl View {
         Some(pixels)
     }
 
-    fn busy(&self) -> bool {
+    /// Work a tick has still to report: a change it has not read, or a
+    /// real player that is loading, playing or has an event waiting.
+    fn unsettled(&self) -> bool {
         self.dirty
             || self.driver.as_ref().is_some_and(|player| {
                 matches!(self.status.state, "loading" | "playing") || player.pending()
             })
+    }
+
+    /// Whether the pump must stay armed for this view. A spec's clip has
+    /// no player, and while it plays it is work in hand as a real one is,
+    /// though nothing about it changes until the spec's clock moves.
+    fn busy(&self) -> bool {
+        self.unsettled() || (self.simulated && self.status.state == "playing")
     }
 
     fn poll(&mut self) -> Option<String> {
@@ -324,6 +338,11 @@ impl Bridge {
 
     pub(crate) fn busy(&self) -> bool {
         self.views.values().any(|view| view.borrow().busy())
+    }
+
+    /// Whether a spec's `await-work` has a view to wait for.
+    pub(crate) fn unsettled(&self) -> bool {
+        self.views.values().any(|view| view.borrow().unsettled())
     }
 }
 

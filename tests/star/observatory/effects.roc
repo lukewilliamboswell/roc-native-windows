@@ -5,14 +5,15 @@ app [target] { star: platform "../../../build/roc-star-trace/platform/main.roc" 
 #
 #     roc test effects.roc
 #     roc build --fuzz effects.roc --output=effects.exe
-#     effects.exe validate CAPTURE.db --query-file=queries/effect-lifecycle.sql
+#     effects.exe validate CAPTURE.db --query-file=queries/effects.sql
 #
-# `queries/effect-lifecycle.sql` selects a capture's rows, and each file
+# `queries/effects.sql` selects a capture's rows, and each file
 # under `recordings/effects/` holds the rows of one run.
 
 import star.Fuzz
 import star.Model
 import "recordings/effects/http-cancel.jsonl" as http_cancel : List(U8)
+import "recordings/effects/http-simulated.jsonl" as http_simulated : List(U8)
 import "recordings/effects/workers-export.jsonl" as workers_export : List(U8)
 
 ## Whether an answer is an ask's last.
@@ -22,14 +23,25 @@ Answer : [Final, Part]
 ## run again, or abandoned at shutdown.
 Ran : [Finished, Stopped, Evicted, Abandoned]
 
-## How the run ended.
-Ending : [Exit, Crash]
+## How the run ended: in the ordinary way, stopped by its driver, given up
+## on by the host, or in a crash.
+Ending : [Exit, Interrupted, Error, Crash]
+
+## How a spec stood in for the world: a step answered an ask the host held
+## for it, or the spec's clock passed the ask's deadline.
+Stood : [Answer, Deadline]
 
 ## What the host records of an ask: the app requests it; a job for it is
 ## queued, runs and ends; or the host completes it with no job. The host
 ## queues each answer for the app and then delivers it in a turn. The app
 ## may cancel, and a deadline may pass. `Ended` closes the run.
+##
+## Two more are a spec run's alone: `SpecAnswered` says the next answer is
+## the spec's and not the world's, and `ClockMoved` that a step moved the
+## spec's clocks, which a live run's time does on its own.
 Event : [
+	SpecAnswered(U64, Stood),
+	ClockMoved,
 	Requested(U64),
 	Queued(U64),
 	RunBegan(U64),
@@ -44,11 +56,13 @@ Event : [
 	Ended(Ending),
 ]
 
-## An ask: its job, whether the host owes it a final answer, whether it was
-## cancelled, whether its final answer was queued, the answers queued and
-## not yet delivered, and whether its final answer was delivered.
+## An ask: when it was requested, as the number of times the spec's clock
+## had moved; its job, whether the host owes it a final answer, whether it
+## was cancelled, whether its final answer was queued, the answers queued
+## and not yet delivered, and whether its final answer was delivered.
 Ask : {
 	id : U64,
+	asked : U64,
 	run : [NotRun, Waiting, Running, Ran],
 	owed : Bool,
 	cancelled : Bool,
@@ -58,11 +72,12 @@ Ask : {
 	done : Bool,
 }
 
-## Every ask of the run, oldest first, and whether the run has ended.
-State : { asks : List(Ask), ended : Bool }
+## Every ask of the run, oldest first, how many times a spec's clock has
+## moved, and whether the run has ended.
+State : { asks : List(Ask), clock : U64, ended : Bool }
 
-fresh : U64 -> Ask
-fresh = |id| { id, run: NotRun, owed: Bool.False, cancelled: Bool.False, answered: Bool.False, finals: 0, parts: 0, done: Bool.False }
+fresh : U64, U64 -> Ask
+fresh = |id, asked| { id, asked, run: NotRun, owed: Bool.False, cancelled: Bool.False, answered: Bool.False, finals: 0, parts: 0, done: Bool.False }
 
 ask_of : State, U64 -> Try(Ask, [Unknown])
 ask_of = |state, id| state.asks.find_first(|ask| ask.id == id).map_err(|_| Unknown)
@@ -73,8 +88,8 @@ running = |state| state.asks.count_if(|ask| ask.run == Running)
 ## The ask an event is about. `Ended` is about none.
 subject : Event -> Try(U64, [None])
 subject = |event| match event {
-	Requested(id) | Queued(id) | RunBegan(id) | RunEnded(id, _) | Progress(id) | Completed(id) | TimedOut(id) | Answered(id, _) | Delivered(id, _) | Cancelled(id) | CancelIgnored(id) => Ok(id)
-	Ended(_) => Err(None)
+	Requested(id) | Queued(id) | RunBegan(id) | RunEnded(id, _) | Progress(id) | Completed(id) | TimedOut(id) | Answered(id, _) | Delivered(id, _) | Cancelled(id) | CancelIgnored(id) | SpecAnswered(id, _) => Ok(id)
+	ClockMoved | Ended(_) => Err(None)
 }
 
 less : U64 -> U64
@@ -102,7 +117,8 @@ moved = |ask, event| {
 
 step : State, Event -> State
 step = |state, event| match event {
-	Requested(id) => { ..state, asks: state.asks.append(fresh(id)) }
+	Requested(id) => { ..state, asks: state.asks.append(fresh(id, state.clock)) }
+	ClockMoved => { ..state, clock: state.clock + 1 }
 	Ended(_) => { ..state, ended: Bool.True }
 	_ => match subject(event) {
 		Ok(id) => { ..state, asks: state.asks.map(|ask| if (ask.id == id) moved(ask, event) else ask) }
@@ -120,7 +136,7 @@ allows = |state, event| {
 		return Err("the run had already ended")
 	}
 	match event {
-		Ended(_) => Ok({})
+		Ended(_) | ClockMoved => Ok({})
 		CancelIgnored(_) => Ok({})
 		Requested(id) => if (ask_of(state, id).is_ok()) Err("ask ${id.to_str()} was requested twice") else Ok({})
 		_ => {
@@ -188,8 +204,28 @@ rules = |limit| [
 		},
 	),
 	Model.step_always(
-		"an exit leaves no job running",
-		|{ before, event, after: _ }| event != Ended(Exit) or running(before) == 0,
+		"an orderly end leaves no job running",
+		|{ before, event, after: _ }| match event {
+			Ended(Crash) => Bool.True
+			Ended(_) => running(before) == 0
+			_ => Bool.True
+		},
+	),
+	# A spec that answers in the world's place answers only what the
+	# world could: an ask still waiting on it, which no job serves.
+	Model.step_always(
+		"a spec answers only an ask that waits with no job",
+		|{ before, event, after: _ }| match event {
+			SpecAnswered(id, _) => of_ask(before, id, |ask| !ask.cancelled and !ask.answered and ask.run == NotRun)
+			_ => Bool.True
+		},
+	),
+	Model.step_always(
+		"a spec's deadline passes only after its clock moves",
+		|{ before, event, after: _ }| match event {
+			SpecAnswered(id, Deadline) => of_ask(before, id, |ask| before.clock > ask.asked)
+			_ => Bool.True
+		},
 	),
 	Model.step_sometimes(
 		"a job's answer is delivered",
@@ -234,6 +270,13 @@ rules = |limit| [
 		},
 	),
 	Model.step_sometimes(
+		"a spec answers an ask",
+		|{ before: _, event, after: _ }| match event {
+			SpecAnswered(_, Answer) => Bool.True
+			_ => Bool.False
+		},
+	),
+	Model.step_sometimes(
 		"an ask times out",
 		|{ before: _, event, after: _ }| match event {
 			TimedOut(_) => Bool.True
@@ -266,7 +309,9 @@ small_world = |{ asks, limit }| |state| {
 		id = ask.id
 		open = !ask.cancelled and !ask.answered and !ask.owed
 		if open and ask.run == NotRun {
-			$events = $events.concat([Queued(id), Completed(id)])
+			# A spec stands in for the world here. Its clock is left out:
+			# it only counts up, which no small world can exhaust.
+			$events = $events.concat([Queued(id), Completed(id), SpecAnswered(id, Answer)])
 			if ask.parts == 0 {
 				$events = $events.append(Answered(id, Part))
 			}
@@ -306,7 +351,7 @@ small_world = |{ asks, limit }| |state| {
 
 machine_of : { asks : U64, limit : U64 } -> Model.Machine(State, Event)
 machine_of = |world| {
-	init: { asks: [], ended: Bool.False },
+	init: { asks: [], clock: 0, ended: Bool.False },
 	enabled: small_world(world),
 	step,
 	rules: rules(world.limit),
@@ -339,7 +384,7 @@ checks = {
 	finished: |state| state.ended,
 }
 
-## The columns `queries/effect-lifecycle.sql` selects.
+## The columns `queries/effects.sql` selects.
 Row : { seq : U64, name : Str, phase : Str, id : U64, outcome : Try(Str, [Null]), ending : Try(Str, [Null]), lost : U64 }
 
 ## A capture's rows as events. A record this build does not know is an
@@ -367,8 +412,13 @@ decode = |bytes| {
 			("effect.delivered", _, Ok("progress")) => Ok(Delivered(row.id, Part))
 			("effect.cancelled", _, _) => Ok(Cancelled(row.id))
 			("effect.cancel-ignored", _, _) => Ok(CancelIgnored(row.id))
+			("spec.answer", _, Ok("answer")) => Ok(SpecAnswered(row.id, Answer))
+			("spec.answer", _, Ok("deadline")) => Ok(SpecAnswered(row.id, Deadline))
+			("spec.clock", _, _) => Ok(ClockMoved)
 			("run.end", _, _) => match row.ending {
 				Ok("exit") => Ok(Ended(Exit))
+				Ok("interrupted") => Ok(Ended(Interrupted))
+				Ok("error") => Ok(Ended(Error))
 				Ok("crash") => Ok(Ended(Crash))
 				_ => Err("row ${row.seq.to_str()}: run.end with no known ending")
 			}
@@ -390,12 +440,27 @@ expect match Model.check_trace(machine, checks, [Requested(1), Queued(1), RunBeg
 ## A host that exits with a job running breaks another, and a record about
 ## an ask the trace never saw requested is refused with its reason.
 expect match Model.check_trace(machine, checks, [Requested(1), Queued(1), RunBegan(1), Ended(Exit)]) {
-	Violated({ rule: "an exit leaves no job running", at: 3, .. }) => Bool.True
+	Violated({ rule: "an orderly end leaves no job running", at: 3, .. }) => Bool.True
 	_ => Bool.False
 }
 
 expect match Model.check_trace(machine, checks, [Delivered(7, Final)]) {
 	Refused({ at: 0, why: "ask 7 was never requested", .. }) => Bool.True
+	_ => Bool.False
+}
+
+## A spec answers an ask it holds, and its clock passes another's deadline.
+expect Model.check_trace(machine, checks, [Requested(1), SpecAnswered(1, Answer), Completed(1), Answered(1, Final), Delivered(1, Final), Requested(2), ClockMoved, SpecAnswered(2, Deadline), TimedOut(2), Answered(2, Final), Delivered(2, Final), Ended(Exit)]).is_accepted()
+
+## A spec that answered an ask the app had cancelled, or timed one out
+## while its clock stood still, breaks a rule by name.
+expect match Model.check_trace(machine, checks, [Requested(1), Cancelled(1), SpecAnswered(1, Answer), Ended(Exit)]) {
+	Violated({ rule: "a spec answers only an ask that waits with no job", at: 2, .. }) => Bool.True
+	_ => Bool.False
+}
+
+expect match Model.check_trace(machine, checks, [ClockMoved, Requested(1), SpecAnswered(1, Deadline), Ended(Exit)]) {
+	Violated({ rule: "a spec's deadline passes only after its clock moves", at: 2, .. }) => Bool.True
 	_ => Bool.False
 }
 
@@ -413,6 +478,8 @@ expect accepted(http_cancel) == Ok(Bool.True)
 
 expect accepted(workers_export) == Ok(Bool.True)
 
+expect accepted(http_simulated) == Ok(Bool.True)
+
 target = Model.trace_target({
 	name: "effect lifecycle",
 	machine,
@@ -420,7 +487,8 @@ target = Model.trace_target({
 	allows,
 	finished: checks.finished,
 	examples: [
-		Fuzz.saved({ name: "an HTTP request replaced and cancelled", revision: "1", bytes: http_cancel }),
-		Fuzz.saved({ name: "two worker jobs", revision: "1", bytes: workers_export }),
+		Fuzz.saved({ name: "an HTTP request replaced and cancelled", revision: "2", bytes: http_cancel }),
+		Fuzz.saved({ name: "two worker jobs", revision: "2", bytes: workers_export }),
+		Fuzz.saved({ name: "a spec answers a request and times another out", revision: "1", bytes: http_simulated }),
 	],
 })

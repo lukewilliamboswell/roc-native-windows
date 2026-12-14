@@ -6,7 +6,7 @@
 //! values of app events) follows the session's payload setting:
 //!
 //! - `full`: the data itself. Bytes are a string of lowercase hexadecimal
-//!   digits; JSON the app encoded is embedded as it is.
+//!   digits.
 //! - `hashed`: `{"len": N, "hash": "…"}`, the data's length in bytes and a
 //!   hash keyed with a secret that lives only in this process, so equal
 //!   data in one capture has equal hashes and nothing can be guessed from
@@ -197,31 +197,54 @@ impl Object {
         self
     }
 
-    /// A JSON value the app encoded. Text that is not one JSON value is
-    /// recorded as a string, so the payload always parses.
-    pub(crate) fn data_json(mut self, key: &str, json: &str) -> Object {
-        match self.payloads {
-            Payloads::None => {}
-            Payloads::Hashed => self.hashed(key, json.as_bytes(), false),
-            Payloads::Full if json.len() > DATA_LIMIT => self.hashed(key, json.as_bytes(), true),
-            Payloads::Full => {
-                self.key(key);
-                if is_value(json) {
-                    self.text.push_str(json);
-                } else {
-                    string(&mut self.text, json);
-                }
-            }
-        }
-        self
-    }
-
     /// The object's text, or an empty string when it has no field.
     pub(crate) fn finish(mut self) -> String {
         if !self.text.is_empty() {
             self.text.push('}');
         }
         self.text
+    }
+}
+
+/// The value of an app's own record, as the app's platform module encoded
+/// it, kept as the record's whole payload. The encoding is JSON
+/// (`trace_meta.payload_encoding`). CBOR, with the roc-cbor package, is
+/// the intended encoding once the Roc compiler bug that affects that
+/// package is fixed: this function and its callers are where the stored
+/// form changes.
+///
+/// `full` keeps the value itself, `hashed` keeps `{"len": N, "hash": "…"}`
+/// in its place and `none` keeps nothing, which is an empty string. A
+/// value longer than `DATA_LIMIT` is kept hashed with `"truncated": true`,
+/// and text that is not one JSON value is kept as a JSON string, so the
+/// payload always parses.
+pub(crate) fn app_value(json: &str) -> String {
+    app_value_with(payloads(), json)
+}
+
+fn app_value_with(payloads: Payloads, json: &str) -> String {
+    let hashed = |truncated: bool| {
+        let mut text = format!(
+            "{{\"len\":{},\"hash\":\"{:016x}\"",
+            json.len(),
+            keyed_hash(json.as_bytes())
+        );
+        if truncated {
+            text.push_str(",\"truncated\":true");
+        }
+        text.push('}');
+        text
+    };
+    match payloads {
+        Payloads::None => String::new(),
+        Payloads::Hashed => hashed(false),
+        Payloads::Full if json.len() > DATA_LIMIT => hashed(true),
+        Payloads::Full if is_value(json) => json.to_owned(),
+        Payloads::Full => {
+            let mut text = String::new();
+            string(&mut text, json);
+            text
+        }
     }
 }
 
@@ -402,12 +425,11 @@ mod tests {
                 .num("node", 4)
                 .data_bytes("payload", &[0, 0xab, 0xff])
                 .data_text("text", "typed\n")
-                .data_json("value", r#"{"Add":"Roc"}"#)
                 .finish()
         };
         assert_eq!(
             build(Payloads::Full),
-            r#"{"node":4,"payload":"00abff","text":"typed\n","value":{"Add":"Roc"}}"#
+            r#"{"node":4,"payload":"00abff","text":"typed\n"}"#
         );
         assert_eq!(build(Payloads::None), r#"{"node":4}"#);
         let hashed = build(Payloads::Hashed);
@@ -417,7 +439,7 @@ mod tests {
             "{hashed}"
         );
         assert!(
-            !hashed.contains("typed") && !hashed.contains("Roc"),
+            !hashed.contains("typed") && !hashed.contains("abff"),
             "{hashed}"
         );
         // Equal data hashes equally within the process.
@@ -425,6 +447,28 @@ mod tests {
         assert_eq!(
             Object::with(Payloads::None).data_text("a", "b").finish(),
             ""
+        );
+    }
+
+    #[test]
+    fn an_apps_value_is_the_whole_payload() {
+        let value = r#"{"Add":"Roc"}"#;
+        assert_eq!(app_value_with(Payloads::Full, value), value);
+        // A tag without a payload is a JSON string, not an object.
+        assert_eq!(
+            app_value_with(Payloads::Full, "\"Checkout\""),
+            "\"Checkout\""
+        );
+        assert_eq!(app_value_with(Payloads::None, value), "");
+        let hashed = app_value_with(Payloads::Hashed, value);
+        assert!(hashed.starts_with(r#"{"len":13,"hash":""#), "{hashed}");
+        assert!(is_value(&hashed) && !hashed.contains("Roc"), "{hashed}");
+        assert_eq!(hashed, app_value_with(Payloads::Hashed, value));
+        let long = format!("\"{}\"", "x".repeat(DATA_LIMIT));
+        let kept = app_value_with(Payloads::Full, &long);
+        assert!(
+            kept.len() < 200 && kept.ends_with(r#","truncated":true}"#),
+            "{kept}"
         );
     }
 
@@ -455,9 +499,7 @@ mod tests {
             "[1,]",
         ] {
             assert!(!is_value(bad), "{bad:?} passed");
-            let text = Object::with(Payloads::Full)
-                .data_json("value", bad)
-                .finish();
+            let text = app_value_with(Payloads::Full, bad);
             assert!(is_value(&text), "{bad:?} made {text}");
         }
         for good in [

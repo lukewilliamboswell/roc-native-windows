@@ -573,7 +573,9 @@ impl VirtualNotificationSink {
         ok_answer()
     }
 
-    pub(crate) fn advance_time_ms(&mut self, delta_ms: u64) {
+    /// Move the virtual clock on. Returns whether a toast timed out, which
+    /// leaves a `Dismissed` event for the pump to collect.
+    pub(crate) fn advance_time_ms(&mut self, delta_ms: u64) -> bool {
         self.now_ms = self.now_ms.saturating_add(delta_ms);
         let now = self.now_ms;
         let mut expired_keys = Vec::new();
@@ -582,6 +584,7 @@ impl VirtualNotificationSink {
                 expired_keys.push(key.clone());
             }
         }
+        let timed_out = !expired_keys.is_empty();
         for key in expired_keys {
             if let Some(toast) = self.toasts.remove(&key) {
                 self.events.push(NotificationEvent::Dismissed {
@@ -591,6 +594,7 @@ impl VirtualNotificationSink {
                 });
             }
         }
+        timed_out
     }
 
     pub(crate) fn count(&self) -> usize {

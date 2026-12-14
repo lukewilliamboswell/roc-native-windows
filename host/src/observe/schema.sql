@@ -163,10 +163,14 @@ CREATE INDEX findings_by_sync ON findings (sync_id);
 -- 'boundary' for crossings between app and host and 'debug' for the
 -- host's internal steps (metadata trace_detail says which were kept).
 --
--- payload is a JSON object or NULL. Facts the host made (ids, counts,
--- kinds) are always in it. Data from the app or its user is in it as
--- metadata trace_payloads says: 'full' as it was (bytes in hexadecimal),
--- 'hashed' as {"len", "hash"}, 'none' left out.
+-- payload on a host record is a JSON object, or NULL. Facts the host
+-- made (ids, counts, kinds) are always in it. Data from the app or its
+-- user is in it as metadata trace_payloads says: 'full' as it was (bytes
+-- in hexadecimal), 'hashed' as {"len", "hash"}, 'none' left out.
+--
+-- payload on an app record is the app's value itself, any JSON value
+-- (trace_meta payload_encoding): 'full' the value, 'hashed' the object
+-- {"len", "hash"} in its place, 'none' NULL.
 --
 -- turn_id is the turns.id (on the UI thread) or worker job id the record
 -- belongs to, effect_id and kind the effect it is about, each 0 for none.
@@ -191,18 +195,16 @@ CREATE INDEX trace_by_effect ON trace (effect_id, seq) WHERE effect_id <> 0;
 CREATE INDEX trace_by_name ON trace (name, seq);
 CREATE INDEX trace_by_turn ON trace (turn_id, seq) WHERE turn_id <> 0;
 
--- What a reader of the trace needs to know about the run: the version of
--- the trace's meaning, the app and a hash of the executable that ran (it
--- holds the app and the host), the host's version, which records were
--- kept ('boundary' or 'debug'), what payloads hold ('full', 'hashed' or
--- 'none'), and whether a full buffer made producers wait or drop.
---
--- Three more rows say whether the trace is whole, so a query that reads
--- only some of its rows can still tell: last_seq is the highest seq
--- written, lost is how many numbers up to it have no row, and ending is
--- the run.end record's ending ('exit' or 'crash'), or 'none' while the
--- app runs and after a run that was cut short. A whole trace has lost 0
--- and an ending other than 'none'.
+-- What a reader of the trace needs to know about the run, one row per
+-- key, every value text: trace_version is the version of the trace's
+-- meaning; app and app_build are the app and a hash of the executable that
+-- ran (it holds the app and the host); host_build is the host's version
+-- and host_os its operating system; detail says which records were kept
+-- ('boundary' or 'debug'), payloads what they hold of the user's data
+-- ('full', 'hashed' or 'none'), payload_encoding how an app record's
+-- payload is encoded ('json'), and full_buffer whether a full buffer made
+-- producers 'wait' or 'drop'; driver is 'spec' for a run the spec runner
+-- drove and 'live' for any other.
 CREATE VIEW trace_meta (key, value) AS
 SELECT
     CASE key
@@ -211,21 +213,29 @@ SELECT
         WHEN 'trace_detail' THEN 'detail'
         WHEN 'trace_payloads' THEN 'payloads'
         WHEN 'trace_full_buffer' THEN 'full_buffer'
+        WHEN 'trace_driver' THEN 'driver'
         ELSE key
     END,
-    value
+    CAST(value AS TEXT)
 FROM metadata
 WHERE key IN ('trace_version', 'app_name', 'app_build', 'host_version',
-              'trace_detail', 'trace_payloads', 'trace_full_buffer')
+              'trace_detail', 'trace_payloads', 'trace_full_buffer', 'trace_driver')
 UNION ALL
-SELECT 'last_seq', CAST(ifnull(max(seq), 0) AS TEXT) FROM trace
+SELECT 'host_os', 'windows'
 UNION ALL
-SELECT 'lost', CAST(ifnull(max(seq), 0) - count(*) AS TEXT) FROM trace
-UNION ALL
-SELECT 'ending', ifnull(
-    (SELECT json_extract(payload, '$.ending') FROM trace
-     WHERE name = 'run.end' AND seq = (SELECT max(seq) FROM trace)),
-    'none');
+SELECT 'payload_encoding', 'json';
+
+-- Whether the trace is whole, in one row, so a query that reads only some
+-- of the trace's rows can still tell: records is the number of rows, lost
+-- is how many numbers up to the highest seq have no row, and ended is 1
+-- when the host wrote the run.end record and 0 while the app runs and
+-- after a run that was cut short. A whole trace has lost 0 and ended 1.
+CREATE VIEW trace_integrity (records, lost, ended) AS
+SELECT
+    count(*),
+    ifnull(max(seq), 0) - count(*),
+    ifnull(max(scope = 'host' AND name = 'run.end' AND phase = 'point'), 0)
+FROM trace;
 
 -- Effect lifecycle events, read from the trace. Queue wait, run time and
 -- delivery latency are differences between events of one effect_id. A

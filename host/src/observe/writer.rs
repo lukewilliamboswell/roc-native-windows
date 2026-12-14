@@ -37,7 +37,7 @@ const DEFERRED_INDEXES: &str =
 const SCHEMA_VERSION: u32 = 4;
 /// The version of the `trace` table's meaning: its columns, and what each
 /// name records. See docs/observatory.adoc.
-const TRACE_VERSION: u32 = 1;
+const TRACE_VERSION: u32 = 2;
 const WAIT: Duration = Duration::from_millis(50);
 /// The most detail chunks (4 MiB) one transaction writes, so the summary
 /// lane, samples and gaps are committed often even under a backlog.
@@ -112,24 +112,54 @@ struct Gap {
     seqs: Option<(u64, u64)>,
 }
 
-/// A hash of the running executable, which holds the app and the host:
-/// FNV-1a, 64 bits, in hexadecimal. It tells two builds apart; it is not
-/// a signature.
+/// A hash of the running executable, which holds the app and the host,
+/// in hexadecimal. It tells two builds apart; it is not a signature. The
+/// whole file is hashed, so two builds that differ anywhere differ here,
+/// eight bytes at a step: a 41 MB executable takes about 10 ms on the
+/// writer's thread, a quarter of a hash that steps a byte at a time.
 fn build_hash() -> Option<String> {
-    use std::io::Read;
     let mut file = std::fs::File::open(std::env::current_exe().ok()?).ok()?;
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    let mut buffer = vec![0u8; 1 << 16];
+    hash_stream(&mut file).map(|hash| format!("fx64-{hash:016x}"))
+}
+
+/// `hash = (rotate(hash, 5) ^ word) * K` over the stream's little-endian
+/// 64-bit words, the last one zero-padded, then over its length.
+fn hash_stream(stream: &mut impl std::io::Read) -> Option<u64> {
+    const K: u64 = 0x9e37_79b9_7f4a_7c15;
+    let step = |hash: u64, word: u64| (hash.rotate_left(5) ^ word).wrapping_mul(K);
+    let mut hash = 0u64;
+    let mut length = 0u64;
+    let mut buffer = vec![0u8; 1 << 20];
     loop {
-        let read = file.read(&mut buffer).ok()?;
-        if read == 0 {
+        // Fill the buffer, so only the stream's last block can end
+        // partway through a word.
+        let mut filled = 0;
+        while filled < buffer.len() {
+            match stream.read(&mut buffer[filled..]) {
+                Ok(0) => break,
+                Ok(read) => filled += read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return None,
+            }
+        }
+        if filled == 0 {
             break;
         }
-        for &byte in &buffer[..read] {
-            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        length += filled as u64;
+        let (words, tail) = buffer[..filled].as_chunks::<8>();
+        for word in words {
+            hash = step(hash, u64::from_le_bytes(*word));
+        }
+        if !tail.is_empty() {
+            let mut last = [0u8; 8];
+            last[..tail.len()].copy_from_slice(tail);
+            hash = step(hash, u64::from_le_bytes(last));
+        }
+        if filled < buffer.len() {
+            break;
         }
     }
-    Some(format!("fnv1a64-{hash:016x}"))
+    Some(step(hash, length))
 }
 
 /// Raw performance-counter ticks to capture nanoseconds.
@@ -751,6 +781,7 @@ impl Writer {
                 }
                 .into(),
             ),
+            ("trace_driver", config.driver.name().into()),
         ];
         for (key, value) in &entries {
             put(&mut self.stmts.metadata, &[T(key), T(value)])?;
@@ -1786,6 +1817,38 @@ mod tests {
         assert_eq!(clock.at(1_010), 1_000);
         assert_eq!(clock.at(990), -1_000);
         assert_eq!(clock.dur(3), 300);
+    }
+
+    #[test]
+    fn a_build_hash_reads_every_byte_and_the_length() {
+        let hash = |bytes: &[u8]| hash_stream(&mut std::io::Cursor::new(bytes)).unwrap();
+        let mut bytes = vec![7u8; (1 << 20) + 13];
+        let whole = hash(&bytes);
+        assert_eq!(whole, hash(&bytes.clone()));
+        // A change in the first block, in the last partial word, and a
+        // trailing zero each give another hash.
+        bytes[5] ^= 1;
+        assert_ne!(whole, hash(&bytes));
+        bytes[5] ^= 1;
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        assert_ne!(whole, hash(&bytes));
+        bytes[last] ^= 1;
+        bytes.push(0);
+        assert_ne!(whole, hash(&bytes));
+        assert_ne!(hash(&[]), hash(&[0]));
+        // A reader that returns a few bytes at a time hashes the same.
+        struct Trickle<'a>(&'a [u8]);
+        impl std::io::Read for Trickle<'_> {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                let take = self.0.len().min(out.len()).min(3);
+                out[..take].copy_from_slice(&self.0[..take]);
+                self.0 = &self.0[take..];
+                Ok(take)
+            }
+        }
+        let small = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+        assert_eq!(hash_stream(&mut Trickle(&small)), Some(hash(&small)));
     }
 
     #[test]

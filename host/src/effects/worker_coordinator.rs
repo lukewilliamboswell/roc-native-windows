@@ -476,6 +476,7 @@ fn execute_plan(state: &Arc<CoordinatorState>, plan: DispatchPlan) {
 
     let sent_any = !plan.direct_completions.is_empty();
     for done in plan.direct_completions {
+        super::note_sent(done.effect_id, WORKER_KIND);
         let _ = state.completed_tx.send(done);
     }
     if sent_any || plan.wake_pump {

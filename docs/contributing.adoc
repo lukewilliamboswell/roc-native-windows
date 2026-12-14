@@ -172,26 +172,26 @@ xref:observatory.adoc#observatory-trace[trace]: `effects.roc` for the
 effect lifecycle and `pump.roc` for the turn pump, with the rules of
 `models/effect_pool.qnt` and `models/host_pump.qnt`. `roc test` searches
 each machine's small world and checks the recordings pinned beside it.
-To check a host change, record the spec runs of the apps that exercise
-it with the host's own steps, then validate a copy of each capture.
+To check a host change, run every app's specs, record each run and
+check each recording against both machines and the app's own suite:
 
 [source,powershell]
 ----
-$env:ROC_HOST_OBSERVE_TRACE = "debug"
-Push-Location tests/workers-fixture
-roc ../../cli/windows.roc -- test --observe
-Pop-Location
-roc build --fuzz tests/star/observatory/effects.roc --output=build/star/observatory/effects.exe
-roc build --fuzz tests/star/observatory/pump.roc --output=build/star/observatory/pump.exe
-Copy-Item tests/workers-fixture/build/specs/export-1a2b/observatory.db build/star/observatory/export.db
-build/star/observatory/effects.exe validate build/star/observatory/export.db --query-file=tests/star/observatory/queries/effect-lifecycle.sql --report-dir=build/star/observatory/effects-report
-build/star/observatory/pump.exe validate build/star/observatory/export.db --query-file=tests/star/observatory/queries/pump.sql --report-dir=build/star/observatory/pump-report
+roc scripts/build.roc -- test-traces
 ----
+
+The task runs
+xref:observatory.adoc#observatory-trace-check[`test --validate`] in each
+app `test-native` runs, and stops at the first app with a failed spec or
+a recording that is not accepted. It needs a roc-star platform that has
+`validate` in `build/roc-star-trace/platform`. For one app, run
+`roc ../../cli/windows.roc -- test --validate` in its folder.
 
 `tests/trace-fixture` is the app for runs that end badly: a job
 cancelled while it runs, an exit with a job running, a job that crashes
 and, in `tests/abnormal`, a page that crashes, which ends the process
-and so fails as a spec. When a rejection names a rule, decide whether
+and so fails as a spec; the task runs that folder with
+`--expect-failure`. When a rejection names a rule, decide whether
 the host or the machine is wrong before changing either. A change that
 adds a crossing between the app and the host adds its trace record, and
 the record's row in

@@ -772,6 +772,9 @@ also adds a `spec.step` record to the capture's
 xref:observatory.adoc#observatory-trace[trace], which a spec run records
 whole and with the app's data: see
 xref:observatory.adoc#observatory-privacy[Privacy] before you share one.
+`test --validate` records each run and checks its trace against the
+host's rules and the app's own: see
+xref:observatory.adoc#observatory-trace-check[Check a trace against a model].
 See
 xref:observatory.adoc#observatory[Record and read performance] for the
 rest of the capture. From the repository root, list an example's steps

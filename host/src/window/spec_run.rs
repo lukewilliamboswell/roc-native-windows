@@ -59,6 +59,14 @@ pub(super) fn run(window: OwnedWindow, plan_path: &Path) -> Result<()> {
         .filter(|file| !file.is_empty())
         .unwrap_or_else(|| plan.name.to_owned());
     capture.ledger.test = plan.name.to_owned();
+    // What the spec set up before the app mounted is part of the run.
+    for step in plan
+        .steps
+        .iter()
+        .filter(|step| step.command.starts_with("setup-"))
+    {
+        note_step(step);
+    }
     hide_initial_scrollbar(window.0);
     size_window(window.0, size)?;
     mount(window, Some(options))?;
@@ -88,19 +96,7 @@ pub(super) fn run(window: OwnedWindow, plan_path: &Path) -> Result<()> {
             || steps
                 .peek()
                 .is_some_and(|next| next.command == "expect-exit");
-        if crate::observe::trace::on() {
-            // The trace says which step of the spec drove what follows.
-            let args: Vec<String> = step.args.iter().map(|arg| (*arg).to_owned()).collect();
-            crate::observe::trace::point("spec.step")
-                .payload(
-                    crate::observe::json::Object::new()
-                        .num("line", step.line as u64)
-                        .num("column", step.column as u64)
-                        .text("command", step.command)
-                        .texts("args", &args),
-                )
-                .emit();
-        }
+        note_step(step);
         // An expect-work step reads the work done since the previous
         // step began: its input, sync and the pump that followed. An
         // await-work right after another step extends that step, so the
@@ -155,6 +151,25 @@ pub(super) fn run(window: OwnedWindow, plan_path: &Path) -> Result<()> {
     println!("PASS {}", plan.name);
     println!("{PROTOCOL} done");
     Ok(())
+}
+
+/// Trace: the runner took `step`. Every step of the plan is recorded as it
+/// begins, whether it acts, checks or sets up, so the trace says which step
+/// drove the records that follow. The step is the spec's own text, kept at
+/// every payload setting.
+fn note_step(step: &Step<'_>) {
+    if crate::observe::trace::on() {
+        let args: Vec<String> = step.args.iter().map(|arg| (*arg).to_owned()).collect();
+        crate::observe::trace::point("spec.step")
+            .payload(
+                crate::observe::json::Object::with(crate::observe::json::Payloads::None)
+                    .num("line", step.line as u64)
+                    .num("column", step.column as u64)
+                    .text("command", step.command)
+                    .texts("args", &args),
+            )
+            .emit();
+    }
 }
 
 fn read_path(var: &str) -> Result<PathBuf> {
@@ -542,6 +557,12 @@ impl Windows {
                 // Spec steps deliver input directly. Keep system and app
                 // messages flowing without applying queued desktop input.
                 if !desktop_input(message.message) {
+                    // As in a live run's loop: a message that can leave
+                    // work for the pump wakes it, such as the wake-up a
+                    // worker thread posts when it finishes.
+                    if super::wakes_pump(message.message) {
+                        super::wake_app();
+                    }
                     let _paint = (message.message == WM_PAINT).then(|| {
                         (
                             crate::work::paint(message.hwnd as usize),
@@ -590,7 +611,7 @@ fn pump(windows: &mut Windows, capture: &mut Capture, started: Instant) -> Resul
     }
     windows.messages()?;
     if !windows.exited {
-        with_app(App::poll)?;
+        with_app(App::spec_tick)?;
         windows.messages()?;
     }
     if !windows.exited {
@@ -838,8 +859,45 @@ impl Capture {
     }
 }
 
+/// How a step reaches the host, which decides whether it wakes the pump.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Drive {
+    /// The step stands for something Windows tells a live app with a
+    /// message: input, a drop, a picker's result, a clipboard or device
+    /// change, a toast or tray callback, another instance. The loop wakes
+    /// the pump for any such message before it is handled, so the step
+    /// does the same before it acts.
+    Message,
+    /// The step answers what the host holds for the app, or moves the
+    /// spec's clocks. The held ask is work in hand and keeps the pump
+    /// awake as a live request does, so the step wakes nothing: a pump
+    /// found stopped here is a fault the trace should show.
+    Simulation,
+    /// The step reads the app or stages a later answer.
+    Observation,
+}
+
+fn drive(command: &str) -> Drive {
+    match command {
+        "run-effect" | "fire-timer" | "tick-interval" | "advance-time" | "random-bytes"
+        | "fail-random" | "set-wall-time" | "step-shader-clock" => Drive::Simulation,
+        "stub-http"
+        | "fail-http"
+        | "stub-print"
+        | "save-file-at"
+        | "cancel-save-file"
+        | "clipboard-busy"
+        | "set-notification-status" => Drive::Observation,
+        command if command.starts_with("expect-") => Drive::Observation,
+        _ => Drive::Message,
+    }
+}
+
 impl App {
     pub(super) fn spec_step(&mut self, step: &Step<'_>) -> Result<()> {
+        if drive(step.command) == Drive::Message {
+            self.wake();
+        }
         match (step.command, step.args.as_slice()) {
             ("files", _) => self.spec_files(&step.args),
             ("drop-files-outside", _) => {
@@ -901,7 +959,7 @@ impl App {
                     .as_mut()
                     .ok_or("tray-restart-explorer requires Grants.tray")?;
                 tray.inject_taskbar_created();
-                self.poll()
+                self.spec_tick()
             }
             ("expect-tray-tooltip", [want]) => {
                 let tray = self
@@ -947,7 +1005,7 @@ impl App {
                     .spec_mut()?
                     .notifications
                     .activate(tag, action)?;
-                self.poll()
+                self.spec_tick()
             }
             ("dismiss-toast", [tag, reason]) => {
                 let parsed = crate::notifications::DismissReason::parse_spec(reason)
@@ -956,7 +1014,7 @@ impl App {
                     .spec_mut()?
                     .notifications
                     .dismiss_from_spec(tag, parsed)?;
-                self.poll()
+                self.spec_tick()
             }
             ("set-notification-status", [status]) => {
                 let parsed = crate::notifications::NotificationStatus::parse_spec(status)
@@ -1070,17 +1128,17 @@ impl App {
             }
             ("device-change", [kind, path, action]) => {
                 self.effects.simulate_device(kind, path, action)?;
-                self.poll()
+                self.spec_tick()
             }
             ("set-clipboard-text", [text]) => {
                 self.effects.spec_set_clipboard_text(text)?;
-                self.poll()
+                self.spec_tick()
             }
             ("set-clipboard-image", [path]) => {
                 let bytes = read_clipboard_image_fixture(path)?;
                 let pixels = crate::raster::decode_bytes(&bytes)?;
                 self.effects.spec_set_clipboard_image(pixels)?;
-                self.poll()
+                self.spec_tick()
             }
             ("expect-clipboard", [count, text]) => {
                 let spec = self.effects.spec()?;
@@ -1099,10 +1157,9 @@ impl App {
             }
             ("run-effect", [count]) => self.run_simulated(number(count)?),
             ("set-wall-time", [value]) => {
-                self.effects
-                    .spec_mut()?
-                    .simulated
-                    .set_wall_time(number(value)?);
+                let simulated = &mut self.effects.spec_mut()?.simulated;
+                simulated.set_wall_time(number(value)?);
+                note_clock(0, simulated.mono, simulated.now);
                 Ok(())
             }
             ("random-bytes", [count, path]) => {
@@ -1113,7 +1170,7 @@ impl App {
                     .simulated
                     .answer_random(number(count)?, Ok(bytes))?;
                 self.effects.send_simulated(answer);
-                self.poll()
+                self.spec_tick()
             }
             ("fail-random", [count, reason]) => {
                 let code = match *reason {
@@ -1128,7 +1185,7 @@ impl App {
                     .simulated
                     .answer_random(number(count)?, Err(code))?;
                 self.effects.send_simulated(answer);
-                self.poll()
+                self.spec_tick()
             }
             ("expect-random-cancelled", [count]) => expect(
                 self.effects
@@ -1146,23 +1203,34 @@ impl App {
             }
             ("advance-time", [milliseconds]) => {
                 let delta: i64 = number(milliseconds)?;
+                let mut toast_timed_out = false;
                 let now_ms = {
                     let spec = self.effects.spec_mut()?;
                     spec.simulated.advance(delta)?;
+                    note_clock(
+                        delta.unsigned_abs(),
+                        spec.simulated.mono,
+                        spec.simulated.now,
+                    );
                     if let Ok(delta_u64) = u64::try_from(delta) {
-                        spec.notifications.advance_time_ms(delta_u64);
+                        toast_timed_out = spec.notifications.advance_time_ms(delta_u64);
                         self.videos.advance(delta_u64);
                     }
                     spec.simulated.mono
                 };
+                if toast_timed_out {
+                    // Windows tells a live app that a toast timed out with a
+                    // callback, which posts the pump's wake-up.
+                    self.wake();
+                }
                 while self.effects.expire_simulated_http() {
-                    self.poll()?;
+                    self.spec_tick()?;
                 }
                 let placements = self.surface.spec_advance_placement_timers(now_ms);
                 for (id, placement) in placements {
                     self.deliver_window_placement(id, placement)?;
                 }
-                self.poll()
+                self.spec_tick()
             }
             // Deliver every live interval's tick, then pump once, as
             // production does when completions queue between ticks.
@@ -1176,7 +1244,7 @@ impl App {
                         self.effects.send_simulated(response);
                     }
                 }
-                self.poll()
+                self.spec_tick()
             }
             ("tick-interval", [ms]) => {
                 let effects = self.effects.spec()?.simulated.timers(number(ms)?, true);
@@ -1186,7 +1254,7 @@ impl App {
                 for number in effects {
                     if let Some(response) = self.effects.spec()?.simulated.tick_interval(number) {
                         self.effects.send_simulated(response);
-                        self.poll()?;
+                        self.spec_tick()?;
                     }
                 }
                 Ok(())
@@ -1303,7 +1371,7 @@ impl App {
     fn run_simulated(&mut self, number: usize) -> Result<()> {
         let response = self.effects.spec_mut()?.simulated.run(number)?;
         self.effects.send_simulated(response);
-        self.poll()
+        self.spec_tick()
     }
 
     fn spec_resize_window(&mut self, width_dip: u32, height_dip: u32) -> Result<()> {
@@ -1337,7 +1405,7 @@ impl App {
         ) {
             self.deliver_window_placement(surface.id, placement)?;
         }
-        self.poll()
+        self.spec_tick()
     }
 
     fn spec_move_window(&mut self, x: i32, y: i32) -> Result<()> {
@@ -1359,7 +1427,7 @@ impl App {
         ) {
             self.deliver_window_placement(surface.id, placement)?;
         }
-        self.poll()
+        self.spec_tick()
     }
 
     fn spec_set_window_mode(&mut self, mode: &str) -> Result<()> {
@@ -1380,7 +1448,7 @@ impl App {
             && let Some(wrapper) = self.surface.minimize_target(&self.tree, surface.id)
         {
             self.deliver_control_event(wrapper, "minimize-request", String::new())?;
-            return self.poll();
+            return self.spec_tick();
         }
         let now_ms = self.effects.spec()?.simulated.mono;
         if let Some(placement) = self.surface.spec_update_placement(
@@ -1393,7 +1461,7 @@ impl App {
         ) {
             self.deliver_window_placement(surface.id, placement)?;
         }
-        self.poll()
+        self.spec_tick()
     }
 
     fn spec_tray_event(&mut self, kind: crate::tray::TrayEventKind) -> Result<()> {
@@ -1402,7 +1470,7 @@ impl App {
             .as_mut()
             .ok_or("tray spec step requires Grants.tray")?;
         tray.inject_event(kind, Some((200, 200)));
-        self.poll()
+        self.spec_tick()
     }
 
     fn spec_second_instance(&mut self, raw_args: &[&str]) -> Result<()> {
@@ -1427,7 +1495,7 @@ impl App {
             &classified.launch_files,
             classified.refused_count,
         )?;
-        self.poll()
+        self.spec_tick()
     }
 
     fn spec_files(&mut self, args: &[&str]) -> Result<()> {
@@ -1462,7 +1530,7 @@ impl App {
             return Err("the file picker accepts one file".into());
         }
         self.effects.deliver_paths(node, listener.handler, paths)?;
-        self.poll()
+        self.spec_tick()
     }
 
     fn spec_drop(&mut self, target: Option<Key>, args: &[&str]) -> Result<()> {
@@ -1472,7 +1540,7 @@ impl App {
             .map(|name| fixture_path(name))
             .collect::<Result<Vec<_>>>()?;
         self.dropped(Some(point), files)?;
-        self.poll()
+        self.spec_tick()
     }
 
     fn spec_folder(&mut self, fixture: &str) -> Result<()> {
@@ -1498,7 +1566,7 @@ impl App {
             .ok_or("folder picker has no handler")?;
         self.effects
             .deliver_folder(node, listener.handler, Some(fixture_path(fixture)?))?;
-        self.poll()
+        self.spec_tick()
     }
 
     fn control_step(&mut self, step: &Step<'_>) -> Result<()> {
@@ -2571,6 +2639,23 @@ impl App {
             }
         }
         Ok(found)
+    }
+}
+
+/// Trace: the spec moved its clocks. A live run's time passes on its own;
+/// here a step advanced the monotonic clock by `advanced` milliseconds, or
+/// set the wall clock, leaving them at `mono` and `wall`.
+fn note_clock(advanced: u64, mono: u64, wall: i64) {
+    if crate::observe::trace::on() {
+        // The spec's own numbers, never user data.
+        crate::observe::trace::point("spec.clock")
+            .payload(
+                crate::observe::json::Object::with(crate::observe::json::Payloads::None)
+                    .num("advanced_ms", advanced)
+                    .num("mono_ms", mono)
+                    .int("wall_ms", wall),
+            )
+            .emit();
     }
 }
 

@@ -30,6 +30,7 @@ mod system;
 mod tcp;
 mod telemetry;
 mod trace_events;
+pub(crate) use trace_events::read as trace_event;
 mod waits;
 mod worker_coordinator;
 mod workers;
@@ -1152,14 +1153,22 @@ impl Effects {
     }
 
     /// Nothing for the pump to poll: no live thread, queued job, flight,
-    /// wall-clock timer, or pending capacity push.
+    /// wall-clock timer, watch, or pending capacity push. A spec run counts
+    /// what it holds in a live run's place: an ask, timer or interval that a
+    /// later step answers is work in hand, so the pump stays awake for the
+    /// answer exactly as it does for a flight or a wall-clock timer.
     pub(crate) fn idle(&self) -> bool {
         self.work_done()
             && self.flights.is_empty()
             && self.timers.is_empty()
             && !self.device_watches.busy()
-            && (self.spec.is_some() || (self.telemetry.is_empty() && self.audio.is_empty()))
+            && self.telemetry.is_empty()
+            && self.audio.is_empty()
             && !self.has_unsent_capacity_update()
+            && self
+                .spec
+                .as_ref()
+                .is_none_or(|spec| !spec.simulated.holds_work())
     }
 
     pub(crate) fn work_done(&self) -> bool {
@@ -1229,9 +1238,11 @@ impl Effects {
         self.spec()?.simulated.cancelled(number)
     }
 
+    /// Answer effect `id`, which the spec held, with what a step supplied.
     pub(crate) fn send_simulated(&self, (id, payload): (u32, Vec<u8>)) {
         if observe::trace::on() {
             let kind = self.kinds.get(&id).copied().unwrap_or(0);
+            note_spec_answer(id, kind, "answer");
             note(id, kind, EffectEvent::Completed, payload.len() as u64, "ok");
         }
         self.answer(id, payload);
@@ -1245,6 +1256,7 @@ impl Effects {
         {
             if observe::trace::on() {
                 let kind = self.kinds.get(&id).copied().unwrap_or(0);
+                note_spec_answer(id, kind, "deadline");
                 note(id, kind, EffectEvent::TimedOut, 0, "timed-out");
             }
             self.answer(id, service_answer(true, 7, 0, &[]));
@@ -1463,6 +1475,14 @@ impl Effects {
             self.answer(id, frame);
         }
         for done in worker_completions {
+            note_drained(
+                &self.kinds,
+                done.effect_id,
+                match done.outcome {
+                    Outcome::Progress(_) => "progress",
+                    _ => "final",
+                },
+            );
             for frame in self.streams.end(done.effect_id) {
                 self.answer(done.effect_id, frame);
             }
@@ -1683,6 +1703,7 @@ impl Effects {
                             "unavailable",
                         );
                     }
+                    note_sent(self.id, self.kind);
                     let _ = self.sender.send((
                         self.id,
                         Arc::clone(&self.token),
@@ -1757,6 +1778,7 @@ impl Effects {
                                     payload.len() as u64,
                                     "",
                                 );
+                                note_sent(guard.id, guard.kind);
                                 let _ = guard.sender.send((
                                     guard.id,
                                     Arc::clone(&guard.token),
@@ -1778,6 +1800,7 @@ impl Effects {
                                 "ok"
                             },
                         );
+                        note_sent(guard.id, guard.kind);
                         let _ = guard
                             .sender
                             .send((guard.id, Arc::clone(&guard.token), outcome));
@@ -1815,12 +1838,12 @@ impl Effects {
         {
             *cancelled = true;
         }
-        let simulated = if let Some(spec) = &mut self.spec {
-            spec.simulated.cancel(id);
-            true
-        } else {
-            false
-        };
+        // A spec's cancel finds something only when the spec held the
+        // effect and had not answered it, as a live cancel finds a flight.
+        let simulated = self
+            .spec
+            .as_mut()
+            .is_some_and(|spec| spec.simulated.cancel(id));
         let device_watch = self.device_watches.cancel(id);
         let sampled = self.audio.cancel(id) | self.telemetry.cancel(id);
         let timer = self.timers.remove(&id);
@@ -4065,8 +4088,33 @@ fn note_slow(id: u32, kind: u16, event: EffectEvent, bytes: u64, outcome: &'stat
         .emit();
 }
 
-/// Debug trace: the window thread took one result off the pool's
-/// completion queue, and what it did with it.
+/// Trace: a spec's step stood in for the world. It answered effect `id`,
+/// which the host held for it (`answer`), or its virtual clock passed the
+/// effect's deadline (`deadline`). The effect's own records follow as in a
+/// live run; this one says the answer was the spec's.
+fn note_spec_answer(id: u32, kind: u16, how: &'static str) {
+    observe::trace::point("spec.answer")
+        .effect(id, kind)
+        .outcome(how)
+        .emit();
+}
+
+/// Debug trace: a thread is handing effect `id`'s result to the UI
+/// thread, which records `effect.drained` as it takes it. Recorded before
+/// the hand-over, so the two are always in that order. A result sent to a
+/// stopped pump and never drained is a lost wake-up, and only the sending
+/// side can show it.
+pub(super) fn note_sent(id: u32, kind: u16) {
+    if observe::trace::debug() {
+        observe::trace::point("effect.sent")
+            .debug()
+            .effect(id, kind)
+            .emit();
+    }
+}
+
+/// Debug trace: the window thread took one result off a completion queue,
+/// the pool's or the workers', and what it did with it.
 #[inline]
 fn note_drained(kinds: &HashMap<u32, u16>, id: u32, fate: &'static str) {
     if observe::trace::debug() {

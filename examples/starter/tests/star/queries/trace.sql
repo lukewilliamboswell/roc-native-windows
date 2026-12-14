@@ -2,8 +2,10 @@
 -- ends the run, in order, as the rows `decode` in trace.roc reads.
 --
 -- The app records each action a handler applied as `reading_list.action`
--- and the list it then shows as `reading_list.changed`. `value` is the
--- app's value as JSON text, and NULL on the host's rows.
+-- and the list it then shows as `reading_list.changed`. An app record's
+-- payload is the app's value itself, so `value` is that value as JSON
+-- text, and NULL on the host's rows. The suite reads it into the app's
+-- own type.
 --
 -- `payloads` is what the run kept of the app's values, and `lost` the
 -- number of records missing from the whole capture: the host numbers
@@ -12,9 +14,9 @@
 SELECT seq,
        scope,
        name,
-       payload -> '$.value' AS value,
+       CASE scope WHEN 'app' THEN payload END AS value,
        (SELECT value FROM trace_meta WHERE key = 'payloads') AS payloads,
-       (SELECT value FROM trace_meta WHERE key = 'lost') + 0 AS lost
+       (SELECT lost FROM trace_integrity) AS lost
 FROM trace
 WHERE scope = 'app'
    OR (scope = 'host' AND name = 'run.end')

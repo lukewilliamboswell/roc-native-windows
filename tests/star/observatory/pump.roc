@@ -13,6 +13,7 @@ app [target] { star: platform "../../../build/roc-star-trace/platform/main.roc" 
 
 import star.Fuzz
 import star.Model
+import "recordings/pump/http-simulated.jsonl" as http_simulated : List(U8)
 import "recordings/pump/starter-live.jsonl" as starter_live : List(U8)
 import "recordings/pump/workers-export.jsonl" as workers_export : List(U8)
 
@@ -31,16 +32,19 @@ Closed : { flush : Bool, unsynced : Bool }
 ## What the exit left behind.
 Left : { pending : U64, in_flight : Bool }
 
-## How the run ended.
-Ending : [Exit, Crash]
+## How the run ended: in the ordinary way, stopped by its driver, given up
+## on by the host, or in a crash.
+Ending : [Exit, Interrupted, Error, Crash]
 
 ## What the host records of its pump: its timer is armed and disarmed; an
 ## event joins the queue and is taken from it; a turn begins, returns from
 ## Roc and ends once its results are applied; a batch of turns that share
-## one native sync opens and closes; the pump exits. A spec's step drives
-## the pump itself. `Ended` closes the run.
+## one native sync opens and closes; a thread sends an answer and the pump
+## receives it; the pump exits. `Ticked` is the one thing a spec run does
+## that a live run does not: the runner ran a tick itself in place of the
+## timer. `Ended` closes the run.
 Event : [
-	Stepped,
+	Ticked,
 	Armed,
 	Disarmed(Settled),
 	Queued,
@@ -50,6 +54,8 @@ Event : [
 	Finished(Outcome),
 	BatchOpened,
 	BatchClosed(Closed),
+	Sent,
+	Received,
 	Exited(Left),
 	Ended(Ending),
 ]
@@ -60,16 +66,17 @@ Turn : [Idle, Taken, InFlight, Applying, Mounting]
 
 ## The pump: the turn in hand, whether its timer is armed, how many events
 ## wait in its queue, whether a batch is open, how many turns ran in the
-## open batch, whether a stopped pump was armed again, whether a spec
-## drives the run, and whether the pump has exited and the run ended.
-State : { turn : Turn, armed : Bool, queued : U64, batch : Bool, batched : U64, woken : Bool, spec : Bool, exited : Bool, ended : Bool }
+## open batch, whether a stopped pump was armed again, how many answers
+## threads have sent that the pump has not received, and whether the pump
+## has exited and the run ended.
+State : { turn : Turn, armed : Bool, queued : U64, batch : Bool, batched : U64, woken : Bool, sent : U64, exited : Bool, ended : Bool }
 
 less : U64 -> U64
 less = |count| if (count == 0) 0 else count - 1
 
 step : State, Event -> State
 step = |state, event| match event {
-	Stepped => { ..state, spec: Bool.True }
+	Ticked => state
 	Armed => { ..state, armed: Bool.True, woken: Bool.True }
 	Disarmed(_) => { ..state, armed: Bool.False }
 	Queued => { ..state, queued: state.queued + 1 }
@@ -81,6 +88,8 @@ step = |state, event| match event {
 	Finished(_) => { ..state, turn: Idle }
 	BatchOpened => { ..state, batch: Bool.True, batched: 0 }
 	BatchClosed(_) => { ..state, batch: Bool.False, batched: 0 }
+	Sent => { ..state, sent: state.sent + 1 }
+	Received => { ..state, sent: less(state.sent) }
 	Exited(_) => { ..state, exited: Bool.True }
 	Ended(_) => { ..state, ended: Bool.True }
 }
@@ -128,9 +137,14 @@ rules = [
 		"an event is taken only after it is queued",
 		|{ before, event, after: _ }| event != Taken(Queue) or before.queued > 0,
 	),
-	# invNoLostWakeup. A spec's step hands the pump its event and polls
-	# it, timer or no timer, so only a live run can break this.
-	Model.always("queued work keeps the pump awake", |state| state.queued == 0 or state.armed or state.turn != Idle or state.spec or state.exited or state.ended),
+	# invNoLostWakeup. It holds of a spec run as of a live one: a step that
+	# stands for a message wakes the pump as the message would, and an ask
+	# the spec holds is work in hand.
+	Model.always("queued work keeps the pump awake", |state| state.queued == 0 or state.armed or state.turn != Idle or state.exited or state.ended),
+	# A spec's runner may bring a tick forward. It may not run one the
+	# timer would never have delivered.
+	Model.step_always("a spec's tick runs an armed pump", |{ before, event, after: _ }| event != Ticked or before.armed),
+	Model.step_always("an answer is received only after it is sent", |{ before, event, after: _ }| event != Received or before.sent > 0),
 	# invIdleMeansSettled
 	Model.step_always(
 		"the pump stops only when settled",
@@ -172,6 +186,7 @@ rules = [
 			_ => Bool.False
 		},
 	),
+	Model.step_sometimes("a spec's tick finds an event waiting", |{ before, event, after: _ }| event == Ticked and before.queued > 0),
 	Model.step_sometimes("the run crashes inside a turn", |{ before, event, after: _ }| event == Ended(Crash) and before.turn != Idle),
 ]
 
@@ -194,6 +209,14 @@ small_world = |{ queue }| |state| {
 	}
 	if state.armed and state.queued < queue {
 		$events = $events.append(Queued)
+	}
+	if state.armed {
+		$events = $events.append(Ticked)
+	}
+	if state.sent == 0 {
+		$events = $events.append(Sent)
+	} else {
+		$events = $events.append(Received)
 	}
 	match state.turn {
 		Idle => {
@@ -223,7 +246,7 @@ small_world = |{ queue }| |state| {
 
 machine : Model.Machine(State, Event)
 machine = {
-	init: { turn: Idle, armed: Bool.True, queued: 0, batch: Bool.False, batched: 0, woken: Bool.False, spec: Bool.False, exited: Bool.False, ended: Bool.False },
+	init: { turn: Idle, armed: Bool.True, queued: 0, batch: Bool.False, batched: 0, woken: Bool.False, sent: 0, exited: Bool.False, ended: Bool.False },
 	enabled: small_world({ queue: 2 }),
 	step,
 	rules,
@@ -278,7 +301,9 @@ event_of : Row -> Try(Event, Str)
 event_of = |row| {
 	unknown = Err("row ${row.seq.to_str()}: not a pump record this build knows: ${row.name} ${row.phase}")
 	match (row.name, row.phase, row.outcome) {
-		("spec.step", _, _) => Ok(Stepped)
+		("spec.tick", _, _) => Ok(Ticked)
+		("effect.sent", _, _) => Ok(Sent)
+		("effect.drained", _, _) => Ok(Received)
 		("pump.arm", _, Ok("armed")) => Ok(Armed)
 		("pump.disarm", _, _) => match (row.pending, row.private_turns, row.effects_idle, row.unsynced, row.batch_open) {
 			(Ok(pending), Ok(private_turns), Ok(effects_idle), Ok(unsynced), Ok(batch_open)) => Ok(Disarmed({ pending, private_turns, effects_idle: effects_idle == 1, unsynced: unsynced == 1, batch_open: batch_open == 1 }))
@@ -305,6 +330,8 @@ event_of = |row| {
 		}
 		("run.end", _, _) => match row.ending {
 			Ok("exit") => Ok(Ended(Exit))
+			Ok("interrupted") => Ok(Ended(Interrupted))
+			Ok("error") => Ok(Ended(Error))
 			Ok("crash") => Ok(Ended(Crash))
 			_ => unknown
 		}
@@ -323,8 +350,28 @@ expect match Model.check_trace(machine, checks, [Queued, Disarmed(settled), Ende
 	_ => Bool.False
 }
 
-## In a spec run the step that queued the event polls the pump itself.
-expect Model.check_trace(machine, checks, [Disarmed(settled), Stepped, Queued, Taken(Queue), Began(Other), Returned, Finished(Applied), Ended(Exit)]).is_accepted()
+## In a spec run a step that stands for a message wakes the pump before
+## its event is queued, and the runner's tick then takes it.
+expect Model.check_trace(machine, checks, [Disarmed(settled), Armed, Queued, Ticked, Taken(Queue), Began(Other), Returned, Finished(Applied), Ended(Exit)]).is_accepted()
+
+## A runner that ticked a stopped pump would be a second driver, and one
+## that queued an event without waking the pump breaks the same rule a
+## live run would.
+expect match Model.check_trace(machine, checks, [Disarmed(settled), Ticked, Ended(Exit)]) {
+	Violated({ rule: "a spec's tick runs an armed pump", at: 1, .. }) => Bool.True
+	_ => Bool.False
+}
+
+expect match Model.check_trace(machine, checks, [Disarmed(settled), Queued, Ticked, Ended(Exit)]) {
+	Violated({ rule: "queued work keeps the pump awake", at: 1, .. }) => Bool.True
+	_ => Bool.False
+}
+
+## An answer received that no thread sent is refused by name.
+expect match Model.check_trace(machine, checks, [Sent, Received, Received, Ended(Exit)]) {
+	Violated({ rule: "an answer is received only after it is sent", at: 2, .. }) => Bool.True
+	_ => Bool.False
+}
 
 ## A second turn begun before the first ended breaks another.
 expect match Model.check_trace(machine, checks, [Queued, Queued, Taken(Queue), Began(Other), Taken(Queue), Ended(Exit)]) {
@@ -340,6 +387,8 @@ expect accepted(starter_live) == Ok(Bool.True)
 
 expect accepted(workers_export) == Ok(Bool.True)
 
+expect accepted(http_simulated) == Ok(Bool.True)
+
 target = Model.trace_target({
 	name: "turn pump",
 	machine,
@@ -347,7 +396,8 @@ target = Model.trace_target({
 	allows,
 	finished: checks.finished,
 	examples: [
-		Fuzz.saved({ name: "a live run of the starter", revision: "1", bytes: starter_live }),
-		Fuzz.saved({ name: "two worker jobs in a spec", revision: "1", bytes: workers_export }),
+		Fuzz.saved({ name: "a live run of the starter", revision: "2", bytes: starter_live }),
+		Fuzz.saved({ name: "two worker jobs in a spec", revision: "2", bytes: workers_export }),
+		Fuzz.saved({ name: "simulated answers and virtual time in a spec", revision: "1", bytes: http_simulated }),
 	],
 })

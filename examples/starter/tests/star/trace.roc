@@ -7,10 +7,9 @@ app [target] {
 # `ReadingList.update` and checked against rules about its list.
 #
 #     roc test trace.roc
-#     roc build --fuzz trace.roc --output=reading-list-trace.exe
-#     reading-list-trace.exe validate CAPTURE.db --query-file=queries/reading-list.sql
+#     roc ../../cli/windows.roc -- test --validate    (in the app's folder)
 #
-# `queries/reading-list.sql` selects a capture's rows, and
+# `queries/trace.sql` selects a capture's rows, and
 # `recordings/reading-list.jsonl` holds those of one run of
 # `tests/specs/reading-list.scm`.
 
@@ -108,7 +107,8 @@ machine = {
 ## Every run of the small world.
 expect Model.check(machine, { depth: 30 }).verdict == Holds(Exhausted)
 
-## The columns `queries/reading-list.sql` selects.
+## The columns `queries/trace.sql` selects. `value` is an app record's
+## payload: the app's value as the JSON `Trace.event` made of it.
 Row : { seq : U64, scope : Str, name : Str, value : Try(Str, [Null]), payloads : Str, lost : U64 }
 
 ## A capture's rows as events. A record under a name this build does not

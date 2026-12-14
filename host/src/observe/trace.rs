@@ -286,6 +286,14 @@ impl Event {
         self
     }
 
+    /// The value an app recorded, as the record's whole payload: the
+    /// value's own JSON, or what the session's payload setting keeps of
+    /// it.
+    pub(crate) fn app_value(mut self, json: &str) -> Event {
+        self.event.payload = super::json::app_value(json);
+        self
+    }
+
     /// About effect `id`, and inside its run when one is open and the
     /// record is not an `end`.
     pub(crate) fn in_run(mut self, id: u32, kind: u16) -> Event {

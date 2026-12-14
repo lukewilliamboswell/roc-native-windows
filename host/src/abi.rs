@@ -750,7 +750,10 @@ extern "C" fn roc_crashed(ptr: *const u8, length: usize) -> ! {
     let error = format!("Roc crashed: {}", message(ptr, length));
     log(LogLevel::Crash, &error);
     // Finish the capture first: the error dialog below waits for the user.
-    observe::stop(observe::Ending::Crashed);
+    observe::stop_as(
+        observe::Ending::Crashed,
+        observe::RunEnd::crash(Some(1), "roc_crashed"),
+    );
     if on_main_thread() {
         crate::window::report_error(&error);
     } else {

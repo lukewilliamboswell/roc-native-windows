@@ -537,6 +537,14 @@ Engine := [].{
 	command : Command -> Ask(output, error)
 	command = SharedEngine.command
 
+	## A write that changes no cell and issues `command`, which has no
+	## result: put it in the list a handler returns to have the host do
+	## something in the turn the handler runs. A turn's emitted commands
+	## are issued in the order its handlers wrote them, before the
+	## commands the turn's cell writes cause. `Trace.event` is one.
+	emit : Command -> Write(Stored(tag, st))
+	emit = SharedEngine.emit
+
 	## Ask for a 2xx response body, treating other statuses as HttpError.Status.
 	http_body : HttpProps -> Ask(Str, HttpError)
 	http_body = |props| HostEffects.http(props).map(

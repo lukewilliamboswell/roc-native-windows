@@ -8,8 +8,8 @@
 ## otherwise.
 TraceHost := [].{
 
-	## Record one event: a length-prefixed name and a length-prefixed JSON
-	## value (`ServiceWire.put_str` twice). Answers an empty list, or the
-	## one byte 1 when the bytes are not that.
+	## Record one event: a length-prefixed name (`ServiceWire.put_str`),
+	## then the encoded value to the end, which is JSON text. Answers an
+	## empty list, or the one byte 1 when the bytes are not that.
 	event! : List(U8) => List(U8)
 }

@@ -26,10 +26,11 @@
 //!   `ROC_HOST_OBSERVE_PAYLOADS`: what `trace.payload` holds of the app's
 //!   and the user's data. Default `full` in a spec run's executable and
 //!   `none` in every other build.
-//! - `--host-observe-full=wait|drop` or `ROC_HOST_OBSERVE_FULL`: whether a
-//!   trace record waits for the writer when the buffer is full, or is
-//!   dropped and leaves a hole in `seq`. Default `wait` in a spec run's
-//!   executable and `drop` in every other build.
+//! - `--host-observe-full-buffer=wait|drop` or
+//!   `ROC_HOST_OBSERVE_FULL_BUFFER`: whether a trace record waits for the
+//!   writer when the buffer is full, or is dropped and leaves a hole in
+//!   `seq`. Default `wait` in a spec run's executable and `drop` in every
+//!   other build.
 //!
 //! A capture never overwrites an existing file.
 
@@ -64,6 +65,25 @@ pub(crate) struct Config {
     pub(crate) payloads: Payloads,
     /// A trace record waits for the writer rather than being dropped.
     pub(crate) wait_when_full: bool,
+    /// What drives the run.
+    pub(crate) driver: Driver,
+}
+
+/// What drives a run: its user, or the spec runner's plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Driver {
+    Live,
+    Spec,
+}
+
+impl Driver {
+    /// The value of `trace_meta.driver`.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Driver::Live => "live",
+            Driver::Spec => "spec",
+        }
+    }
 }
 
 impl Config {
@@ -79,6 +99,7 @@ impl Config {
             trace: TraceLevel::Boundary,
             payloads: Payloads::None,
             wait_when_full: false,
+            driver: Driver::Live,
         }
     }
 
@@ -166,7 +187,7 @@ pub(crate) fn parse(
             }
             ("-trace", Some(value)) => trace = Some(parse_trace(value)?),
             ("-payloads", Some(value)) => payloads = Some(parse_payloads(value)?),
-            ("-full", Some(value)) => wait_when_full = Some(parse_full(value)?),
+            ("-full-buffer", Some(value)) => wait_when_full = Some(parse_full_buffer(value)?),
             _ => return Err(format!("unknown flag {arg}")),
         }
     }
@@ -196,9 +217,9 @@ pub(crate) fn parse(
         (None, Some(value)) => Some(parse_payloads(value.trim())?),
         (None, None) => None,
     };
-    let wait_when_full = match (wait_when_full, setting("ROC_HOST_OBSERVE_FULL")) {
+    let wait_when_full = match (wait_when_full, setting("ROC_HOST_OBSERVE_FULL_BUFFER")) {
         (Some(wait), _) => Some(wait),
-        (None, Some(value)) => Some(parse_full(value.trim())?),
+        (None, Some(value)) => Some(parse_full_buffer(value.trim())?),
         (None, None) => None,
     };
     Ok(Some(Request {
@@ -229,7 +250,7 @@ fn parse_payloads(value: &str) -> Result<Payloads, String> {
     })
 }
 
-fn parse_full(value: &str) -> Result<bool, String> {
+fn parse_full_buffer(value: &str) -> Result<bool, String> {
     match value {
         "wait" => Ok(true),
         "drop" => Ok(false),
@@ -298,6 +319,8 @@ pub(crate) fn resolve(
             Payloads::None
         }),
         wait_when_full: request.wait_when_full.unwrap_or(spec_run),
+        // A spec run's executable runs only under the runner's plan.
+        driver: if spec_run { Driver::Spec } else { Driver::Live },
     })
 }
 
@@ -438,7 +461,7 @@ mod tests {
                 "--host-observe-alloc-sample=1",
                 "--host-observe-trace=debug",
                 "--host-observe-payloads=hashed",
-                "--host-observe-full=wait",
+                "--host-observe-full-buffer=wait",
             ]),
             no_env,
         )
@@ -475,7 +498,7 @@ mod tests {
             "ROC_HOST_OBSERVE_DETAIL" => Some("summary".to_owned()),
             "ROC_HOST_OBSERVE_TRACE" => Some("debug".to_owned()),
             "ROC_HOST_OBSERVE_PAYLOADS" => Some("full".to_owned()),
-            "ROC_HOST_OBSERVE_FULL" => Some("wait".to_owned()),
+            "ROC_HOST_OBSERVE_FULL_BUFFER" => Some("wait".to_owned()),
             _ => None,
         };
         let request = parse(&[], env).unwrap().unwrap();
@@ -490,7 +513,7 @@ mod tests {
                 "--host-observe-detail=full",
                 "--host-observe-trace=boundary",
                 "--host-observe-payloads=none",
-                "--host-observe-full=drop",
+                "--host-observe-full-buffer=drop",
             ]),
             env,
         )
@@ -518,7 +541,7 @@ mod tests {
             "--host-observe-detail",
             "--host-observe-trace=loud",
             "--host-observe-payloads=some",
-            "--host-observe-full=block",
+            "--host-observe-full-buffer=block",
             "--host-observe-colour=red",
         ] {
             assert!(parse(&args(&[bad]), no_env).is_err(), "{bad} was accepted");
@@ -557,10 +580,12 @@ mod tests {
         assert_eq!(config.trace, TraceLevel::Debug);
         assert_eq!(config.payloads, Payloads::None);
         assert!(!config.wait_when_full);
+        assert_eq!(config.driver, Driver::Live);
         // A spec run's build records it and loses nothing.
         let spec = resolve(request.clone(), true, || Ok(dir.join("spec"))).unwrap();
         assert_eq!(spec.payloads, Payloads::Full);
         assert!(spec.wait_when_full);
+        assert_eq!(spec.driver, Driver::Spec);
         let asked = resolve(
             Request {
                 payloads: Some(Payloads::Hashed),

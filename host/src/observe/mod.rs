@@ -520,15 +520,72 @@ impl Ending {
         }
     }
 
-    /// The payload of the trace's `run.end` record.
-    fn run_end(self) -> json::Object {
-        // Never user data: written at every payload setting.
-        let object = json::Object::with(json::Payloads::None);
+    /// What the trace's `run.end` record says when the caller knows no
+    /// more than this.
+    fn run_end(self) -> RunEnd {
         match self {
-            Ending::Normal => object.text("ending", "exit"),
-            Ending::Reload => object.text("ending", "exit").text("reason", "reload"),
-            Ending::Crashed => object.text("ending", "crash"),
+            Ending::Normal => RunEnd::exit(None, "closed"),
+            Ending::Reload => RunEnd::exit(None, "reload"),
+            Ending::Crashed => RunEnd::crash(None, "crash"),
         }
+    }
+}
+
+/// What the trace's `run.end` record says of how the run ended: `ending`
+/// is `exit` for a run that stopped in the ordinary way, `interrupted` for
+/// one its driver stopped, `error` for one the host gave up on and `crash`
+/// for a crash the host caught. `exit_code` is the process's exit status
+/// where the host knows it, and `reason` names what brought the end about.
+/// docs/observatory.adoc lists each one the host writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RunEnd {
+    ending: &'static str,
+    exit_code: Option<i32>,
+    reason: &'static str,
+}
+
+impl RunEnd {
+    pub(crate) fn exit(exit_code: Option<i32>, reason: &'static str) -> RunEnd {
+        RunEnd {
+            ending: "exit",
+            exit_code,
+            reason,
+        }
+    }
+
+    pub(crate) fn interrupted(exit_code: Option<i32>, reason: &'static str) -> RunEnd {
+        RunEnd {
+            ending: "interrupted",
+            exit_code,
+            reason,
+        }
+    }
+
+    pub(crate) fn error(exit_code: Option<i32>, reason: &'static str) -> RunEnd {
+        RunEnd {
+            ending: "error",
+            exit_code,
+            reason,
+        }
+    }
+
+    pub(crate) fn crash(exit_code: Option<i32>, reason: &'static str) -> RunEnd {
+        RunEnd {
+            ending: "crash",
+            exit_code,
+            reason,
+        }
+    }
+
+    /// The record's payload. Never user data: written at every payload
+    /// setting. `exit_code` is left out when the host does not know it.
+    fn payload(self) -> json::Object {
+        let object = json::Object::with(json::Payloads::None).text("ending", self.ending);
+        let object = match self.exit_code {
+            Some(code) => object.int("exit_code", code.into()),
+            None => object,
+        };
+        object.text("reason", self.reason)
     }
 }
 
@@ -628,15 +685,18 @@ pub(crate) fn start_from_environment() {
 /// `recorder_health`, `measurement_status` and the final metadata.
 /// Idempotent, and safe to call from a crash path on any thread.
 pub(crate) fn stop(ending: Ending) {
+    stop_as(ending, ending.run_end());
+}
+
+/// As `stop`, saying in the trace's `run.end` record how the run ended.
+pub(crate) fn stop_as(ending: Ending, end: RunEnd) {
     let Some(session) = session().take() else {
         return;
     };
     // The trace's last record. A recorder that halted (its size cap, or a
     // SQLite failure) writes none: that trace was cut short.
     if on() {
-        trace::point("run.end")
-            .payload(ending.run_end())
-            .emit_last();
+        trace::point("run.end").payload(end.payload()).emit_last();
     }
     ACTIVE.store(false, Ordering::Release);
     // Other threads' unflushed chunks cannot be reached from here; the
@@ -1020,7 +1080,7 @@ pub(crate) mod tests {
                 count(
                     &db,
                     "SELECT count(*) FROM trace WHERE name = 'run.end' AND phase = 'point' \
-                     AND payload = '{\"ending\":\"exit\"}' \
+                     AND payload = '{\"ending\":\"exit\",\"reason\":\"closed\"}' \
                      AND seq = (SELECT max(seq) FROM trace)"
                 ),
                 1
@@ -1043,7 +1103,7 @@ pub(crate) mod tests {
                 count(
                     &db,
                     "SELECT count(*) FROM trace WHERE scope = 'app' AND name = 'list.action' \
-                     AND json_extract(payload, '$.value.Add') = 'R\u{e9}sum\u{e9}'"
+                     AND json_extract(payload, '$.Add') = 'R\u{e9}sum\u{e9}'"
                 ),
                 traced / 3
             );
@@ -1086,16 +1146,28 @@ pub(crate) mod tests {
                     .map(|(_, value)| value.as_str())
                     .unwrap_or_else(|| panic!("trace_meta has no {key}"))
             };
-            assert_eq!(value("trace_version"), "1");
+            assert_eq!(value("trace_version"), "2");
             assert_eq!(value("detail"), "boundary");
             assert_eq!(value("payloads"), "none");
             assert_eq!(value("full_buffer"), "drop");
+            assert_eq!(value("driver"), "live");
+            assert_eq!(value("host_os"), "windows");
             assert_eq!(value("host_build"), env!("CARGO_PKG_VERSION"));
-            assert_eq!(value("lost"), "0");
-            assert_eq!(value("ending"), "exit");
-            assert_eq!(value("last_seq"), meta(&db, "trace_last_seq"));
+            // Only what the run was: whether the trace is whole is one row
+            // of `trace_integrity`.
+            assert_eq!(value("payload_encoding"), "json");
+            assert_eq!(trace_meta.len(), 10, "{trace_meta:?}");
+            assert_eq!(
+                db.query_rows("SELECT records, lost, ended FROM trace_integrity", 3)
+                    .unwrap(),
+                [[
+                    Some(meta(&db, "trace_last_seq")),
+                    Some("0".to_owned()),
+                    Some("1".to_owned())
+                ]]
+            );
             assert!(!value("app").is_empty());
-            assert!(value("app_build").starts_with("fnv1a64-"), "{trace_meta:?}");
+            assert!(value("app_build").starts_with("fx64-"), "{trace_meta:?}");
             assert_eq!(
                 count(&db, &format!("SELECT count(*) FROM gaps WHERE {mine}")),
                 0
@@ -1295,7 +1367,7 @@ pub(crate) mod tests {
             let asked = trace::point("effect.requested").effect(5, 1).emit();
             let run = trace::run_begin(5, 1);
             let app = trace::app_point("list.action".into())
-                .payload(json::Object::new().data_json("value", r#"{"Add":"x"}"#))
+                .app_value(r#"{"Add":"x"}"#)
                 .emit();
             let internal = trace::point("pump.arm").debug().emit();
             trace::end("turn", turn).turn(77).outcome("applied").emit();
@@ -1305,7 +1377,7 @@ pub(crate) mod tests {
             let left = trace::run_begin(6, 8);
             assert_eq!(trace::abandon_open_runs(), 1);
             assert_eq!((asked, run, app, internal, left), (2, 3, 4, 5, 8));
-            stop(Ending::Reload);
+            stop_as(Ending::Reload, RunEnd::exit(Some(82), "reload"));
             assert_eq!(trace::point("late").emit(), 0);
 
             let db = reopen(&path);
@@ -1332,13 +1404,13 @@ pub(crate) mod tests {
                     r#"1|host|begin|turn|0|{"kind":"event","payload":"6869"}|boundary|77|0||"#,
                     "2|host|point|effect.requested|1||boundary|77|5|http|",
                     "3|host|begin|effect.run|1||boundary|77|5|http|",
-                    r#"4|app|point|list.action|1|{"value":{"Add":"x"}}|boundary|77|0||"#,
+                    r#"4|app|point|list.action|1|{"Add":"x"}|boundary|77|0||"#,
                     "5|host|point|pump.arm|1||debug|77|0||",
                     "6|host|end|turn|1||boundary|77|0||applied",
                     "7|host|end|effect.run|3||boundary|0|5|http|ok",
                     "8|host|begin|effect.run|0||boundary|0|6|worker|",
                     "9|host|end|effect.run|8||boundary|0|6|worker|abandoned",
-                    r#"10|host|point|run.end|0|{"ending":"exit","reason":"reload"}|boundary|0|0||"#,
+                    r#"10|host|point|run.end|0|{"ending":"exit","exit_code":82,"reason":"reload"}|boundary|0|0||"#,
                 ]
             );
             let meta_of = |key: &str| {
@@ -1353,8 +1425,15 @@ pub(crate) mod tests {
             assert_eq!(meta_of("detail"), "debug");
             assert_eq!(meta_of("payloads"), "full");
             assert_eq!(meta_of("full_buffer"), "wait");
-            assert_eq!(meta_of("lost"), "0");
-            assert_eq!(meta_of("last_seq"), "10");
+            assert_eq!(
+                db.query_rows("SELECT records, lost, ended FROM trace_integrity", 3)
+                    .unwrap(),
+                [[
+                    Some("10".to_owned()),
+                    Some("0".to_owned()),
+                    Some("1".to_owned())
+                ]]
+            );
             // The effects view: the run is started and completed; the
             // abandoned one only started.
             let events = db
@@ -1490,7 +1569,7 @@ pub(crate) mod tests {
                 count(
                     &db,
                     "SELECT count(*) FROM trace WHERE name = 'run.end' \
-                     AND payload = '{\"ending\":\"crash\"}' \
+                     AND payload = '{\"ending\":\"crash\",\"reason\":\"crash\"}' \
                      AND seq = (SELECT max(seq) FROM trace) AND seq = 4"
                 ),
                 1
@@ -1498,7 +1577,7 @@ pub(crate) mod tests {
             assert_eq!(
                 count(
                     &db,
-                    "SELECT count(*) FROM trace_meta WHERE key = 'ending' AND value = 'crash'"
+                    "SELECT count(*) FROM trace_integrity WHERE ended = 1 AND lost = 0"
                 ),
                 1
             );

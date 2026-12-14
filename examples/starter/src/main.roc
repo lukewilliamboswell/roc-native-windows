@@ -35,7 +35,6 @@ store = Engine.store(
 		toasts: Engine.cell(Dashboard.ToastQueue.empty({})),
 		last_undo: Engine.cell(initial_undo),
 		saved_placement: Engine.cell(""),
-		events: Engine.cell(Trace.log({})),
 	}.Engine.Cells,
 )
 
@@ -409,13 +408,13 @@ view = |boot| {
 				|encoded| if (encoded.is_empty()) [] else [Engine.command(Engine.storage_set(Local, { key: "window-placement", value: encoded }))],
 				Engine.ignore({}),
 			),
-			# The observatory's trace: each action a handler applied, then
-			# the list it left. `tests/star/trace.roc` checks a recorded run
-			# against `ReadingList.update`.
-			Trace.record(cells.events.signal()),
+			# The observatory's trace: `change` records each action a
+			# handler applied, and this records the list it left.
+			# `tests/star/trace.roc` checks a recorded run against
+			# `ReadingList.update`.
 			Engine.watch(
 				model.map(observed),
-				|list| [Engine.command(Trace.command(Trace.event("reading_list.changed", list)))],
+				|list| [Engine.command(Trace.command("reading_list.changed", list))],
 				Engine.ignore({}),
 			),
 		],
@@ -441,13 +440,12 @@ view = |boot| {
 }
 
 ## Apply `actions` to the `items` cell in order, and record each in the
-## observatory's trace. A handler calls it once: one turn writes the trace
-## log once.
+## observatory's trace.
 change : List(ReadingList.Action) -> List(Engine.Write(_))
-change = |actions| [
-	cells.items.update(|items| actions.fold(items, ReadingList.update)),
-	cells.events.update(|log| Trace.write(log, actions.map(|action| Trace.event("reading_list.action", action)))),
-]
+change = |actions|
+	actions
+		.map(|action| Trace.event("reading_list.action", action))
+		.append(cells.items.update(|items| actions.fold(items, ReadingList.update)))
 
 ## What the trace records of the list after a change: its titles in order,
 ## with how many there are and how many are unread.
