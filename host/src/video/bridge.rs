@@ -54,6 +54,7 @@ impl Controls {
 pub(crate) struct View {
     controls: Controls,
     simulated: bool,
+    simulated_ticks: u128,
     driver: Option<Box<dyn Driver>>,
     status: Status,
     sent: Option<Status>,
@@ -67,6 +68,7 @@ impl View {
         Self {
             controls,
             simulated: false,
+            simulated_ticks: 0,
             driver: None,
             status: Status::new("idle"),
             sent: None,
@@ -130,23 +132,28 @@ impl View {
         if !self.simulated {
             return;
         }
+        // Every f64 rate in 0.25..=4.0 is an exact multiple of 2^-54.
+        // Accumulate in these units so partitioning advance-time calls cannot
+        // change the clock. Even u64::MAX milliseconds at 4x fits in u128.
+        const TICKS_PER_MS: u128 = 1 << 54;
+        let ticks = &mut self.simulated_ticks;
         let status = &mut self.status;
         if seek {
-            status.position = match self.controls.seek {
-                Seek::None => status.position,
-                Seek::Position(_, position) => position,
-                Seek::Step(_, true) if !self.controls.playing => status.position.saturating_add(33),
+            match self.controls.seek {
+                Seek::Position(_, position) => *ticks = u128::from(position) * TICKS_PER_MS,
+                Seek::Step(_, true) if !self.controls.playing => *ticks += 33 * TICKS_PER_MS,
                 Seek::Step(_, false) if !self.controls.playing => {
-                    status.position.saturating_sub(33)
+                    *ticks = ticks.saturating_sub(33 * TICKS_PER_MS);
                 }
-                Seek::Step(..) => status.position,
-            };
+                Seek::None | Seek::Step(..) => {}
+            }
         }
         if self.controls.playing {
-            let delta = (self.controls.rate * elapsed_ms as f64).round() as u64;
-            status.position = status.position.saturating_add(delta);
+            let rate = (self.controls.rate * TICKS_PER_MS as f64) as u128;
+            *ticks += rate * u128::from(elapsed_ms);
         }
-        status.position = status.position.min(status.duration);
+        *ticks = (*ticks).min(u128::from(status.duration) * TICKS_PER_MS);
+        status.position = (*ticks as f64 / TICKS_PER_MS as f64).round() as u64;
         status.state = if status.position == status.duration {
             "ended"
         } else if self.controls.playing {
@@ -369,18 +376,65 @@ mod tests {
         assert_eq!(view.poll().as_deref(), Some("idle,0,0,0,0"));
     }
 
-    #[test]
-    fn virtual_clock_obeys_rate_pause_and_end() {
+    fn simulated_view(rate: f64) -> View {
         let mut view = View::new(Controls {
             playing: true,
             muted: true,
-            rate: 1.5,
+            rate,
             volume: 0.0,
             fit: Fit::Contain,
             seek: Seek::None,
         });
         view.simulated = true;
         view.status.duration = 10_000;
+        view
+    }
+
+    #[test]
+    fn virtual_clock_is_independent_of_advance_size() {
+        for rate in [0.25, 0.3, 0.5, 1.1, 1.5, 4.0] {
+            let mut tiny = simulated_view(rate);
+            let mut single = simulated_view(rate);
+            for _ in 0..1_005 {
+                tiny.simulate(false, 1);
+            }
+            single.simulate(false, 1_005);
+            assert_eq!(tiny.status, single.status, "rate {rate}");
+            assert_eq!(tiny.status.position, (rate * 1_005.0).round() as u64);
+        }
+    }
+
+    #[test]
+    fn virtual_clock_keeps_fractions_across_pause_and_rate_changes_but_resets_on_seek_and_load() {
+        let mut view = simulated_view(0.25);
+        view.simulate(false, 1);
+        view.controls.playing = false;
+        view.simulate(false, 500);
+        assert_eq!(view.status.position, 0);
+        view.controls.rate = 1.25;
+        view.controls.playing = true;
+        view.simulate(false, 1);
+        assert_eq!(view.status.position, 2); // 0.25 + 1.25
+
+        view.controls.seek = Seek::Position(1, 20);
+        view.simulate(true, 0);
+        view.simulate(false, 1);
+        assert_eq!(view.status.position, 21);
+        view.controls.seek = Seek::Position(2, 50);
+        view.simulate(true, 0);
+        view.simulate(false, 1);
+        assert_eq!(view.status.position, 51);
+        view.controls.seek = Seek::None;
+        view.load(Source::Empty, true);
+        view.simulated = true;
+        view.status.duration = 10_000;
+        view.simulate(true, 1);
+        assert_eq!(view.status.position, 1);
+    }
+
+    #[test]
+    fn virtual_clock_obeys_rate_pause_and_end() {
+        let mut view = simulated_view(1.5);
         view.simulate(false, 1_000);
         assert_eq!(view.status.position, 1_500);
         view.controls.playing = false;
@@ -392,6 +446,13 @@ mod tests {
         view.controls.seek = Seek::Step(2, true);
         view.simulate(true, 0);
         assert_eq!((view.status.position, view.status.state), (10_000, "ended"));
+        view.controls.playing = true;
+        view.controls.rate = 4.0;
+        view.simulate(false, u64::MAX);
+        view.controls.playing = false;
+        view.controls.seek = Seek::Step(3, false);
+        view.simulate(true, 0);
+        assert_eq!((view.status.position, view.status.state), (9_967, "paused"));
         view.load(Source::Empty, true);
         assert_eq!(view.status, Status::new("idle"));
         assert!(
