@@ -32,6 +32,10 @@ Ui.window({ startup: { position: Centered, state: Maximized } }, content)
   client area in DIP, from 1 to 16384 each, before centering. A window
   shows its vertical scrollbar only while content overflows.
 
+Use `min_size` and `max_size` to constrain the client area of a normal
+window in DIP. Maximize fills the monitor's work area. Restore returns to
+the window's normal size with the current limits applied.
+
 Placement is applied when each independent window mounts. Scenario and
 recording windows use the spec's scripted geometry and visibility.
 

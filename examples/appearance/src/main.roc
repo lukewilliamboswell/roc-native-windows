@@ -821,7 +821,7 @@ window_bounds_card = || {
 			],
 		),
 		Ui.text_with(
-			"Switch reactive min_size and max_size constraints on this window to exercise WM_GETMINMAXINFO and live re-clamping.",
+			"Choose a size range, then drag a window edge. Maximize fills the work area. Restore brings back the size limits.",
 			design.hint,
 		),
 		Ui.text_with(preset.map(bounds_preset_summary), design.hint),

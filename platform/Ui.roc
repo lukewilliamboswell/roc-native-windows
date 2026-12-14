@@ -78,7 +78,8 @@ Ui := [].{
 		height : BoundDim ?? Unconstrained,
 	}
 
-	## Client-area minimum or maximum size constraint for `Ui.window`.
+	## Limit the client area of a normal window in DIP. Maximize uses the
+	## monitor’s work area. Restore applies the normal size limits again.
 	## `Unbounded` leaves both axes open; `Constrained` constrains one or both axes.
 	## When `min_size` exceeds `max_size` on an axis, the host clamps `max_size` up to `min_size`.
 	WindowBounds : [

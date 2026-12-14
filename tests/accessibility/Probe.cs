@@ -794,6 +794,50 @@ public static class RocWindowsAccessibility
         var pages = Find(root, "Sample pages", ControlType.Tab);
         // A badged tab is named by its label alone, without its badge filler.
         Find(pages, "Components", ControlType.TabItem);
+
+        // Compare with Windows' own maximized rectangle on this monitor.
+        // Checking IsZoomed alone misses a maximized window stuck at 800 x 600.
+        var hwnd = new IntPtr(root.Current.NativeWindowHandle);
+        var unbounded = CaptionCommand(hwnd, true);
+        CaptionCommand(hwnd, false);
+        Invoke(Find(root, "Compact 480\u00d7360..800\u00d7600", ControlType.Button));
+        Find(root, "Active bounds: 480\u00d7360 .. 800\u00d7600 DIP (re-clamps live)", ControlType.Text);
+        var compact = ClientSize(hwnd);
+        var maximized = CaptionCommand(hwnd, true);
+        Require(maximized == unbounded, "Maximize with compact bounds produced " + maximized
+            + " instead of the monitor's maximized rectangle " + unbounded);
+        var restored = CaptionCommand(hwnd, false);
+        Require(restored == compact, "Restore produced " + restored + " instead of " + compact);
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool IsZoomed(IntPtr hwnd);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ClientRect { public int Left, Top, Right, Bottom; }
+
+    [DllImport("user32.dll")]
+    private static extern bool GetClientRect(IntPtr hwnd, out ClientRect rect);
+
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", SetLastError = true)]
+    private static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint message, UIntPtr command,
+        IntPtr data, uint flags, uint timeout, out UIntPtr result);
+
+    private static System.Windows.Size ClientSize(IntPtr hwnd)
+    {
+        ClientRect rect;
+        Require(GetClientRect(hwnd, out rect), "Could not read the window's client area.");
+        return new System.Windows.Size(rect.Right - rect.Left, rect.Bottom - rect.Top);
+    }
+
+    private static System.Windows.Size CaptionCommand(IntPtr hwnd, bool maximize)
+    {
+        const uint WM_SYSCOMMAND = 0x0112, SC_MAXIMIZE = 0xF030, SC_RESTORE = 0xF120;
+        UIntPtr result;
+        Require(SendMessageTimeout(hwnd, WM_SYSCOMMAND, new UIntPtr(maximize ? SC_MAXIMIZE : SC_RESTORE),
+            IntPtr.Zero, 2, 5000, out result) != IntPtr.Zero, "The title bar command timed out.");
+        Require(IsZoomed(hwnd) == maximize, "The window did not change its maximized state.");
+        return ClientSize(hwnd);
     }
 
     private static void ToggleSwitch(AutomationElement root, string name, bool interactive)

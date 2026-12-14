@@ -3242,7 +3242,10 @@ pub(crate) unsafe extern "system" fn window_proc(
             && !bounds.is_unbounded()
         {
             let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-            if style & WS_POPUP == 0 {
+            // Windows also asks for tracking sizes while applying the
+            // maximized rectangle. A normal-window cap would clip that
+            // rectangle even when ptMaxSize is left untouched.
+            if style & (WS_POPUP | WS_MAXIMIZE) == 0 {
                 let dpi = GetDpiForWindow(hwnd).max(96);
                 let extended = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
                 let (nc_w, nc_h) = crate::surfaces::window_frame_overhead(style, extended, dpi);
