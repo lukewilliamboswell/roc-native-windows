@@ -18,6 +18,12 @@ build the Reading List installer, then run it on Windows x64 or ARM64.
 | Contribute | xref:contributing.adoc#verify-native-windows[Run the examples on Windows] from the https://github.com/lukewilliamboswell/roc-native-windows[source repository].
 |===
 
+The PDF covers the core workflows. Four online references give more detail
+on xref:visual-reviews.adoc#visual-reviews[choosing a chart or diagram],
+xref:chart-activation.adoc#chart-activation[linking charts to rows],
+xref:visualization-cost.adoc#visualization-cost[build size and timing]
+and xref:allocations.adoc[host number and name allocations].
+
 [#module-map]
 == Platform module map
 
@@ -101,12 +107,6 @@ include::guide-forms-and-formatting.adoc[leveloffset=+1]
 
 include::guide-graphics-charts-maps.adoc[leveloffset=+1]
 
-include::visual-reviews.adoc[leveloffset=+1]
-
-include::chart-activation.adoc[leveloffset=+1]
-
-include::visualization-cost.adoc[leveloffset=+1]
-
 include::guide-desktop-integration.adoc[leveloffset=+1]
 
 include::security.adoc[leveloffset=+1]
@@ -122,5 +122,3 @@ include::observatory.adoc[leveloffset=+1]
 include::architecture.adoc[leveloffset=+1]
 
 include::contributing.adoc[leveloffset=+1]
-
-include::allocations.adoc[leveloffset=+1]
