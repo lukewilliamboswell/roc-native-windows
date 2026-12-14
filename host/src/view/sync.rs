@@ -100,7 +100,11 @@ impl Surface {
         if restyle || self.framed.is_none() {
             self.brushes.begin();
             let brush = self.brushes.get(background);
-            theme::frame(self.window, &self.palette, brush, self.framed);
+            // The scene presents the entire client below. Avoid scheduling
+            // a separate brush erase between the old and new palettes.
+            native::covered(true, || {
+                theme::frame(self.window, &self.palette, brush, self.framed);
+            });
             self.overlays.set_dark(dark);
             self.framed = Some(dark);
             self.brushes.sweep();

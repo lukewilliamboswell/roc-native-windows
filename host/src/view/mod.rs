@@ -528,7 +528,7 @@ impl Surface {
         if let Some(bake) = &mut self.bake
             && let Some(baked) = bake.poll()
         {
-            theme::ground::set_image(self.window, baked.as_deref());
+            theme::ground::set_image(self.window, baked);
             if let Some(host) = &self.scene_host
                 && let Ok(mut host) = host.inner().try_borrow_mut()
             {

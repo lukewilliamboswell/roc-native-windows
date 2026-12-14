@@ -1438,7 +1438,7 @@ mod tests {
             height: 32,
             bgra: [0x20u8, 0x60, 0xD0, 0xFF].repeat(32 * 32),
         };
-        ground::set_image(window.0, Some(&baked));
+        ground::set_image(window.0, Some(baked.into()));
 
         comp.present(window.0, &mut scene, 32, 32, 1.0).unwrap();
         let (w, h, cap) = comp
@@ -1578,7 +1578,7 @@ mod tests {
             height: 1,
             bgra: vec![0x44, 0x55, 0x66, 0xFF, 0x11, 0x22, 0x33, 0xFF],
         };
-        ground::set_image(window.0, Some(&baked));
+        ground::set_image(window.0, Some(baked.into()));
         let with_shader =
             resolve_dcomp_upload_pixels(window.0, 2, 1, &premul, Some(dark_bgr), &mut scratch);
         assert_eq!(
