@@ -65,6 +65,43 @@ fn build_virtual_scene(
     (scene, scroll, header, footer)
 }
 
+#[test]
+fn scrolling_rows_cannot_paint_or_hit_the_frame_around_sticky_headers() {
+    for scale in [1.0, 1.25, 2.0] {
+        let (mut scene, scroll, header, footer) = build_virtual_scene(24, 30.0, 6, true);
+        scene.set_attr(scroll, "border-width", "1");
+        scene.set_attr(scroll, "border-color", "#00000020");
+        scene.set_attr(scroll, "radius", "6");
+        scene.set_attr(header.unwrap(), "fill", "#F9F9F9FF");
+        scene.set_attr(footer.unwrap(), "fill", "#F9F9F9FF");
+        for id in 100..124 {
+            scene.set_attr(NodeId(id), "fill", "#FF0000FF");
+        }
+        scene.layout(300.0, 200.0, scale);
+        let w = (300.0 * scale) as u32;
+        let h = (200.0 * scale) as u32;
+        let before = scene.render_rgba(w as u16, h as u16);
+        scene.scroll_to(scroll, 40.0, 85.5);
+        let after = scene.render_rgba(w as u16, h as u16);
+        let pixel = |x: u32, y: u32| ((y * w + x) * 4) as usize;
+        let row = pixel(w / 2, h / 2);
+        assert_eq!(&after.pixels[row..row + 4], &[255, 0, 0, 255]);
+        for y in 0..(36.0 * scale) as u32 {
+            let p = pixel(w / 2, y);
+            assert_eq!(
+                &before.pixels[p..p + 4],
+                &after.pixels[p..p + 4],
+                "header y={y} at {scale}x"
+            );
+        }
+        for (x, y) in [(150.0, 0.5), (0.5, 80.0), (290.0, 80.0), (150.0, 190.0)] {
+            assert_eq!(scene.hit_test(x, y), Some(scroll), "frame at ({x},{y})");
+        }
+        assert_eq!(scene.hit_test(150.0, 3.0), header);
+        assert_eq!(scene.hit_test(150.0, 184.0), footer);
+    }
+}
+
 /// Sync mounted row nodes to match the latest emitted `ViewportWindow` event.
 fn apply_window_to_scene(
     scene: &mut Scene,

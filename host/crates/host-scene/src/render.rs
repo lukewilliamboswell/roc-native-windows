@@ -713,7 +713,11 @@ fn paint_subtree(
     let pushed_clip = clip && (!children.is_empty() || kind == NodeKind::Scroll);
     if pushed_clip {
         ctx.set_transform(node_transform);
-        let clip_path = rounded_rect_path(rect, radius);
+        let clip_path = if kind == NodeKind::Scroll {
+            scene.nodes[&node_id].scrollport_clip().to_path(0.1)
+        } else {
+            rounded_rect_path(rect, radius)
+        };
         ctx.push_clip_layer(&clip_path);
     }
 
@@ -725,7 +729,17 @@ fn paint_subtree(
                 paint_subtree(ctx, resources, scene, cid, node_transform, cull, caches);
             }
         } else {
+            // Ranks 0 and 1 are scrolling rows and pinned columns. Their
+            // pixels must never blend into the fixed header at fractional DPI.
+            let body = scene.nodes[&node_id].virtual_body_rect();
+            if let Some(rect) = body {
+                ctx.set_transform(node_transform);
+                ctx.push_clip_layer(&rect.to_path(0.1));
+            }
             for rank in 0u8..=3u8 {
+                if rank == 2 && body.is_some() {
+                    ctx.pop_layer();
+                }
                 for &cid in &children {
                     let child_rank = scene
                         .nodes
@@ -741,6 +755,12 @@ fn paint_subtree(
 
     // Pass 4: Built-in Fluent 2 scrollbars above sticky headers/footers, clipped to scrollport.
     if kind == NodeKind::Scroll {
+        if scene.nodes[&node_id].scroll_props.scrollbar_mode == ScrollbarMode::Gutter {
+            // Reserved tracks live outside the children's clip.
+            ctx.pop_layer();
+            ctx.set_transform(node_transform);
+            ctx.push_clip_layer(&rounded_rect_path(rect, radius));
+        }
         paint_scrollbars(ctx, scene, node_id, node_transform);
     }
 

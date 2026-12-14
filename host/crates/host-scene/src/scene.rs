@@ -405,6 +405,48 @@ impl SceneNode {
         Rect::new(x0, y0, x1, y1)
     }
 
+    /// Visible child bounds, after the frame, padding and reserved scrollbars.
+    pub(crate) fn scrollport_rect(&self) -> Rect {
+        let mut v = self.content_rect();
+        if self.scroll_props.scrollbar_mode == ScrollbarMode::Gutter {
+            if matches!(self.scroll_props.axis, ScrollAxis::Y | ScrollAxis::Both) {
+                v.x1 = (v.x1 - SCROLLBAR_GUTTER_DIP).max(v.x0);
+            }
+            if matches!(self.scroll_props.axis, ScrollAxis::X | ScrollAxis::Both) {
+                v.y1 = (v.y1 - SCROLLBAR_GUTTER_DIP).max(v.y0);
+            }
+        }
+        v
+    }
+
+    pub(crate) fn scrollport_clip(&self) -> RoundedRect {
+        let v = self.scrollport_rect();
+        let r = self.abs_rect;
+        let corner = |x: f64, y: f64| (f64::from(self.effective_radius()) - x.max(y)).max(0.0);
+        let (l, t, right, b) = (v.x0 - r.x0, v.y0 - r.y0, r.x1 - v.x1, r.y1 - v.y1);
+        RoundedRect::from_rect(
+            v,
+            (
+                corner(l, t),
+                corner(right, t),
+                corner(right, b),
+                corner(l, b),
+            ),
+        )
+    }
+
+    /// Virtual lists reserve space for the header and footer. Exclude that
+    /// space even when a row is overscanned behind translucent chrome.
+    pub(crate) fn virtual_body_rect(&self) -> Option<Rect> {
+        let vs = self.virtual_scroll.as_ref()?;
+        if vs.top_chrome_h == 0.0 && vs.bottom_chrome_h == 0.0 {
+            return None;
+        }
+        let v = self.scrollport_rect();
+        let y = v.y0 + vs.top_chrome_h;
+        Some(Rect::new(v.x0, y, v.x1, y + vs.body_view_h))
+    }
+
     /// World mapping of a `prim-canvas` (layout space, DIPs).
     #[must_use]
     pub fn canvas_transform(&self) -> CanvasTransform {
@@ -3578,28 +3620,12 @@ impl Scene {
                 }
             }
 
-            let view_w = abs.width();
-            let view_h = abs.height();
-            let gutter_w = self.nodes.get(&node_id).map_or(0.0, |n| {
-                if n.scroll_props.scrollbar_mode == ScrollbarMode::Gutter
-                    && matches!(n.scroll_props.axis, ScrollAxis::Y | ScrollAxis::Both)
-                {
-                    SCROLLBAR_GUTTER_DIP
-                } else {
-                    0.0
-                }
-            });
-            let gutter_h = self.nodes.get(&node_id).map_or(0.0, |n| {
-                if n.scroll_props.scrollbar_mode == ScrollbarMode::Gutter
-                    && matches!(n.scroll_props.axis, ScrollAxis::X | ScrollAxis::Both)
-                {
-                    SCROLLBAR_GUTTER_DIP
-                } else {
-                    0.0
-                }
-            });
-            let eff_view_w = (view_w - gutter_w).max(0.0);
-            let eff_view_h = (view_h - gutter_h).max(0.0);
+            let view = self.nodes[&node_id].scrollport_rect();
+            let eff_view_w = view.width();
+            let eff_view_h = view.height();
+            // Taffy child offsets are relative to the outer box.
+            max_right -= view.x0 - abs.x0;
+            max_bottom -= view.y0 - abs.y0;
 
             if is_virtual {
                 let (clamped_x, clamped_y, body_dy, virtual_body_h) = {
@@ -3637,7 +3663,7 @@ impl Scene {
                 };
 
                 let child_ox = abs.x0 - clamped_x;
-                let mut bottom_cursor = abs.y0 + h_top + virtual_body_h - clamped_y;
+                let mut bottom_cursor = view.y0 + h_top + virtual_body_h - clamped_y;
                 for cid in children {
                     let (is_top, is_bot) = self.nodes.get(&cid).map_or((false, false), |c| {
                         (
@@ -3864,15 +3890,7 @@ impl Scene {
     /// Called both after full layout and on fast-path `scroll_to`.
     fn resolve_sticky_for_scroll(&mut self, scroll_id: NodeId) {
         let Some((sticky_ids, scroll_v, scroll_cb)) = self.nodes.get(&scroll_id).map(|s| {
-            let mut v = s.content_rect();
-            if s.scroll_props.scrollbar_mode == ScrollbarMode::Gutter {
-                if matches!(s.scroll_props.axis, ScrollAxis::Y | ScrollAxis::Both) {
-                    v.x1 = (v.x1 - SCROLLBAR_GUTTER_DIP).max(v.x0);
-                }
-                if matches!(s.scroll_props.axis, ScrollAxis::X | ScrollAxis::Both) {
-                    v.y1 = (v.y1 - SCROLLBAR_GUTTER_DIP).max(v.y0);
-                }
-            }
+            let v = s.scrollport_rect();
             let cb_x0 = v.x0 - s.scroll_x;
             let cb_y0 = v.y0 - s.scroll_y;
             let cb = Rect::new(
@@ -4225,7 +4243,7 @@ impl Scene {
     #[must_use]
     pub fn visible_scroll_range(&self, scroll_node: NodeId) -> Option<(f64, f64)> {
         let node = self.nodes.get(&scroll_node)?;
-        (node.kind == NodeKind::Scroll).then(|| (node.scroll_y, node.abs_rect.height()))
+        (node.kind == NodeKind::Scroll).then(|| (node.scroll_y, node.scrollport_rect().height()))
     }
 
     /// Current virtual viewport window `(emitted_start, emitted_count, total_rows)`
@@ -4240,22 +4258,9 @@ impl Scene {
     /// Compute `(max_scroll_x, max_scroll_y)` in exact `f64` DIPs for a scroll node.
     #[must_use]
     pub(crate) fn scroll_max_offsets(node: &SceneNode) -> (f64, f64) {
-        let gutter_w = if node.scroll_props.scrollbar_mode == ScrollbarMode::Gutter
-            && matches!(node.scroll_props.axis, ScrollAxis::Y | ScrollAxis::Both)
-        {
-            SCROLLBAR_GUTTER_DIP
-        } else {
-            0.0
-        };
-        let gutter_h = if node.scroll_props.scrollbar_mode == ScrollbarMode::Gutter
-            && matches!(node.scroll_props.axis, ScrollAxis::X | ScrollAxis::Both)
-        {
-            SCROLLBAR_GUTTER_DIP
-        } else {
-            0.0
-        };
-        let eff_view_w = (node.abs_rect.width() - gutter_w).max(0.0);
-        let eff_view_h = (node.abs_rect.height() - gutter_h).max(0.0);
+        let view = node.scrollport_rect();
+        let eff_view_w = view.width();
+        let eff_view_h = view.height();
         let max_x = (node.content_w - eff_view_w).max(0.0);
         let max_y = if let Some(vs) = node.virtual_scroll.as_deref() {
             let virtual_body_h = (vs.total_rows as f64) * vs.row_height.max(1.0);
@@ -4284,7 +4289,7 @@ impl Scene {
         } else {
             0.0
         };
-        let r = node.abs_rect;
+        let r = node.content_rect();
         match axis {
             ScrollbarAxis::Vertical => {
                 if !has_v || r.height() <= 0.0 || r.width() <= 0.0 {
@@ -4632,31 +4637,46 @@ impl Scene {
             // the hit node.
             return (inside_box && node.input_props.pick != PickMode::None).then_some(node_id);
         }
-        // Children are painted in sticky rank order (0 -> 1 -> 2 -> 3), DOM order
-        // within each rank; hit-testing runs in exact reverse (3 -> 2 -> 1 -> 0,
-        // reverse DOM order within each rank).
+        if let Some(hit) =
+            self.hit_test_children(node, local_pt, |id| self.hit_test_node(id, local_pt))
+        {
+            return Some(hit);
+        }
+        point_hits_node(node, local_pt, inside_box).then_some(node_id)
+    }
+
+    // Follow paint_subtree in reverse for both pointer and drop targets.
+    fn hit_test_children(
+        &self,
+        node: &SceneNode,
+        pt: Point,
+        mut hit: impl FnMut(NodeId) -> Option<NodeId>,
+    ) -> Option<NodeId> {
+        if node.kind == NodeKind::Scroll && node.scrollport_clip().winding(pt) == 0 {
+            return None;
+        }
         if !node.has_sticky_children {
-            for &child_id in node.children.iter().rev() {
-                if let Some(hit) = self.hit_test_node(child_id, local_pt) {
-                    return Some(hit);
-                }
-            }
+            return node.children.iter().rev().copied().find_map(hit);
+        }
+        let first_rank = if node.virtual_body_rect().is_some_and(|r| !r.contains(pt)) {
+            2
         } else {
-            for rank in (0u8..=3u8).rev() {
-                for &child_id in node.children.iter().rev() {
-                    let child_rank = self
-                        .nodes
-                        .get(&child_id)
-                        .map_or(0, |c| c.layout_props.sticky.paint_rank());
-                    if child_rank == rank
-                        && let Some(hit) = self.hit_test_node(child_id, local_pt)
-                    {
-                        return Some(hit);
-                    }
+            0
+        };
+        for rank in (first_rank..=3u8).rev() {
+            for &id in node.children.iter().rev() {
+                let child_rank = self
+                    .nodes
+                    .get(&id)
+                    .map_or(0, |c| c.layout_props.sticky.paint_rank());
+                if child_rank == rank
+                    && let Some(target) = hit(id)
+                {
+                    return Some(target);
                 }
             }
         }
-        point_hits_node(node, local_pt, inside_box).then_some(node_id)
+        None
     }
 
     // -------------------------------------------------------------------------
@@ -5618,29 +5638,10 @@ impl Scene {
         if clips && !inside_box {
             return None;
         }
-        if !node.has_sticky_children {
-            for &child_id in node.children.iter().rev() {
-                if let Some(hit) =
-                    self.hit_test_drop_zone_node(child_id, local_pt, source_node, channel)
-                {
-                    return Some(hit);
-                }
-            }
-        } else {
-            for rank in (0u8..=3u8).rev() {
-                for &child_id in node.children.iter().rev() {
-                    let child_rank = self
-                        .nodes
-                        .get(&child_id)
-                        .map_or(0, |c| c.layout_props.sticky.paint_rank());
-                    if child_rank == rank
-                        && let Some(hit) =
-                            self.hit_test_drop_zone_node(child_id, local_pt, source_node, channel)
-                    {
-                        return Some(hit);
-                    }
-                }
-            }
+        if let Some(hit) = self.hit_test_children(node, local_pt, |id| {
+            self.hit_test_drop_zone_node(id, local_pt, source_node, channel)
+        }) {
+            return Some(hit);
         }
         if inside_box
             && !node.is_effectively_disabled()
