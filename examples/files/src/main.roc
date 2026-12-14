@@ -37,6 +37,9 @@ PreviewBytes : [NoPreview, Loaded(List(U8))]
 
 Photo : [Waiting, PreviewReady(Ui.Raster), PreviewRefused(Str)]
 
+inspection_target : Str
+inspection_target = "file-preview-target"
+
 PickNotice : { text : Str, severity : Ui.InfoBarSeverity }
 
 no_notice : PickNotice
@@ -227,6 +230,24 @@ main_inspector = || {
 	reading_folder = cells.reading_folder.signal()
 	on_files = Engine.handle_by(cells.next_key.signal(), receive)
 	selection = { queue, selected }.Signal.map(|{ queue: entries, selected: key }| active(entries, key))
+	can_print = {
+		selection,
+		detail,
+		mode: cells.photo_mode.signal(),
+		photo_ready: cells.photo.signal().map(
+			|photo| match photo {
+				PreviewReady(_) => Bool.True
+				_ => Bool.False
+			},
+		),
+	}.Signal.map(
+		|current| match current.selection {
+			None => Bool.False
+			Selected(_) if current.detail == "preview" and is_photo(current.selection) =>
+				current.mode == "calibration" or current.photo_ready
+			Selected(_) => Bool.True
+		},
+	)
 	comparison_input = { selection, windows: cells.windows.signal(), serial: cells.next_window.signal() }.Signal.map(|value| value)
 	can_open_window = comparison_input.map(
 		|current| match current.selection {
@@ -420,7 +441,7 @@ main_inspector = || {
 	)
 	details = Engine.element(
 		"prim-box",
-		[Engine.test_id("file-preview-target"), Engine.attr("layout-dir", "column"), Engine.attr("layout-w", "100%")],
+		[Print.target(inspection_target), Engine.attr("layout-dir", "column"), Engine.attr("layout-w", "100%")],
 		[
 			Ui.vstack(
 				design.details,
@@ -550,7 +571,7 @@ main_inspector = || {
 					Ui.button(
 						"Print...",
 						{
-							enabled: selection.map(|sel| sel != None),
+							enabled: can_print,
 							on_press: Engine.handle(|_| [cells.print_seq.update(|n| n + 1)]),
 							icon: Engine.const(IconGlyph(Codepoint(0xE749))),
 							tooltip: Engine.const("Print the active file inspection panel"),
@@ -597,7 +618,7 @@ main_inspector = || {
 					} else {
 						[
 							Print.scene({
-								target_ref: "file-preview-target",
+								target_ref: inspection_target,
 								doc_name: "File Inspection",
 								quality: Draft,
 							}),

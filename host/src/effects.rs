@@ -3289,20 +3289,19 @@ impl Effects {
             }
             Err(err) => return Err(err),
         };
-        if !crate::print::is_installed() {
+        let Some(print) = crate::print::installed() else {
             self.answer(id, crate::print::not_granted_answer());
             return Ok(None);
-        }
-        let job =
-            match crate::print::prepare_print_job(req, tree, screen_tokens, default_viewport_dip) {
-                Ok(job) => job,
-                Err(err_ans) => {
-                    self.answer(id, err_ans);
-                    return Ok(None);
-                }
-            };
+        };
+        let job = match (print.prepare)(req, tree, screen_tokens, default_viewport_dip, owner) {
+            Ok(job) => job,
+            Err(err_ans) => {
+                self.answer(id, err_ans);
+                return Ok(None);
+            }
+        };
         if let Some(spec) = &mut self.spec {
-            let ans = spec.printer.run(job);
+            let ans = (print.run_spec)(&mut spec.printer, job);
             self.answer(id, ans);
             return Ok(None);
         }

@@ -9,6 +9,7 @@
 use std::cell::Cell;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use host_desktop::print_layout::{
     DEFAULT_BAND_HEIGHT_PX, MAX_PRINT_PAGES, MarginsDip, Orientation, PageLayout, PageRange,
@@ -16,7 +17,8 @@ use host_desktop::print_layout::{
     parse_page_ranges, slice_bands,
 };
 use host_policy::grants::Feature;
-use host_scene::{NodeId, NodeKind, Scene};
+use host_scene::scene::SceneImage;
+use host_scene::{NodeId, NodeKind, PreparedBuffer, Scene};
 use windows_sys::Win32::Foundation::{GlobalFree, HWND, S_OK};
 use windows_sys::Win32::Graphics::Gdi::{
     DeleteDC, GetDeviceCaps, HDC, HORZRES, LOGPIXELSX, LOGPIXELSY, PHYSICALHEIGHT, PHYSICALOFFSETX,
@@ -35,7 +37,7 @@ use crate::scene::compositor::{
 };
 use crate::scene::tokens::SceneTokens;
 use crate::win32::wide;
-use crate::wire::{Key as WireKey, Kind as WireKind, Reader, Tree as WireTree, service_answer};
+use crate::wire::{Key as WireKey, Reader, Tree as WireTree, service_answer};
 
 /// Service request kinds matching `platform/Print.roc`.
 pub(crate) const KIND_SCENE: u16 = 216;
@@ -101,28 +103,28 @@ pub(crate) struct PrintRequest {
     pub(crate) dialog: DialogMode,
 }
 
-/// Pure `Send` snapshot of a mounted wire subtree prepared on the UI thread
-/// for off-UI-thread vector rasterization at printer DPI.
-#[derive(Clone, Debug)]
-pub(crate) struct WireNodeSnapshot {
-    pub(crate) id: u64,
-    pub(crate) kind: NodeKind,
-    pub(crate) attrs: Vec<(String, String)>,
-    pub(crate) text: String,
-    pub(crate) children: Vec<u64>,
+/// Retain immutable, already decoded pixels and prepared drawing buffers.
+/// A preview may outlive the mounted subtree or even the original file.
+enum PrintResource {
+    Image(NodeId, SceneImage),
+    Background(NodeId, SceneImage),
+    LayerImage(NodeId, u32, SceneImage),
+    Buffer(NodeId, u16, Arc<PreparedBuffer>),
 }
 
-#[derive(Clone, Debug)]
 pub(crate) struct ScenePageSnapshot {
-    pub(crate) root_id: u64,
-    pub(crate) content_size_dip: (f32, f32),
-    pub(crate) nodes: Vec<WireNodeSnapshot>,
+    root: WireKey,
+    content_size_dip: (f32, f32),
+    // The wire child lists use lazy flattening. Serialize only projection,
+    // allowing simultaneous preview and document rasterization afterwards.
+    tree: Mutex<WireTree>,
+    tokens: SceneTokens,
+    resources: Vec<PrintResource>,
 }
 
-/// `Send`-able prepared page ready to spool onto a printer DC or spec buffer.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) enum PreparedPage {
-    Scene(ScenePageSnapshot),
+    Scene(Arc<ScenePageSnapshot>),
     RasterRgba {
         width: u32,
         height: u32,
@@ -132,7 +134,7 @@ pub(crate) enum PreparedPage {
 
 /// Complete prepared print job ready for WinRT Print Preview or modal
 /// `PrintDlgExW` + background spooling.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct PreparedPrintJob {
     pub(crate) options: PrintOptions,
     pub(crate) pages: Vec<PreparedPage>,
@@ -189,8 +191,18 @@ pub(crate) enum DialogOutcome {
     PageRangeInvalid,
 }
 
+type PreparePrint = fn(
+    PrintRequest,
+    &WireTree,
+    &SceneTokens,
+    (f32, f32),
+    HWND,
+) -> std::result::Result<PreparedPrintJob, Vec<u8>>;
+
 #[derive(Clone, Copy)]
-struct PrintVtable {
+pub(crate) struct PrintVtable {
+    pub(crate) prepare: PreparePrint,
+    pub(crate) run_spec: fn(&mut SpecPrinter, PreparedPrintJob) -> Vec<u8>,
     open_dialog: fn(HWND, &PreparedPrintJob) -> DialogOutcome,
     spool_job: fn(PreparedPrintJob, DialogChoice, &AtomicBool) -> Vec<u8>,
 }
@@ -207,13 +219,15 @@ extern "C" fn roc_windows_register_print() -> u8 {
 
 fn install_print() {
     PRINT_VTABLE.set(Some(PrintVtable {
+        prepare: prepare_mounted_job,
+        run_spec: SpecPrinter::run,
         open_dialog: live_open_print_dialog,
         spool_job: live_spool_job,
     }));
 }
 
-pub(crate) fn is_installed() -> bool {
-    PRINT_VTABLE.get().is_some()
+pub(crate) fn installed() -> Option<PrintVtable> {
+    PRINT_VTABLE.get()
 }
 
 pub(crate) fn ok_answer(pages_printed: u32, copies: u32) -> Vec<u8> {
@@ -412,14 +426,38 @@ fn decode_pages_request_with_dialog(bytes: &[u8], dialog: DialogMode) -> Result<
     })
 }
 
+/// Hold the UI-thread borrow only until the job owns all of its resources.
+fn prepare_mounted_job(
+    request: PrintRequest,
+    tree: &WireTree,
+    tokens: &SceneTokens,
+    viewport: (f32, f32),
+    owner: HWND,
+) -> std::result::Result<PreparedPrintJob, Vec<u8>> {
+    let host = crate::scene::lookup_host(owner);
+    let mounted = host
+        .as_ref()
+        .map(|host| host.try_borrow())
+        .transpose()
+        .map_err(|_| refused_answer())?;
+    prepare_print_job(
+        request,
+        tree,
+        tokens,
+        viewport,
+        mounted.as_deref().map(|host| host.scene()),
+    )
+}
+
 /// Resolve a `PrintRequest` against the live `WireTree` on the UI thread into
 /// a `Send`-able `PreparedPrintJob`. Returns `Err(wire_error_answer)` when any
 /// target reference is missing or invalid.
-pub(crate) fn prepare_print_job(
+fn prepare_print_job(
     request: PrintRequest,
     tree: &WireTree,
     screen_tokens: &SceneTokens,
     default_viewport_dip: (f32, f32),
+    mounted: Option<&Scene>,
 ) -> std::result::Result<PreparedPrintJob, Vec<u8>> {
     if request.pages.is_empty() {
         return Err(invalid_target_answer());
@@ -428,7 +466,11 @@ pub(crate) fn prepare_print_job(
         return Err(too_many_pages_answer(MAX_PRINT_PAGES));
     }
     let tokens = match request.options.theme {
-        ThemeMode::LightPaper => SceneTokens::default_light(),
+        ThemeMode::LightPaper => {
+            let mut paper = SceneTokens::default_light();
+            paper.density = screen_tokens.density;
+            paper
+        }
         ThemeMode::PreserveScreenTheme => screen_tokens.clone(),
     };
     let mut prepared = Vec::with_capacity(request.pages.len());
@@ -438,8 +480,9 @@ pub(crate) fn prepare_print_job(
                 let Some(key) = find_target_key(tree, &target_ref) else {
                     return Err(invalid_target_answer());
                 };
-                let snapshot = snapshot_wire_subtree(tree, key, &tokens, default_viewport_dip);
-                prepared.push(PreparedPage::Scene(snapshot));
+                let snapshot =
+                    snapshot_wire_subtree(tree, key, &tokens, default_viewport_dip, mounted);
+                prepared.push(PreparedPage::Scene(Arc::new(snapshot)));
             }
             PageSpec::RasterRgba {
                 width,
@@ -468,6 +511,7 @@ fn find_target_key(tree: &WireTree, target_ref: &str) -> Option<WireKey> {
     }
     for (key, node) in tree.nodes() {
         if node.attr("print-ref") == Some(target_ref)
+            || node.attr("canvas-ref") == Some(target_ref)
             || node.attr("data-testid") == Some(target_ref)
             || node.attr("id") == Some(target_ref)
             || node.attr("ref") == Some(target_ref)
@@ -496,108 +540,126 @@ fn parse_dim_px(raw: Option<&str>) -> Option<f32> {
 
 fn snapshot_wire_subtree(
     tree: &WireTree,
-    root_key: WireKey,
+    root: WireKey,
     tokens: &SceneTokens,
     default_viewport_dip: (f32, f32),
+    mounted: Option<&Scene>,
 ) -> ScenePageSnapshot {
-    let root_node = tree.node(root_key);
-    let content_w = parse_dim_px(root_node.attr("layout-w"))
-        .or_else(|| parse_dim_px(root_node.attr("width")))
-        .unwrap_or(default_viewport_dip.0.max(320.0));
-    let content_h = parse_dim_px(root_node.attr("layout-h"))
-        .or_else(|| parse_dim_px(root_node.attr("height")))
-        .unwrap_or(default_viewport_dip.1.max(240.0));
+    let root_node = tree.node(root);
+    let bounds = mounted
+        .and_then(|s| s.node(NodeId(root as u64)))
+        .map(|n| n.abs_rect);
+    let dimension = |measured: Option<f64>, attr: &str, alias: &str, fallback: f32| {
+        measured
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .or_else(|| parse_dim_px(root_node.attr(attr)))
+            .or_else(|| parse_dim_px(root_node.attr(alias)))
+            .unwrap_or(fallback)
+    };
+    let content_size_dip = (
+        dimension(
+            bounds.map(|b| b.width()),
+            "layout-w",
+            "width",
+            default_viewport_dip.0.max(320.0),
+        ),
+        dimension(
+            bounds.map(|b| b.height()),
+            "layout-h",
+            "height",
+            default_viewport_dip.1.max(240.0),
+        ),
+    );
 
-    let mut nodes = Vec::new();
-    let mut stack = vec![root_key];
-    while let Some(k) = stack.pop() {
-        if !tree.contains(k) {
-            continue;
-        }
-        let wnode = tree.node(k);
-        let (kind, mut text) = match &wnode.kind {
-            WireKind::Text => (NodeKind::Text, wnode.text.clone()),
-            WireKind::Comment => continue,
-            WireKind::Element(tag) => (
-                NodeKind::from_tag(tag).unwrap_or(NodeKind::Box),
-                String::new(),
-            ),
-        };
-        let mut attrs = Vec::new();
-        for (name, val) in &wnode.attrs {
-            let resolved = if crate::scene::tokens::has_color_token(val) {
-                tokens.resolve_color_attr(val)
-            } else {
-                val.clone()
-            };
-            attrs.push((name.clone(), resolved));
-        }
-        if kind == NodeKind::Text
-            && text.is_empty()
-            && let Some(t) = wnode.attr("text")
-        {
-            text = t.to_owned();
-        }
-        // Collect non-empty child keys; if this element contains a single direct
-        // text child and has no other children, preserve it as a child NodeKind::Text.
-        let mut children = Vec::new();
-        for &cid in wnode.children.iter() {
-            if tree.contains(cid) {
-                children.push(cid as u64 + 1);
+    let mut tokens = tokens.clone();
+    if let Some(density) = std::iter::successors(tree.parent(root), |&key| tree.parent(key))
+        .find_map(|key| crate::scene::parse_density_attr(tree.node(key).attr("density")))
+    {
+        tokens.density = density;
+    }
+    let tree = tree.snapshot_subtree(root);
+    let mut resources = Vec::new();
+    if let Some(scene) = mounted {
+        for (key, _) in tree.nodes() {
+            let id = NodeId(key as u64);
+            let Some(node) = scene.node(id) else { continue };
+            if let Some(image) = &node.image {
+                resources.push(PrintResource::Image(id, image.clone()));
+            }
+            if let Some(bg) = &node.bg_image {
+                resources.push(PrintResource::Background(id, bg.clone()));
+            }
+            if let Some(layer) = &node.layer_props {
+                for (&key, image) in &layer.images {
+                    resources.push(PrintResource::LayerImage(id, key, image.clone()));
+                }
+                for (slot, buffer) in layer.slots.iter().enumerate() {
+                    if let Some(buffer) = buffer {
+                        resources.push(PrintResource::Buffer(id, slot as u16, buffer.clone()));
+                    }
+                }
             }
         }
-        nodes.push(WireNodeSnapshot {
-            id: k as u64 + 1,
-            kind,
-            attrs,
-            text,
-            children,
-        });
-        for &cid in wnode.children.iter().rev() {
-            stack.push(cid);
-        }
     }
-
     ScenePageSnapshot {
-        root_id: root_key as u64 + 1,
-        content_size_dip: (content_w, content_h),
-        nodes,
+        root,
+        content_size_dip,
+        tree: Mutex::new(tree),
+        tokens,
+        resources,
     }
 }
 
-fn materialize_scene(snapshot: &ScenePageSnapshot) -> (Scene, NodeId) {
-    let mut scene = Scene::new();
-    let wrapper_id = NodeId(0);
-    scene.create_node(wrapper_id, NodeKind::Box);
-    scene.set_attr(
-        wrapper_id,
-        "layout-w",
-        &format!("{:.2}", snapshot.content_size_dip.0.max(1.0)),
-    );
-    scene.set_attr(
-        wrapper_id,
-        "layout-h",
-        &format!("{:.2}", snapshot.content_size_dip.1.max(1.0)),
-    );
-    for n in &snapshot.nodes {
-        let id = NodeId(n.id);
-        scene.create_node(id, n.kind);
-        for (k, v) in &n.attrs {
-            scene.set_attr(id, k, v);
-        }
-        if !n.text.is_empty() {
-            scene.set_text(id, &n.text);
+fn materialize_scene(snapshot: &ScenePageSnapshot) -> Result<(Scene, NodeId)> {
+    let tree = snapshot
+        .tree
+        .lock()
+        .map_err(|_| "print scene unavailable")?;
+    let mut scene =
+        crate::scene::SceneHost::materialize_print_scene(&tree, snapshot.root, &snapshot.tokens)?;
+    drop(tree);
+    for resource in &snapshot.resources {
+        match resource {
+            PrintResource::Image(id, image) => {
+                if let Some(node) = scene.node_mut(*id) {
+                    node.image = Some(image.clone());
+                }
+            }
+            PrintResource::Background(id, bg) => {
+                if let Some(node) = scene.node_mut(*id) {
+                    node.bg_image = Some(bg.clone());
+                }
+            }
+            PrintResource::LayerImage(id, key, image) => {
+                if let Some(layer) = scene.node_mut(*id).and_then(|n| n.layer_props.as_mut()) {
+                    layer.images.insert(*key, image.clone());
+                }
+            }
+            PrintResource::Buffer(id, slot, buffer) => {
+                scene
+                    .attach_buffer(*id, *slot, Some(buffer.clone()))
+                    .map_err(|_| "invalid print layer buffer")?;
+            }
         }
     }
-    for n in &snapshot.nodes {
-        if !n.children.is_empty() {
-            let children: Vec<NodeId> = n.children.iter().map(|&c| NodeId(c)).collect();
-            scene.set_children(NodeId(n.id), &children);
-        }
+    // This target no longer has its original parent. Resolve percentages and
+    // flex sizing exactly once, using the measured border box on screen.
+    let root = NodeId(snapshot.root as u64);
+    let wrapper = NodeId(0);
+    scene.create_node(wrapper, NodeKind::Box);
+    for id in [wrapper, root] {
+        scene.set_attr(id, "layout-w", &snapshot.content_size_dip.0.to_string());
+        scene.set_attr(id, "layout-h", &snapshot.content_size_dip.1.to_string());
     }
-    scene.set_children(wrapper_id, &[NodeId(snapshot.root_id)]);
-    scene.set_root(Some(wrapper_id));
-    (scene, wrapper_id)
+    if snapshot.tokens.dark
+        && let Some(color) = snapshot.tokens.resolve_color("@bg.solid")
+    {
+        scene.set_attr(wrapper, "fill", &color);
+    }
+    scene.set_children(wrapper, &[root]);
+    scene.set_root(Some(wrapper));
+    Ok((scene, wrapper))
 }
 
 /// Render a straight-alpha RGBA8 page into horizontal white-paper BGRA8 strips
@@ -832,7 +894,7 @@ pub(crate) fn render_prepared_page_white_bgra(
                 options.quality,
             )
             .map_err(|e| e.to_string())?;
-            let (mut scene, wrapper_id) = materialize_scene(snapshot);
+            let (mut scene, wrapper_id) = materialize_scene(snapshot)?;
             let bgra = render_scene_page_white_bgra(
                 &mut scene,
                 wrapper_id,
@@ -1086,16 +1148,17 @@ fn live_spool_job(job: PreparedPrintJob, choice: DialogChoice, stop: &AtomicBool
                         return spool_failed_answer(87);
                     }
                 };
-                let (mut scene, wrapper_id) = materialize_scene(snapshot);
-                paint_scene_to_printer_dc(
-                    hdc,
-                    &mut scene,
-                    wrapper_id,
-                    snapshot.content_size_dip,
-                    &layout,
-                    DEFAULT_BAND_HEIGHT_PX,
-                    || stop.load(Ordering::Acquire),
-                )
+                materialize_scene(snapshot).and_then(|(mut scene, wrapper_id)| {
+                    paint_scene_to_printer_dc(
+                        hdc,
+                        &mut scene,
+                        wrapper_id,
+                        snapshot.content_size_dip,
+                        &layout,
+                        DEFAULT_BAND_HEIGHT_PX,
+                        || stop.load(Ordering::Acquire),
+                    )
+                })
             }
             PreparedPage::RasterRgba {
                 width,
@@ -1187,11 +1250,126 @@ mod tests {
     }
 
     #[test]
+    fn preview_keeps_mounted_jpeg_and_projects_text_in_the_requested_theme() {
+        let mut cmd = crate::wire_builder::Commands::new();
+        cmd.element(1, 0, 0, "prim-box")
+            .attr(1, "layout-w", Some("640"))
+            .attr(1, "layout-h", Some("400"))
+            .element(2, 1, 0, "prim-box")
+            .attr(2, "print-ref", Some("inspection"))
+            .attr(2, "layout-w", Some("50%"))
+            .attr(2, "layout-h", Some("50%"))
+            .attr(2, "layout-dir", Some("column"))
+            .element(3, 2, 0, "prim-text")
+            .attr(3, "text-style", Some("title"))
+            .attr(3, "text-tone", Some("primary"))
+            .attr(3, "layout-h", Some("40"))
+            .text(4, 3, 0, "inspection.jpg")
+            .element(5, 2, 0, "prim-image")
+            .attr(5, "layout-w", Some("100%"))
+            .attr(5, "layout-h", Some("160"))
+            .attr(5, "image-fit", Some("contain"));
+        let mut tree = WireTree::new();
+        cmd.apply(&mut tree).unwrap();
+        let handle = crate::scene::SceneHandle::new(null_mut(), false, "");
+        let mut mounted = handle.borrow_mut();
+        let dark = SceneTokens::default_dark();
+        mounted.set_tokens(dark.clone());
+        mounted.sync_wire_tree(&tree, 1).unwrap();
+        let photo = crate::raster::decode_bytes(include_bytes!(
+            "../../examples/files/tests/fixtures/inspection.jpg"
+        ))
+        .unwrap();
+        let rgba = crate::scene::surface_bridge::bgra_to_rgba(&photo.bgra);
+        assert!(mounted.scene_mut().set_image_premul_rgba(
+            NodeId(5),
+            photo.width,
+            photo.height,
+            rgba
+        ));
+        mounted.scene_mut().layout(640.0, 400.0, 1.0);
+        drop(mounted);
+        let request = |theme| PrintRequest {
+            options: PrintOptions {
+                doc_name: "File Inspection".to_owned(),
+                orientation: Orientation::Portrait,
+                scale: ScaleMode::FitToPage,
+                quality: PrintQuality::Standard,
+                margins: MarginsDip::uniform(0.0),
+                theme,
+            },
+            pages: vec![PageSpec::SceneRef("inspection".to_owned())],
+            single_scene: true,
+            dialog: DialogMode::NativePreview,
+        };
+        let prepare = |theme| {
+            prepare_mounted_job(request(theme), &tree, &dark, (1400.0, 900.0), null_mut()).unwrap()
+        };
+        let paper = prepare(ThemeMode::LightPaper);
+        let screen = prepare(ThemeMode::PreserveScreenTheme);
+        drop(handle);
+        drop(tree);
+        let metrics = PrinterMetrics {
+            dpi_x: 96,
+            dpi_y: 96,
+            physical_width_px: 640,
+            physical_height_px: 800,
+            printable_width_px: 640,
+            printable_height_px: 800,
+            physical_offset_x_px: 0,
+            physical_offset_y_px: 0,
+        };
+        let [(layout, pixels), (_, dark_pixels)] = std::thread::spawn(move || {
+            [paper, screen].map(|job| {
+                render_prepared_page_white_bgra(&job.pages[0], &job.options, &metrics, None)
+                    .unwrap()
+            })
+        })
+        .join()
+        .unwrap();
+        assert_eq!(layout.scale, 2.0);
+        assert_eq!(layout.offset_y_dip, 200.0);
+        let at = |x: usize, y: usize| &pixels[(y * 640 + x) * 4..][..4];
+        assert_eq!(at(600, 250), &[255; 4]);
+        let title = 200 * 640 * 4..280 * 640 * 4;
+        let ink = pixels[title.clone()]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[..3].iter().all(|&v| v < 80))
+            .count();
+        assert!(
+            ink > 500,
+            "expected dark title text on white paper, got {ink} pixels"
+        );
+        let light_ink = dark_pixels[title]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[..3].iter().all(|&v| v > 200))
+            .count();
+        assert!(
+            (500..10_000).contains(&light_ink),
+            "expected light title text on dark background, got {light_ink} pixels"
+        );
+        // Orange disc and teal stripe, in different print bands, in BGRA order.
+        let orange = at(490, 450);
+        assert!(orange[2] > 200 && orange[0] < 150, "{orange:?}");
+        let teal = at(120, 550);
+        assert!(teal[0] > 110 && teal[1] > 100 && teal[2] < 70, "{teal:?}");
+    }
+
+    #[test]
     fn banded_print_to_memory_dc_renders_nonwhite_pixels_with_zero_gdi_leaks() {
         let tree = test_box_tree("report-card", "200", "200", "#108020FF");
 
-        let snapshot =
-            snapshot_wire_subtree(&tree, 1, &SceneTokens::default_light(), (200.0, 200.0));
+        let snapshot = snapshot_wire_subtree(
+            &tree,
+            1,
+            &SceneTokens::default_light(),
+            (200.0, 200.0),
+            None,
+        );
         // Simulate a 300-DPI printable bitmap (300x300 px) with 64-px bands so
         // multiple strips run through `paint_scene_to_printer_dc`.
         let metrics = PrinterMetrics {
@@ -1238,7 +1416,7 @@ mod tests {
                 assert!(!hbm.is_null() && !bits.is_null());
                 let old = SelectObject(hdc, hbm);
 
-                let (mut scene, wrapper) = materialize_scene(&snapshot);
+                let (mut scene, wrapper) = materialize_scene(&snapshot).unwrap();
                 let ok = paint_scene_to_printer_dc(
                     hdc,
                     &mut scene,
@@ -1287,8 +1465,14 @@ mod tests {
             single_scene: true,
             dialog: DialogMode::NativePreview,
         };
-        let job = prepare_print_job(req, &tree, &SceneTokens::default_dark(), (100.0, 100.0))
-            .expect("valid target");
+        let job = prepare_print_job(
+            req,
+            &tree,
+            &SceneTokens::default_dark(),
+            (100.0, 100.0),
+            None,
+        )
+        .expect("valid target");
         let mut printer = SpecPrinter::default();
         printer.stub(StubPrintOutcome::Ok {
             copies: 2,
@@ -1379,8 +1563,14 @@ mod tests {
 
         let req = decode_print_request(KIND_PREVIEW_PAGES, &pages_bytes).expect("219");
         assert_eq!(req.dialog, DialogMode::NativePreview);
-        let job = prepare_print_job(req, &tree, &SceneTokens::default_light(), (120.0, 80.0))
-            .expect("prepared preview pages");
+        let job = prepare_print_job(
+            req,
+            &tree,
+            &SceneTokens::default_light(),
+            (120.0, 80.0),
+            None,
+        )
+        .expect("prepared preview pages");
         assert_eq!(job.dialog, DialogMode::NativePreview);
 
         let mut printer = SpecPrinter::default();

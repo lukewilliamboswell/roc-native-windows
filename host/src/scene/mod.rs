@@ -973,6 +973,34 @@ impl SceneHost {
         self.scene.set_focus(Some(target))
     }
 
+    /// Use the normal font registration, text projection, token resolution and
+    /// widget construction on a print worker, without window events or timers.
+    pub(crate) fn materialize_print_scene(
+        tree: &WireTree,
+        root: WireKey,
+        tokens: &SceneTokens,
+    ) -> Result<Scene> {
+        let mut host = Self::new(std::ptr::null_mut(), false, "");
+        host.set_tokens(tokens.clone());
+        host.scene.set_reduced_motion(true);
+        let id = host
+            .sync_wire_node(tree, root, root, None, tokens.density, &mut HashSet::new())?
+            .ok_or("invalid print target")?;
+        for attr in [
+            "layout-margin",
+            "layout-pos",
+            "layout-inset",
+            "layout-grow",
+            "layout-min-w",
+            "layout-min-h",
+            "layout-max-w",
+            "layout-max-h",
+        ] {
+            host.scene.set_attr(id, attr, default_attr_value(attr));
+        }
+        Ok(host.scene)
+    }
+
     fn sync_wire_node(
         &mut self,
         tree: &WireTree,
@@ -7149,8 +7177,14 @@ mod token_engine_tests {
         upd.apply(&mut tree).unwrap();
         let changes = tree.take_changes();
         host.sync_wire_changes(&tree, root_key, &changes).unwrap();
-        assert_eq!(host.scene().node(cell_id).unwrap().text_props.font_size, 13.0);
-        assert_eq!(host.scene().node(hdr_id).unwrap().text_props.font_size, 12.0);
+        assert_eq!(
+            host.scene().node(cell_id).unwrap().text_props.font_size,
+            13.0
+        );
+        assert_eq!(
+            host.scene().node(hdr_id).unwrap().text_props.font_size,
+            12.0
+        );
     }
 
     #[test]

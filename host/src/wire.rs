@@ -1007,6 +1007,23 @@ impl Tree {
         self.nodes.iter().map(|(&key, node)| (key, node))
     }
 
+    /// Copy just the nodes needed for a read-only scene projection. Keep the
+    /// original keys so the projection can bind the mounted scene's resources.
+    #[cfg(windows)]
+    pub(crate) fn snapshot_subtree(&self, root: Key) -> Self {
+        let mut snapshot = Self::new();
+        let mut stack = vec![root];
+        while let Some(key) = stack.pop() {
+            let mut node = self.node(key).clone();
+            stack.extend(node.children.iter().copied());
+            if key == root {
+                node.parent = None;
+            }
+            snapshot.nodes.insert(key, node);
+        }
+        snapshot
+    }
+
     pub(crate) fn node(&self, key: Key) -> &Node {
         &self.nodes[&key]
     }

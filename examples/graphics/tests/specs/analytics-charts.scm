@@ -19,6 +19,7 @@
     (click (button "Print Report (Multi-Page)..."))
     (await-work)
     (expect-printed "Analytics Report" 6 1)
+    (expect-print-pixel 6 970 600 "#08519C")
     (expect-text (test-id "analytics-print-state") "print-ok")
     (stub-print cancelled)
     (click (button "Print Report (Multi-Page)..."))

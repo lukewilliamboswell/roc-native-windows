@@ -25,8 +25,8 @@ use super::choice::{ChoiceKind, ChoiceTarget};
 use super::split_pane::SplitTarget;
 use super::{
     SCENE_HOSTS, SceneHost, SceneWireEvent, apply_text_shortcuts, default_attr_value,
-    find_theme_carrier_child, has_non_empty, is_semantic_attr, is_token_metric_attr,
-    overlay, parse_density_attr, resolve_attr_value, system_facts,
+    find_theme_carrier_child, has_non_empty, is_semantic_attr, is_token_metric_attr, overlay,
+    parse_density_attr, resolve_attr_value, system_facts,
 };
 
 /// Convert top-down premultiplied BGRA8 (`crate::raster::Pixels.bgra`) into

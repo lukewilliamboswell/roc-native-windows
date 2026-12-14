@@ -332,7 +332,7 @@ view = || {
 			}),
 			Engine.element(
 				"prim-box",
-				[Engine.test_id("stock-report-target"), Engine.attr("layout-dir", "column"), Engine.attr("layout-w", "100%"), Engine.attr("layout-gap", "10")],
+				[Print.target("stock-report-target"), Engine.attr("layout-dir", "column"), Engine.attr("layout-w", "100%"), Engine.attr("layout-gap", "10")],
 				[
 					Ui.panel(
 						design.grid_panel,
