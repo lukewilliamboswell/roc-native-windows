@@ -30,7 +30,6 @@ use super::waits;
 use super::workers::job_effect;
 use crate::abi::{RocBox, RocList, try_box_worker_handle};
 use crate::net::tls::{RootsError, TrustAnchors};
-use crate::observe::EffectEvent;
 use conn::{Failure, MintError, Opening, ReadKind};
 use host_net::budget::IoTimeout;
 use host_net::io::IoFailure;
@@ -73,13 +72,13 @@ pub(crate) mod code {
     pub(crate) const WRONG_CONTEXT: u8 = super::WrongContext::CODE;
 }
 
-/// The observatory's effect kinds for TCP (N's effect codes).
+/// The trace's names for how each TCP operation went.
 mod kind {
-    pub(super) const CONNECT: u16 = 64;
-    pub(super) const READ: u16 = 65;
-    pub(super) const WRITE: u16 = 66;
-    pub(super) const START_TLS: u16 = 67;
-    pub(super) const CLOSE: u16 = 68;
+    pub(super) const CONNECT: &str = "tcp.connect";
+    pub(super) const READ: &str = "tcp.read";
+    pub(super) const WRITE: &str = "tcp.write";
+    pub(super) const START_TLS: &str = "tcp.start-tls";
+    pub(super) const CLOSE: &str = "tcp.close";
 }
 
 /// Whether the app registered `Grants.tcp` (its install step ran).
@@ -186,23 +185,26 @@ fn put_failure(out: &mut [u8; 9], failure: Failure) -> usize {
     }
 }
 
-/// Run one effect on a connection, recorded in the observatory.
+/// Run one effect on a connection, and record how it went in the trace:
+/// a point named for the operation, inside the hosted call's own `begin`
+/// and `end` (`workers::job_effect`).
 fn observed<T>(
-    kind: u16,
+    name: &'static str,
     bytes: impl Fn(&T) -> u64,
     f: impl FnOnce() -> Result<T, Failure>,
 ) -> Result<T, Failure> {
-    let id = crate::observe::next_id() as u32;
-    super::note(id, kind, EffectEvent::Started, 0, "");
     let result = f();
-    let (event, outcome, size) = match &result {
-        Ok(value) => (EffectEvent::Completed, "ok", bytes(value)),
-        Err(Failure::Io(IoFailure::TimedOut) | Failure::ConnectTimedOut) => {
-            (EffectEvent::TimedOut, "timed-out", 0)
-        }
-        Err(_) => (EffectEvent::Completed, "error", 0),
-    };
-    super::note(id, kind, event, size, outcome);
+    if crate::observe::trace::on() {
+        let (outcome, size) = match &result {
+            Ok(value) => ("ok", bytes(value)),
+            Err(Failure::Io(IoFailure::TimedOut) | Failure::ConnectTimedOut) => ("timed-out", 0),
+            Err(_) => ("error", 0),
+        };
+        super::workers::job_trace(crate::observe::trace::point(name))
+            .bytes(size)
+            .outcome(outcome)
+            .emit();
+    }
     result
 }
 

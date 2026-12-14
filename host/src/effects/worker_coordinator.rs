@@ -9,7 +9,7 @@ use super::scheduler::{
     MemoryExpect, MemoryLimit, Priority, ReleaseActions, RequestDecision, Scheduler,
 };
 use super::workers::{JobCallResult, JobRequest, JobRun};
-use super::{Outcome, WORKER_KIND, note};
+use super::{Outcome, WORKER_KIND, note, note_run_begin, note_run_end};
 use crate::observe::{self, EffectEvent, ReleasedBy, WaitReason, WorkerJob, WorkerOutcome};
 use crate::wire::service_answer;
 use crate::work;
@@ -107,6 +107,8 @@ struct LiveRequest {
     cancel_requested: Option<u64>,
     attempt_gen: u64,
     attempt: AttemptState,
+    /// The trace `seq` of the current attempt's `effect.run` begin.
+    run_seq: u64,
 }
 
 struct PendingSubmit {
@@ -176,7 +178,7 @@ impl CoordInner {
             attempt_gen,
             pending_stop: None,
         };
-        note(admitted.id, WORKER_KIND, EffectEvent::Started, 0, "");
+        live.run_seq = note_run_begin(admitted.id, WORKER_KIND);
         plan.submits.push(PendingSubmit {
             effect_id: admitted.id,
             attempt_gen,
@@ -548,20 +550,26 @@ fn handle_attempt_complete(
     let mut plan = DispatchPlan::default();
     let mut worker_job_row: Option<WorkerJob> = None;
     let mut budget_row: Option<observe::WorkerBudget> = None;
-    let mut completion_event: Option<(EffectEvent, u64, &'static str)> = None;
+    // The run's end goes in the trace inside the coordinator's lock and
+    // before the scheduler hands its slot on, so the trace orders it
+    // before the admissions it makes room for.
+    let end_run = |run_seq: u64, bytes: u64, outcome: &'static str| {
+        note_run_end(run_seq, effect_id, WORKER_KIND, bytes, outcome);
+    };
 
     {
         let mut inner = CoordInner::lock_err_recover(&state.inner);
-        let matches_current = inner
+        let current = inner
             .requests
             .get(&effect_id)
-            .is_some_and(|live| live.attempt_gen == attempt_gen);
-        if !matches_current {
+            .filter(|live| live.attempt_gen == attempt_gen)
+            .map(|live| live.run_seq);
+        let Some(run_seq) = current else {
             // Stale callback from an attempt already superseded.
             drop(inner);
             state.active_callbacks.fetch_sub(1, Ordering::AcqRel);
             return;
-        }
+        };
 
         let job_outcome = stats.outcome.unwrap_or(JobOutcome::Failed);
         match job_outcome {
@@ -608,15 +616,15 @@ fn handle_attempt_complete(
                         &stats,
                     ));
                 }
-                completion_event = Some((
-                    EffectEvent::Completed,
+                end_run(
+                    run_seq,
                     effect_outcome.1,
                     if live.delivers {
                         effect_outcome.0
                     } else {
                         "cancelled"
                     },
-                ));
+                );
                 if live.delivers {
                     plan.direct_completions.push(CompletedWork {
                         effect_id,
@@ -651,13 +659,18 @@ fn handle_attempt_complete(
                             live.reserved_bytes = new_ask;
                             live.wait = WaitReason::Memory;
                             live.attempt = AttemptState::Queued;
+                            live.run_seq = 0;
                         }
+                        end_run(run_seq, 0, "evicted");
                         inner.apply_release(release, &mut plan);
                     }
                     Some(EvictOutcome::Abandoned { timed_out, release }) => {
                         let live = inner.requests.remove(&effect_id);
+                        if !timed_out {
+                            end_run(run_seq, 0, "abandoned");
+                        }
                         if timed_out {
-                            completion_event = Some((EffectEvent::TimedOut, 0, "timed-out"));
+                            end_run(run_seq, 0, "timed-out");
                             if live.as_ref().is_some_and(|l| l.delivers) {
                                 plan.direct_completions.push(CompletedWork {
                                     effect_id,
@@ -673,8 +686,7 @@ fn handle_attempt_complete(
                         // outside world; it ends Lost(Interrupted), never rerun.
                         let live = inner.requests.remove(&effect_id);
                         let answer = service_answer(true, 11, 0, &[WORK_FAULT_INTERRUPTED]);
-                        completion_event =
-                            Some((EffectEvent::Completed, answer.len() as u64, "interrupted"));
+                        end_run(run_seq, answer.len() as u64, "interrupted");
                         if live.as_ref().is_some_and(|l| l.delivers) {
                             plan.direct_completions.push(CompletedWork {
                                 effect_id,
@@ -686,6 +698,7 @@ fn handle_attempt_complete(
                     }
                     None => {
                         inner.requests.remove(&effect_id);
+                        end_run(run_seq, 0, "abandoned");
                         plan.wake_pump = true;
                     }
                 }
@@ -703,8 +716,7 @@ fn handle_attempt_complete(
                 }
                 let fault = crash_fault_class(stats.crash_message.as_deref());
                 let answer = service_answer(true, 11, 0, &[fault]);
-                completion_event =
-                    Some((EffectEvent::Completed, answer.len() as u64, "lost-crash"));
+                end_run(run_seq, answer.len() as u64, "lost-crash");
                 if live.delivers {
                     plan.direct_completions.push(CompletedWork {
                         effect_id,
@@ -728,8 +740,7 @@ fn handle_attempt_complete(
                     ));
                 }
                 let answer = service_answer(true, 11, 0, &[WORK_FAULT_OUT_OF_MEMORY]);
-                completion_event =
-                    Some((EffectEvent::Completed, answer.len() as u64, "lost-memory"));
+                end_run(run_seq, answer.len() as u64, "lost-memory");
                 if live.delivers {
                     plan.direct_completions.push(CompletedWork {
                         effect_id,
@@ -757,7 +768,7 @@ fn handle_attempt_complete(
                     ));
                 }
                 let answer = service_answer(true, 7, 0, &[]);
-                completion_event = Some((EffectEvent::TimedOut, answer.len() as u64, "timed-out"));
+                end_run(run_seq, answer.len() as u64, "timed-out");
                 if live.delivers {
                     plan.direct_completions.push(CompletedWork {
                         effect_id,
@@ -780,7 +791,7 @@ fn handle_attempt_complete(
                         &stats,
                     ));
                 }
-                completion_event = Some((EffectEvent::Completed, 0, "cancelled"));
+                end_run(run_seq, 0, "cancelled");
                 plan.wake_pump = true;
                 if let Some(release) = inner.scheduler.complete_abandon(effect_id, false, now) {
                     inner.apply_release(release, &mut plan);
@@ -798,8 +809,7 @@ fn handle_attempt_complete(
                     ));
                 }
                 let answer = service_answer(true, 11, 0, &[WORK_FAULT_UNAVAILABLE]);
-                completion_event =
-                    Some((EffectEvent::Completed, answer.len() as u64, "unavailable"));
+                end_run(run_seq, answer.len() as u64, "unavailable");
                 if live.delivers {
                     plan.direct_completions.push(CompletedWork {
                         effect_id,
@@ -819,9 +829,6 @@ fn handle_attempt_complete(
         }
     }
 
-    if let Some((event, bytes, outcome)) = completion_event {
-        note(effect_id, WORKER_KIND, event, bytes, outcome);
-    }
     if let Some(row) = worker_job_row {
         observe::emit(observe::Record::WorkerJob(Box::new(row)));
     }
@@ -1056,6 +1063,7 @@ impl WorkerCoordinator {
                             cancel_requested: None,
                             attempt_gen: 0,
                             attempt: AttemptState::Queued,
+                            run_seq: 0,
                         },
                     );
                     note(effect_id, WORKER_KIND, EffectEvent::Queued, 0, "");

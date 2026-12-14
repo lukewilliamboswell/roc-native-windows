@@ -2,33 +2,24 @@
 --
 --   sqlite3 -readonly -header -column cap.db < observatory/queries/effects.sql
 --
--- Needs --host-observe-detail=standard or full. Each effect is a run of
--- lifecycle events with one effect_id. Per effect kind:
+-- Recorded at every detail level. Each effect is a run of lifecycle
+-- records in `trace` with one effect_id, read here through the `effects`
+-- view. Per effect kind:
 --
 --   queue wait  queued -> started     waiting for a worker
 --   run         started -> completed  the work itself
 --   delivery    completed -> delivered  waiting for the UI thread's turn
 --   total       requested -> delivered
 --
--- Effect kinds are the command's effect number:
---
---    1 HTTP request              41 image decode
---    3 timer                     42 clock
---    4 interval                  43 regional settings
---    8 Roc worker                44 timestamp format
---   11, 13, 14 file effects      45, 46 folder write
---   19 clipboard                 47 folder list
---   21 random                    48 file path
---   22 environment               49 bookmark
---   40 folder list               50 open bookmark
---                                51 open folder, 52 open file
+-- `kind` is the request's kind number and `kind_name` the host's name for
+-- it, such as `http`, `worker` or `file`.
 --
 -- Timers and other effects that never visit a worker have no queue wait
 -- or run. Percentiles are nearest rank.
 
 -- 1. Latencies by kind.
 WITH
-wanted (family) AS (SELECT 'effects'),
+wanted (family) AS (SELECT 'trace'),
 evidence AS (
     SELECT
         CASE
@@ -44,6 +35,7 @@ lifecycle AS (
     SELECT
         effect_id,
         MAX(kind) AS kind,
+        MAX(kind_name) AS kind_name,
         MIN(CASE WHEN event = 'requested' THEN ts_ns END) AS requested,
         MIN(CASE WHEN event = 'queued' THEN ts_ns END) AS queued,
         MIN(CASE WHEN event = 'started' THEN ts_ns END) AS started,
@@ -52,15 +44,15 @@ lifecycle AS (
     FROM effects
     GROUP BY effect_id
 ),
-latencies (kind, ord, metric, v) AS (
-    SELECT kind, 1, 'queue wait', started - queued FROM lifecycle WHERE started IS NOT NULL AND queued IS NOT NULL
-    UNION ALL SELECT kind, 2, 'run', completed - started FROM lifecycle WHERE completed IS NOT NULL AND started IS NOT NULL
-    UNION ALL SELECT kind, 3, 'delivery', delivered - completed FROM lifecycle WHERE delivered IS NOT NULL AND completed IS NOT NULL
-    UNION ALL SELECT kind, 4, 'total', delivered - requested FROM lifecycle WHERE delivered IS NOT NULL AND requested IS NOT NULL
+latencies (kind, kind_name, ord, metric, v) AS (
+    SELECT kind, kind_name, 1, 'queue wait', started - queued FROM lifecycle WHERE started IS NOT NULL AND queued IS NOT NULL
+    UNION ALL SELECT kind, kind_name, 2, 'run', completed - started FROM lifecycle WHERE completed IS NOT NULL AND started IS NOT NULL
+    UNION ALL SELECT kind, kind_name, 3, 'delivery', delivered - completed FROM lifecycle WHERE delivered IS NOT NULL AND completed IS NOT NULL
+    UNION ALL SELECT kind, kind_name, 4, 'total', delivered - requested FROM lifecycle WHERE delivered IS NOT NULL AND requested IS NOT NULL
 ),
 ranked AS (
     SELECT
-        kind, ord, metric, v,
+        kind, kind_name, ord, metric, v,
         ROW_NUMBER() OVER (PARTITION BY kind, metric ORDER BY v) AS rn,
         COUNT(*) OVER (PARTITION BY kind, metric) AS n
     FROM latencies
@@ -68,32 +60,7 @@ ranked AS (
 report AS (
     SELECT
         kind,
-        CASE kind
-            WHEN 1 THEN 'http'
-            WHEN 3 THEN 'timer'
-            WHEN 4 THEN 'interval'
-            WHEN 8 THEN 'roc worker'
-            WHEN 11 THEN 'file'
-            WHEN 13 THEN 'file'
-            WHEN 14 THEN 'file'
-            WHEN 19 THEN 'clipboard'
-            WHEN 21 THEN 'random'
-            WHEN 22 THEN 'environment'
-            WHEN 40 THEN 'folder list'
-            WHEN 41 THEN 'image decode'
-            WHEN 42 THEN 'clock'
-            WHEN 43 THEN 'regional'
-            WHEN 44 THEN 'timestamp format'
-            WHEN 45 THEN 'folder write'
-            WHEN 46 THEN 'folder write'
-            WHEN 47 THEN 'folder list'
-            WHEN 48 THEN 'file path'
-            WHEN 49 THEN 'bookmark'
-            WHEN 50 THEN 'open bookmark'
-            WHEN 51 THEN 'open folder'
-            WHEN 52 THEN 'open file'
-            ELSE 'kind ' || kind
-        END AS kind_name,
+        MAX(kind_name) AS kind_name,
         ord,
         metric,
         MAX(n) AS effects,
@@ -112,7 +79,7 @@ ORDER BY r.kind, r.ord;
 -- 2. Outcomes by kind: how many were requested, finished, cancelled or
 --    timed out, and how many are still open at the end of the capture.
 WITH
-wanted (family) AS (SELECT 'effects'),
+wanted (family) AS (SELECT 'trace'),
 evidence AS (
     SELECT
         CASE
@@ -164,7 +131,7 @@ ORDER BY r.kind;
 
 -- 3. The 20 effects that took longest from request to delivery.
 WITH
-wanted (family) AS (SELECT 'effects'),
+wanted (family) AS (SELECT 'trace'),
 evidence AS (
     SELECT
         CASE

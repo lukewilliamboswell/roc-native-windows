@@ -13,7 +13,7 @@ platform ""
 		[Store : st] for main : Engine.Program(st),
 		grants : Grants.Config
 	}
-	exposes [Advanced, Audio, Canvas, Charts, Clipboard, Cmd, Dashboard, Diagrams, Engine, Evidence, Files, Format, Forms, GeoMap, Grants, Hid, Notifications, Plots, Print, Pty, Reports, Serial, SingleInstance, Sqlite, System, SystemFacts, Tcp, Telemetry, Tray, Ui, Video, Viz, Worker]
+	exposes [Advanced, Audio, Canvas, Charts, Clipboard, Cmd, Dashboard, Diagrams, Engine, Evidence, Files, Format, Forms, GeoMap, Grants, Hid, Notifications, Plots, Print, Pty, Reports, Serial, SingleInstance, Sqlite, System, SystemFacts, Tcp, Telemetry, Trace, Tray, Ui, Video, Viz, Worker]
 	packages {
 		engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.10.0/engine-DEgjeYswFwzf74NtPnnwgoTVc2rToDkrsjxUhHRS5nAF.tar.zst",
 		layout: "https://github.com/lukewilliamboswell/roc-graph-layout/releases/download/0.4.0/layout-21Hp5xxSFLU3WN25NxREEzxZ8JHqEBTt9j3VNRJkLCL4.tar.zst",
@@ -76,6 +76,7 @@ platform ""
 		"roc_tcp_read_line": TcpHost.read_line!,
 		"roc_tcp_start_tls": TcpHost.start_tls!,
 		"roc_tcp_write": TcpHost.write!,
+		"roc_trace_event": TraceHost.event!,
 		"roc_wait_sleep": WaitHost.sleep!,
 		"roc_windows_register_audio": GrantHost.audio!,
 		"roc_windows_register_clipboard": GrantHost.clipboard!,
@@ -152,6 +153,8 @@ import SystemFacts
 import Tcp
 import TcpHost
 import Telemetry
+import Trace
+import TraceHost
 import Tray
 import Ui
 import Video

@@ -1,0 +1,426 @@
+app [target] { star: platform "../../../build/roc-star-trace/platform/main.roc" }
+
+# The life of an effect ask, as the host's trace records it, checked
+# against the rules of `models/effect_pool.qnt`.
+#
+#     roc test effects.roc
+#     roc build --fuzz effects.roc --output=effects.exe
+#     effects.exe validate CAPTURE.db --query-file=queries/effect-lifecycle.sql
+#
+# `queries/effect-lifecycle.sql` selects a capture's rows, and each file
+# under `recordings/effects/` holds the rows of one run.
+
+import star.Fuzz
+import star.Model
+import "recordings/effects/http-cancel.jsonl" as http_cancel : List(U8)
+import "recordings/effects/workers-export.jsonl" as workers_export : List(U8)
+
+## Whether an answer is an ask's last.
+Answer : [Final, Part]
+
+## How a job's run ended: with a result, stopped by a cancel, evicted to
+## run again, or abandoned at shutdown.
+Ran : [Finished, Stopped, Evicted, Abandoned]
+
+## How the run ended.
+Ending : [Exit, Crash]
+
+## What the host records of an ask: the app requests it; a job for it is
+## queued, runs and ends; or the host completes it with no job. The host
+## queues each answer for the app and then delivers it in a turn. The app
+## may cancel, and a deadline may pass. `Ended` closes the run.
+Event : [
+	Requested(U64),
+	Queued(U64),
+	RunBegan(U64),
+	RunEnded(U64, Ran),
+	Progress(U64),
+	Completed(U64),
+	TimedOut(U64),
+	Answered(U64, Answer),
+	Delivered(U64, Answer),
+	Cancelled(U64),
+	CancelIgnored(U64),
+	Ended(Ending),
+]
+
+## An ask: its job, whether the host owes it a final answer, whether it was
+## cancelled, whether its final answer was queued, the answers queued and
+## not yet delivered, and whether its final answer was delivered.
+Ask : {
+	id : U64,
+	run : [NotRun, Waiting, Running, Ran],
+	owed : Bool,
+	cancelled : Bool,
+	answered : Bool,
+	finals : U64,
+	parts : U64,
+	done : Bool,
+}
+
+## Every ask of the run, oldest first, and whether the run has ended.
+State : { asks : List(Ask), ended : Bool }
+
+fresh : U64 -> Ask
+fresh = |id| { id, run: NotRun, owed: Bool.False, cancelled: Bool.False, answered: Bool.False, finals: 0, parts: 0, done: Bool.False }
+
+ask_of : State, U64 -> Try(Ask, [Unknown])
+ask_of = |state, id| state.asks.find_first(|ask| ask.id == id).map_err(|_| Unknown)
+
+running : State -> U64
+running = |state| state.asks.count_if(|ask| ask.run == Running)
+
+## The ask an event is about. `Ended` is about none.
+subject : Event -> Try(U64, [None])
+subject = |event| match event {
+	Requested(id) | Queued(id) | RunBegan(id) | RunEnded(id, _) | Progress(id) | Completed(id) | TimedOut(id) | Answered(id, _) | Delivered(id, _) | Cancelled(id) | CancelIgnored(id) => Ok(id)
+	Ended(_) => Err(None)
+}
+
+less : U64 -> U64
+less = |count| if (count == 0) 0 else count - 1
+
+## What an event does to its ask.
+moved : Ask, Event -> Ask
+moved = |ask, event| {
+	open = !ask.cancelled and !ask.answered
+	match event {
+		Queued(_) => { ..ask, run: Waiting }
+		RunBegan(_) => { ..ask, run: Running }
+		RunEnded(_, Evicted) => { ..ask, run: Waiting }
+		RunEnded(_, Finished) => { ..ask, run: Ran, owed: ask.owed or open }
+		RunEnded(_, _) => { ..ask, run: Ran }
+		Completed(_) | TimedOut(_) => { ..ask, owed: ask.owed or open }
+		Answered(_, Final) => { ..ask, owed: Bool.False, answered: Bool.True, finals: ask.finals + 1 }
+		Answered(_, Part) => { ..ask, parts: ask.parts + 1 }
+		Delivered(_, Final) => { ..ask, finals: less(ask.finals), done: Bool.True }
+		Delivered(_, Part) => { ..ask, parts: less(ask.parts) }
+		Cancelled(_) => { ..ask, cancelled: Bool.True, owed: Bool.False }
+		_ => ask
+	}
+}
+
+step : State, Event -> State
+step = |state, event| match event {
+	Requested(id) => { ..state, asks: state.asks.append(fresh(id)) }
+	Ended(_) => { ..state, ended: Bool.True }
+	_ => match subject(event) {
+		Ok(id) => { ..state, asks: state.asks.map(|ask| if (ask.id == id) moved(ask, event) else ask) }
+		Err(None) => state
+	}
+}
+
+## What the trace's own shape rules out, each with its reason: a record
+## after the end, an ask requested twice, a record about an ask never
+## requested, and a run that ends without beginning or begins while open.
+## What the host must get right is left to the rules, which name it.
+allows : State, Event -> Try({}, Str)
+allows = |state, event| {
+	if state.ended {
+		return Err("the run had already ended")
+	}
+	match event {
+		Ended(_) => Ok({})
+		CancelIgnored(_) => Ok({})
+		Requested(id) => if (ask_of(state, id).is_ok()) Err("ask ${id.to_str()} was requested twice") else Ok({})
+		_ => {
+			id = subject(event) ?? 0
+			match (ask_of(state, id), event) {
+				(Err(Unknown), _) => Err("ask ${id.to_str()} was never requested")
+				(Ok({ run: Running, .. }), RunBegan(_)) => Err("ask ${id.to_str()} began a run while one was open")
+				(Ok({ run: Running, .. }), RunEnded(_, _)) => Ok({})
+				(Ok(_), RunEnded(_, _)) => Err("ask ${id.to_str()} ended a run that was not open")
+				_ => Ok({})
+			}
+		}
+	}
+}
+
+## Whether `check` holds of the ask an event is about, as it was before.
+of_ask : State, U64, (Ask -> Bool) -> Bool
+of_ask = |state, id, check| match ask_of(state, id) {
+	Ok(ask) => check(ask)
+	Err(Unknown) => Bool.True
+}
+
+## `limit` is the most jobs that may run at once.
+rules : U64 -> List(Model.Rule(State, Event, Bool))
+rules = |limit| [
+	# invNoStaleAnswerAfterCancel
+	Model.step_always(
+		"no answer is queued for a cancelled ask",
+		|{ before, event, after: _ }| match event {
+			Answered(id, _) => of_ask(before, id, |ask| !ask.cancelled)
+			_ => Bool.True
+		},
+	),
+	# invAtMostOneTerminalOutcome
+	Model.step_always(
+		"an ask's final answer is the last queued for it",
+		|{ before, event, after: _ }| match event {
+			Answered(id, _) => of_ask(before, id, |ask| !ask.answered)
+			_ => Bool.True
+		},
+	),
+	Model.step_always(
+		"an answer is delivered only after it is queued",
+		|{ before, event, after: _ }| match event {
+			Delivered(id, Final) => of_ask(before, id, |ask| ask.finals > 0)
+			Delivered(id, Part) => of_ask(before, id, |ask| ask.parts > 0)
+			_ => Bool.True
+		},
+	),
+	# invThreadCeilingRespected
+	Model.always("no more jobs run at once than the limit", |state| running(state) <= limit),
+	# invNoSlotLeak
+	Model.step_always(
+		"a job is queued before it runs",
+		|{ before, event, after: _ }| match event {
+			RunBegan(id) => of_ask(before, id, |ask| ask.run == Waiting)
+			_ => Bool.True
+		},
+	),
+	Model.step_always(
+		"a cancelled ask begins no run",
+		|{ before, event, after: _ }| match event {
+			RunBegan(id) => of_ask(before, id, |ask| !ask.cancelled)
+			_ => Bool.True
+		},
+	),
+	Model.step_always(
+		"an exit leaves no job running",
+		|{ before, event, after: _ }| event != Ended(Exit) or running(before) == 0,
+	),
+	Model.step_sometimes(
+		"a job's answer is delivered",
+		|{ before, event, after: _ }| match event {
+			Delivered(id, Final) => of_ask(before, id, |ask| ask.run == Ran)
+			_ => Bool.False
+		},
+	),
+	Model.step_sometimes(
+		"an ask is completed with no job",
+		|{ before, event, after: _ }| match event {
+			Completed(id) => of_ask(before, id, |ask| ask.run == NotRun)
+			_ => Bool.False
+		},
+	),
+	Model.step_sometimes(
+		"a cancel reaches a live ask",
+		|{ before: _, event, after: _ }| match event {
+			Cancelled(_) => Bool.True
+			_ => Bool.False
+		},
+	),
+	Model.step_sometimes(
+		"a cancel finds nothing live",
+		|{ before: _, event, after: _ }| match event {
+			CancelIgnored(_) => Bool.True
+			_ => Bool.False
+		},
+	),
+	Model.step_sometimes(
+		"a running job is cancelled",
+		|{ before, event, after: _ }| match event {
+			Cancelled(id) => of_ask(before, id, |ask| ask.run == Running)
+			_ => Bool.False
+		},
+	),
+	Model.step_sometimes(
+		"an answer queued before a cancel is delivered after it",
+		|{ before, event, after: _ }| match event {
+			Delivered(id, _) => of_ask(before, id, |ask| ask.cancelled)
+			_ => Bool.False
+		},
+	),
+	Model.step_sometimes(
+		"an ask times out",
+		|{ before: _, event, after: _ }| match event {
+			TimedOut(_) => Bool.True
+			_ => Bool.False
+		},
+	),
+	Model.sometimes("a job waits while another runs", |state| running(state) > 0 and state.asks.any(|ask| ask.run == Waiting)),
+	Model.step_sometimes(
+		"the run crashes with a job running",
+		|{ before, event, after: _ }| event == Ended(Crash) and running(before) > 0,
+	),
+]
+
+## A host that keeps the rules, in a world small enough to search: `asks`
+## asks and `limit` jobs at once. An ask is a job, an answer with no job,
+## or a subscription that answers in parts.
+small_world : { asks : U64, limit : U64 } -> (State -> List(Event))
+small_world = |{ asks, limit }| |state| {
+	if state.ended {
+		return []
+	}
+	var $events = [Ended(Crash)]
+	if running(state) == 0 {
+		$events = $events.append(Ended(Exit))
+	}
+	if state.asks.len() < asks {
+		$events = $events.append(Requested(state.asks.len() + 1))
+	}
+	for ask in state.asks {
+		id = ask.id
+		open = !ask.cancelled and !ask.answered and !ask.owed
+		if open and ask.run == NotRun {
+			$events = $events.concat([Queued(id), Completed(id)])
+			if ask.parts == 0 {
+				$events = $events.append(Answered(id, Part))
+			}
+		}
+		if open and ask.run == Waiting {
+			$events = $events.append(TimedOut(id))
+			if running(state) < limit {
+				$events = $events.append(RunBegan(id))
+			}
+		}
+		if ask.run == Running {
+			$events = $events.concat([RunEnded(id, Finished), RunEnded(id, Abandoned)])
+			if open {
+				$events = $events.concat([RunEnded(id, Evicted), TimedOut(id)])
+			}
+			if ask.cancelled {
+				$events = $events.append(RunEnded(id, Stopped))
+			}
+		}
+		if ask.owed and !ask.cancelled and !ask.answered {
+			$events = $events.append(Answered(id, Final))
+		}
+		if ask.finals > 0 {
+			$events = $events.append(Delivered(id, Final))
+		}
+		if ask.parts > 0 {
+			$events = $events.append(Delivered(id, Part))
+		}
+		if ask.cancelled or ask.answered {
+			$events = $events.append(CancelIgnored(id))
+		} else {
+			$events = $events.append(Cancelled(id))
+		}
+	}
+	$events
+}
+
+machine_of : { asks : U64, limit : U64 } -> Model.Machine(State, Event)
+machine_of = |world| {
+	init: { asks: [], ended: Bool.False },
+	enabled: small_world(world),
+	step,
+	rules: rules(world.limit),
+}
+
+## Every run of two asks with one job at a time.
+expect Model.check(machine_of({ asks: 2, limit: 1 }), { depth: 40 }).verdict == Holds(Exhausted)
+
+## The small world offers only records the trace's shape allows.
+expect {
+	small = machine_of({ asks: 1, limit: 1 })
+	states = [Requested(1), Queued(1), RunBegan(1), Cancelled(1)].fold(
+		[small.init],
+		|seen, event| match seen.last() {
+			Ok(state) => seen.append(step(state, event))
+			Err(_) => seen
+		},
+	)
+	states.all(|state| (small.enabled)(state).all(|event| allows(state, event).is_ok()))
+}
+
+## A recorded run is checked against the host's own limits: 128 pool
+## threads and 32 worker jobs (`MAX_THREADS` and `WORKER_LIMIT` in
+## `host/src/effects.rs`).
+machine : Model.Machine(State, Event)
+machine = machine_of({ asks: 2, limit: 160 })
+
+checks = {
+	allows,
+	finished: |state| state.ended,
+}
+
+## The columns `queries/effect-lifecycle.sql` selects.
+Row : { seq : U64, name : Str, phase : Str, id : U64, outcome : Try(Str, [Null]), ending : Try(Str, [Null]), lost : U64 }
+
+## A capture's rows as events. A record this build does not know is an
+## error, so a rule is never trusted over a run it half read.
+decode : List(U8) -> Try(List(Event), Str)
+decode = |bytes| {
+	rows : List(Row)
+	rows = Model.json_lines(bytes)?
+	Model.none_lost(rows, |row| row.lost)?
+	rows.map_try(
+		|row| match (row.name, row.phase, row.outcome) {
+			("effect.requested", _, _) => Ok(Requested(row.id))
+			("effect.queued", _, _) => Ok(Queued(row.id))
+			("effect.run", "begin", _) => Ok(RunBegan(row.id))
+			("effect.run", "end", Ok("cancelled")) => Ok(RunEnded(row.id, Stopped))
+			("effect.run", "end", Ok("evicted")) => Ok(RunEnded(row.id, Evicted))
+			("effect.run", "end", Ok("abandoned")) => Ok(RunEnded(row.id, Abandoned))
+			("effect.run", "end", Ok(_)) => Ok(RunEnded(row.id, Finished))
+			("effect.progress", _, _) => Ok(Progress(row.id))
+			("effect.completed", _, _) => Ok(Completed(row.id))
+			("effect.timed-out", _, _) => Ok(TimedOut(row.id))
+			("effect.answered", _, Ok("final")) => Ok(Answered(row.id, Final))
+			("effect.answered", _, Ok("progress")) => Ok(Answered(row.id, Part))
+			("effect.delivered", _, Ok("final")) => Ok(Delivered(row.id, Final))
+			("effect.delivered", _, Ok("progress")) => Ok(Delivered(row.id, Part))
+			("effect.cancelled", _, _) => Ok(Cancelled(row.id))
+			("effect.cancel-ignored", _, _) => Ok(CancelIgnored(row.id))
+			("run.end", _, _) => match row.ending {
+				Ok("exit") => Ok(Ended(Exit))
+				Ok("crash") => Ok(Ended(Crash))
+				_ => Err("row ${row.seq.to_str()}: run.end with no known ending")
+			}
+			_ => Err("row ${row.seq.to_str()}: not an effect record this build knows: ${row.name} ${row.phase}")
+		},
+	)
+}
+
+## A job from request to delivery, pinned as events.
+expect Model.check_trace(machine, checks, [Requested(1), Queued(1), RunBegan(1), RunEnded(1, Finished), Answered(1, Final), Delivered(1, Final), Ended(Exit)]).is_accepted()
+
+## A host that queued an answer for an ask the app had cancelled breaks the
+## rule by name.
+expect match Model.check_trace(machine, checks, [Requested(1), Queued(1), RunBegan(1), Cancelled(1), RunEnded(1, Finished), Answered(1, Final), Ended(Exit)]) {
+	Violated({ rule: "no answer is queued for a cancelled ask", at: 5, .. }) => Bool.True
+	_ => Bool.False
+}
+
+## A host that exits with a job running breaks another, and a record about
+## an ask the trace never saw requested is refused with its reason.
+expect match Model.check_trace(machine, checks, [Requested(1), Queued(1), RunBegan(1), Ended(Exit)]) {
+	Violated({ rule: "an exit leaves no job running", at: 3, .. }) => Bool.True
+	_ => Bool.False
+}
+
+expect match Model.check_trace(machine, checks, [Delivered(7, Final)]) {
+	Refused({ at: 0, why: "ask 7 was never requested", .. }) => Bool.True
+	_ => Bool.False
+}
+
+## A run cut before its end record is unfinished.
+expect match Model.check_trace(machine, checks, [Requested(1)]) {
+	Unfinished(_) => Bool.True
+	_ => Bool.False
+}
+
+## The recordings beside this file are accepted.
+accepted : List(U8) -> Try(Bool, Str)
+accepted = |bytes| Ok(Model.check_trace(machine, checks, decode(bytes)?).is_accepted())
+
+expect accepted(http_cancel) == Ok(Bool.True)
+
+expect accepted(workers_export) == Ok(Bool.True)
+
+target = Model.trace_target({
+	name: "effect lifecycle",
+	machine,
+	decode,
+	allows,
+	finished: checks.finished,
+	examples: [
+		Fuzz.saved({ name: "an HTTP request replaced and cancelled", revision: "1", bytes: http_cancel }),
+		Fuzz.saved({ name: "two worker jobs", revision: "1", bytes: workers_export }),
+	],
+})

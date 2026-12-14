@@ -655,7 +655,9 @@ fn message(ptr: *const u8, length: usize) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// Keep `text` in the capture's `logs`, if one is recording.
+/// Keep `text` in the capture's `logs`, if one is recording, and in the
+/// trace: the app's `dbg`, a failed `expect` and a crash each cross from
+/// the app to the host.
 fn log(level: LogLevel, text: &str) {
     if observe::on() {
         observe::emit(observe::Record::Log {
@@ -663,6 +665,19 @@ fn log(level: LogLevel, text: &str) {
             level,
             text: text.to_owned(),
         });
+        let name = match level {
+            LogLevel::Dbg => "roc.dbg",
+            LogLevel::Expect => "roc.expect-failed",
+            LogLevel::Crash => "roc.crashed",
+            LogLevel::Notice => "host.notice",
+        };
+        // From a worker job it belongs to the job's run.
+        crate::effects::job_trace(
+            observe::trace::point(name)
+                .bytes(text.len() as u64)
+                .payload(observe::json::Object::new().data_text("text", text)),
+        )
+        .emit();
     }
 }
 

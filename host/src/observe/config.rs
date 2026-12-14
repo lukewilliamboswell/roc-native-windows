@@ -19,10 +19,23 @@
 //!   about N Roc allocator calls as an `allocations` row, chosen by
 //!   address; default 64. 1 records every call. Every call still counts
 //!   in `alloc_totals`.
+//! - `--host-observe-trace=boundary|debug` or `ROC_HOST_OBSERVE_TRACE`:
+//!   which `trace` records to keep, default `boundary`: every crossing
+//!   between the app and the host. `debug` adds the host's internal steps.
+//! - `--host-observe-payloads=full|hashed|none` or
+//!   `ROC_HOST_OBSERVE_PAYLOADS`: what `trace.payload` holds of the app's
+//!   and the user's data. Default `full` in a spec run's executable and
+//!   `none` in every other build.
+//! - `--host-observe-full=wait|drop` or `ROC_HOST_OBSERVE_FULL`: whether a
+//!   trace record waits for the writer when the buffer is full, or is
+//!   dropped and leaves a hole in `seq`. Default `wait` in a spec run's
+//!   executable and `drop` in every other build.
 //!
 //! A capture never overwrites an existing file.
 
 use super::Detail;
+use super::json::Payloads;
+use super::packet::TraceLevel;
 use std::path::{Path, PathBuf};
 
 const DEFAULT_BUFFER_MIB: u32 = 16;
@@ -45,10 +58,17 @@ pub(crate) struct Config {
     pub(crate) max_bytes: u64,
     /// Allocator calls per sampled `allocations` row.
     pub(crate) alloc_sample: u32,
+    /// Which `trace` records to keep.
+    pub(crate) trace: TraceLevel,
+    /// What `trace.payload` holds of the app's and the user's data.
+    pub(crate) payloads: Payloads,
+    /// A trace record waits for the writer rather than being dropped.
+    pub(crate) wait_when_full: bool,
 }
 
 impl Config {
-    /// A config for `path` with the default sizes.
+    /// A config for `path` with the default sizes and a shipped build's
+    /// trace settings.
     pub(crate) fn new(path: PathBuf, detail: Detail) -> Config {
         Config {
             path,
@@ -56,6 +76,9 @@ impl Config {
             buffer_mib: default_buffer_mib(detail),
             max_bytes: DEFAULT_MAX_MIB << 20,
             alloc_sample: DEFAULT_ALLOC_SAMPLE,
+            trace: TraceLevel::Boundary,
+            payloads: Payloads::None,
+            wait_when_full: false,
         }
     }
 
@@ -81,6 +104,11 @@ pub(crate) struct Request {
     pub(crate) buffer_mib: Option<u32>,
     pub(crate) max_mib: u64,
     pub(crate) alloc_sample: u32,
+    pub(crate) trace: TraceLevel,
+    /// `None` for the build's default.
+    pub(crate) payloads: Option<Payloads>,
+    /// `None` for the build's default.
+    pub(crate) wait_when_full: Option<bool>,
 }
 
 /// The pool cap when none is given.
@@ -103,6 +131,9 @@ pub(crate) fn parse(
     let mut buffer_mib = None;
     let mut max_mib = None;
     let mut alloc_sample = None;
+    let mut trace = None;
+    let mut payloads = None;
+    let mut wait_when_full = None;
     for arg in args {
         let Some(rest) = arg.strip_prefix("--host-observe") else {
             continue;
@@ -133,6 +164,9 @@ pub(crate) fn parse(
                     MAX_ALLOC_SAMPLE,
                 )? as u32);
             }
+            ("-trace", Some(value)) => trace = Some(parse_trace(value)?),
+            ("-payloads", Some(value)) => payloads = Some(parse_payloads(value)?),
+            ("-full", Some(value)) => wait_when_full = Some(parse_full(value)?),
             _ => return Err(format!("unknown flag {arg}")),
         }
     }
@@ -151,13 +185,58 @@ pub(crate) fn parse(
             _ => Detail::Standard,
         },
     };
+    let setting = |name: &str| env(name).filter(|value| !value.trim().is_empty());
+    let trace = match (trace, setting("ROC_HOST_OBSERVE_TRACE")) {
+        (Some(trace), _) => trace,
+        (None, Some(value)) => parse_trace(value.trim())?,
+        (None, None) => TraceLevel::Boundary,
+    };
+    let payloads = match (payloads, setting("ROC_HOST_OBSERVE_PAYLOADS")) {
+        (Some(payloads), _) => Some(payloads),
+        (None, Some(value)) => Some(parse_payloads(value.trim())?),
+        (None, None) => None,
+    };
+    let wait_when_full = match (wait_when_full, setting("ROC_HOST_OBSERVE_FULL")) {
+        (Some(wait), _) => Some(wait),
+        (None, Some(value)) => Some(parse_full(value.trim())?),
+        (None, None) => None,
+    };
     Ok(Some(Request {
         target,
         detail,
         buffer_mib,
         max_mib: max_mib.unwrap_or(DEFAULT_MAX_MIB),
         alloc_sample: alloc_sample.unwrap_or(DEFAULT_ALLOC_SAMPLE),
+        trace,
+        payloads,
+        wait_when_full,
     }))
+}
+
+fn parse_trace(value: &str) -> Result<TraceLevel, String> {
+    match value {
+        "boundary" => Ok(TraceLevel::Boundary),
+        "debug" => Ok(TraceLevel::Debug),
+        _ => Err(format!(
+            "unknown observatory trace level {value:?}; use boundary or debug"
+        )),
+    }
+}
+
+fn parse_payloads(value: &str) -> Result<Payloads, String> {
+    Payloads::parse(value).ok_or_else(|| {
+        format!("unknown observatory payload setting {value:?}; use full, hashed or none")
+    })
+}
+
+fn parse_full(value: &str) -> Result<bool, String> {
+    match value {
+        "wait" => Ok(true),
+        "drop" => Ok(false),
+        _ => Err(format!(
+            "unknown observatory full-buffer setting {value:?}; use wait or drop"
+        )),
+    }
 }
 
 fn parse_detail(value: &str) -> Result<Detail, String> {
@@ -174,9 +253,12 @@ fn parse_number(flag: &str, value: &str, max: u64) -> Result<u64, String> {
 }
 
 /// Turn a request into a config: pick the default path when asked, make
-/// its directory, and refuse a path that already exists.
+/// its directory, and refuse a path that already exists. `spec_run` says
+/// the executable was built for a spec run, which records payloads in full
+/// and waits rather than drops unless the request says otherwise.
 pub(crate) fn resolve(
     request: Request,
+    spec_run: bool,
     default_dir: impl FnOnce() -> Result<PathBuf, String>,
 ) -> Result<Config, String> {
     let path = match request.target {
@@ -209,6 +291,13 @@ pub(crate) fn resolve(
             .unwrap_or_else(|| default_buffer_mib(request.detail)),
         max_bytes: request.max_mib << 20,
         alloc_sample: request.alloc_sample,
+        trace: request.trace,
+        payloads: request.payloads.unwrap_or(if spec_run {
+            Payloads::Full
+        } else {
+            Payloads::None
+        }),
+        wait_when_full: request.wait_when_full.unwrap_or(spec_run),
     })
 }
 
@@ -223,7 +312,20 @@ pub(crate) fn from_environment() -> Result<Option<Config>, String> {
     let Some(request) = parse(&args, |name| std::env::var(name).ok())? else {
         return Ok(None);
     };
-    resolve(request, default_dir).map(Some)
+    resolve(request, spec_run(), default_dir).map(Some)
+}
+
+/// Whether this executable was built for a spec run.
+fn spec_run() -> bool {
+    #[cfg(windows)]
+    {
+        use crate::win32::resources::{ExecutionMode, execution_mode};
+        matches!(execution_mode(), Ok(ExecutionMode::Scenario))
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 /// `%LOCALAPPDATA%\<app>\observatory`.
@@ -334,6 +436,9 @@ mod tests {
                 "--host-observe-buffer-mib=4",
                 "--host-observe-max-mib=64",
                 "--host-observe-alloc-sample=1",
+                "--host-observe-trace=debug",
+                "--host-observe-payloads=hashed",
+                "--host-observe-full=wait",
             ]),
             no_env,
         )
@@ -347,6 +452,9 @@ mod tests {
                 buffer_mib: Some(4),
                 max_mib: 64,
                 alloc_sample: 1,
+                trace: TraceLevel::Debug,
+                payloads: Some(Payloads::Hashed),
+                wait_when_full: Some(true),
             }
         );
         let request = parse(&args(&["--host-observe"]), no_env).unwrap().unwrap();
@@ -355,6 +463,9 @@ mod tests {
         assert_eq!(request.buffer_mib, None);
         assert_eq!(request.max_mib, 2048);
         assert_eq!(request.alloc_sample, DEFAULT_ALLOC_SAMPLE);
+        assert_eq!(request.trace, TraceLevel::Boundary);
+        assert_eq!(request.payloads, None);
+        assert_eq!(request.wait_when_full, None);
     }
 
     #[test]
@@ -362,19 +473,34 @@ mod tests {
         let env = |name: &str| match name {
             "ROC_HOST_OBSERVE" => Some("D:\\env.db".to_owned()),
             "ROC_HOST_OBSERVE_DETAIL" => Some("summary".to_owned()),
+            "ROC_HOST_OBSERVE_TRACE" => Some("debug".to_owned()),
+            "ROC_HOST_OBSERVE_PAYLOADS" => Some("full".to_owned()),
+            "ROC_HOST_OBSERVE_FULL" => Some("wait".to_owned()),
             _ => None,
         };
         let request = parse(&[], env).unwrap().unwrap();
         assert_eq!(request.target, Target::Path("D:\\env.db".into()));
         assert_eq!(request.detail, Detail::Summary);
+        assert_eq!(request.trace, TraceLevel::Debug);
+        assert_eq!(request.payloads, Some(Payloads::Full));
+        assert_eq!(request.wait_when_full, Some(true));
         let request = parse(
-            &args(&["--host-observe", "--host-observe-detail=full"]),
+            &args(&[
+                "--host-observe",
+                "--host-observe-detail=full",
+                "--host-observe-trace=boundary",
+                "--host-observe-payloads=none",
+                "--host-observe-full=drop",
+            ]),
             env,
         )
         .unwrap()
         .unwrap();
         assert_eq!(request.target, Target::Default);
         assert_eq!(request.detail, Detail::Full);
+        assert_eq!(request.trace, TraceLevel::Boundary);
+        assert_eq!(request.payloads, Some(Payloads::None));
+        assert_eq!(request.wait_when_full, Some(false));
         let one = |name: &str| (name == "ROC_HOST_OBSERVE").then(|| "1".to_owned());
         assert_eq!(parse(&[], one).unwrap().unwrap().target, Target::Default);
     }
@@ -390,6 +516,9 @@ mod tests {
             "--host-observe-max-mib=-1",
             "--host-observe-alloc-sample=0",
             "--host-observe-detail",
+            "--host-observe-trace=loud",
+            "--host-observe-payloads=some",
+            "--host-observe-full=block",
             "--host-observe-colour=red",
         ] {
             assert!(parse(&args(&[bad]), no_env).is_err(), "{bad} was accepted");
@@ -419,8 +548,31 @@ mod tests {
             buffer_mib: Some(2),
             max_mib: 3,
             alloc_sample: 8,
+            trace: TraceLevel::Debug,
+            payloads: None,
+            wait_when_full: None,
         };
-        let config = resolve(request.clone(), || Ok(dir.join("nested"))).unwrap();
+        let config = resolve(request.clone(), false, || Ok(dir.join("nested"))).unwrap();
+        // A shipped build keeps the user's data out and never waits.
+        assert_eq!(config.trace, TraceLevel::Debug);
+        assert_eq!(config.payloads, Payloads::None);
+        assert!(!config.wait_when_full);
+        // A spec run's build records it and loses nothing.
+        let spec = resolve(request.clone(), true, || Ok(dir.join("spec"))).unwrap();
+        assert_eq!(spec.payloads, Payloads::Full);
+        assert!(spec.wait_when_full);
+        let asked = resolve(
+            Request {
+                payloads: Some(Payloads::Hashed),
+                wait_when_full: Some(false),
+                ..request.clone()
+            },
+            true,
+            || Ok(dir.join("asked")),
+        )
+        .unwrap();
+        assert_eq!(asked.payloads, Payloads::Hashed);
+        assert!(!asked.wait_when_full);
         assert!(dir.join("nested").is_dir());
         assert!(config.path.starts_with(dir.join("nested")));
         assert_eq!(config.chunks(), 32);
@@ -437,6 +589,7 @@ mod tests {
                     detail,
                     ..request.clone()
                 },
+                false,
                 || Ok(dir.join("defaults")),
             )
             .unwrap();
@@ -450,6 +603,7 @@ mod tests {
                 target: Target::Path(taken),
                 ..request
             },
+            false,
             || unreachable!(),
         )
         .unwrap_err();

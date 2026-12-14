@@ -9,6 +9,11 @@ It shows which thread ran each operation and how long it took. The SQL
 queries in `observatory/queries/` help you trace a turn to a handler,
 its view commands, the effects it started and its allocations.
 
+The same capture holds the xref:#observatory-trace[trace]: one ordered
+record of everything that crossed between the app and the host. Read it
+to check that a run did only what it may, beside the rows that say what
+the run cost.
+
 Recording is off by default. A user can turn it on in a shipped app.
 Before sharing a capture, xref:#observatory-privacy[check what it contains].
 
@@ -34,11 +39,16 @@ flags itself and never passes them to the app.
 |`--host-observe-buffer-mib=N` |The most memory for records waiting to be written: 16 MiB by default, or 256 MiB at `full` detail. The buffer grows only as a burst fills it. See xref:observatory.adoc#observatory-cost[What recording costs].
 |`--host-observe-max-mib=N` |The largest capture, 2048 MiB by default. Past it, only summary records are kept.
 |`--host-observe-alloc-sample=N` |At `full` detail, record about one Roc allocator call in N as an `allocations` row, 64 by default. `1` records every call. See xref:observatory.adoc#observatory-allocations[Read allocations].
+|`--host-observe-trace=LEVEL` |`boundary` (the default) or `debug`, which adds the host's own steps to the trace. See xref:observatory.adoc#observatory-trace-records[What the trace records].
+|`--host-observe-payloads=MODE` |What the trace keeps of the user's data: `none` (the default), `hashed` or `full`. A spec run defaults to `full`. See xref:observatory.adoc#observatory-privacy[Privacy].
+|`--host-observe-full=MODE` |What a full buffer does to a trace record: `drop` (the default) loses it and leaves its number unused, and `wait` holds the app until the writer makes room. A spec run defaults to `wait`.
 |===
 
-Without a flag, the host reads two environment variables.
+Without a flag, the host reads environment variables.
 `ROC_HOST_OBSERVE=1` records to the default path and `ROC_HOST_OBSERVE=PATH`
-records to `PATH`. `ROC_HOST_OBSERVE_DETAIL` sets the detail level.
+records to `PATH`. `ROC_HOST_OBSERVE_DETAIL`, `ROC_HOST_OBSERVE_TRACE`,
+`ROC_HOST_OBSERVE_PAYLOADS` and `ROC_HOST_OBSERVE_FULL` set what their
+flags set.
 
 The default path is
 `%LOCALAPPDATA%\<app>\observatory\<UTC time>-<process id>.db`, so an app
@@ -69,7 +79,7 @@ waits at most 2 seconds.
 roc-native-windows: observatory capture saved
   file          %LOCALAPPDATA%\Todos\observatory\20261203T110104Z-8340.db
   recorded      29.1 s, standard detail, 26,018 rows, 1.0 MiB
-  status        complete, 1 record lost (effects)
+  status        complete, 1 record lost (trace)
 
              count        p50        p95        max
   tick       2,991    0.04 ms    0.69 ms  231.96 ms
@@ -138,13 +148,14 @@ Each level records the tables of the levels below it.
 |Level |Adds
 
 |`summary` |`ticks`, `turns`, `syncs`, `sync_work`, `findings`, `logs`, `spec_steps`, `worker_jobs`, `preempt_ticker`, and the sampler's `samples` and `thread_samples`.
-|`standard` |`effects`, `spans`, `input`, `worker_budget`, and `arena_released`. Window messages that take over 1 ms are recorded as `message` spans.
+|`standard` |`spans`, `input`, `worker_budget`, and `arena_released`. Window messages that take over 1 ms are recorded as `message` spans.
 |`full` |`messages`, `native_calls`, `commands`, `allocations`, and `worker_slices`: every message the host's message loop dispatches, every counted Win32 call and view command opcode, a sample of Roc allocator calls, and every worker execution slice with its end reason and interrupted IP.
 |===
 
 Every capture also has `metadata`, `threads`, `gaps`,
-`measurement_status`, `recorder_health` and `alloc_totals`. Use `standard` to find a slow
-handler or effect. Use `full` for a short session when you need to know
+`measurement_status`, `recorder_health`, `alloc_totals` and the `trace`,
+whose own level is set apart from this one with `--host-observe-trace`.
+Use `standard` to find a slow handler or effect. Use `full` for a short session when you need to know
 which native calls or allocations a sync or turn made, because it writes
 far more rows.
 
@@ -153,19 +164,23 @@ far more rows.
 
 Off, each recording point in the host costs one atomic load. On, a
 thread copies each detail record into its own buffer without taking a
-lock, and each summary record or `effects` row into a separate 8 MiB
-summary buffer that all threads share. The `roc-observe` writer thread,
+lock, and each summary or `trace` record into a separate 8 MiB summary
+buffer that all threads share. A trace record takes its sequence number
+under that buffer's lock. The `roc-observe` writer thread,
 at below-normal priority, batches both into SQLite transactions of at
 most 4 MiB of detail, writing the summary records first in each. A
 separate `roc-observe-sampler` thread samples the process every 100 ms
 and queues each sample for the writer, so a writer that falls behind
 delays samples but never leaves a hole in them.
 
-The app never waits for the recorder. When a buffer is full, the host
-drops the record and counts it, and the capture says how many it lost.
+A live app never waits for the recorder. When a buffer is full, the host
+drops the record and counts it, and the capture says how many it lost. A
+dropped trace record keeps its sequence number, so the trace has a hole
+where it was. A spec run waits instead, for up to 30 seconds, so that a
+test's trace misses nothing; `--host-observe-full` chooses either.
 Detail records can never use the summary buffer, so a flood of spans or
 allocations from any number of threads cannot cost a tick, turn, sync or
-effect event, and every worker job's effect can still be matched to its
+trace record, and every worker job's effect can still be matched to its
 thread's time and allocation.
 A lost detail record leaves its table `partial`, with counts and totals
 too low. A lost summary record means the writer stalled for over a
@@ -254,10 +269,11 @@ refer to. `host/src/observe/schema.sql` defines every column.
 |`metadata` |Key and value pairs: the host and wire versions, the app, the build kind, the OS build, the detail level, the limits, the clock frequency, `final_state` and `clean_shutdown`.
 |`threads` |Each thread that recorded: `ui`, `engine`, `roc-worker-N`, `roc-effect`, `roc-image-prepare`, `roc-windows-shader-assets`, `roc-windows-d3d11`, `roc-storage`, `roc-save` and `roc-observe`, and `exited_ns`, when a sample found it exited. An exited thread is sampled no more.
 |`ticks` |One row per unit of UI-thread work: a pump tick (`poll`), or a delivery (`deliver`), paint (`paint`) or other sync, such as a resize (`other`), outside one. The time in its turns, applies, syncs, layout, arrange and paint, its command bytes, effects, image jobs and Roc allocation.
-|`turns` |One row per Roc turn: its kind, the node and handler of the event, the effect it answered, payload and command bytes, time and allocation.
+|`turns` |One row per Roc turn: its kind, the node and handler of the event, the effect it answered, payload and command bytes, time and allocation. `seq` is the `seq` of the turn's `begin` in `trace`.
 |`syncs`, `sync_work` |One row per native sync, with `is_mount` (`1` for a window's initial mount, `0` for steady-state syncs), the nodes it changed and up to eight of their tag paths, and its work counters by `expect-work` name.
 |`findings` |The budget sentry's judgement of each sync after the mount, made whenever recording, whether or not the sentry logs. See xref:contributing.adoc#budget-sentry[Watch a running app's budget].
-|`effects` |Each effect's lifecycle: requested, queued, started, progress, completed, delivered, cancelled or timed out. A completed `ok` means the effect produced an answer, which may itself be an error the app handles. Other outcomes are `refused`, `unavailable`, `cancelled`, and `error` for timers. A timed-out job records `completed` `cancelled` when its thread returns.
+|`trace`, `trace_meta` |The run in order, and what the run was. See xref:observatory.adoc#observatory-trace[Read the trace].
+|`effects` |A view of the trace's effect records, one row per lifecycle event: requested, queued, started, progress, completed, delivered, cancelled or timed-out, with `seq` to find the record. A completed `ok` means the effect produced an answer, which may itself be an error the app handles. Other outcomes are `refused`, `unavailable`, `cancelled`, `timed-out`, and `error` for timers. A hosted TCP call is not an effect: it is a `tcp.` record inside its job's run.
 |`spans` |Timed phases on any thread: `effect-job` for effect jobs, `roc-work` for Roc worker jobs, `raster-decode`, `shader-render`, `storage-write`, `save-job`, `d3d11-init`, `font-load`, and `shader-bake` for one-time mount initialization, `scene-raster` and `scene-upload` for the primitive scene's damage-clipped raster and swap-chain upload, and `buffer-prepare` for reading and decoding one `prim-layer` buffer on the buffer worker. `arg` is the effect id for jobs and the message id for `message` spans.
 |`worker_jobs` |One row per Roc worker job attempt when it finishes, is evicted, or is abandoned: its task, when it was queued, started and ended, why it waited (`none`, `cpu` or `memory`), `outcome` (`ok`, `failed`, `cancelled`, `timeout`, `evicted`, `lost-crash`, or `lost-memory`), declared and reserved bytes, `peak_bytes` (peak usable arena bytes plus host bytes held for the job, replacing the old 16-byte-header heap ledger footprint), `retained_bytes` (live usable arena bytes still held when the arena was released), slice/restart/delivery counters, cancel timestamps, arena/host/stack peaks, and whether the owner thread or a claimant released it.
 |`worker_slices` |Full detail: one row per worker execution slice with `start_ns`, `end_ns`, `end_reason` (`finished`, `slice`, `parked`, `cancelled`, `timeout`, `evicted`, `upkeep`, `crashed`, or `out-of-memory`), and interrupted instruction pointer `ip` (0 when ended synchronously).
@@ -270,8 +286,193 @@ refer to. `host/src/observe/schema.sql` defines every column.
 |`alloc_totals` |Every Roc allocator call, totalled per thread and turn or worker job, with size classes. See xref:observatory.adoc#observatory-allocations[Read allocations].
 |`messages`, `native_calls`, `commands`, `allocations` |The `full` level's rows. `allocations` holds a weighted sample of allocator calls.
 |`spec_steps`, `spec_step_work`, `spec_step_spans` |Scenario runs only: each measured spec step's work, span times and handle counts. See xref:spec-runner.adoc#work-report[Read the work report].
-|`gaps`, `measurement_status`, `recorder_health` |What was lost, how complete each table is and what recording cost.
+|`gaps`, `measurement_status`, `recorder_health` |What was lost, how complete each table is and what recording cost. A gap in the trace names the sequence numbers it lost in `first_seq` and `last_seq`.
 |===
+
+[#observatory-trace]
+== Read the trace
+
+The `trace` table is the run in order. Each row records one thing that
+crossed between the app and the host, or one step the host took. It is
+recorded at every detail level.
+
+[cols="1,3",options="header"]
+|===
+|Column |Holds
+
+|`seq` |The record's place in the run, counted from 1. The host takes the number as the thing happens, inside the lock that decides it where there is one, so `ORDER BY seq` is the order things happened in on every thread. A lost record leaves its number unused.
+|`ts_ns` |When it happened, on the capture's clock.
+|`thread` |The thread that recorded it, an id in `threads`.
+|`scope` |`host` for the host's records and `app` for xref:observatory.adoc#observatory-app-events[the app's own].
+|`phase` |`begin` and `end` bracket work that takes time. Everything else is a `point`.
+|`name` |What happened. Names are stable across versions of the host.
+|`span` |On an `end`, the `seq` of its `begin`. On any other record, the `seq` of the `begin` it happened inside: a turn, an effect's run or a hosted call. NULL outside all of them.
+|`payload` |The record's facts as a JSON object, or NULL.
+|`level` |`boundary` or `debug`.
+|`turn_id`, `effect_id` |The turn (`turns.id`) and the effect ask the record belongs to, 0 when it has none.
+|`kind`, `kind_name` |An effect's or service command's kind number and the host's name for it, such as `http`, `worker` or `storage-set`.
+|`bytes`, `outcome` |A size, and how the thing ended. `outcome` is NULL where a record has none.
+|===
+
+A `begin` whose `end` is missing is work the run never finished: the
+turn a crash interrupted, or a job still running when the app crashed.
+On a clean exit the host ends every run first. It cancels a job that is
+still running, so the run ends `cancelled`, or `abandoned` if its thread
+never came back. A hosted call that a stopped job never returned from
+ends `abandoned`, just before its run.
+
+Join the trace to the performance tables by `seq` to ask what a recorded
+step cost. This lists each of the app's own records with the time and
+allocation of the turn that made it:
+
+[source,sql]
+----
+SELECT a.seq, a.name, a.payload ->> 'value' AS value,
+       ROUND((t.end_ns - t.start_ns) / 1e6, 2) AS turn_ms,
+       t.command_bytes, t.alloc_bytes
+FROM trace AS a
+JOIN turns AS t ON t.seq = a.span
+WHERE a.scope = 'app'
+ORDER BY a.seq;
+----
+
+[#observatory-trace-records]
+=== What the trace records
+
+At the `boundary` level, the default, the trace holds everything that
+crosses between the app and the host.
+
+[cols="2,4",options="header"]
+|===
+|Record |Means
+
+|`turn` `begin`, `end` |A Roc turn. The `begin` carries its `kind`, the event's `node` and `handler`, and the event's bytes as `payload`. The `end` follows the host applying the turn's commands; its outcome is `applied`, `failed` or `not-started` and its `bytes` the size of the commands.
+|`effect.requested` |The app asked for an effect. The payload carries the request's bytes as `body`.
+|`effect.queued`, `effect.run` `begin`, `end` |A job for the effect waited for a thread, then ran. The `begin` is recorded when the host admits the job, on the UI thread, so its `span` is the turn that let it start; the `end` is recorded by the thread that ran it. The `end` outcome is `ok`, `cancelled`, `unavailable`, `timed-out`, `interrupted`, `lost-crash`, `lost-memory`, `evicted` (it will run again) or `abandoned` (the app exited).
+|`effect.progress`, `effect.completed`, `effect.timed-out` |A job reported progress; the host completed the effect with no job, as for a timer; the effect's deadline passed.
+|`effect.answered` |An answer joined the queue of turns. Every answer the app is handed passes here first. Its outcome is `final` or `progress`. The UI thread records it as it collects the answer, which can be after the thread that made the answer sent it.
+|`effect.delivered` |The turn that hands the app the answer began. `span` is that turn.
+|`effect.cancelled`, `effect.cancel-ignored` |The app cancelled an effect, and the host found it live or found nothing to cancel.
+|`service.command` |The app sent a service command, such as a storage write. `kind_name` names it and the payload carries its bytes as `body`.
+|`hosted.NAME` `begin`, `end` |A worker job called the hosted function `NAME`, such as `hosted.tcp_connect`. `span` is the job's run.
+|`tcp.connect`, `tcp.read`, `tcp.write`, `tcp.start-tls`, `tcp.close` |What a hosted TCP call did, with its bytes and outcome.
+|`roc.dbg`, `roc.expect-failed`, `roc.crashed` |The app's `dbg` output, a failed `expect` and a crash, with the message as `text`.
+|`host.notice`, `host.panic` |A notice the host printed, and a panic in the host.
+|`spec.step` |A spec run began the step at `line` and `column`, with its `command` and `args`.
+|`run.end` |The last record of a run. Its payload gives the `ending`: `exit` or `crash`. A capture the host could not finish has none.
+|===
+
+`--host-observe-trace=debug` adds the host's own steps, for checking the
+host against a model of it. They change with the host's design, so an
+app's checks should not depend on them.
+
+[cols="2,4",options="header"]
+|===
+|Record |Means
+
+|`pump.arm`, `pump.disarm`, `pump.exit` |The turn pump's timer started, stopped after a run of idle ticks, and the pump exited. A `pump.disarm` carries what the pump read as it stopped, and a `pump.exit` what the exit left undone.
+|`event.queued`, `event.taken` |An event joined the queue of turns, and the pump took the next turn's event from its `private`, `opportunity`, `queue` or `input` source.
+|`turn.returned` |A turn came back from Roc and the host began to apply it.
+|`batch.open`, `batch.close` |A batch of turns that share one native sync opened and closed.
+|`effect.drained` |The host took a finished job's result: `final`, `progress`, `silenced` or `stale`.
+|`shutdown.effects` |The effects were shut down, with what was still in flight.
+|===
+
+[#observatory-trace-complete]
+=== Check that a trace is whole
+
+A check of a trace is only worth as much as the trace is complete.
+`trace_meta` says what the run was and whether all of it is there.
+
+[source,sql]
+----
+SELECT key, value FROM trace_meta;
+----
+
+[cols="1,3",options="header"]
+|===
+|Key |Holds
+
+|`trace_version` |The version of the record names and columns, 1.
+|`app`, `app_build`, `host_build` |The app's name, a hash of its executable and the host's version.
+|`detail`, `payloads`, `full_buffer` |The trace level, the payload mode and the full-buffer mode the run recorded with.
+|`last_seq` |The highest sequence number in the trace.
+|`lost` |How many records the trace lost: `last_seq` less the number of rows. A query that filters rows cannot count holes itself, so select this beside them.
+|`ending` |`exit` or `crash` from the `run.end` record, or `none` when the trace does not end with one.
+|===
+
+A trace is whole when `lost` is 0 and `ending` is not `none`. The lost
+numbers are in `gaps.first_seq` and `gaps.last_seq`.
+
+[#observatory-app-events]
+=== Record your app's own events
+
+A turn's handlers can add records of their own, with `scope` `app`, to
+say what the app did in its own terms. Keep a `Trace.Log` cell in the
+store, write the turn's events to it from a handler, and mount
+`Trace.record` on its signal. The handler stays pure: the events leave
+with the turn's other results, and the host records them as it applies
+the turn, inside the turn's span.
+
+[source,roc]
+----
+import pf.Trace
+
+store = Engine.store(Model, {
+    items: Engine.cell(ReadingList.empty),
+    events: Engine.cell(Trace.log({})),
+}.Engine.Cells)
+
+change = |actions| [
+    cells.items.update(|items| actions.fold(items, ReadingList.update)),
+    cells.events.update(|log| Trace.write(log, actions.map(|action| Trace.event("reading_list.action", action)))),
+]
+
+# In the view:
+Trace.record(cells.events.signal())
+----
+
+`Trace.event(name, value)` takes any value Roc can encode as JSON and
+the record's payload is `{"value": ...}`. A turn writes its log once, so
+give `Trace.write` every event of the turn in one list. To record a
+value whenever it changes, send `Trace.command` from an `Engine.watch`.
+A worker job, which runs effects, calls `Trace.event!` instead.
+
+The event's value is the user's data. It is kept only when the run
+records payloads: see xref:observatory.adoc#observatory-privacy[Privacy].
+
+[#observatory-trace-check]
+=== Check a trace against a model
+
+A https://github.com/lukewilliamboswell/roc-star[roc-star] suite reads a
+capture's trace with a SQL query and checks the run against a machine.
+`examples/starter/tests/star/trace.roc` runs the reading list's recorded
+actions through the app's own `ReadingList.update`.
+`tests/star/observatory/effects.roc` and `pump.roc` check the host's
+effect lifecycle and turn pump against the rules of
+`models/effect_pool.qnt` and `models/host_pump.qnt`. The pump's suite
+reads the host's own steps, so record its captures with
+`--host-observe-trace=debug`, or `ROC_HOST_OBSERVE_TRACE=debug` for a
+spec run.
+
+The suites need a roc-star platform that has `validate`. Until a release
+has it, they read the platform from `build/roc-star-trace/platform` in
+this checkout: copy a roc-star checkout's `platform` directory there.
+
+[source,powershell]
+----
+roc windows.roc -- test --observe
+roc build --fuzz tests/star/trace.roc --output=build/reading-list-trace.exe
+build\reading-list-trace.exe validate build\specs\reading-list-1a2b\observatory.db --query-file=tests/star/queries/reading-list.sql --report-dir=build/trace-report
+----
+
+`validate` saves the rows it read under the report directory and prints
+`accepted`, or `rejected` with the rule and the record that broke it. A capture that does not end with `run.end` is rejected as
+unfinished, and one that lost records or kept no payloads the suite
+needs is `unreadable`. It exits 0 only when every recording is accepted.
+
+Validate a copy of a capture you want to keep unchanged: opening a
+capture creates SQLite's `-shm` and `-wal` files beside it.
 
 [#observatory-complete]
 == Check that a capture is complete
@@ -287,7 +488,8 @@ process. It holds every batch the writer committed.
 `unavailable` (the host cannot measure it, such as GPU time), with a
 reason and the number of records lost. A missing row means nothing
 happened only when its family is `complete`. Every loss is also a row in
-`gaps`, and `recorder_health` holds the writer's totals.
+`gaps`, and `recorder_health` holds the writer's totals. For the trace,
+see xref:observatory.adoc#observatory-trace-complete[Check that a trace is whole].
 
 [#observatory-queries]
 == Read a capture with the query pack
@@ -374,9 +576,27 @@ SELECT
 [#observatory-privacy]
 == Privacy
 
-A capture holds no event payloads, typed text, declared environment variable
-values, file contents, file names, URLs or HTTP bodies. It does hold the
-text of the app's own `dbg` calls and failed `expect` messages, and the paths
-of the executable and the capture. It reveals the app's structure and timing:
-the shape of its view, the handlers that ran and the effects it used. Check
-what an app prints with `dbg` before you share a capture from it.
+A capture holds the user's data only when the run asks for it. With
+`--host-observe-payloads=none`, the default outside a spec run, it holds
+no event payloads, typed text, effect request bodies, declared
+environment variable values, file contents, file names, URLs or HTTP
+bodies, and neither the text of the app's `dbg` calls, failed `expect`
+messages and crashes nor the values of the app's own trace events. The
+trace still names each of those records and gives its size.
+
+`hashed` keeps a length and a keyed hash in place of each value, as
+`{"len":N,"hash":"..."}`. Equal values in one capture have equal hashes,
+so a model can still tell them apart, and the key is not kept, so a
+hash cannot be matched across captures or to a guessed value. `full`
+keeps the values: bytes as hexadecimal and an app event's value as its
+JSON. A value over 256 KiB is kept hashed, with `"truncated":true`.
+
+A spec run records `full` by default, since its inputs are the spec's
+own. `trace_meta.payloads` says what a capture was recorded with.
+
+Whatever the mode, a capture holds the `logs` table's text of the app's
+own `dbg` calls and failed `expect` messages, and the paths of the
+executable and the capture. It reveals the app's structure and timing:
+the shape of its view, the handlers that ran and the effects it used.
+Check what an app prints with `dbg` before you share a capture from it,
+and share a `full` capture only when you would share the data itself.

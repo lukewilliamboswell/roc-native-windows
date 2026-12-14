@@ -134,9 +134,10 @@ detail records without a lock and hand them over at the end of each
 pump tick or job. Summary records go to a separate shared buffer that
 detail cannot fill. The writer runs below normal priority and commits a
 SQLite transaction per batch, summary records first, and a
-`roc-observe-sampler` thread samples the process every 100 ms. No thread
-ever waits for the writer: a record that finds no room is dropped and
-counted. See
+`roc-observe-sampler` thread samples the process every 100 ms. In a live
+app no thread waits for the writer: a record that finds no room is
+dropped and counted, and a dropped trace record leaves its sequence
+number unused. A spec run's trace records wait for room instead. See
 xref:observatory.adoc#observatory-cost[What recording costs].
 
 The image queue never refuses work, so no number of images can fail an

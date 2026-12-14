@@ -6,6 +6,7 @@ import pf.Dashboard
 import pf.Engine exposing [Elem, Signal]
 import pf.Forms
 import pf.Grants
+import pf.Trace
 import pf.Ui
 
 ## Entry program for Reading List, loading persisted window placement at startup.
@@ -34,6 +35,7 @@ store = Engine.store(
 		toasts: Engine.cell(Dashboard.ToastQueue.empty({})),
 		last_undo: Engine.cell(initial_undo),
 		saved_placement: Engine.cell(""),
+		events: Engine.cell(Trace.log({})),
 	}.Engine.Cells,
 )
 
@@ -140,21 +142,19 @@ view = |boot| {
 	toggle_selected = |result, _| match result {
 		Ok(item) => {
 			toast_title = if (item.read) "Marked unread" else "Marked read"
-			[
-				change(Toggle(item.title)),
+			change([Toggle(item.title)]).concat([
 				cells.last_undo.set(UndoToggle(item.title)),
 				cells.toasts.update(|q| q.push({ title: toast_title, message: item.title, severity: Success, action: Action({ key: "undo", label: "Undo" }) }).0),
-			]
+			])
 		}
 		Err(_) => []
 	}
 	remove_selected = |result, _| match result {
-		Ok(item) => [
-			change(Remove(item.title)),
+		Ok(item) => change([Remove(item.title)]).concat([
 			cells.selected.set(NoSelection),
 			cells.last_undo.set(UndoRemove(item)),
 			cells.toasts.update(|q| q.push({ title: "Removed title", message: item.title, severity: Info, action: Action({ key: "undo", label: "Undo" }) }).0),
-		]
+		])
 		Err(_) => []
 	}
 	on_toast_action = Engine.handle_by(
@@ -166,22 +166,15 @@ view = |boot| {
 			}
 			match undo_op {
 				NoUndo => [dismiss]
-				UndoToggle(title) => [
-					change(Toggle(title)),
+				UndoToggle(title) => change([Toggle(title)]).concat([
 					cells.last_undo.set(NoUndo),
 					dismiss,
-				]
-				UndoRemove(item) => [
-					cells.items.update(
-						|all| {
-							added = ReadingList.update(all, Add(item.title))
-							if (item.read) ReadingList.update(added, Toggle(item.title)) else added
-						},
-					),
+				])
+				UndoRemove(item) => change(if (item.read) [Add(item.title), Toggle(item.title)] else [Add(item.title)]).concat([
 					cells.selected.set(Selected(item.title)),
 					cells.last_undo.set(NoUndo),
 					dismiss,
-				]
+				])
 			}
 		},
 	)
@@ -268,7 +261,7 @@ view = |boot| {
 											icon: Engine.const(IconGlyph(Add)),
 											tooltip: "Add this title to your reading list",
 											enabled: draft.map(|text| !text.trim().is_empty()),
-											on_press: Engine.handle_by(draft, |title, _| [change(Add(title)), cells.selected.set(Selected(title.trim())), cells.draft.set("")]),
+											on_press: Engine.handle_by(draft, |title, _| change([Add(title)]).concat([cells.selected.set(Selected(title.trim())), cells.draft.set("")])),
 										},
 									),
 								],
@@ -358,7 +351,7 @@ view = |boot| {
 									],
 									selected,
 									on_select: Engine.handle(|selection| [cells.selected.set(selection)]),
-									on_activate: Handle(Engine.handle(|key| [change(Toggle(key))])),
+									on_activate: Handle(Engine.handle(|key| change([Toggle(key)]))),
 									on_column_press: Handle(Engine.handle(|key| if (key == "title") [cells.sorted.update(|sorted| !sorted)] else [])),
 									sort: cells.sorted.signal().map(|sorted| if (sorted) Ascending("title") else Unsorted),
 								},
@@ -416,6 +409,15 @@ view = |boot| {
 				|encoded| if (encoded.is_empty()) [] else [Engine.command(Engine.storage_set(Local, { key: "window-placement", value: encoded }))],
 				Engine.ignore({}),
 			),
+			# The observatory's trace: each action a handler applied, then
+			# the list it left. `tests/star/trace.roc` checks a recorded run
+			# against `ReadingList.update`.
+			Trace.record(cells.events.signal()),
+			Engine.watch(
+				model.map(observed),
+				|list| [Engine.command(Trace.command(Trace.event("reading_list.changed", list)))],
+				Engine.ignore({}),
+			),
 		],
 	)
 	visible_count = visible_items.map(|list| "${list.len().to_str()} visible")
@@ -438,9 +440,23 @@ view = |boot| {
 	)
 }
 
-## Apply a `ReadingList.Action` to the `items` cell.
-change : ReadingList.Action -> Engine.Write(_)
-change = |action| cells.items.update(|items| ReadingList.update(items, action))
+## Apply `actions` to the `items` cell in order, and record each in the
+## observatory's trace. A handler calls it once: one turn writes the trace
+## log once.
+change : List(ReadingList.Action) -> List(Engine.Write(_))
+change = |actions| [
+	cells.items.update(|items| actions.fold(items, ReadingList.update)),
+	cells.events.update(|log| Trace.write(log, actions.map(|action| Trace.event("reading_list.action", action)))),
+]
+
+## What the trace records of the list after a change: its titles in order,
+## with how many there are and how many are unread.
+observed : ReadingList.Model -> { count : U64, unread : U64, titles : List(Str) }
+observed = |list| {
+	count: list.count,
+	unread: ReadingList.remaining(list),
+	titles: ReadingList.entries(list).map(|item| item.title),
+}
 
 ## Lexicographic UTF-8 byte comparison used when sorting titles by column header.
 compare_title : List(U8), List(U8) -> [Before, Same, After]

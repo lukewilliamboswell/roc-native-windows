@@ -8,8 +8,15 @@
 //! summary records in a shared summary lane that nothing else can fill,
 //! detail records in the calling thread's own chunk, without locking.
 //! The `roc-observe` writer thread batches both into SQLite transactions,
-//! summaries first. Producers never wait: when a lane is full, the record
-//! is counted as lost and later written as a `gaps` row. See `buffer`.
+//! summaries first. When a lane is full, the record is counted as lost
+//! and later written as a `gaps` row. See `buffer`.
+//!
+//! The `trace` family is the capture's ordered record of every crossing
+//! between the app and the host: each record takes the next number of one
+//! sequence as it enters the summary lane, a lost record leaves a hole in
+//! the numbers, and `run.end` is the last. Producers build those records
+//! with `trace`; `json` writes their payloads under the session's payload
+//! setting.
 //!
 //! Recording is turned on by `--host-observe[=PATH]` on the app's command
 //! line or `ROC_HOST_OBSERVE=1|PATH`, in every build. See `config`.
@@ -20,6 +27,7 @@
 
 pub(crate) mod buffer;
 pub(crate) mod config;
+pub(crate) mod json;
 pub(crate) mod packet;
 #[cfg(windows)]
 mod sampler;
@@ -27,6 +35,7 @@ mod sampler;
 pub(crate) mod sqlite;
 #[cfg(windows)]
 mod summary;
+pub(crate) mod trace;
 #[cfg(windows)]
 mod writer;
 
@@ -34,9 +43,9 @@ mod writer;
 // land after the recorder core.
 #[allow(unused_imports)]
 pub(crate) use packet::{
-    AllocKind, AllocTotal, ArenaReleased, Effect, EffectEvent, Family, FindingKind, Input,
-    LogLevel, PreemptTicker, Record, ReleasedBy, SliceEndReason, SpanRecord, SpecStep, Sync, Tick,
-    TickKind, Turn, TurnKind, WaitReason, WorkerBudget, WorkerJob, WorkerOutcome, WorkerSlice,
+    AllocKind, AllocTotal, ArenaReleased, EffectEvent, Family, FindingKind, Input, LogLevel,
+    PreemptTicker, Record, ReleasedBy, SliceEndReason, SpanRecord, SpecStep, Sync, Tick, TickKind,
+    TraceLevel, Turn, TurnKind, WaitReason, WorkerBudget, WorkerJob, WorkerOutcome, WorkerSlice,
 };
 
 pub(crate) use config::Config;
@@ -177,7 +186,8 @@ pub(crate) const ALLOC_ALWAYS_BYTES: u64 = 64 * 1024;
 /// allocations that cannot name it themselves. 0 outside one.
 #[inline]
 pub(crate) fn current_turn() -> u64 {
-    CURRENT_TURN.with(std::cell::Cell::get)
+    // A record made while its thread exits finds the cell gone.
+    CURRENT_TURN.try_with(std::cell::Cell::get).unwrap_or(0)
 }
 
 /// Set the turn running on this thread, returning the previous one so a
@@ -509,6 +519,17 @@ impl Ending {
             Ending::Crashed => "crashed",
         }
     }
+
+    /// The payload of the trace's `run.end` record.
+    fn run_end(self) -> json::Object {
+        // Never user data: written at every payload setting.
+        let object = json::Object::with(json::Payloads::None);
+        match self {
+            Ending::Normal => object.text("ending", "exit"),
+            Ending::Reload => object.text("ending", "exit").text("reason", "reload"),
+            Ending::Crashed => object.text("ending", "crash"),
+        }
+    }
 }
 
 /// Name the calling thread's `threads` row. The host calls it with "ui"
@@ -556,12 +577,18 @@ pub(crate) fn start(config: Config) -> Result<PathBuf, String> {
     if current.is_some() {
         return Err("a session is already recording".into());
     }
-    let shared = Arc::new(buffer::Shared::new(config.chunks()));
+    let shared = Arc::new(buffer::Shared::with_wait(
+        config.chunks(),
+        config.wait_when_full,
+    ));
     let path = config.path.clone();
     let detail = config.detail;
     let alloc_sample = config.alloc_sample;
+    let (level, payloads) = (config.trace, config.payloads);
     let writer = writer::spawn(config, shared.clone())?;
     buffer::install(shared.clone());
+    trace::set_level(level);
+    json::set_payloads(payloads);
     DETAIL.store(detail as u8, Ordering::Relaxed);
     set_alloc_sample(alloc_sample);
     ACTIVE.store(true, Ordering::Release);
@@ -586,9 +613,11 @@ pub(crate) fn start_from_environment() {
     match config::from_environment().and_then(|config| config.map(start).transpose()) {
         Ok(None) => {}
         Ok(Some(path)) => eprintln!(
-            "roc-native-windows: observatory recording to {} ({})",
+            "roc-native-windows: observatory recording to {} ({}; trace {}, payloads {})",
             path.display(),
-            Detail::ALL[usize::from(DETAIL.load(Ordering::Relaxed))].name()
+            Detail::ALL[usize::from(DETAIL.load(Ordering::Relaxed))].name(),
+            trace::level().name(),
+            json::payloads().name()
         ),
         Err(error) => eprintln!("roc-native-windows: observatory not recording: {error}"),
     }
@@ -602,6 +631,13 @@ pub(crate) fn stop(ending: Ending) {
     let Some(session) = session().take() else {
         return;
     };
+    // The trace's last record. A recorder that halted (its size cap, or a
+    // SQLite failure) writes none: that trace was cut short.
+    if on() {
+        trace::point("run.end")
+            .payload(ending.run_end())
+            .emit_last();
+    }
     ACTIVE.store(false, Ordering::Release);
     // Other threads' unflushed chunks cannot be reached from here; the
     // writer counts them as lost.
@@ -932,7 +968,6 @@ pub(crate) mod tests {
                 ("turns", Family::Turn),
                 ("syncs", Family::Sync),
                 ("logs", Family::Log),
-                ("effects", Family::Effect),
                 ("spans", Family::Span),
                 ("input", Family::Input),
                 ("messages", Family::Message),
@@ -965,13 +1000,102 @@ pub(crate) mod tests {
             assert!(
                 count(&db, "SELECT count(*) FROM spec_step_work") >= expected(Family::SpecStep) * 2
             );
+            // The trace: every record numbered once, in one sequence with
+            // no hole, ending with `run.end`.
+            let traced = expected(Family::Trace);
             assert_eq!(
                 count(
                     &db,
-                    "SELECT count(*) FROM effects WHERE outcome = 'partial-read'"
+                    "SELECT count(*) FROM trace WHERE thread IN \
+                     (SELECT id FROM threads WHERE name LIKE 'observe-test-%')"
                 ),
-                expected(Family::Effect) / 2
+                traced
             );
+            assert_eq!(count(&db, "SELECT min(seq) FROM trace"), 1);
+            assert_eq!(
+                count(&db, "SELECT max(seq) FROM trace"),
+                count(&db, "SELECT count(*) FROM trace")
+            );
+            assert_eq!(
+                count(
+                    &db,
+                    "SELECT count(*) FROM trace WHERE name = 'run.end' AND phase = 'point' \
+                     AND payload = '{\"ending\":\"exit\"}' \
+                     AND seq = (SELECT max(seq) FROM trace)"
+                ),
+                1
+            );
+            assert_eq!(
+                meta(&db, "trace_last_seq"),
+                count(&db, "SELECT max(seq) FROM trace").to_string()
+            );
+            // One thread's numbers rise in the order it emitted.
+            assert_eq!(
+                count(
+                    &db,
+                    "SELECT count(*) FROM (SELECT name, lag(name) OVER \
+                     (PARTITION BY thread ORDER BY seq) AS before FROM trace) \
+                     WHERE name = 'list.action' AND before <> 'effect.run'"
+                ),
+                0
+            );
+            assert_eq!(
+                count(
+                    &db,
+                    "SELECT count(*) FROM trace WHERE scope = 'app' AND name = 'list.action' \
+                     AND json_extract(payload, '$.value.Add') = 'R\u{e9}sum\u{e9}'"
+                ),
+                traced / 3
+            );
+            assert_eq!(
+                count(&db, "SELECT count(*) FROM trace WHERE span IS NULL"),
+                1,
+                "only run.end has no span here"
+            );
+            // The effects view reads the host's effect records back.
+            assert_eq!(
+                count(&db, &format!("SELECT count(*) FROM effects WHERE {mine}")),
+                traced * 2 / 3
+            );
+            assert_eq!(
+                count(
+                    &db,
+                    "SELECT count(*) FROM effects WHERE event = 'completed' \
+                     AND outcome = 'partial-read'"
+                ),
+                traced / 3
+            );
+            assert_eq!(
+                count(
+                    &db,
+                    "SELECT count(*) FROM effects WHERE event = 'timed-out' AND turn_id = 63"
+                ),
+                traced / 3
+            );
+            let trace_meta = db
+                .query_rows("SELECT key, value FROM trace_meta ORDER BY key", 2)
+                .unwrap();
+            let trace_meta: Vec<(String, String)> = trace_meta
+                .into_iter()
+                .map(|row| (row[0].clone().unwrap(), row[1].clone().unwrap()))
+                .collect();
+            let value = |key: &str| {
+                trace_meta
+                    .iter()
+                    .find(|(name, _)| name == key)
+                    .map(|(_, value)| value.as_str())
+                    .unwrap_or_else(|| panic!("trace_meta has no {key}"))
+            };
+            assert_eq!(value("trace_version"), "1");
+            assert_eq!(value("detail"), "boundary");
+            assert_eq!(value("payloads"), "none");
+            assert_eq!(value("full_buffer"), "drop");
+            assert_eq!(value("host_build"), env!("CARGO_PKG_VERSION"));
+            assert_eq!(value("lost"), "0");
+            assert_eq!(value("ending"), "exit");
+            assert_eq!(value("last_seq"), meta(&db, "trace_last_seq"));
+            assert!(!value("app").is_empty());
+            assert!(value("app_build").starts_with("fnv1a64-"), "{trace_meta:?}");
             assert_eq!(
                 count(&db, &format!("SELECT count(*) FROM gaps WHERE {mine}")),
                 0
@@ -1032,7 +1156,7 @@ pub(crate) mod tests {
             ] {
                 assert!(summary.contains(part), "{part:?} missing from:\n{summary}");
             }
-            assert_eq!(meta(&db, "schema_version"), "3");
+            assert_eq!(meta(&db, "schema_version"), "4");
             assert_eq!(meta(&db, "clean_shutdown"), "1");
             assert_eq!(meta(&db, "final_state"), "complete");
             assert_eq!(meta(&db, "ending"), "normal");
@@ -1077,6 +1201,226 @@ pub(crate) mod tests {
                 ) >= 2
             );
             drop(db);
+        }
+
+        /// A hosted call a job makes is inside the job's run, and a run that
+        /// ends with the call still open ends the call first.
+        #[test]
+        fn a_run_closes_the_hosted_call_its_job_never_returned_from() {
+            let _session = session_lock();
+            let Some(dir) = scratch("trace-calls") else {
+                return;
+            };
+            let path = dir.join("capture.db");
+            start(Config::new(path.clone(), Detail::Summary)).unwrap();
+            let run = trace::run_begin(5, 8);
+            // A call that returns.
+            let call = trace::call_begin(Some(5), 8, "hosted.tcp_read");
+            assert_eq!(call, (2, true));
+            trace::point("roc.dbg").in_run(5, 8).emit();
+            trace::call_end(Some(5), 8, "hosted.tcp_read", call);
+            // A call the job is stopped inside: the run's end closes it,
+            // and the call's own late end is not recorded twice.
+            let parked = trace::call_begin(Some(5), 8, "hosted.wait_sleep");
+            trace::run_end(run, 5, 8, 0, "cancelled");
+            trace::call_end(Some(5), 8, "hosted.wait_sleep", parked);
+            // A call outside any job.
+            let alone = trace::call_begin(None, 0, "hosted.tcp_close");
+            assert_eq!(alone, (8, false));
+            trace::call_end(None, 0, "hosted.tcp_close", alone);
+            stop(Ending::Normal);
+
+            let db = reopen(&path);
+            let rows = db
+                .query_rows(
+                    "SELECT seq, phase, name, ifnull(span, 0), effect_id, ifnull(outcome, '') \
+                     FROM trace ORDER BY seq",
+                    6,
+                )
+                .unwrap();
+            let rows: Vec<String> = rows
+                .into_iter()
+                .map(|row| {
+                    row.into_iter()
+                        .map(Option::unwrap_or_default)
+                        .collect::<Vec<_>>()
+                        .join("|")
+                })
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    "1|begin|effect.run|0|5|",
+                    "2|begin|hosted.tcp_read|1|5|",
+                    "3|point|roc.dbg|1|5|",
+                    "4|end|hosted.tcp_read|2|5|",
+                    "5|begin|hosted.wait_sleep|1|5|",
+                    "6|end|hosted.wait_sleep|5|5|abandoned",
+                    "7|end|effect.run|1|5|cancelled",
+                    "8|begin|hosted.tcp_close|0|0|",
+                    "9|end|hosted.tcp_close|8|0|",
+                    "10|point|run.end|0|0|",
+                ]
+            );
+            drop(db);
+        }
+
+        /// The producers' API: begin and end, spans, levels and payloads.
+        #[test]
+        fn the_trace_brackets_work_and_keeps_what_the_session_asked_for() {
+            let _session = session_lock();
+            let Some(dir) = scratch("trace") else {
+                return;
+            };
+            let path = dir.join("capture.db");
+            let config = Config {
+                trace: TraceLevel::Debug,
+                payloads: json::Payloads::Full,
+                wait_when_full: true,
+                ..Config::new(path.clone(), Detail::Summary)
+            };
+            start(config).unwrap();
+            assert!(trace::on() && trace::debug());
+            let turn = trace::begin("turn")
+                .turn(77)
+                .span(0)
+                .payload(
+                    json::Object::new()
+                        .text("kind", "event")
+                        .data_bytes("payload", b"hi"),
+                )
+                .emit();
+            assert_eq!(turn, 1);
+            trace::enter_turn(turn, 77);
+            let asked = trace::point("effect.requested").effect(5, 1).emit();
+            let run = trace::run_begin(5, 1);
+            let app = trace::app_point("list.action".into())
+                .payload(json::Object::new().data_json("value", r#"{"Add":"x"}"#))
+                .emit();
+            let internal = trace::point("pump.arm").debug().emit();
+            trace::end("turn", turn).turn(77).outcome("applied").emit();
+            trace::enter_turn(0, 0);
+            trace::run_end(run, 5, 1, 9, "ok");
+            trace::run_end(run, 5, 1, 9, "ok");
+            let left = trace::run_begin(6, 8);
+            assert_eq!(trace::abandon_open_runs(), 1);
+            assert_eq!((asked, run, app, internal, left), (2, 3, 4, 5, 8));
+            stop(Ending::Reload);
+            assert_eq!(trace::point("late").emit(), 0);
+
+            let db = reopen(&path);
+            let rows = db
+                .query_rows(
+                    "SELECT seq, scope, phase, name, ifnull(span, 0), ifnull(payload, ''), \
+                     level, turn_id, effect_id, ifnull(kind_name, ''), ifnull(outcome, '') \
+                     FROM trace ORDER BY seq",
+                    11,
+                )
+                .unwrap();
+            let rows: Vec<String> = rows
+                .into_iter()
+                .map(|row| {
+                    row.into_iter()
+                        .map(Option::unwrap_or_default)
+                        .collect::<Vec<_>>()
+                        .join("|")
+                })
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    r#"1|host|begin|turn|0|{"kind":"event","payload":"6869"}|boundary|77|0||"#,
+                    "2|host|point|effect.requested|1||boundary|77|5|http|",
+                    "3|host|begin|effect.run|1||boundary|77|5|http|",
+                    r#"4|app|point|list.action|1|{"value":{"Add":"x"}}|boundary|77|0||"#,
+                    "5|host|point|pump.arm|1||debug|77|0||",
+                    "6|host|end|turn|1||boundary|77|0||applied",
+                    "7|host|end|effect.run|3||boundary|0|5|http|ok",
+                    "8|host|begin|effect.run|0||boundary|0|6|worker|",
+                    "9|host|end|effect.run|8||boundary|0|6|worker|abandoned",
+                    r#"10|host|point|run.end|0|{"ending":"exit","reason":"reload"}|boundary|0|0||"#,
+                ]
+            );
+            let meta_of = |key: &str| {
+                db.query_rows(
+                    &format!("SELECT value FROM trace_meta WHERE key = '{key}'"),
+                    1,
+                )
+                .unwrap()[0][0]
+                    .clone()
+                    .unwrap()
+            };
+            assert_eq!(meta_of("detail"), "debug");
+            assert_eq!(meta_of("payloads"), "full");
+            assert_eq!(meta_of("full_buffer"), "wait");
+            assert_eq!(meta_of("lost"), "0");
+            assert_eq!(meta_of("last_seq"), "10");
+            // The effects view: the run is started and completed; the
+            // abandoned one only started.
+            let events = db
+                .query_rows(
+                    "SELECT effect_id || ' ' || event FROM effects ORDER BY seq",
+                    1,
+                )
+                .unwrap();
+            let events: Vec<String> = events
+                .into_iter()
+                .map(|row| row[0].clone().unwrap())
+                .collect();
+            assert_eq!(
+                events,
+                ["5 requested", "5 started", "5 completed", "6 started"]
+            );
+            drop(db);
+        }
+
+        /// Boundary sessions drop debug records without numbering them,
+        /// and payload settings decide what user data a row holds.
+        #[test]
+        fn debug_records_and_user_data_are_kept_only_when_asked() {
+            let _session = session_lock();
+            let Some(dir) = scratch("trace-levels") else {
+                return;
+            };
+            for payloads in [json::Payloads::None, json::Payloads::Hashed] {
+                let path = dir.join(format!("{}.db", payloads.name()));
+                let config = Config {
+                    payloads,
+                    ..Config::new(path.clone(), Detail::Summary)
+                };
+                start(config).unwrap();
+                assert!(trace::on() && !trace::debug());
+                assert_eq!(trace::point("pump.arm").debug().emit(), 0);
+                let seq = trace::point("turn")
+                    .payload(
+                        json::Object::new()
+                            .num("node", 4)
+                            .data_text("text", "typed by the user"),
+                    )
+                    .emit();
+                assert_eq!(seq, 1);
+                stop(Ending::Normal);
+                let db = reopen(&path);
+                assert_eq!(count(&db, "SELECT count(*) FROM trace"), 2);
+                let payload = db
+                    .query_rows("SELECT payload FROM trace WHERE seq = 1", 1)
+                    .unwrap()[0][0]
+                    .clone()
+                    .unwrap();
+                assert!(!payload.contains("typed"), "{payload}");
+                if payloads == json::Payloads::None {
+                    assert_eq!(payload, r#"{"node":4}"#);
+                } else {
+                    assert_eq!(
+                        count(
+                            &db,
+                            "SELECT json_extract(payload, '$.text.len') FROM trace WHERE seq = 1"
+                        ),
+                        17
+                    );
+                }
+                drop(db);
+            }
         }
 
         /// A writer that cannot write (another connection holds the
@@ -1141,6 +1485,23 @@ pub(crate) mod tests {
                 1
             );
             assert_eq!(count(&db, "SELECT count(*) FROM spans"), 0);
+            // The trace is kept at every detail level, and a crash ends it.
+            assert_eq!(
+                count(
+                    &db,
+                    "SELECT count(*) FROM trace WHERE name = 'run.end' \
+                     AND payload = '{\"ending\":\"crash\"}' \
+                     AND seq = (SELECT max(seq) FROM trace) AND seq = 4"
+                ),
+                1
+            );
+            assert_eq!(
+                count(
+                    &db,
+                    "SELECT count(*) FROM trace_meta WHERE key = 'ending' AND value = 'crash'"
+                ),
+                1
+            );
             let status = db
                 .query_rows(
                     "SELECT family, status FROM measurement_status ORDER BY family",
@@ -1151,7 +1512,7 @@ pub(crate) mod tests {
                 let (family, status) = (row[0].clone().unwrap(), row[1].clone().unwrap());
                 let expected = match family.as_str() {
                     "gpu_timing" => "unavailable",
-                    "effects" | "spans" | "input" | "messages" | "native_calls" | "commands"
+                    "spans" | "input" | "messages" | "native_calls" | "commands"
                     | "allocations" | "worker_slices" | "worker_budget" | "arena_released" => {
                         "not_recorded"
                     }
@@ -1459,7 +1820,7 @@ pub(crate) mod tests {
             let alloc_lost = lost("'allocations'");
             let summary_lost = lost(
                 "'threads', 'ticks', 'turns', 'syncs', 'sync_work', 'findings', 'logs', \
-                 'spec_steps', 'alloc_totals', 'effects'",
+                 'spec_steps', 'alloc_totals', 'trace'",
             );
             // Missing when the writer outran the stop's drain cap.
             let health = |column: &str| {

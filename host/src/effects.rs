@@ -29,6 +29,7 @@ mod streams;
 mod system;
 mod tcp;
 mod telemetry;
+mod trace_events;
 mod waits;
 mod worker_coordinator;
 mod workers;
@@ -51,7 +52,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
 
 use crate::clipboard;
 use crate::media_query::{MediaSnapshot, ParsedMediaQuery};
-use crate::observe::{self, Detail, EffectEvent};
+use crate::observe::{self, EffectEvent};
 use crate::regional::{self, Snapshot, Unsampled};
 use crate::spec::effects::{self as spec_effects, Simulated};
 use crate::spec::plan::valid_file_name;
@@ -62,6 +63,7 @@ use crate::{Event, Result};
 pub(crate) use files::SAVE_FILE_KIND;
 pub(crate) use pickers::parse_filters;
 pub(crate) use waits::simulation_time;
+pub(crate) use workers::job_trace;
 
 const EFFECT_NODE: u32 = u32::MAX;
 const MAX_TIMEOUT: u32 = 600_000;
@@ -1228,7 +1230,7 @@ impl Effects {
     }
 
     pub(crate) fn send_simulated(&self, (id, payload): (u32, Vec<u8>)) {
-        if observe::admits(Detail::Standard) {
+        if observe::trace::on() {
             let kind = self.kinds.get(&id).copied().unwrap_or(0);
             note(id, kind, EffectEvent::Completed, payload.len() as u64, "ok");
         }
@@ -1241,7 +1243,7 @@ impl Effects {
             .as_mut()
             .and_then(|spec| spec.simulated.next_timeout())
         {
-            if observe::admits(Detail::Standard) {
+            if observe::trace::on() {
                 let kind = self.kinds.get(&id).copied().unwrap_or(0);
                 note(id, kind, EffectEvent::TimedOut, 0, "timed-out");
             }
@@ -1321,7 +1323,7 @@ impl Effects {
             {
                 flight.cancelled.cancel();
                 flight.cancelled.release(&self.admitted);
-                if observe::admits(Detail::Standard) {
+                if observe::trace::on() {
                     let kind = self.kinds.get(&id).copied().unwrap_or(0);
                     note(id, kind, EffectEvent::TimedOut, 0, "timed-out");
                 }
@@ -1346,9 +1348,20 @@ impl Effects {
                 .get(&id)
                 .filter(|flight| Arc::ptr_eq(&flight.cancelled, &token))
             else {
+                // Cancelled, timed out or superseded: the result is dropped.
+                note_drained(&self.kinds, id, "stale");
                 continue;
             };
             let delivers = flight.delivers;
+            note_drained(
+                &self.kinds,
+                id,
+                match (&outcome, delivers) {
+                    (_, false) => "silenced",
+                    (Outcome::Progress(_), true) => "progress",
+                    (_, true) => "final",
+                },
+            );
             if !matches!(outcome, Outcome::Progress(_)) {
                 self.flights.remove(&id);
             }
@@ -1543,7 +1556,7 @@ impl Effects {
 
     fn answer(&self, id: u32, payload: Vec<u8>) {
         // `start` answered without a job: the request is complete.
-        if observe::admits(Detail::Standard)
+        if observe::trace::on()
             && let Some((request, kind)) = self.request
             && request == id
         {
@@ -1643,6 +1656,8 @@ impl Effects {
             running: Arc<AtomicUsize>,
             sender: mpsc::Sender<Completion>,
             unavailable: Option<Vec<u8>>,
+            /// The trace `seq` of the run's begin, 0 before it starts.
+            run: u64,
         }
 
         impl Drop for EffectGuard {
@@ -1650,13 +1665,24 @@ impl Effects {
                 if let Some(unavailable) = self.unavailable.take()
                     && !self.token.load(Ordering::Acquire)
                 {
-                    note(
-                        self.id,
-                        self.kind,
-                        EffectEvent::Completed,
-                        unavailable.len() as u64,
-                        "unavailable",
-                    );
+                    // The job panicked: its run, if it began, ends here.
+                    if self.run != 0 {
+                        note_run_end(
+                            self.run,
+                            self.id,
+                            self.kind,
+                            unavailable.len() as u64,
+                            "unavailable",
+                        );
+                    } else {
+                        note(
+                            self.id,
+                            self.kind,
+                            EffectEvent::Completed,
+                            unavailable.len() as u64,
+                            "unavailable",
+                        );
+                    }
                     let _ = self.sender.send((
                         self.id,
                         Arc::clone(&self.token),
@@ -1712,12 +1738,13 @@ impl Effects {
                         running,
                         sender,
                         unavailable: Some(fallback),
+                        run: 0,
                     };
                     if !guard.token.load(Ordering::Acquire) {
                         // Allocations on this thread belong to this job.
                         let job = if observe::on() { observe::next_id() } else { 0 };
                         let outer = observe::set_current_turn(job);
-                        note(id, kind, EffectEvent::Started, 0, "");
+                        guard.run = note_run_begin(id, kind);
                         // Hand the started row to the writer before it begins.
                         observe::flush_thread();
                         let timed = work::span_with(Span::EffectJob, u64::from(id));
@@ -1740,10 +1767,10 @@ impl Effects {
                         });
                         drop(timed);
                         guard.unavailable = None;
-                        note(
+                        note_run_end(
+                            guard.run,
                             id,
                             kind,
-                            EffectEvent::Completed,
                             outcome.bytes(),
                             if guard.token.load(Ordering::Acquire) {
                                 "cancelled"
@@ -1811,8 +1838,10 @@ impl Effects {
             .workers
             .as_mut()
             .is_some_and(|workers| workers.cancel(id));
-        if observe::admits(Detail::Standard)
-            && (simulated
+        if observe::trace::on() {
+            // The app's cancel command always crosses the boundary; only
+            // one that found something live cancelled it.
+            let live = simulated
                 || device_watch
                 || sampled
                 || timer.is_some()
@@ -1822,10 +1851,16 @@ impl Effects {
                 || si_sub
                 || clip_sub
                 || worker_cancelled
-                || self.flights.contains_key(&id))
-        {
-            let kind = self.kinds.remove(&id).unwrap_or(0);
-            note(id, kind, EffectEvent::Cancelled, 0, "");
+                || self.flights.contains_key(&id);
+            if live {
+                let kind = self.kinds.remove(&id).unwrap_or(0);
+                note(id, kind, EffectEvent::Cancelled, 0, "");
+            } else {
+                let kind = self.kinds.get(&id).copied().unwrap_or(0);
+                observe::trace::point("effect.cancel-ignored")
+                    .effect(id, kind)
+                    .emit();
+            }
         }
         if worker_cancelled {
             self.note_queue();
@@ -1858,20 +1893,30 @@ impl Effects {
         handles: &[u64],
         reader: &mut Reader<'_>,
     ) -> Result<()> {
-        if observe::admits(Detail::Standard) {
-            note(
-                id,
-                kind,
-                EffectEvent::Requested,
-                reader.rest().len() as u64,
-                "",
-            );
-            self.remember_kind(id, kind);
-        }
+        self.note_request(id, kind, handles.len(), reader.rest());
         self.request = Some((id, kind));
         let started = self.start_kind(id, kind, progress_ms, handles, reader);
         self.request = None;
         started
+    }
+
+    /// Record in the trace that the app asked for effect `id`, with the
+    /// request's body. `start` calls it; the window calls it for the
+    /// requests it serves itself (pickers, saving, printing).
+    #[inline]
+    pub(crate) fn note_request(&mut self, id: u32, kind: u16, handles: usize, body: &[u8]) {
+        if observe::trace::on() {
+            observe::trace::point("effect.requested")
+                .effect(id, kind)
+                .bytes(body.len() as u64)
+                .payload(
+                    observe::json::Object::new()
+                        .num("handles", handles as u64)
+                        .data_bytes("body", body),
+                )
+                .emit();
+            self.remember_kind(id, kind);
+        }
     }
 
     /// Keep `kind` for the lifecycle rows written after `start`, dropping
@@ -3804,7 +3849,7 @@ impl Effects {
         request: workers::JobRequest,
         maker: worker_coordinator::BodyMaker,
     ) -> bool {
-        if observe::admits(Detail::Standard) {
+        if observe::trace::on() {
             note(id, WORKER_KIND, EffectEvent::Requested, 0, "");
             self.remember_kind(id, WORKER_KIND);
         }
@@ -3863,10 +3908,25 @@ impl Drop for Effects {
             clipboard::remove_listener(self.clipboard_hwnd);
             self.clipboard_listener_active = false;
         }
+        if observe::trace::debug() {
+            observe::trace::point("shutdown.effects")
+                .debug()
+                .payload(
+                    observe::json::Object::new()
+                        .num("flights", self.flights.len() as u64)
+                        .num("queued", self.queued.len() as u64)
+                        .num("timers", self.timers.len() as u64)
+                        .bool("workers", self.workers.is_some()),
+                )
+                .emit();
+        }
         self.workers.take();
         for flight in self.flights.values() {
             flight.cancelled.cancel();
         }
+        // Runs the shutdown did not wait for end here, as far as the trace
+        // can say: nothing they produce is delivered.
+        observe::trace::abandon_open_runs();
         // A copy writes straight into the chosen file, so let it finish
         // before the process exits rather than leave the file truncated.
         for thread in self.save_threads.drain(..) {
@@ -3971,21 +4031,64 @@ pub(crate) fn resolve_file_slice(token: u64, start: u64, len: u64) -> Result<Fil
     Ok(FileSlice { entry, start, len })
 }
 
-/// Record one lifecycle event of effect `id`, if the observatory records
-/// effects. On a worker thread the turn is the job's id.
+/// Record one lifecycle event of effect `id` in the trace, if a session
+/// records. On a worker thread the turn is the job's id. Call it where the
+/// event takes effect, inside the lock that orders it. A run's start and
+/// end are `note_run_begin` and `note_run_end`; `Completed` here is an
+/// answer that no run produced.
 #[inline]
 fn note(id: u32, kind: u16, event: EffectEvent, bytes: u64, outcome: &'static str) {
-    if observe::admits(Detail::Standard) {
-        observe::emit(observe::Record::Effect(observe::Effect {
-            effect_id: id,
-            kind,
-            event,
-            at: work::ticks(),
-            bytes,
-            outcome,
-            turn: observe::current_turn(),
-        }));
+    if observe::trace::on() {
+        note_slow(id, kind, event, bytes, outcome);
     }
+}
+
+#[cold]
+fn note_slow(id: u32, kind: u16, event: EffectEvent, bytes: u64, outcome: &'static str) {
+    let name = match event {
+        EffectEvent::Requested => "effect.requested",
+        EffectEvent::Queued => "effect.queued",
+        EffectEvent::Started => {
+            // A start with no end to pair it with: recorded as an instant.
+            "effect.started"
+        }
+        EffectEvent::Progress => "effect.progress",
+        EffectEvent::Completed => "effect.completed",
+        EffectEvent::Delivered => "effect.delivered",
+        EffectEvent::Cancelled => "effect.cancelled",
+        EffectEvent::TimedOut => "effect.timed-out",
+    };
+    observe::trace::point(name)
+        .effect(id, kind)
+        .bytes(bytes)
+        .outcome(outcome)
+        .emit();
+}
+
+/// Debug trace: the window thread took one result off the pool's
+/// completion queue, and what it did with it.
+#[inline]
+fn note_drained(kinds: &HashMap<u32, u16>, id: u32, fate: &'static str) {
+    if observe::trace::debug() {
+        observe::trace::point("effect.drained")
+            .debug()
+            .effect(id, kinds.get(&id).copied().unwrap_or(0))
+            .outcome(fate)
+            .emit();
+    }
+}
+
+/// Record that effect `id` began to run, on a pool thread or a worker.
+/// Returns what `note_run_end` takes.
+#[inline]
+fn note_run_begin(id: u32, kind: u16) -> u64 {
+    observe::trace::run_begin(id, kind)
+}
+
+/// Record that the run `begin` started has ended, with its `outcome`.
+#[inline]
+fn note_run_end(begin: u64, id: u32, kind: u16, bytes: u64, outcome: &'static str) {
+    observe::trace::run_end(begin, id, kind, bytes, outcome);
 }
 
 impl Outcome {
@@ -4142,7 +4245,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("capture.db");
-        observe::start(observe::Config::new(path.clone(), Detail::Standard)).unwrap();
+        observe::start(observe::Config::new(
+            path.clone(),
+            observe::Detail::Standard,
+        ))
+        .unwrap();
 
         // Ids no other test uses, since every thread records while the
         // session runs.

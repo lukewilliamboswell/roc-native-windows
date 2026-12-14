@@ -17,9 +17,17 @@
 //! record is an encode into memory the thread owns, with no lock. Only
 //! swapping a full chunk for a free one takes the pool lock.
 //!
-//! Nothing here waits for the writer or for I/O: when a lane is full, the
-//! record is counted as lost, per thread and family, and the writer later
-//! turns the count into a `gaps` row.
+//! Nothing here waits for I/O, and by default nothing waits for the
+//! writer: when a lane is full, the record is counted as lost, per thread
+//! and family, and the writer later turns the count into a `gaps` row.
+//!
+//! Trace records (`Family::Trace`) are numbered as they enter the summary
+//! lane, under its lock: `seq` runs upward by one from 1, in the order the
+//! records entered. A producer that holds its domain's lock while it emits
+//! therefore gets numbers in the order the domain changed. A trace record
+//! the lane cannot hold still takes its number, so the loss shows as a
+//! hole in `seq`. A session started with `wait_when_full` (spec runs)
+//! makes the producer wait for the writer instead, and loses nothing.
 
 use super::Ending;
 use super::packet::{self, Family, Record};
@@ -91,7 +99,7 @@ impl Summaries {
         let mut bytes = &self.data[..self.len];
         std::iter::from_fn(move || {
             let (thread, rest) = bytes.split_first_chunk::<FRAME>()?;
-            let len = usize::from(u16::from_le_bytes([*rest.first()?, *rest.get(1)?]));
+            let len = packet::encoded_len(rest)?;
             let record = rest.get(..len)?;
             bytes = &rest[len..];
             Some((u32::from_le_bytes(*thread), record))
@@ -106,15 +114,20 @@ pub(crate) struct Loss {
     /// `work::ticks()` of the first and last loss.
     pub(crate) first: u64,
     pub(crate) last: u64,
+    /// The first and last `seq` lost, for trace records; else 0.
+    pub(crate) first_seq: u64,
+    pub(crate) last_seq: u64,
 }
 
 impl Loss {
-    fn add(&mut self, count: u64, at: u64) {
+    fn add(&mut self, count: u64, at: u64, seq: u64) {
         if self.lost == 0 {
             self.first = at;
+            self.first_seq = seq;
         }
         self.lost += count;
         self.last = at;
+        self.last_seq = seq;
     }
 }
 
@@ -182,8 +195,8 @@ impl ThreadEntry {
         self.dirty.swap(false, Ordering::AcqRel)
     }
 
-    fn lose(&self, family: Family, count: u64, at: u64) {
-        lock(&self.losses)[family as usize].add(count, at);
+    fn lose(&self, family: Family, count: u64, at: u64, seq: u64) {
+        lock(&self.losses)[family as usize].add(count, at, seq);
     }
 
     /// User and kernel CPU nanoseconds, and whether the thread is still
@@ -280,7 +293,16 @@ struct Pool {
 struct Lane {
     buffer: Summaries,
     closed: bool,
+    /// The next trace record's `seq`.
+    next_seq: u64,
+    /// `run.end` took its number: the trace takes no more records.
+    ended: bool,
 }
+
+/// How long a producer waits for room in a session that waits, before it
+/// gives the record up as lost. The writer drains the lane every 50 ms, so
+/// only a stalled writer is waited for this long.
+const ROOM_WAIT: Duration = Duration::from_secs(30);
 
 /// One session's lanes and thread registry.
 pub(crate) struct Shared {
@@ -290,6 +312,12 @@ pub(crate) struct Shared {
     pool: Mutex<Pool>,
     wake: Condvar,
     summary: Mutex<Lane>,
+    /// Signalled when the writer takes the summary lane's records.
+    room: Condvar,
+    /// A trace record that finds the lane full waits for the writer.
+    wait_when_full: bool,
+    /// Trace records that took a number.
+    numbered: AtomicU64,
     samples: Mutex<VecDeque<Sample>>,
     samples_lost: AtomicU64,
     threads: Mutex<Vec<Arc<ThreadEntry>>>,
@@ -300,8 +328,15 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    /// A detail lane of at most `chunks` chunks, and a summary lane.
+    /// A detail lane of at most `chunks` chunks, and a summary lane that
+    /// drops what it cannot hold.
     pub(crate) fn new(chunks: usize) -> Shared {
+        Shared::with_wait(chunks, false)
+    }
+
+    /// As `new`; with `wait_when_full`, a trace record waits for room in
+    /// the summary lane instead of being lost.
+    pub(crate) fn with_wait(chunks: usize, wait_when_full: bool) -> Shared {
         static GENERATIONS: AtomicU64 = AtomicU64::new(1);
         Shared {
             generation: GENERATIONS.fetch_add(1, Ordering::Relaxed),
@@ -317,7 +352,12 @@ impl Shared {
             summary: Mutex::new(Lane {
                 buffer: Summaries::new(),
                 closed: false,
+                next_seq: 1,
+                ended: false,
             }),
+            room: Condvar::new(),
+            wait_when_full,
+            numbered: AtomicU64::new(0),
             samples: Mutex::new(VecDeque::new()),
             samples_lost: AtomicU64::new(0),
             threads: Mutex::new(Vec::new()),
@@ -355,31 +395,102 @@ impl Shared {
         self.summary_high_water.load(Ordering::Relaxed)
     }
 
-    fn lose(&self, entry: Option<&ThreadEntry>, family: Family) {
+    fn lose(&self, entry: Option<&ThreadEntry>, family: Family, seq: u64) {
         self.omitted[family as usize].fetch_add(1, Ordering::Relaxed);
         if let Some(entry) = entry {
-            entry.lose(family, 1, crate::work::ticks());
+            entry.lose(family, 1, crate::work::ticks(), seq);
         }
     }
 
-    /// Append a summary record to the lane, or count it as lost.
-    fn push_summary(&self, entry: &ThreadEntry, record: &Record, family: Family) {
+    /// The trace records numbered so far: the last `seq` taken.
+    pub(crate) fn numbered(&self) -> u64 {
+        self.numbered.load(Ordering::Relaxed)
+    }
+
+    /// Whether a full summary lane makes a trace record wait.
+    pub(crate) fn waits(&self) -> bool {
+        self.wait_when_full
+    }
+
+    /// Append a summary record to the lane, or count it as lost. A trace
+    /// record is numbered here, under the lane's lock, and its `seq` is
+    /// returned (0 for other families, and for a trace record after
+    /// `run.end`). `ends` marks `run.end`: no trace record follows it.
+    pub(crate) fn push_summary(
+        &self,
+        entry: &ThreadEntry,
+        record: &Record,
+        family: Family,
+        ends: bool,
+    ) -> u64 {
+        let trace = family == Family::Trace;
         let mut guard = lock(&self.summary);
-        let lane = &mut *guard;
-        let start = lane.buffer.len;
-        let encoded = match lane.buffer.data.get_mut(start + FRAME..) {
-            Some(room) if !lane.closed => packet::encode_into(record, room),
-            _ => None,
-        };
-        let Some(len) = encoded else {
+        let mut waited = Duration::ZERO;
+        loop {
+            let lane = &mut *guard;
+            if trace && lane.ended {
+                return 0;
+            }
+            let start = lane.buffer.len;
+            let encoded = match lane.buffer.data.get_mut(start + FRAME..) {
+                Some(room) if !lane.closed => packet::encode_into(record, room),
+                _ => None,
+            };
+            if let Some(len) = encoded {
+                let seq = if trace { lane.take_seq(ends) } else { 0 };
+                let at = start + FRAME;
+                lane.buffer.data[start..at].copy_from_slice(&entry.id.to_le_bytes());
+                if trace {
+                    let slot = packet::TRACE_SEQ_AT;
+                    lane.buffer.data[at + slot.start..at + slot.end]
+                        .copy_from_slice(&seq.to_le_bytes());
+                }
+                lane.buffer.len = at + len;
+                let len = lane.buffer.len;
+                drop(guard);
+                if trace {
+                    self.numbered.store(seq, Ordering::Relaxed);
+                }
+                self.summary_high_water.fetch_max(len, Ordering::Relaxed);
+                return seq;
+            }
+            // The lane has no room. A session that waits lets the writer
+            // take what is there, unless the record could never fit.
+            if trace && self.wait_when_full && !lane.closed && start > 0 && waited < ROOM_WAIT {
+                let began = Instant::now();
+                guard = self
+                    .room
+                    .wait_timeout(guard, Duration::from_millis(100))
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+                waited += began.elapsed();
+                continue;
+            }
+            // Lost: the number it takes is the hole a reader sees.
+            let seq = if trace { lane.take_seq(ends) } else { 0 };
             drop(guard);
-            return self.lose(Some(entry), family);
+            if trace {
+                self.numbered.store(seq, Ordering::Relaxed);
+            }
+            self.lose(Some(entry), family, seq);
+            return seq;
+        }
+    }
+
+    /// A trace record that could not reach the lane at all (its thread is
+    /// exiting, or it was made inside another record): it takes a number,
+    /// so the loss shows.
+    fn lose_trace(&self) -> u64 {
+        let seq = {
+            let mut lane = lock(&self.summary);
+            if lane.ended {
+                return 0;
+            }
+            lane.take_seq(false)
         };
-        lane.buffer.data[start..start + FRAME].copy_from_slice(&entry.id.to_le_bytes());
-        lane.buffer.len = start + FRAME + len;
-        let len = lane.buffer.len;
-        drop(guard);
-        self.summary_high_water.fetch_max(len, Ordering::Relaxed);
+        self.numbered.store(seq, Ordering::Relaxed);
+        self.lose(None, Family::Trace, seq);
+        seq
     }
 
     /// Sampler: queue a sample for the writer, dropping the oldest when
@@ -420,6 +531,7 @@ impl Shared {
     pub(crate) fn take_summaries(&self, spare: &mut Summaries) {
         debug_assert!(spare.is_empty() && spare.data.len() == SUMMARY_BYTES);
         std::mem::swap(&mut lock(&self.summary).buffer, spare);
+        self.room.notify_all();
     }
 
     /// Hand in a full chunk (if any) and, when `want`, take a free one.
@@ -490,6 +602,7 @@ impl Shared {
     /// The summary lane's last records are then taken as usual.
     pub(crate) fn close(&self) -> Vec<Chunk> {
         lock(&self.summary).closed = true;
+        self.room.notify_all();
         let mut pool = lock(&self.pool);
         pool.closed = true;
         pool.ready.drain(..).collect()
@@ -513,6 +626,16 @@ impl Shared {
             at: Instant::now(),
         });
         self.wake.notify_all();
+    }
+}
+
+impl Lane {
+    /// The next trace record's number. After `ends`, there are no more.
+    fn take_seq(&mut self, ends: bool) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.ended |= ends;
+        seq
     }
 }
 
@@ -582,17 +705,25 @@ impl Local {
         }
     }
 
-    fn emit(&mut self, record: &Record, family: Family) {
+    fn emit(&mut self, record: &Record, family: Family, ends: bool) -> u64 {
         let generation = GENERATION.load(Ordering::Acquire);
         if generation != self.generation {
             self.attach(generation);
         }
         let (Some(shared), Some(entry)) = (&self.shared, &self.entry) else {
-            return;
+            return 0;
         };
         if family.lossless() {
-            return shared.push_summary(entry, record, family);
+            return shared.push_summary(entry, record, family, ends);
         }
+        self.emit_detail(record, family);
+        0
+    }
+
+    fn emit_detail(&mut self, record: &Record, family: Family) {
+        let (Some(shared), Some(entry)) = (&self.shared, &self.entry) else {
+            return;
+        };
         if let Some(chunk) = &mut self.chunk
             && let Some(len) = packet::encode_into(record, &mut chunk.data[chunk.len..])
         {
@@ -608,7 +739,7 @@ impl Local {
             clear_pending(entry, &mut self.counts);
         }
         let Some(mut fresh) = fresh else {
-            shared.lose(Some(entry), family);
+            shared.lose(Some(entry), family, 0);
             return;
         };
         fresh.thread = entry.id;
@@ -622,7 +753,7 @@ impl Local {
                 entry.pending[family as usize].store(1, Ordering::Relaxed);
             }
             // Larger than a chunk: it can never be placed.
-            None => shared.lose(Some(entry), family),
+            None => shared.lose(Some(entry), family, 0),
         }
         self.chunk = Some(fresh);
     }
@@ -662,20 +793,36 @@ fn clear_pending(entry: &ThreadEntry, counts: &mut [u32; FAMILIES]) {
     }
 }
 
-/// Place `record` in its lane, or count it as lost.
-pub(crate) fn emit(record: &Record) {
+/// Place `record` in its lane, or count it as lost. Returns a trace
+/// record's `seq`, and 0 for any other record.
+pub(crate) fn emit(record: &Record) -> u64 {
+    place(record, false)
+}
+
+/// Place `run.end`, the trace's last record.
+pub(crate) fn emit_end(record: &Record) -> u64 {
+    place(record, true)
+}
+
+fn place(record: &Record, ends: bool) -> u64 {
     let family = record.family();
     let placed = LOCAL.try_with(|local| match local.try_borrow_mut() {
-        Ok(mut local) => {
-            local.emit(record, family);
-            true
-        }
-        Err(_) => false,
+        Ok(mut local) => Some(local.emit(record, family, ends)),
+        Err(_) => None,
     });
-    if placed != Ok(true) {
-        // Re-entered from inside an emit, or during thread exit.
-        if let Some(shared) = lock(&CURRENT).as_ref() {
-            shared.lose(None, family);
+    match placed {
+        Ok(Some(seq)) => seq,
+        _ => {
+            // Re-entered from inside an emit, or during thread exit.
+            let Some(shared) = lock(&CURRENT).clone() else {
+                return 0;
+            };
+            if family == Family::Trace {
+                shared.lose_trace()
+            } else {
+                shared.lose(None, family, 0);
+                0
+            }
         }
     }
 }
@@ -850,6 +997,128 @@ mod tests {
             .collect()
     }
 
+    /// A trace record with `bytes` of payload.
+    fn traced(bytes: usize) -> Record {
+        Record::Trace(Box::new(packet::TraceEvent {
+            seq: 0,
+            at: 1,
+            scope: packet::Scope::Host,
+            phase: packet::Phase::Point,
+            level: packet::TraceLevel::Boundary,
+            name: "turn".into(),
+            span: 0,
+            turn: 0,
+            effect_id: 0,
+            kind: 0,
+            bytes: 0,
+            outcome: "".into(),
+            payload: "x".repeat(bytes),
+        }))
+    }
+
+    fn seqs(records: &[(u32, Record)]) -> Vec<u64> {
+        records
+            .iter()
+            .filter_map(|(_, record)| match record {
+                Record::Trace(event) => Some(event.seq),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Trace records are numbered from 1 in the order they enter the
+    /// lane, across threads, and a record the full lane refuses takes its
+    /// number with it: the hole is where the loss is.
+    #[test]
+    fn a_lost_trace_record_leaves_a_hole_in_the_sequence() {
+        let _session = crate::observe::tests::session_lock();
+        let shared = Arc::new(Shared::new(4));
+        assert!(!shared.waits());
+        install(shared.clone());
+        let emitted = std::thread::Builder::new()
+            .name("observe-trace-test".into())
+            .spawn(|| {
+                // Half a mebibyte each: the 8 MiB lane holds fifteen.
+                let numbers: Vec<u64> = (0..20).map(|_| emit(&traced(512 * 1024))).collect();
+                // Other summary records are not numbered.
+                assert_eq!(emit(&tick(1)), 0);
+                numbers
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(emitted, (1..=20).collect::<Vec<u64>>());
+        assert_eq!(shared.numbered(), 20);
+        let kept = seqs(&summaries(&shared));
+        assert_eq!(kept, (1..=15).collect::<Vec<u64>>());
+        // The lane has room again: numbering goes on past the hole.
+        let after = std::thread::spawn(|| emit(&traced(16))).join().unwrap();
+        assert_eq!(after, 21);
+        assert_eq!(seqs(&summaries(&shared)), [21]);
+        let entry = shared
+            .threads()
+            .into_iter()
+            .find(|entry| entry.name() == "observe-trace-test")
+            .unwrap();
+        let loss = entry.take_losses()[Family::Trace as usize];
+        assert_eq!((loss.lost, loss.first_seq, loss.last_seq), (5, 16, 20));
+        assert_eq!(shared.omitted(Family::Trace), 5);
+        // A record that could never fit is lost at once, with its number.
+        let huge = std::thread::spawn(|| emit(&traced(2 * packet::TRACE_RECORD_LIMIT)))
+            .join()
+            .unwrap();
+        assert_eq!(huge, 22);
+        assert!(seqs(&summaries(&shared)).is_empty());
+        // `run.end` is the last number: nothing is numbered after it.
+        let (end, late) = std::thread::spawn(|| (emit_end(&traced(8)), emit(&traced(8))))
+            .join()
+            .unwrap();
+        assert_eq!((end, late), (23, 0));
+        assert_eq!(seqs(&summaries(&shared)), [23]);
+        uninstall(shared.generation);
+    }
+
+    /// A session that waits loses nothing: producers hold their place
+    /// until the writer has taken what the lane holds.
+    #[test]
+    fn a_waiting_session_keeps_every_trace_record() {
+        let _session = crate::observe::tests::session_lock();
+        let shared = Arc::new(Shared::with_wait(4, true));
+        assert!(shared.waits());
+        install(shared.clone());
+        const THREADS: u64 = 3;
+        const EACH: u64 = 20;
+        let producers: Vec<_> = (0..THREADS)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    (0..EACH)
+                        .map(|_| emit(&traced(512 * 1024)))
+                        .collect::<Vec<u64>>()
+                })
+            })
+            .collect();
+        // The writer's part: take the lane's records until all arrived.
+        let mut kept = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while (kept.len() as u64) < THREADS * EACH && Instant::now() < deadline {
+            kept.extend(seqs(&summaries(&shared)));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut numbers = Vec::new();
+        for producer in producers {
+            let own = producer.join().unwrap();
+            // One thread's numbers rise in the order it emitted.
+            assert!(own.windows(2).all(|pair| pair[0] < pair[1]), "{own:?}");
+            numbers.extend(own);
+        }
+        numbers.sort_unstable();
+        assert_eq!(numbers, (1..=THREADS * EACH).collect::<Vec<u64>>());
+        // The lane hands them over in sequence order, with no hole.
+        assert_eq!(kept, (1..=THREADS * EACH).collect::<Vec<u64>>());
+        assert_eq!(shared.omitted(Family::Trace), 0);
+        uninstall(shared.generation);
+    }
+
     /// A full detail lane sheds detail and counts every record it
     /// refuses, while summaries go to their own lane.
     #[test]
@@ -1001,6 +1270,7 @@ mod tests {
                     emit(&tick(id));
                     emit(&Record::Turn(Turn {
                         id: id + 1,
+                        seq: 0,
                         tick: id,
                         kind: packet::TurnKind::Event,
                         start: 0,
@@ -1072,6 +1342,72 @@ mod tests {
         uninstall(shared.generation);
         assert_eq!(shared.omitted(Family::Allocation), 0);
         eprintln!("one allocation record costs {ns:.1} ns with recording on");
+    }
+
+    /// The cost of recording one trace record: a lifecycle point, which
+    /// carries no payload, and a record with four facts as JSON, beside a
+    /// tick record in the same buffer. Building the record is timed and
+    /// the writer's part is not.
+    ///
+    /// `cargo test --release trace_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a local benchmark"]
+    fn trace_cost() {
+        use crate::observe::json::Object;
+        use crate::observe::packet::{Phase, Scope, TraceEvent, TraceLevel};
+        use std::borrow::Cow;
+        let _session = crate::observe::tests::session_lock();
+        const ROUNDS: u64 = 50;
+        const N: u64 = 20_000;
+        let shared = Arc::new(Shared::new(2_000));
+        install(shared.clone());
+        let event = |n: u64, name: &'static str, payload: String| {
+            Record::Trace(Box::new(TraceEvent {
+                seq: 0,
+                at: n,
+                scope: Scope::Host,
+                phase: Phase::Point,
+                level: TraceLevel::Boundary,
+                name: Cow::Borrowed(name),
+                span: n,
+                turn: n / 100,
+                effect_id: n as u32,
+                kind: 8,
+                bytes: 64,
+                outcome: Cow::Borrowed("ok"),
+                payload,
+            }))
+        };
+        let time = |make: &dyn Fn(u64) -> Record| {
+            let mut ticks = 0;
+            for round in 0..ROUNDS {
+                let begin = crate::work::ticks();
+                for n in 0..N {
+                    emit(&make(std::hint::black_box(round * N + n)));
+                }
+                ticks += crate::work::ticks() - begin;
+                shared.take_summaries(&mut Summaries::new());
+            }
+            crate::work::micros(ticks) as f64 * 1000.0 / (ROUNDS * N) as f64
+        };
+        let point = time(&|n| event(n, "effect.queued", String::new()));
+        let facts = time(&|n| {
+            let payload = Object::new()
+                .text("kind", "event")
+                .num("node", n)
+                .num("handler", 3)
+                .bool("coalesced", false)
+                .finish();
+            event(n, "turn", payload)
+        });
+        let ticked = time(&|n| tick(n));
+        uninstall(shared.generation);
+        assert_eq!(shared.omitted(Family::Trace), 0);
+        assert_eq!(shared.numbered(), 2 * ROUNDS * N);
+        eprintln!(
+            "one trace point costs {point:.1} ns, one with four facts {facts:.1} ns, \
+             one tick record {ticked:.1} ns"
+        );
     }
 
     /// A thread that exits without flushing still hands in its chunk.

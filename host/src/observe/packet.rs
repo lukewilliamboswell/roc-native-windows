@@ -8,6 +8,7 @@
 //! origin. Ids come from `observe::next_id()`, and 0 means "none".
 
 use super::Detail;
+use std::borrow::Cow;
 
 /// One kind of record. Each family has its own table and its own
 /// `measurement_status` row, and the buffer admits it at `detail()`.
@@ -22,7 +23,7 @@ pub(crate) enum Family {
     Finding,
     Log,
     SpecStep,
-    Effect,
+    Trace,
     Span,
     Input,
     Message,
@@ -47,7 +48,7 @@ impl Family {
         Family::Finding,
         Family::Log,
         Family::SpecStep,
-        Family::Effect,
+        Family::Trace,
         Family::Span,
         Family::Input,
         Family::Message,
@@ -73,7 +74,7 @@ impl Family {
             Family::Finding => "findings",
             Family::Log => "logs",
             Family::SpecStep => "spec_steps",
-            Family::Effect => "effects",
+            Family::Trace => "trace",
             Family::Span => "spans",
             Family::Input => "input",
             Family::Message => "messages",
@@ -101,14 +102,13 @@ impl Family {
             | Family::Finding
             | Family::Log
             | Family::SpecStep
+            | Family::Trace
             | Family::AllocTotal
             | Family::WorkerJob
             | Family::PreemptTicker => Detail::Summary,
-            Family::Effect
-            | Family::Span
-            | Family::Input
-            | Family::WorkerBudget
-            | Family::ArenaReleased => Detail::Standard,
+            Family::Span | Family::Input | Family::WorkerBudget | Family::ArenaReleased => {
+                Detail::Standard
+            }
             Family::Message
             | Family::NativeCall
             | Family::Command
@@ -118,11 +118,10 @@ impl Family {
     }
 
     /// Whether the family goes to the summary lane, which detail floods
-    /// cannot fill. Every summary family does, and so do effects: a few
-    /// rows per effect, and the only record of which job a worker thread's
-    /// time and allocation went to.
+    /// cannot fill. Every summary family does; that includes the trace,
+    /// whose records are numbered as they enter the lane.
     pub(crate) fn lossless(self) -> bool {
-        self.detail() == Detail::Summary || self == Family::Effect
+        self.detail() == Detail::Summary
     }
 }
 
@@ -255,6 +254,8 @@ pub(crate) struct Tick {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Turn {
     pub(crate) id: u64,
+    /// The `seq` of the turn's `begin` in the trace.
+    pub(crate) seq: u64,
     pub(crate) tick: u64,
     pub(crate) kind: TurnKind,
     pub(crate) start: u64,
@@ -288,16 +289,58 @@ pub(crate) struct Sync {
     pub(crate) changed_paths: String,
 }
 
+/// Who made a trace record: the host, or the app through `Trace`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Scope {
+    Host,
+    App,
+}
+
+/// `Begin` and `End` bracket work that takes time; `Point` is an instant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Phase {
+    Begin,
+    End,
+    Point,
+}
+
+/// Which trace records a session keeps. `Boundary` is every crossing
+/// between the app and the host; `Debug` adds the host's internal steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub(crate) enum TraceLevel {
+    Boundary,
+    Debug,
+}
+
+/// One `trace` row. The summary lane numbers it (`seq`) as it enters, so
+/// the producer leaves `seq` 0.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Effect {
-    pub(crate) effect_id: u32,
-    pub(crate) kind: u16,
-    pub(crate) event: EffectEvent,
+pub(crate) struct TraceEvent {
+    pub(crate) seq: u64,
     pub(crate) at: u64,
-    pub(crate) bytes: u64,
-    /// `ok`, `error`, `cancelled`, ... for `Completed`; empty otherwise.
-    pub(crate) outcome: &'static str,
+    pub(crate) scope: Scope,
+    pub(crate) phase: Phase,
+    pub(crate) level: TraceLevel,
+    /// A stable name such as `turn` or `effect.requested`.
+    pub(crate) name: Cow<'static, str>,
+    /// On an `End`, the `seq` of its `Begin`; otherwise the `seq` of the
+    /// `Begin` it happened inside. 0 for none.
+    pub(crate) span: u64,
+    /// The `turns.id` or worker job id it belongs to, 0 for none.
     pub(crate) turn: u64,
+    /// The effect it is about, 0 for none.
+    pub(crate) effect_id: u32,
+    /// That effect's kind number, 0 for none.
+    pub(crate) kind: u16,
+    /// The size of the request or answer, for effect records.
+    pub(crate) bytes: u64,
+    /// `ok`, `cancelled`, ... where the record has an outcome; else empty.
+    pub(crate) outcome: Cow<'static, str>,
+    /// A JSON object, or empty for none.
+    pub(crate) payload: String,
 }
 
 /// Why a worker job waited in the queue before it started.
@@ -523,7 +566,7 @@ pub(crate) enum Record {
         text: String,
     },
     SpecStep(Box<SpecStep>),
-    Effect(Effect),
+    Trace(Box<TraceEvent>),
     Span(SpanRecord),
     Input(Input),
     Message {
@@ -579,7 +622,7 @@ impl Record {
             Record::Finding { .. } => Family::Finding,
             Record::Log { .. } => Family::Log,
             Record::SpecStep(_) => Family::SpecStep,
-            Record::Effect(_) => Family::Effect,
+            Record::Trace(_) => Family::Trace,
             Record::Span(_) => Family::Span,
             Record::Input(_) => Family::Input,
             Record::Message { .. } => Family::Message,
@@ -640,6 +683,9 @@ codes!(EffectEvent {
     TimedOut = "timed-out",
 });
 codes!(LogLevel { Dbg = "dbg", Expect = "expect", Crash = "crash", Notice = "notice" });
+codes!(Scope { Host = "host", App = "app" });
+codes!(Phase { Begin = "begin", End = "end", Point = "point" });
+codes!(TraceLevel { Boundary = "boundary", Debug = "debug" });
 codes!(AllocKind { Alloc = "alloc", Realloc = "realloc", Free = "free" });
 codes!(WaitReason { None = "none", Cpu = "cpu", Memory = "memory" });
 codes!(WorkerOutcome {
@@ -664,8 +710,26 @@ codes!(SliceEndReason {
     OutOfMemory = "out-of-memory",
 });
 
-/// The header: `u16` total length, then the `u8` family tag.
-const HEADER: usize = 3;
+/// The header: `u32` total length, then the `u8` family tag.
+pub(crate) const HEADER: usize = 5;
+
+/// The longest record of any family but the trace: the detail lane's
+/// chunks hold 64 KiB.
+const RECORD_LIMIT: usize = u16::MAX as usize;
+
+/// The longest trace record. A payload that would pass it is recorded as
+/// its length and hash instead; see `observe::json`.
+pub(crate) const TRACE_RECORD_LIMIT: usize = 1 << 20;
+
+/// Where a trace record's `seq` sits in its encoded bytes, for the lane
+/// to fill in.
+pub(crate) const TRACE_SEQ_AT: std::ops::Range<usize> = HEADER..HEADER + 8;
+
+/// The encoded length of the record at the start of `bytes`.
+pub(crate) fn encoded_len(bytes: &[u8]) -> Option<usize> {
+    let len = bytes.first_chunk::<4>()?;
+    usize::try_from(u32::from_le_bytes(*len)).ok()
+}
 
 /// The longest log text kept. `roc_dbg` can print anything; a capture
 /// keeps the start of it rather than dropping the record.
@@ -741,6 +805,7 @@ pub(crate) fn encode_into(record: &Record, out: &mut [u8]) -> Option<usize> {
         }
         Record::Turn(turn) => {
             w.u64(turn.id);
+            w.u64(turn.seq);
             w.u64(turn.tick);
             w.u8(turn.kind as u8);
             w.u64(turn.start);
@@ -810,14 +875,21 @@ pub(crate) fn encode_into(record: &Record, out: &mut [u8]) -> Option<usize> {
             w.str(&step.expectation);
             w.bool(step.passed);
         }
-        Record::Effect(effect) => {
-            w.u32(effect.effect_id);
-            w.u16(effect.kind);
-            w.u8(effect.event as u8);
-            w.u64(effect.at);
-            w.u64(effect.bytes);
-            w.str(effect.outcome);
-            w.u64(effect.turn);
+        Record::Trace(event) => {
+            // First, at `TRACE_SEQ_AT`.
+            w.u64(event.seq);
+            w.u64(event.at);
+            w.u8(event.scope as u8);
+            w.u8(event.phase as u8);
+            w.u8(event.level as u8);
+            w.str(&event.name);
+            w.u64(event.span);
+            w.u64(event.turn);
+            w.u32(event.effect_id);
+            w.u16(event.kind);
+            w.u64(event.bytes);
+            w.str(&event.outcome);
+            w.str(&event.payload);
         }
         Record::Span(span) => {
             w.u8(span.span as u8);
@@ -975,22 +1047,27 @@ pub(crate) fn encode_into(record: &Record, out: &mut [u8]) -> Option<usize> {
         }
     }
     let len = w.pos;
-    if !w.fits || len > usize::from(u16::MAX) {
+    let limit = if matches!(record, Record::Trace(_)) {
+        TRACE_RECORD_LIMIT
+    } else {
+        RECORD_LIMIT
+    };
+    if !w.fits || len > limit {
         return None;
     }
-    w.out[..2].copy_from_slice(&(len as u16).to_le_bytes());
-    w.out[2] = record.family() as u8;
+    w.out[..4].copy_from_slice(&(len as u32).to_le_bytes());
+    w.out[4] = record.family() as u8;
     Some(len)
 }
 
 /// Decode the record at the start of `bytes`, returning it and its
 /// length, or `None` when the bytes are not one whole record.
 pub(crate) fn decode(bytes: &[u8]) -> Option<(Record, usize)> {
-    let len = usize::from(u16::from_le_bytes([*bytes.first()?, *bytes.get(1)?]));
+    let len = encoded_len(bytes)?;
     if len < HEADER || len > bytes.len() {
         return None;
     }
-    let family = *Family::ALL.get(usize::from(bytes[2]))?;
+    let family = *Family::ALL.get(usize::from(bytes[4]))?;
     let mut r = Decoder {
         bytes: &bytes[HEADER..len],
     };
@@ -1028,6 +1105,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<(Record, usize)> {
         }),
         Family::Turn => Record::Turn(Turn {
             id: r.u64()?,
+            seq: r.u64()?,
             tick: r.u64()?,
             kind: TurnKind::from_code(r.u8()?)?,
             start: r.u64()?,
@@ -1121,15 +1199,21 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<(Record, usize)> {
                 passed: r.bool()?,
             }))
         }
-        Family::Effect => Record::Effect(Effect {
+        Family::Trace => Record::Trace(Box::new(TraceEvent {
+            seq: r.u64()?,
+            at: r.u64()?,
+            scope: Scope::from_code(r.u8()?)?,
+            phase: Phase::from_code(r.u8()?)?,
+            level: TraceLevel::from_code(r.u8()?)?,
+            name: Cow::Owned(r.string()?),
+            span: r.u64()?,
+            turn: r.u64()?,
             effect_id: r.u32()?,
             kind: r.u16()?,
-            event: EffectEvent::from_code(r.u8()?)?,
-            at: r.u64()?,
             bytes: r.u64()?,
-            outcome: intern(r.str()?),
-            turn: r.u64()?,
-        }),
+            outcome: Cow::Owned(r.string()?),
+            payload: r.string()?,
+        })),
         Family::Span => Record::Span(SpanRecord {
             span: r.span()?,
             start: r.u64()?,
@@ -1272,29 +1356,6 @@ fn truncated(text: &str, limit: usize) -> &str {
         end -= 1;
     }
     &text[..end]
-}
-
-/// Effect outcomes are `&'static str` literals at the producer. The
-/// writer gets them back as the same few strings, leaking each distinct
-/// one once; past a small bound, unknown text becomes "other".
-fn intern(text: &str) -> &'static str {
-    use std::sync::{Mutex, PoisonError};
-    const KNOWN: &[&str] = &["", "ok", "error", "cancelled", "timed-out", "other"];
-    const LIMIT: usize = 64;
-    static SEEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
-    if let Some(&known) = KNOWN.iter().find(|&&known| known == text) {
-        return known;
-    }
-    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(&found) = seen.iter().find(|&&found| found == text) {
-        return found;
-    }
-    if seen.len() >= LIMIT {
-        return "other";
-    }
-    let leaked: &'static str = Box::leak(text.to_owned().into_boxed_str());
-    seen.push(leaked);
-    leaked
 }
 
 struct Encoder<'a> {
@@ -1463,6 +1524,7 @@ pub(crate) mod tests {
             Record::Tick(Tick::default()),
             Record::Turn(Turn {
                 id: 20,
+                seq: 19,
                 tick: 1,
                 kind: TurnKind::EffectAnswer,
                 start: 21,
@@ -1535,24 +1597,51 @@ pub(crate) mod tests {
                 expectation: "set-text 1 2".into(),
                 passed: true,
             })),
-            Record::Effect(Effect {
-                effect_id: 59,
-                kind: 60,
-                event: EffectEvent::TimedOut,
+            Record::Trace(Box::new(TraceEvent {
+                seq: 0,
                 at: 61,
-                bytes: 62,
-                outcome: "ok",
+                scope: Scope::Host,
+                phase: Phase::Point,
+                level: TraceLevel::Boundary,
+                name: "effect.timed-out".into(),
+                span: 58,
                 turn: 63,
-            }),
-            Record::Effect(Effect {
                 effect_id: 59,
                 kind: 60,
-                event: EffectEvent::Completed,
-                at: 61,
                 bytes: 62,
-                outcome: "partial-read",
+                outcome: "timed-out".into(),
+                payload: String::new(),
+            })),
+            Record::Trace(Box::new(TraceEvent {
+                seq: 0,
+                at: 61,
+                scope: Scope::Host,
+                phase: Phase::End,
+                level: TraceLevel::Debug,
+                name: "effect.run".into(),
+                span: 57,
                 turn: 0,
-            }),
+                effect_id: 59,
+                kind: 60,
+                bytes: 62,
+                outcome: "partial-read".into(),
+                payload: String::new(),
+            })),
+            Record::Trace(Box::new(TraceEvent {
+                seq: 0,
+                at: 64,
+                scope: Scope::App,
+                phase: Phase::Point,
+                level: TraceLevel::Boundary,
+                name: "list.action".into(),
+                span: 56,
+                turn: 63,
+                effect_id: 0,
+                kind: 0,
+                bytes: 13,
+                outcome: "".into(),
+                payload: r#"{"value":{"Add":"Résumé"}}"#.into(),
+            })),
             Record::Span(SpanRecord {
                 span: Span::Sync,
                 start: 64,
@@ -1712,7 +1801,7 @@ pub(crate) mod tests {
             assert!(encode_into(record, &mut buffer[..cut]).is_none());
             assert!(decode(&buffer[..cut]).is_none());
         }
-        buffer[2] = 200;
+        buffer[4] = 200;
         assert!(decode(&buffer[..len]).is_none());
     }
 

@@ -34,7 +34,10 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// Built at finalize; see schema.sql.
 const DEFERRED_INDEXES: &str =
     "CREATE INDEX IF NOT EXISTS allocations_by_address ON allocations (address, ts_ns)";
-const SCHEMA_VERSION: u32 = 3;
+const SCHEMA_VERSION: u32 = 4;
+/// The version of the `trace` table's meaning: its columns, and what each
+/// name records. See docs/observatory.adoc.
+const TRACE_VERSION: u32 = 1;
 const WAIT: Duration = Duration::from_millis(50);
 /// The most detail chunks (4 MiB) one transaction writes, so the summary
 /// lane, samples and gaps are committed often even under a backlog.
@@ -97,6 +100,38 @@ pub(crate) fn spawn(config: Config, shared: Arc<Shared>) -> Result<Running, Stri
     }
 }
 
+/// Records one thread lost in one family, for a `gaps` row.
+struct Gap {
+    thread: u32,
+    family: Family,
+    lost: u64,
+    /// `work::ticks()` of the first and last loss.
+    first: u64,
+    last: u64,
+    /// The first and last `seq` lost, for the trace.
+    seqs: Option<(u64, u64)>,
+}
+
+/// A hash of the running executable, which holds the app and the host:
+/// FNV-1a, 64 bits, in hexadecimal. It tells two builds apart; it is not
+/// a signature.
+fn build_hash() -> Option<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(std::env::current_exe().ok()?).ok()?;
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut buffer = vec![0u8; 1 << 16];
+    loop {
+        let read = file.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        for &byte in &buffer[..read] {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    Some(format!("fnv1a64-{hash:016x}"))
+}
+
 /// Raw performance-counter ticks to capture nanoseconds.
 #[derive(Clone, Copy)]
 struct Clock {
@@ -132,6 +167,11 @@ use V::{I, Null, T};
 
 fn u(value: u64) -> V<'static> {
     I(value as i64)
+}
+
+/// Text, or NULL when there is none.
+fn text(value: &str) -> V<'_> {
+    if value.is_empty() { Null } else { T(value) }
 }
 
 fn opt(value: Option<i64>) -> V<'static> {
@@ -170,7 +210,7 @@ struct Statements {
     spec_step: Stmt,
     spec_step_work: Stmt,
     spec_step_span: Stmt,
-    effect: Stmt,
+    trace: Stmt,
     span: Stmt,
     input: Stmt,
     message: Stmt,
@@ -229,6 +269,7 @@ impl Statements {
                 "turns",
                 &[
                     "id",
+                    "seq",
                     "thread_id",
                     "tick_id",
                     "kind",
@@ -302,17 +343,24 @@ impl Statements {
                  VALUES (?1, ?2, ?3, ?4) ON CONFLICT (step_id, span) DO UPDATE SET \
                  total_ns = total_ns + excluded.total_ns, calls = calls + excluded.calls",
             )?,
-            effect: insert(
-                "effects",
+            trace: insert(
+                "trace",
                 &[
-                    "thread_id",
+                    "seq",
+                    "ts_ns",
+                    "thread",
+                    "scope",
+                    "phase",
+                    "name",
+                    "span",
+                    "payload",
+                    "level",
+                    "turn_id",
                     "effect_id",
                     "kind",
-                    "event",
-                    "ts_ns",
+                    "kind_name",
                     "bytes",
                     "outcome",
-                    "turn_id",
                 ],
             )?,
             span: insert(
@@ -465,7 +513,15 @@ impl Statements {
             )?,
             gap: insert(
                 "gaps",
-                &["thread_id", "family", "lost", "first_ns", "last_ns"],
+                &[
+                    "thread_id",
+                    "family",
+                    "lost",
+                    "first_ns",
+                    "last_ns",
+                    "first_seq",
+                    "last_seq",
+                ],
             )?,
             sample: insert(
                 "samples",
@@ -683,6 +739,18 @@ impl Writer {
             ("path", config.path.display().to_string()),
             ("clean_shutdown", "0".into()),
             ("final_state", "recording".into()),
+            ("trace_version", TRACE_VERSION.to_string()),
+            ("trace_detail", config.trace.name().into()),
+            ("trace_payloads", config.payloads.name().into()),
+            (
+                "trace_full_buffer",
+                if config.wait_when_full {
+                    "wait"
+                } else {
+                    "drop"
+                }
+                .into(),
+            ),
         ];
         for (key, value) in &entries {
             put(&mut self.stmts.metadata, &[T(key), T(value)])?;
@@ -757,6 +825,15 @@ impl Writer {
     }
 
     fn run(mut self) -> Option<String> {
+        // Hashing the executable takes a few milliseconds, so it is done
+        // here, after the app was told the recorder is ready.
+        if let Some(hash) = build_hash() {
+            let written =
+                self.transaction(|w| put(&mut w.stmts.metadata, &[T("app_build"), T(&hash)]));
+            if let Err(error) = written {
+                self.fail(error);
+            }
+        }
         let mut pressed = false;
         loop {
             let waited = Instant::now();
@@ -814,8 +891,8 @@ impl Writer {
                 for chunk in &chunks {
                     w.insert_chunk(chunk, &mut tally)?;
                 }
-                for &(thread, family, lost, first, last) in gaps.iter().chain(&stranded) {
-                    w.insert_gap(thread, family, lost, first, last)?;
+                for gap in gaps.iter().chain(&stranded) {
+                    w.insert_gap(gap)?;
                     tally.rows += 1;
                 }
                 Ok(tally)
@@ -858,12 +935,19 @@ impl Writer {
     }
 
     /// Producer losses since the last call, as gap rows.
-    fn losses(&self) -> Vec<(u32, Family, u64, u64, u64)> {
+    fn losses(&self) -> Vec<Gap> {
         let mut gaps = Vec::new();
         for entry in self.shared.threads() {
             for (loss, &family) in entry.take_losses().iter().zip(Family::ALL) {
                 if loss.lost > 0 {
-                    gaps.push((entry.id, family, loss.lost, loss.first, loss.last));
+                    gaps.push(Gap {
+                        thread: entry.id,
+                        family,
+                        lost: loss.lost,
+                        first: loss.first,
+                        last: loss.last,
+                        seqs: (family == Family::Trace).then_some((loss.first_seq, loss.last_seq)),
+                    });
                 }
             }
         }
@@ -872,14 +956,21 @@ impl Writer {
 
     /// Records still in threads' own chunks at stop, which the stopping
     /// thread could not reach. They are lost; say so.
-    fn stranded(&mut self, at: u64) -> Vec<(u32, Family, u64, u64, u64)> {
+    fn stranded(&mut self, at: u64) -> Vec<Gap> {
         let mut gaps = Vec::new();
         for entry in self.shared.threads() {
             let (counts, since) = entry.take_pending();
             for (&count, &family) in counts.iter().zip(Family::ALL) {
                 if count > 0 {
                     self.unflushed[family as usize] += u64::from(count);
-                    gaps.push((entry.id, family, u64::from(count), since, at));
+                    gaps.push(Gap {
+                        thread: entry.id,
+                        family,
+                        lost: u64::from(count),
+                        first: since,
+                        last: at,
+                        seqs: None,
+                    });
                 }
             }
         }
@@ -1000,6 +1091,7 @@ impl Writer {
                 &mut s.turn,
                 &[
                     u(k.id),
+                    u(k.seq),
                     t,
                     u(k.tick),
                     T(k.kind.name()),
@@ -1112,23 +1204,33 @@ impl Writer {
                 }
                 return Ok(1 + (step.work.len() + step.spans.len()) as u64);
             }
-            Record::Effect(e) => put(
-                &mut s.effect,
-                &[
-                    t,
-                    I(e.effect_id.into()),
-                    I(e.kind.into()),
-                    T(e.event.name()),
-                    I(c.at(e.at)),
-                    u(e.bytes),
-                    if e.outcome.is_empty() {
-                        Null
-                    } else {
-                        T(e.outcome)
-                    },
-                    u(e.turn),
-                ],
-            )?,
+            Record::Trace(e) => {
+                let kind_name = if e.name == "service.command" {
+                    super::trace::command_name(e.kind)
+                } else {
+                    super::trace::kind_name(e.kind)
+                };
+                put(
+                    &mut s.trace,
+                    &[
+                        u(e.seq),
+                        I(c.at(e.at)),
+                        t,
+                        T(e.scope.name()),
+                        T(e.phase.name()),
+                        T(&e.name),
+                        if e.span == 0 { Null } else { u(e.span) },
+                        text(&e.payload),
+                        T(e.level.name()),
+                        u(e.turn),
+                        I(e.effect_id.into()),
+                        I(e.kind.into()),
+                        text(&kind_name),
+                        u(e.bytes),
+                        text(&e.outcome),
+                    ],
+                )?
+            }
             Record::Span(k) => put(
                 &mut s.span,
                 &[
@@ -1321,23 +1423,22 @@ impl Writer {
         Ok(1)
     }
 
-    fn insert_gap(
-        &mut self,
-        thread: u32,
-        family: Family,
-        lost: u64,
-        first: u64,
-        last: u64,
-    ) -> Result<(), String> {
+    fn insert_gap(&mut self, gap: &Gap) -> Result<(), String> {
         let c = self.clock;
+        let (first_seq, last_seq) = match gap.seqs {
+            Some((first, last)) => (u(first), u(last)),
+            None => (Null, Null),
+        };
         put(
             &mut self.stmts.gap,
             &[
-                I(thread.into()),
-                T(family.name()),
-                u(lost),
-                I(c.at(first)),
-                I(c.at(last)),
+                I(gap.thread.into()),
+                T(gap.family.name()),
+                u(gap.lost),
+                I(c.at(gap.first)),
+                I(c.at(gap.last)),
+                first_seq,
+                last_seq,
             ],
         )
     }
@@ -1495,6 +1596,7 @@ impl Writer {
                 ("foreign_key_violations", violations.to_string()),
                 ("corrupt_chunks", w.corrupt_chunks.to_string()),
                 ("writer_priority_raised", w.pressured.to_string()),
+                ("trace_last_seq", w.shared.numbered().to_string()),
                 ("deferred_indexes", deferred.into()),
             ];
             for (key, value) in &entries {

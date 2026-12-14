@@ -80,9 +80,13 @@ CREATE TABLE ticks (
 );
 CREATE INDEX ticks_by_start ON ticks (start_ns);
 
--- One Roc turn. effect_id is set for effect answers.
+-- One Roc turn. effect_id is set for effect answers. seq is the trace.seq
+-- of the turn's 'begin' record, 0 when the trace lost it; start_ns to
+-- end_ns is the Roc call alone, and the trace's 'end' follows the host
+-- applying what the call returned.
 CREATE TABLE turns (
     id INTEGER PRIMARY KEY,
+    seq INTEGER NOT NULL,
     thread_id INTEGER NOT NULL REFERENCES threads (id),
     tick_id INTEGER NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('mount', 'event', 'files', 'effect-answer', 'opportunity', 'private')),
@@ -140,21 +144,114 @@ CREATE TABLE findings (
 );
 CREATE INDEX findings_by_sync ON findings (sync_id);
 
--- Effect lifecycle events. Queue wait, run time and delivery latency are
--- differences between events of one effect_id.
-CREATE TABLE effects (
-    id INTEGER PRIMARY KEY,
-    thread_id INTEGER NOT NULL REFERENCES threads (id),
+-- The trace: every crossing between the app and the host, in order.
+--
+-- seq is the order. One counter numbers the records from 1 as each takes
+-- effect, on whichever thread, so a lower seq happened first; ts_ns is
+-- data for cost queries and never the order. A missing seq is a record
+-- the recorder lost (gaps, family 'trace', says how many and why), so a
+-- reader that finds no hole has every record up to the last one. The last
+-- record of a run is the point 'run.end'; a trace without it was cut
+-- short.
+--
+-- phase 'begin' and 'end' bracket work that takes time and 'point' is an
+-- instant. On an 'end', span is the seq of its 'begin'. On other records
+-- span is the seq of the 'begin' they happened inside, or NULL.
+--
+-- scope 'host' records are the platform's, and 'app' records are the ones
+-- the app added with Trace.event, under the app's own names. level is
+-- 'boundary' for crossings between app and host and 'debug' for the
+-- host's internal steps (metadata trace_detail says which were kept).
+--
+-- payload is a JSON object or NULL. Facts the host made (ids, counts,
+-- kinds) are always in it. Data from the app or its user is in it as
+-- metadata trace_payloads says: 'full' as it was (bytes in hexadecimal),
+-- 'hashed' as {"len", "hash"}, 'none' left out.
+--
+-- turn_id is the turns.id (on the UI thread) or worker job id the record
+-- belongs to, effect_id and kind the effect it is about, each 0 for none.
+CREATE TABLE trace (
+    seq INTEGER PRIMARY KEY,
+    ts_ns INTEGER NOT NULL,
+    thread INTEGER NOT NULL REFERENCES threads (id),
+    scope TEXT NOT NULL CHECK (scope IN ('host', 'app')),
+    phase TEXT NOT NULL CHECK (phase IN ('begin', 'end', 'point')),
+    name TEXT NOT NULL,
+    span INTEGER,
+    payload TEXT,
+    level TEXT NOT NULL CHECK (level IN ('boundary', 'debug')),
+    turn_id INTEGER NOT NULL,
     effect_id INTEGER NOT NULL,
     kind INTEGER NOT NULL,
-    event TEXT NOT NULL CHECK (event IN ('requested', 'queued', 'started', 'progress', 'completed', 'delivered', 'cancelled', 'timed-out')),
-    ts_ns INTEGER NOT NULL,
+    kind_name TEXT,
     bytes INTEGER NOT NULL,
-    outcome TEXT,
-    turn_id INTEGER NOT NULL
+    outcome TEXT
 );
-CREATE INDEX effects_by_effect ON effects (effect_id, ts_ns);
-CREATE INDEX effects_by_ts ON effects (ts_ns);
+CREATE INDEX trace_by_effect ON trace (effect_id, seq) WHERE effect_id <> 0;
+CREATE INDEX trace_by_name ON trace (name, seq);
+CREATE INDEX trace_by_turn ON trace (turn_id, seq) WHERE turn_id <> 0;
+
+-- What a reader of the trace needs to know about the run: the version of
+-- the trace's meaning, the app and a hash of the executable that ran (it
+-- holds the app and the host), the host's version, which records were
+-- kept ('boundary' or 'debug'), what payloads hold ('full', 'hashed' or
+-- 'none'), and whether a full buffer made producers wait or drop.
+--
+-- Three more rows say whether the trace is whole, so a query that reads
+-- only some of its rows can still tell: last_seq is the highest seq
+-- written, lost is how many numbers up to it have no row, and ending is
+-- the run.end record's ending ('exit' or 'crash'), or 'none' while the
+-- app runs and after a run that was cut short. A whole trace has lost 0
+-- and an ending other than 'none'.
+CREATE VIEW trace_meta (key, value) AS
+SELECT
+    CASE key
+        WHEN 'app_name' THEN 'app'
+        WHEN 'host_version' THEN 'host_build'
+        WHEN 'trace_detail' THEN 'detail'
+        WHEN 'trace_payloads' THEN 'payloads'
+        WHEN 'trace_full_buffer' THEN 'full_buffer'
+        ELSE key
+    END,
+    value
+FROM metadata
+WHERE key IN ('trace_version', 'app_name', 'app_build', 'host_version',
+              'trace_detail', 'trace_payloads', 'trace_full_buffer')
+UNION ALL
+SELECT 'last_seq', CAST(ifnull(max(seq), 0) AS TEXT) FROM trace
+UNION ALL
+SELECT 'lost', CAST(ifnull(max(seq), 0) - count(*) AS TEXT) FROM trace
+UNION ALL
+SELECT 'ending', ifnull(
+    (SELECT json_extract(payload, '$.ending') FROM trace
+     WHERE name = 'run.end' AND seq = (SELECT max(seq) FROM trace)),
+    'none');
+
+-- Effect lifecycle events, read from the trace. Queue wait, run time and
+-- delivery latency are differences between events of one effect_id. A
+-- run is 'started' at its begin and 'completed' at its end; a run that
+-- was evicted to be started again is not an event here.
+CREATE VIEW effects AS
+SELECT
+    seq AS id,
+    thread AS thread_id,
+    effect_id,
+    kind,
+    kind_name,
+    CASE name
+        WHEN 'effect.run' THEN CASE phase WHEN 'begin' THEN 'started' ELSE 'completed' END
+        ELSE substr(name, 8)
+    END AS event,
+    ts_ns,
+    bytes,
+    outcome,
+    turn_id,
+    seq
+FROM trace
+WHERE scope = 'host'
+  AND name IN ('effect.requested', 'effect.queued', 'effect.run', 'effect.progress',
+               'effect.completed', 'effect.delivered', 'effect.cancelled', 'effect.timed-out')
+  AND NOT (name = 'effect.run' AND phase = 'end' AND outcome IN ('evicted', 'abandoned'));
 
 -- Timed phases on any thread (work::Span). arg is the message id for
 -- 'message' spans and the effect id for job spans.
@@ -443,12 +540,15 @@ CREATE TABLE spec_step_spans (
     PRIMARY KEY (step_id, span)
 ) WITHOUT ROWID;
 
--- Records the buffer refused. Every loss is counted here.
+-- Records the buffer refused. Every loss is counted here. For the trace
+-- family first_seq and last_seq are the first and last trace.seq lost.
 CREATE TABLE gaps (
     id INTEGER PRIMARY KEY,
     thread_id INTEGER NOT NULL REFERENCES threads (id),
     family TEXT NOT NULL,
     lost INTEGER NOT NULL,
     first_ns INTEGER NOT NULL,
-    last_ns INTEGER NOT NULL
+    last_ns INTEGER NOT NULL,
+    first_seq INTEGER,
+    last_seq INTEGER
 );

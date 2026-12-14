@@ -88,6 +88,19 @@ pub(super) fn run(window: OwnedWindow, plan_path: &Path) -> Result<()> {
             || steps
                 .peek()
                 .is_some_and(|next| next.command == "expect-exit");
+        if crate::observe::trace::on() {
+            // The trace says which step of the spec drove what follows.
+            let args: Vec<String> = step.args.iter().map(|arg| (*arg).to_owned()).collect();
+            crate::observe::trace::point("spec.step")
+                .payload(
+                    crate::observe::json::Object::new()
+                        .num("line", step.line as u64)
+                        .num("column", step.column as u64)
+                        .text("command", step.command)
+                        .texts("args", &args),
+                )
+                .emit();
+        }
         // An expect-work step reads the work done since the previous
         // step began: its input, sync and the pump that followed. An
         // await-work right after another step extends that step, so the

@@ -7,6 +7,7 @@ use crate::display_preferences::DisplaySettings;
 use crate::effects::{Effects, SpecOptions};
 use crate::media_query::MediaSnapshot;
 use crate::modal;
+use crate::observe::trace;
 use crate::raster_bridge::{Attachment, Bridge as RasterBridge, Update as RasterUpdate};
 use crate::surfaces::{OwnedWindow, SpecSurface, SurfaceRegistry};
 use crate::taskbar::native::Taskbar;
@@ -351,7 +352,9 @@ impl App {
         if let Some(turn) = turn {
             turn.finish(output.len());
         }
-        app.apply(&output)?;
+        let applied = app.apply(&output);
+        recording::end_turn(applied.is_ok());
+        applied?;
         app.drain_private()?;
         if !driven {
             app.executor.promote_to_engine_thread(app.pump.0)?;
@@ -364,11 +367,15 @@ impl App {
     }
 
     pub(super) fn open_batch(&mut self) {
+        if trace::debug() && !self.batch.is_open() {
+            trace::point("batch.open").debug().emit();
+        }
         self.batch.open();
     }
 
     fn collect_incoming(&mut self) {
         while let Ok(event) = self.incoming.try_recv() {
+            note_queued(&self.effects, &event, "incoming");
             self.pending_events.push_back(QueuedEvent::plain(event));
         }
     }
@@ -383,23 +390,33 @@ impl App {
     fn pop_next_queued_event(&mut self) -> Option<QueuedEvent> {
         // Private turns always precede incoming events, preserving `drain_private`.
         if let Some(event) = self.private.pop_front() {
+            note_taken("private");
             return Some(QueuedEvent::plain(event));
         }
         if let Some(generation) = self.opportunity.take() {
             let mut payload = vec![255];
             payload.extend_from_slice(&generation.to_le_bytes());
+            note_taken("opportunity");
             return Some(QueuedEvent::plain(effect_event(payload)));
         }
         self.collect_incoming();
         if let Some(queued) = self.pending_events.pop_front() {
+            note_taken("queue");
             return Some(queued);
         }
-        self.next_surface_input_event().map(QueuedEvent::plain)
+        let input = self.next_surface_input_event().map(QueuedEvent::plain);
+        if input.is_some() {
+            note_taken("input");
+        }
+        input
     }
 
     fn enqueue_event(&mut self, queued: QueuedEvent) {
-        self.pending_events.push_back(queued);
+        // Wake first, so the trace never shows an event waiting on a
+        // stopped pump: nothing runs between the two.
         self.wake();
+        note_queued(&self.effects, &queued.event, "direct");
+        self.pending_events.push_back(queued);
     }
 
     fn enqueue_and_step(&mut self, queued: QueuedEvent) -> Result<()> {
@@ -442,7 +459,7 @@ impl App {
                 self.close_batch_and_flush(true)?;
             }
             if !self.private.is_empty() && !self.batch.is_open() {
-                self.batch.open();
+                self.open_batch();
             }
             let Some(next) = self.pop_next_queued_event() else {
                 self.close_batch_and_flush(true)?;
@@ -512,7 +529,9 @@ impl App {
         match self.executor.begin_turn(queued.event, observe_turn_id) {
             Ok(result) => Ok(result),
             Err(err) => {
-                self.in_flight.take();
+                if let Some(turn) = self.in_flight.take().and_then(|meta| meta.turn_scope) {
+                    turn.fail();
+                }
                 self.pump_state = PumpState::Idle;
                 Err(err)
             }
@@ -538,6 +557,18 @@ impl App {
         }
 
         let command_bytes = completion.output.as_ref().map_or(0, Vec::len);
+        if trace::debug() {
+            // InFlight to Applying: the Roc call returned.
+            trace::point("turn.returned")
+                .debug()
+                .bytes(command_bytes as u64)
+                .outcome(if completion.output.is_ok() {
+                    "ok"
+                } else {
+                    "failed"
+                })
+                .emit();
+        }
         if let Some(turn_scope) = meta.turn_scope {
             if meta.is_remote {
                 turn_scope.finish_remote(
@@ -566,6 +597,9 @@ impl App {
             self.user_gesture_depth = self.user_gesture_depth.saturating_sub(1);
         }
 
+        // Applying to Idle: the turn's results are applied, and its span
+        // in the trace ends.
+        recording::end_turn(result.is_ok());
         self.pump_state = PumpState::Idle;
         result
     }
@@ -583,6 +617,16 @@ impl App {
     }
 
     fn close_batch_and_flush(&mut self, allow_flush: bool) -> Result<()> {
+        if trace::debug() && self.batch.is_open() {
+            trace::point("batch.close")
+                .debug()
+                .payload(
+                    crate::observe::json::Object::new()
+                        .bool("flush", allow_flush && !self.exited())
+                        .bool("unsynced", self.unsynced),
+                )
+                .emit();
+        }
         self.batch.close();
         if allow_flush && !self.exited() {
             if self.unsynced {
@@ -724,6 +768,12 @@ impl App {
         if !self.pump_armed {
             // SAFETY: The pump HWND lives as long as the app.
             self.pump_armed = unsafe { SetTimer(self.pump.0, PUMP, PUMP_MS, None) } != 0;
+            if trace::debug() {
+                trace::point("pump.arm")
+                    .debug()
+                    .outcome(if self.pump_armed { "armed" } else { "failed" })
+                    .emit();
+            }
         }
     }
 
@@ -757,6 +807,21 @@ impl App {
             // SAFETY: The pump HWND and its timer id belong to this thread.
             unsafe { KillTimer(self.pump.0, PUMP) };
             self.pump_armed = false;
+            if trace::debug() {
+                // What `busy` read as it let the timer stop.
+                trace::point("pump.disarm")
+                    .debug()
+                    .payload(
+                        crate::observe::json::Object::new()
+                            .num("pending", self.pending_events.len() as u64)
+                            .num("private", self.private.len() as u64)
+                            .bool("effects_idle", self.effects.idle())
+                            .bool("unsynced", self.unsynced)
+                            .bool("batch_open", self.batch.is_open())
+                            .bool("exited", self.exited()),
+                    )
+                    .emit();
+            }
         }
     }
 
@@ -798,6 +863,7 @@ impl App {
                 14 => {
                     let id = reader.u32()?;
                     self.gesture_effect_ids.remove(&id);
+                    // `cancel` records the command in the trace.
                     self.effects.cancel(id);
                     self.dialogs.retain(|dialog| dialog.ask_id() != Some(id));
                 }
@@ -844,7 +910,18 @@ impl App {
                         handles.push(reader.u64()?);
                     }
                     let len = reader.u32()? as usize;
-                    let mut body = Reader::new(reader.raw(len)?);
+                    let request = reader.raw(len)?;
+                    let mut body = Reader::new(request);
+                    // `Effects::start` records the requests it serves; the
+                    // window serves these itself.
+                    if matches!(kind, 59 | 60)
+                        || kind == crate::effects::SAVE_FILE_KIND
+                        || kind == crate::effects::CANVAS_EXPORT_PNG_KIND
+                        || kind == crate::effects::CANVAS_COPY_IMAGE_KIND
+                        || crate::print::is_print_service_kind(kind)
+                    {
+                        self.effects.note_request(id, kind, handles.len(), request);
+                    }
                     if matches!(kind, 59 | 60) {
                         let owner = self
                             .surface
@@ -925,7 +1002,36 @@ impl App {
                         handles.push(reader.u64()?);
                     }
                     let len = reader.u32()? as usize;
-                    let mut body = Reader::new(reader.raw(len)?);
+                    let command = reader.raw(len)?;
+                    let mut body = Reader::new(command);
+                    if kind == trace::APP_EVENT_KIND {
+                        // `Trace.event`: the app's own record of what this
+                        // turn did, in the turn's span. Nothing else happens.
+                        if !handles.is_empty() {
+                            return Err("a trace event takes no handles".into());
+                        }
+                        let name = body.string()?.to_owned();
+                        let value = body.string()?;
+                        recording::app_event(name, value);
+                        if !body.done() {
+                            return Err("trailing bytes in a trace event".into());
+                        }
+                        if let Some(commands) = &mut commands {
+                            commands.add(opcode, start.len() - reader.rest().len());
+                        }
+                        continue;
+                    }
+                    if trace::on() {
+                        trace::point("service.command")
+                            .effect(0, kind)
+                            .bytes(command.len() as u64)
+                            .payload(
+                                crate::observe::json::Object::new()
+                                    .num("handles", handles.len() as u64)
+                                    .data_bytes("body", command),
+                            )
+                            .emit();
+                    }
                     match kind {
                         63 => {
                             if handles.len() != 1 {
@@ -1408,6 +1514,19 @@ impl App {
 
     fn finish_exit(&mut self) {
         if self.exited() {
+            if trace::debug() && !self.quit_posted {
+                // What the exit discards unanswered.
+                trace::point("pump.exit")
+                    .debug()
+                    .payload(
+                        crate::observe::json::Object::new()
+                            .num("pending", self.pending_events.len() as u64)
+                            .num("private", self.private.len() as u64)
+                            .bool("in_flight", self.pump_state != PumpState::Idle)
+                            .bool("effects_idle", self.effects.idle()),
+                    )
+                    .emit();
+            }
             if let Some(tray) = &mut self.tray {
                 tray.shutdown();
             }
@@ -2160,6 +2279,50 @@ fn full_sync() -> bool {
 /// raster binding read listeners, so a turn with one still syncs at once.
 const LISTEN: u8 = 11;
 
+/// Trace: `event` joined the queue of turns to run, from `source`. An
+/// effect's answer joining it is a boundary record, `effect.answered`:
+/// every answer the app is handed passes here first, whichever service
+/// made it. The queueing of any event is a debug record.
+#[inline]
+fn note_queued(effects: &Effects, event: &Event, source: &'static str) {
+    if !trace::on() {
+        return;
+    }
+    let answer = recording::answer_of(event);
+    if let Some((id, bytes, ends)) = answer {
+        trace::point("effect.answered")
+            .effect(id, effects.kind_of(id).unwrap_or(0))
+            .bytes(bytes as u64)
+            .outcome(if ends { "final" } else { "progress" })
+            .emit();
+    }
+    if trace::debug() {
+        let (node, handler) = match event {
+            Event::Turn { node, handler, .. } | Event::Files { node, handler, .. } => {
+                (*node, *handler)
+            }
+        };
+        trace::point("event.queued")
+            .debug()
+            .effect(answer.map_or(0, |(id, ..)| id), 0)
+            .outcome(source)
+            .payload(
+                crate::observe::json::Object::new()
+                    .num("node", node.into())
+                    .num("handler", handler.into()),
+            )
+            .emit();
+    }
+}
+
+/// Debug trace: the pump took the next turn's event from `source`.
+#[inline]
+fn note_taken(source: &'static str) {
+    if trace::debug() {
+        trace::point("event.taken").debug().outcome(source).emit();
+    }
+}
+
 fn effect_event(payload: Vec<u8>) -> Event {
     Event::Turn {
         node: EFFECT_NODE,
@@ -2492,6 +2655,11 @@ fn install_panic_hook() {
                     level: crate::observe::LogLevel::Crash,
                     text: format!("host panic: {info}"),
                 });
+                trace::point("host.panic")
+                    .payload(
+                        crate::observe::json::Object::new().data_text("text", &info.to_string()),
+                    )
+                    .emit();
             }
             previous(info);
             if cfg!(panic = "abort") || crate::abi::on_main_thread() {

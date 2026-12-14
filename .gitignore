@@ -12,6 +12,7 @@
 /tests/accessibility/progress/build/
 /tests/accessibility/virtual-grid/build/
 /tests/native-input/build/
+/tests/trace-fixture/build/
 /tests/cmd-ungranted/build/
 /tests/desktop-features/build/
 /tests/variants-fixture/build/

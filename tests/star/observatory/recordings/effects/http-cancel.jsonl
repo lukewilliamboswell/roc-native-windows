@@ -1,0 +1,17 @@
+{"seq":10,"name":"effect.requested","phase":"point","id":1,"outcome":null,"ending":null,"lost":0}
+{"seq":11,"name":"effect.completed","phase":"point","id":1,"outcome":"ok","ending":null,"lost":0}
+{"seq":12,"name":"effect.requested","phase":"point","id":2,"outcome":null,"ending":null,"lost":0}
+{"seq":14,"name":"effect.answered","phase":"point","id":1,"outcome":"final","ending":null,"lost":0}
+{"seq":18,"name":"effect.delivered","phase":"point","id":1,"outcome":"final","ending":null,"lost":0}
+{"seq":20,"name":"effect.requested","phase":"point","id":3,"outcome":null,"ending":null,"lost":0}
+{"seq":37,"name":"effect.requested","phase":"point","id":4,"outcome":null,"ending":null,"lost":0}
+{"seq":38,"name":"effect.completed","phase":"point","id":4,"outcome":"ok","ending":null,"lost":0}
+{"seq":39,"name":"effect.cancelled","phase":"point","id":2,"outcome":null,"ending":null,"lost":0}
+{"seq":40,"name":"effect.requested","phase":"point","id":5,"outcome":null,"ending":null,"lost":0}
+{"seq":41,"name":"effect.cancelled","phase":"point","id":3,"outcome":null,"ending":null,"lost":0}
+{"seq":43,"name":"effect.answered","phase":"point","id":4,"outcome":"final","ending":null,"lost":0}
+{"seq":47,"name":"effect.delivered","phase":"point","id":4,"outcome":"final","ending":null,"lost":0}
+{"seq":49,"name":"effect.requested","phase":"point","id":6,"outcome":null,"ending":null,"lost":0}
+{"seq":62,"name":"effect.cancelled","phase":"point","id":5,"outcome":null,"ending":null,"lost":0}
+{"seq":63,"name":"effect.cancelled","phase":"point","id":6,"outcome":null,"ending":null,"lost":0}
+{"seq":73,"name":"run.end","phase":"point","id":0,"outcome":null,"ending":"exit","lost":0}

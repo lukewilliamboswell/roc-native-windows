@@ -107,7 +107,7 @@ ORDER BY r.second;
 --    worker job is named by the effect whose 'started' row ran under its
 --    id; 'outside' is allocation outside any turn or job.
 WITH
-wanted (family) AS (SELECT 'alloc_totals' UNION ALL SELECT 'turns' UNION ALL SELECT 'effects'),
+wanted (family) AS (SELECT 'alloc_totals' UNION ALL SELECT 'turns' UNION ALL SELECT 'trace'),
 evidence AS (
     SELECT
         CASE
@@ -240,7 +240,7 @@ ORDER BY r.alloc_bytes + r.bytes_copied DESC;
 --    again at an address without an end in between, which means lost
 --    allocation rows: check gaps.
 WITH
-wanted (family) AS (SELECT 'allocations' UNION ALL SELECT 'turns' UNION ALL SELECT 'effects'),
+wanted (family) AS (SELECT 'allocations' UNION ALL SELECT 'turns' UNION ALL SELECT 'trace'),
 evidence AS (
     SELECT
         CASE

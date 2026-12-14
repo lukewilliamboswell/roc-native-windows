@@ -151,8 +151,16 @@ pub(super) fn effect_requested() {
 
 /// One Roc turn being timed: open it before the engine call and `finish`
 /// it with the command bytes the turn returned.
+///
+/// In the trace a turn is a `begin` when it is opened and an `end` once
+/// the host has applied what the turn returned (`end_turn`), so the
+/// effects the turn asked for, the commands it sent and the events the
+/// app recorded all fall inside the turn's span. The `turns` row keeps
+/// timing the Roc call alone.
 pub(super) struct TurnScope {
     id: u64,
+    /// The trace `seq` of the turn's `begin`.
+    seq: u64,
     tick: u64,
     kind: TurnKind,
     start: u64,
@@ -182,6 +190,33 @@ pub(super) fn turn(event: Option<&Event>, coalesced: bool) -> Option<TurnScope> 
 #[inline]
 pub(super) fn turn_remote(event: Option<&Event>, coalesced: bool) -> Option<TurnScope> {
     observe::on().then(|| open_turn(event, coalesced, false))
+}
+
+/// Whether an effect answer's payload is the effect's last. A service
+/// answer is `[32, ends, ...]`; anything else answers once.
+fn answer_ends(payload: &[u8]) -> bool {
+    payload.first() != Some(&32) || payload.get(1) == Some(&1)
+}
+
+/// The effect `event` answers, with the answer's size and whether it is
+/// the effect's last. `None` for an event that answers no effect.
+pub(super) fn answer_of(event: &Event) -> Option<(u32, usize, bool)> {
+    let (node, handler, payload) = match event {
+        Event::Turn {
+            node,
+            handler,
+            payload,
+        } => (*node, *handler, payload.as_slice()),
+        Event::Files {
+            node,
+            handler,
+            record,
+            ..
+        } => (*node, *handler, record.as_slice()),
+    };
+    let private = payload.first() == Some(&255) || payload == [254];
+    (node == EFFECT_NODE && handler != 0 && !private)
+        .then(|| (handler, payload.len(), answer_ends(payload)))
 }
 
 #[cold]
@@ -220,8 +255,34 @@ fn open_turn(event: Option<&Event>, coalesced: bool, local: bool) -> TurnScope {
     };
     let answer = kind == TurnKind::EffectAnswer;
     let id = observe::next_id();
+    let ends = answer && answer_ends(payload);
+    let seq = {
+        let mut facts = observe::json::Object::new().text("kind", kind.name());
+        if kind != TurnKind::Mount {
+            facts = facts
+                .num("node", node.into())
+                .num("handler", handler.into())
+                .bool("coalesced", coalesced);
+        }
+        if answer {
+            facts = facts.bool("ends", ends);
+        }
+        observe::trace::begin("turn")
+            .turn(id)
+            .span(0)
+            .effect(if answer { handler } else { 0 }, 0)
+            .bytes(payload.len() as u64)
+            .payload(facts.data_bytes("payload", payload))
+            .emit()
+    };
+    if local {
+        // The window thread runs this turn itself: what it records until
+        // the turn ends is inside it.
+        observe::trace::enter_turn(seq, id);
+    }
     TurnScope {
         id,
+        seq,
         tick: current_tick(),
         kind,
         start: ticks(),
@@ -230,8 +291,7 @@ fn open_turn(event: Option<&Event>, coalesced: bool, local: bool) -> TurnScope {
         effect_id: if answer { handler } else { 0 },
         effect_kind: 0,
         payload_bytes: payload.len() as u32,
-        // A service answer is [32, ends, ...]; anything else answers once.
-        ends: answer && (payload.first() != Some(&32) || payload.get(1) == Some(&1)),
+        ends,
         alloc: AllocTotals::now(),
         coalesced,
         outer_turn: if local {
@@ -254,9 +314,29 @@ impl TurnScope {
         (self.kind == TurnKind::EffectAnswer).then_some(self.effect_id)
     }
 
-    /// Name the answered effect's kind for its `delivered` row.
+    /// Name the answered effect's kind, and record the delivery: the
+    /// answer has been handed to the app. `final` ends the effect and
+    /// `progress` does not.
     pub(super) fn set_effect_kind(&mut self, kind: Option<u16>) {
         self.effect_kind = kind.unwrap_or(0);
+        observe::trace::point("effect.delivered")
+            .turn(self.id)
+            .span(self.seq)
+            .effect(self.effect_id, self.effect_kind)
+            .bytes(u64::from(self.payload_bytes))
+            .outcome(if self.ends { "final" } else { "progress" })
+            .emit();
+    }
+
+    /// The turn could not be started: its span ends here.
+    #[cold]
+    pub(super) fn fail(self) {
+        observe::set_current_turn(self.outer_turn);
+        observe::trace::end("turn", self.seq)
+            .turn(self.id)
+            .outcome("not-started")
+            .emit();
+        observe::trace::enter_turn(0, 0);
     }
 
     /// The turn returned `command_bytes` of view commands on the UI thread.
@@ -279,8 +359,12 @@ impl TurnScope {
 
     #[cold]
     fn emit_finished(self, command_bytes: usize, end: u64, alloc: AllocTotals) {
+        // The host applies the turn's results next, inside its span.
+        observe::trace::enter_turn(self.seq, self.id);
+        ENDING_TURN.with(|turn| turn.set((self.seq, self.id, command_bytes as u64)));
         observe::emit(Record::Turn(observe::Turn {
             id: self.id,
+            seq: self.seq,
             tick: self.tick,
             kind: self.kind,
             start: self.start,
@@ -300,19 +384,52 @@ impl TurnScope {
                 if self.ends {
                     EFFECTS_COMPLETED.with(|count| count.set(count.get().wrapping_add(1)));
                 }
-                observe::emit(Record::Effect(observe::Effect {
-                    effect_id: self.effect_id,
-                    kind: self.effect_kind,
-                    event: observe::EffectEvent::Delivered,
-                    at: end,
-                    bytes: u64::from(self.payload_bytes),
-                    outcome: "",
-                    turn: self.id,
-                }));
             }
             TurnKind::Event | TurnKind::Files => input_turn(self.id, end),
             _ => {}
         }
+    }
+}
+
+thread_local! {
+    /// The finished turn whose results the window thread is applying:
+    /// the `seq` of its begin, its id and its command bytes.
+    static ENDING_TURN: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
+}
+
+/// The host has applied (or failed to apply) what the last finished turn
+/// returned: record the turn's `end`. Does nothing when no turn is open.
+#[inline]
+pub(super) fn end_turn(applied: bool) {
+    if observe::on() {
+        end_turn_slow(applied);
+    }
+}
+
+#[cold]
+fn end_turn_slow(applied: bool) {
+    let (seq, id, command_bytes) = ENDING_TURN.with(|turn| turn.replace((0, 0, 0)));
+    if id == 0 {
+        return;
+    }
+    observe::trace::end("turn", seq)
+        .turn(id)
+        .bytes(command_bytes)
+        .outcome(if applied { "applied" } else { "failed" })
+        .emit();
+    observe::trace::enter_turn(0, 0);
+}
+
+/// The app's own record, from `Trace.event` in a turn's results: a point
+/// with scope `app` under the app's `name`, inside the turn's span. `json`
+/// is the value as the app encoded it.
+#[inline]
+pub(super) fn app_event(name: String, json: &str) {
+    if observe::on() {
+        observe::trace::app_point(name)
+            .bytes(json.len() as u64)
+            .payload(observe::json::Object::new().data_json("value", json))
+            .emit();
     }
 }
 
@@ -687,4 +804,39 @@ fn expire_inputs(now: u64) {
             observe::emit(Record::Input(oldest));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn turn(node: u32, handler: u32, payload: &[u8]) -> Event {
+        Event::Turn {
+            node,
+            handler,
+            payload: payload.to_vec(),
+        }
+    }
+
+    /// The trace's `effect.answered` covers every answer an app is handed
+    /// and nothing else.
+    #[test]
+    fn an_answer_is_an_effect_event_the_app_is_handed() {
+        // A direct answer is the effect's last.
+        assert_eq!(answer_of(&turn(EFFECT_NODE, 7, b"ok")), Some((7, 2, true)));
+        // A service answer says whether more follow.
+        assert_eq!(
+            answer_of(&turn(EFFECT_NODE, 7, &[32, 0, 9])),
+            Some((7, 3, false))
+        );
+        assert_eq!(
+            answer_of(&turn(EFFECT_NODE, 7, &[32, 1, 9])),
+            Some((7, 3, true))
+        );
+        // The host's own wake-ups and a user's input answer no effect.
+        assert_eq!(answer_of(&turn(EFFECT_NODE, 7, &[255, 1])), None);
+        assert_eq!(answer_of(&turn(EFFECT_NODE, 7, &[254])), None);
+        assert_eq!(answer_of(&turn(EFFECT_NODE, 0, b"ok")), None);
+        assert_eq!(answer_of(&turn(12, 7, b"ok")), None);
+    }
 }

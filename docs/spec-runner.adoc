@@ -767,7 +767,12 @@ Run `roc windows.roc -- test --observe` and each spec run records to
 `observatory.db` in its artifacts directory under `build/specs/`. A
 scenario run records whenever `ROC_HOST_OBSERVE` is set. Each
 `expect-work` step, and the mount, adds one row to the capture's
-`spec_steps` table for the step the `expect-work` checks. See
+`spec_steps` table for the step the `expect-work` checks. Every step
+also adds a `spec.step` record to the capture's
+xref:observatory.adoc#observatory-trace[trace], which a spec run records
+whole and with the app's data: see
+xref:observatory.adoc#observatory-privacy[Privacy] before you share one.
+See
 xref:observatory.adoc#observatory[Record and read performance] for the
 rest of the capture. From the repository root, list an example's steps
 with the query pack:

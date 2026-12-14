@@ -165,6 +165,38 @@ When adding a target, register its example in `star_examples` in
 `scripts/build.roc`. Give the generator examples that reach important
 boundary cases. A passing campaign only covers the inputs it exercised.
 
+=== Check the host against its models
+
+`tests/star/observatory` holds two machines that read a capture's
+xref:observatory.adoc#observatory-trace[trace]: `effects.roc` for the
+effect lifecycle and `pump.roc` for the turn pump, with the rules of
+`models/effect_pool.qnt` and `models/host_pump.qnt`. `roc test` searches
+each machine's small world and checks the recordings pinned beside it.
+To check a host change, record the spec runs of the apps that exercise
+it with the host's own steps, then validate a copy of each capture.
+
+[source,powershell]
+----
+$env:ROC_HOST_OBSERVE_TRACE = "debug"
+Push-Location tests/workers-fixture
+roc ../../cli/windows.roc -- test --observe
+Pop-Location
+roc build --fuzz tests/star/observatory/effects.roc --output=build/star/observatory/effects.exe
+roc build --fuzz tests/star/observatory/pump.roc --output=build/star/observatory/pump.exe
+Copy-Item tests/workers-fixture/build/specs/export-1a2b/observatory.db build/star/observatory/export.db
+build/star/observatory/effects.exe validate build/star/observatory/export.db --query-file=tests/star/observatory/queries/effect-lifecycle.sql --report-dir=build/star/observatory/effects-report
+build/star/observatory/pump.exe validate build/star/observatory/export.db --query-file=tests/star/observatory/queries/pump.sql --report-dir=build/star/observatory/pump-report
+----
+
+`tests/trace-fixture` is the app for runs that end badly: a job
+cancelled while it runs, an exit with a job running, a job that crashes
+and, in `tests/abnormal`, a page that crashes, which ends the process
+and so fails as a spec. When a rejection names a rule, decide whether
+the host or the machine is wrong before changing either. A change that
+adds a crossing between the app and the host adds its trace record, and
+the record's row in
+xref:observatory.adoc#observatory-trace-records[What the trace records].
+
 === Check visualization correctness and growth
 
 The three targets under `tests/star` exercise the chart, plot and diagram planners.

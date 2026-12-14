@@ -10,6 +10,7 @@ use crate::abi::{
     RocBox, RocList, roc_engine_ask, roc_engine_forget, roc_engine_prepare, roc_engine_work,
     try_box_worker_handle,
 };
+use crate::observe;
 use crate::wire::Reader;
 use host_handles::ledger::{Ledger, OwnerLedger};
 use host_handles::slot::{AttemptKey, Owner, RequestKey, Sharing, SlotState};
@@ -23,7 +24,7 @@ use std::ptr::null_mut;
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 #[cfg(test)]
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{
@@ -403,6 +404,14 @@ impl JobRun {
         Self::for_request(u32::MAX)
     }
 
+    /// The effect id of the attempt's request; `None` outside a request.
+    pub(super) fn effect_id(&self) -> Option<u32> {
+        match self.owner {
+            Owner::Attempt(key) if key.request.0 != u32::MAX => Some(key.request.0),
+            _ => None,
+        }
+    }
+
     /// The state of one attempt of the request with effect id `effect_id`.
     pub(crate) fn for_request(effect_id: u32) -> Self {
         let owner = Owner::Attempt(AttemptKey {
@@ -550,8 +559,32 @@ pub(super) fn active_stream() -> Option<Arc<super::streams::Channel>> {
 }
 
 /// A hosted job effect: `f` inside the host-call guard, then publish the
-/// attempt's dropped boxes.
-pub(super) fn job_effect<R>(f: impl FnOnce() -> R) -> R {
+/// attempt's dropped boxes. The trace records the call as a `begin` and an
+/// `end` named `hosted.` and the hosted function, without its arguments.
+pub(super) fn job_effect<R, F: FnOnce() -> R>(f: F) -> R {
+    preempt::host_call(|| {
+        let traced = if observe::trace::on() {
+            let name = hosted_name(std::any::type_name::<F>());
+            let run = job_effect_id();
+            let begin = observe::trace::call_begin(run, super::WORKER_KIND, name);
+            Some((name, run, begin))
+        } else {
+            None
+        };
+        let answer = f();
+        if handles::heap().job_drops_pending() {
+            with_job_run(JobRun::publish);
+        }
+        if let Some((name, run, begin)) = traced {
+            observe::trace::call_end(run, super::WORKER_KIND, name, begin);
+        }
+        answer
+    })
+}
+
+/// A hosted job effect the trace does not bracket: the call that records
+/// an app's event is itself the record.
+pub(super) fn job_effect_untraced<R>(f: impl FnOnce() -> R) -> R {
     preempt::host_call(|| {
         let answer = f();
         if handles::heap().job_drops_pending() {
@@ -559,6 +592,48 @@ pub(super) fn job_effect<R>(f: impl FnOnce() -> R) -> R {
         }
         answer
     })
+}
+
+/// `event` as the active job's: about the job's effect and, unless it is
+/// an `end`, inside the job's run. A job's fiber can move between threads
+/// and share one with other jobs, so the thread's own span says nothing.
+/// Outside a job the event is left as it is.
+pub(crate) fn job_trace(event: observe::trace::Event) -> observe::trace::Event {
+    match job_effect_id() {
+        Some(id) => event.in_run(id, super::WORKER_KIND),
+        None => event,
+    }
+}
+
+/// The effect whose job is running on this thread, if one is.
+fn job_effect_id() -> Option<u32> {
+    if preempt::has_active_job() {
+        with_job_run(|run| run.effect_id())
+    } else {
+        None
+    }
+}
+
+/// The trace name of a hosted call, from the type name of its closure:
+/// `…::roc_tcp_connect::{{closure}}` is `hosted.tcp_connect`.
+fn hosted_name(closure: &'static str) -> &'static str {
+    static NAMES: Mutex<Vec<(&'static str, &'static str)>> = Mutex::new(Vec::new());
+    let mut names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(&(_, name)) = names
+        .iter()
+        .find(|(known, _)| std::ptr::eq(*known, closure))
+    {
+        return name;
+    }
+    let function = closure
+        .rsplit("::")
+        .find(|part| !part.starts_with('{'))
+        .unwrap_or("call");
+    let function = function.strip_prefix("roc_").unwrap_or(function);
+    // One short string per hosted function, kept for the process.
+    let name: &'static str = Box::leak(format!("hosted.{function}").into_boxed_str());
+    names.push((closure, name));
+    name
 }
 
 /// Build the heap-stored [`JobBody`] for one attempt of `request`, wired
