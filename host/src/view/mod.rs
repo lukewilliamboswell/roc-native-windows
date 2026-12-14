@@ -1159,15 +1159,26 @@ mod tests {
         let count = || unsafe { chain.GetLastPresentCount().unwrap() };
         let first = count();
         assert!(!live.visible());
+        let started = std::time::Instant::now();
         live.show(true);
         while live.stats.lock().unwrap().is_none() {
             assert!(std::time::Instant::now() < until);
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         live.show(false);
-        let fps = live.stats.lock().unwrap().unwrap().0;
-        assert!((0.0..=31.0).contains(&fps), "{fps}");
-        assert!(count() > first);
+        let (fps, ms) = live.stats.lock().unwrap().unwrap();
+        assert!(fps.is_finite() && fps > 0.0 && (fps * ms - 1000.0).abs() < 0.01);
+        // The cap schedules frame starts. A slow first Present can shorten
+        // the meter's first completion-to-completion sample. Count actual
+        // presents from visibility instead, allowing the first immediately.
+        let presented = count() - first;
+        let elapsed = started.elapsed();
+        assert!(presented >= 2);
+        let period = std::time::Duration::from_nanos(1_000_000_000 / 30);
+        assert!(
+            period * (presented - 1) <= elapsed,
+            "{presented} presents in {elapsed:?} at a 30 fps cap"
+        );
         std::thread::sleep(std::time::Duration::from_millis(100));
         let hidden = count();
         std::thread::sleep(std::time::Duration::from_millis(100));
