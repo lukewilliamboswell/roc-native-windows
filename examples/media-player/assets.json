@@ -1,5 +1,6 @@
 {
   "signal": "clips/signal.mp4",
+  "sync-test": "clips/sync-test.mp4",
   "tidal": "tracks/tidal.wav",
   "glass": "tracks/glass.mp3",
   "afterglow": "tracks/afterglow.mp3",

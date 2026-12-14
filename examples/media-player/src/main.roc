@@ -93,6 +93,23 @@ bundled = [
 initial : Queue
 initial = { items: bundled, index: 0, revision: 0 }
 
+sync_clip : Song
+sync_clip = { title: "A/V sync", artist: "Beep at zero  ·  60 fps", source: Film(AssetSource("sync-test")) }
+
+is_sync_clip : Song -> Bool
+is_sync_clip = |item| match item.source {
+	Film(AssetSource("sync-test")) => Bool.True
+	_ => Bool.False
+}
+
+## Keep the test out of normal listening until requested. Put it last
+## so playback stops after the final marker, even after adding files.
+with_sync_clip : Queue -> Queue
+with_sync_clip = |queue| {
+	items = queue.items.drop_if(is_sync_clip)
+	{ ..queue, items: items.append(sync_clip), index: items.len() }
+}
+
 stopped : Audio.PlaybackState
 stopped = { status: Stopped, position_ms: 0, duration_ms: 0 }
 
@@ -162,6 +179,19 @@ choose_output = |selection| match selection {
 
 request_video : Action -> Engine.Write(_)
 request_video = |action| cells.request.update(|old| { number: old.number + 1, action })
+
+## Restart the same Video.view at normal speed with the whole ruler visible.
+## Leave mute and volume under the listener's control.
+start_sync_test : Queue -> List(Engine.Write(_))
+start_sync_test = |queue| {
+	next = with_sync_clip(queue)
+	play = if is_sync_clip(current(queue)) {
+		[cells.queue.set(next), cells.transport.set(Play), request_video(Jump(0))]
+	} else {
+		choose(next, Play)
+	}
+	play.concat([cells.rate.set(1.0), cells.fit.set(Contain)])
+}
 
 seek : Request -> Video.SeekRequest
 seek = |{ number, action }| match action {
@@ -562,6 +592,7 @@ art = |song| match song.source {
 	Music(AssetSource("glass")) => "linear(135,#7C3DE1FF@0,#E67FCBFF@0.5,#5732A5FF@0.52,#282C75FF@1)"
 	Music(AssetSource("afterglow")) => "radial(0.55,0.75,0.9,#FFBF73FF@0,#EF597AFF@0.4,#662075FF@1)"
 	Music(_) => "linear(105,#207199FF@0,#5043A0FF@1)"
+	Film(AssetSource("sync-test")) => "linear(120,#137275FF@0,#236A7DFF@0.55,#BC8731FF@1)"
 	Film(_) => "linear(120,#28535EFF@0,#256BA6FF@0.5,#222B65FF@1)"
 }
 
@@ -1014,6 +1045,7 @@ dialog = || {
 								song.map(
 									|item| match item.source {
 										Film(FileSource(file)) => "${file.size().to_str()} bytes · local file"
+										Film(AssetSource("sync-test")) => "Beep left of zero = audio early. Right = audio late."
 										_ => "Bundled H.264 clip · one flash and tone each second"
 									},
 								),
@@ -1056,6 +1088,15 @@ header = || Ui.hstack(
 		Ui.flex(1, Ui.empty()),
 		Ui.button("Audio output", { icon: Engine.const(IconGlyph(Codepoint(0xE7F5))), emphasis: Subtle, on_press: Engine.handle(|_| [cells.dialog.set(Output)]) }),
 		Ui.button("Tone synth", { icon: Engine.const(IconGlyph(Codepoint(0xE9D9))), emphasis: Subtle, on_press: Engine.handle(|_| [cells.transport.set(Pause), cells.dialog.set(Tone)]) }),
+		Ui.button(
+			"Sync test",
+			{
+				icon: Engine.const(IconGlyph(Codepoint(0xE714))),
+				emphasis: Subtle,
+				tooltip: "Play a 10-second video. Each beep should coincide with the center flash.",
+				on_press: Engine.handle_by(cells.queue.signal(), |queue, _| start_sync_test(queue)),
+			},
+		),
 		Ui.file_button(
 			"Open files",
 			{
@@ -1248,3 +1289,11 @@ view = || Engine.switch(
 
 ## The sequence survives direction changes and repeated steps.
 expect seek({ number: 9, action: Frame(Backward) }) == Step({ sequence: 9, direction: Backward })
+
+## Repeating the test keeps one copy after the listener's existing queue.
+expect {
+	first = with_sync_clip(initial)
+	second = with_sync_clip({ ..first, items: first.items.append(current(initial)) })
+	is_sync_clip(current(first)) and is_sync_clip(current(second)) and
+		second.items.len() == bundled.len() + 2 and second.index == second.items.len() - 1
+}

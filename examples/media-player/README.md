@@ -36,6 +36,17 @@ Use **−1 frame** and **+1 frame** to pause and inspect adjacent frames. The sp
 
 Use Tab to reach the queue, transport and sliders. Arrow keys adjust the focused slider.
 
+## Check audio and video sync
+
+Select **Sync test** in the top bar. Aurora adds a ten-second clip to the end of the queue and plays it at 1× with the whole ruler visible. Select it again to restart. The test keeps your volume and mute settings. Video uses the Windows default audio device.
+
+Listen for nine short beeps, one second apart. Each beep should start when the gold marker crosses zero and **IN SYNC** lights up. Read the ruler at the beep.
+
+- **Left of zero** means audio is early. At −100 ms you hear the beep a tenth of a second before the flash.
+- **Right of zero** means audio is late. At +100 ms the flash comes first.
+
+Compare the first and last pulses for drift. Repeat after a seek or fullscreen switch. For a closer check, record the screen and speaker together, then compare the beep onset with the first bright frame. One small tick spans one video frame, about 16.7 ms. This checks relative timing. A delay shared by both outputs will not show up.
+
 ## Follow the implementation
 
 [`src/main.roc`](src/main.roc) keeps one queue and tracks whether the user wants playback to continue as the item changes. Selecting a video releases the audio handle. Returning to music unmounts `Video.view`. Fullscreen keeps the audio handle and seeks the remounted video to the last reported position. [`logic/Transport.roc`](logic/Transport.roc) ignores repeated slider ticks so moving the pointer over a stationary thumb cannot rewind playback.
@@ -46,12 +57,18 @@ Aurora uses `Grants.audio` and `Grants.video` for playback, `Grants.files` for l
 
 ## Test
 
-Run `roc ../../cli/windows.roc -- test --target x64mingw` here. The three scenarios cover playback, folder and file selection, switching between audio and video, seeking, stepping, fullscreen, output and tone controls. They use a silent endpoint, a checkerboard video and a ten-second virtual clock for every item. The screenshots show native Windows playback. Run `blueprint run test-star` from the repository root for the generated checks. The [Aurora campaign](tests/star/correctness.roc) checks oscillator continuity and bounds, visualization levels, queue navigation and seek behavior.
+Run `roc ../../cli/windows.roc -- test --target x64mingw` here. The scenarios cover playback, folder and file selection, switching between audio and video, seeking, stepping, fullscreen, output and tone controls. The [sync scenario](tests/specs/sync-test.scm) checks restart, mute and queue behavior. The runner uses a silent endpoint, a checkerboard video and a ten-second virtual clock for every item. Use the live player to judge sync.
+
+To verify the bundled clip, run `python tools/sync_test.py` with FFmpeg on PATH. It decodes both streams and checks that each beep starts within 1 ms of the corresponding flash in the file. Add `--generate` to rebuild the clip with Pillow 10.1+ and FFmpeg with libx264. Playing the clip requires none of these tools.
+
+Run `blueprint run test-star` from the repository root for the generated checks. The [Aurora campaign](tests/star/correctness.roc) checks oscillator continuity and bounds, visualization levels, queue navigation and seek behavior.
 
 ## Recording credits
 
 [Polymorphic Defunctionalization Through Lambda Set Specialization](https://gist.github.com/lukewilliamboswell/be88b49154f602495f2821a01f995d1f) by Luke Boswell (2:59, MP3) is licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The recording comes unchanged from [roc-native-macos](https://github.com/lukewilliamboswell/roc-native-macos/blob/1b4142f6f5ceea9915662bfb3568bdb12b0230c9/examples/starter/assets/CREDITS.md). The player shows a shorter title and plots the peak across both stereo channels in each window.
 
 Signal is an original ten-second animation with a synthesized score, encoded as 1280 × 720 H.264 video with AAC audio.
+
+[Sync test](assets/clips/sync-test.mp4) is an original 1280 × 720 H.264 clip with a 48 kHz mono AAC track. The [generator](tools/sync_test.py) places each 30 ms beep and its flash on the same timeline, with exactly 800 samples per frame.
 
 The bundled tracks Tidal (12 s, WAV), Glass (8 s, MP3) and Afterglow (16 s, MP3) are original synthetic recordings created for this example.
