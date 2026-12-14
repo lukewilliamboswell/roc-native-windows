@@ -2,22 +2,23 @@
 
 Build desktop apps for Windows x64 and ARM64 in Roc. [Roc Signals](https://github.com/lukewilliamboswell/roc-signals) keeps Fluent 2 controls in sync with your app’s state. The Windows host draws each window and exposes the controls to screen readers through UI Automation.
 
-## Create a Reading List app
+## Install the Windows tool
 
-You can build the installer on Windows, macOS or Linux. Install [Roc 0.1.0](https://github.com/roc-lang/roc/releases/tag/0.1.0) as `roc`. Find the matching [platform release](https://github.com/lukewilliamboswell/roc-native-windows/releases) and copy its `windows-VERSION-HASH.tar.zst` link.
+These instructions cover the next release. For 0.4.0, follow its [published instructions](https://github.com/lukewilliamboswell/roc-native-windows/releases/tag/0.4.0).
 
-Run these commands in PowerShell. Paste the link when prompted.
+Install [Roc 0.1.0](https://github.com/roc-lang/roc/releases/tag/0.1.0) on Windows, macOS or Linux. Open the [latest platform release](https://github.com/lukewilliamboswell/roc-native-windows/releases/latest) and copy its `roc install windows` command, or paste the `windows-VERSION-HASH.tar.zst` URL when prompted in PowerShell.
 
 ```powershell
-$tool = Read-Host 'Windows CLI bundle URL'
-roc $tool -- init my-app
+roc install windows (Read-Host 'Windows CLI bundle URL')
+roc run windows init my-app
 Set-Location my-app
-roc windows.roc -- package --target x64mingw --profile size
+roc run windows test --check
+roc run windows package --target x64mingw
 ```
 
-The `size` profile avoids a compiler crash that can occur with the 0.4.0 CLI’s default build.
+`init` creates Aurora, a media player with music, videos and a sync test. For a smaller project, use `roc run windows init --simple my-counter`. On Windows x64, open `dist/my-app-x64mingw.msi` or run `roc run windows dev` and press Ctrl+R after an edit. Run `roc run windows test` for native scenarios. Use `--target arm64mingw` for Windows on Arm.
 
-On Windows x64, open `dist/my-app-x64mingw.msi`, launch the app and add a title. To build for Windows ARM64, use `--target arm64mingw`. For a single-file counter, start with `roc $tool -- init --simple my-app`.
+To try another release alongside your existing one, install its CLI under a new name such as `windows_next`. Installing a tool leaves existing apps pinned to their platform in `src/main.roc`. Follow the [upgrade guide](docs/apps.adoc#upgrade-cli) to move an app. After switching Roc versions, install the tool for that compiler.
 
 The [online manual](https://lukewilliamboswell.github.io/roc-native-windows/) and [PDF](https://lukewilliamboswell.github.io/roc-native-windows/roc-native-windows.pdf) follow the main branch. The guides below describe this checkout. See [unreleased changes](docs/releases/unreleased.adoc) for features added since the last release.
 
@@ -31,19 +32,26 @@ The [online manual](https://lukewilliamboswell.github.io/roc-native-windows/) an
 
 ## Examples
 
-To try an example on Windows, follow the [checkout setup](docs/contributing.adoc#verify-native-windows) and run `blueprint run example -- starter` from the repository root. Replace `starter` with another example’s folder name. Select a preview to open its source.
+Download `roc-windows-examples-VERSION.zip` from the [same release](https://github.com/lukewilliamboswell/roc-native-windows/releases/latest). Extract the entire archive. Each app points to the platform built for that release. From the extracted folder on Windows, try the business simulation.
+
+```powershell
+Set-Location examples/business-dashboard
+roc run windows dev
+```
+
+The previews below link to the contributor sources. Running those files from this repository requires [building the platform from source](docs/contributing.adoc#verify-native-windows).
 
 <table>
   <tr>
     <td width="33%" valign="top">
-      <a href="examples/starter/"><img src="docs/images/starter.gif" width="100%" alt="Reading List adds Roc guide and marks it as read"></a><br>
-      <a href="examples/starter/"><strong>Reading List</strong></a><br>
-      Add a title and mark it read.
+      <a href="examples/media-player/"><img src="docs/images/media-player.png" width="100%" alt="Aurora media player and waveform"></a><br>
+      <a href="examples/media-player/"><strong>Aurora</strong></a><br>
+      Play audio and video or compare a flash with a beep in Sync test.
     </td>
     <td width="33%" valign="top">
       <a href="examples/fluent/"><img src="docs/images/fluent.gif" width="100%" alt="Fluent 2 Gallery switches between controls and themes"></a><br>
       <a href="examples/fluent/"><strong>Fluent 2 Gallery</strong></a><br>
-      Try Fluent 2 controls and compare theme tokens.
+      Try Fluent 2 controls and tune the theme, density and window frame.
     </td>
     <td width="33%" valign="top">
       <a href="examples/graphics/"><img src="docs/images/graphics.gif" width="100%" alt="Graphics pans a 12,000-sample time series, selects a node graph stage, and filters a region map"></a><br>
@@ -63,26 +71,9 @@ To try an example on Windows, follow the [checkout setup](docs/contributing.adoc
       Fetch a response and inspect its status and body.
     </td>
     <td width="33%" valign="top">
-      <a href="examples/appearance/"><img src="docs/images/appearance.gif" width="100%" alt="Appearance switches between light and dark mode and the example themes"></a><br>
-      <a href="examples/appearance/"><strong>Appearance</strong></a><br>
-      Compare themes in light and dark mode.
-    </td>
-  </tr>
-  <tr>
-    <td width="33%" valign="top">
-      <a href="examples/operating-review/"><img src="docs/images/operating-review.png" width="100%" alt="Operating Review source"></a><br>
-      <a href="examples/operating-review/"><strong>Operating Review</strong></a><br>
-      Trace a freight overrun from the forecast to operating profit.
-    </td>
-    <td width="33%" valign="top">
-      <a href="examples/portfolio-review/"><img src="docs/images/portfolio-review.png" width="100%" alt="Portfolio Review source"></a><br>
-      <a href="examples/portfolio-review/"><strong>Portfolio Review</strong></a><br>
-      Follow 3,100 parcels through two depots and inspect a selected route.
-    </td>
-    <td width="33%" valign="top">
-      <a href="examples/service-operations/"><img src="docs/images/service-operations.png" width="100%" alt="Service Operations source"></a><br>
-      <a href="examples/service-operations/"><strong>Service Operations</strong></a><br>
-      Trace a stock recount and the hand-off to dispatch.
+      <a href="examples/business-dashboard/"><img src="docs/images/business-dashboard.png" width="100%" alt="Harbourline weekly decisions and cold-chain delivery forecast"></a><br>
+      <a href="examples/business-dashboard/"><strong>Harbourline</strong></a><br>
+      Run a cold chain for 13 weeks. Balance service, spoilage and profit.
     </td>
   </tr>
 </table>
@@ -93,7 +84,6 @@ To try an example on Windows, follow the [checkout setup](docs/contributing.adoc
 | [shaders](examples/shaders/) | Move the pointer through a field of lights, adjust a raymarched surface and compare frame rates. |
 | [system-monitor](examples/system-monitor/) | Chart CPU and memory use, then sort running programs by resource use. |
 | [terminal-workspace](examples/terminal-workspace/) | Run interactive shells in tabs, resize the console and interrupt a running command. |
-| [media-player](examples/media-player/) | Play a song with Aurora’s animated visualizer, then switch to a video in the same queue. |
 | [device-configurator](examples/device-configurator/) | Try a virtual echo device, inspect reports and compare ASCII with hex. |
 | [clipboard-history](examples/clipboard-history/) | Search copied items and keep the app in the notification area. |
 | [counter](examples/counter/) | Connect buttons and keyboard input to one piece of state. |

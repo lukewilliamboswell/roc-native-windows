@@ -20,8 +20,8 @@ flags itself and never passes them to the app.
 
 [source,powershell]
 ----
-.\starter.exe --host-observe
-.\starter.exe --host-observe=C:\captures\starter.db --host-observe-detail=full
+.\media-player.exe --host-observe
+.\media-player.exe --host-observe=C:\captures\media-player.db --host-observe-detail=full
 ----
 
 [cols="1,3",options="header"]
@@ -93,7 +93,7 @@ capture so Cargo can find it from the host directory.
 
 [source,powershell]
 ----
-$env:ROC_HOST_TEST_SUMMARY = "C:\captures\starter.db"
+$env:ROC_HOST_TEST_SUMMARY = "C:\captures\media-player.db"
 cargo test --manifest-path host/Cargo.toml summary_of -- --nocapture
 ----
 
@@ -108,13 +108,13 @@ platform bundles nothing for it. Where that DLL is missing, as under Wine,
 or the file cannot be created, the host prints one line to standard error
 and the app runs unrecorded. Recording never changes what the app does.
 
-In a generated app, add `--observe` to a launcher command.
+In a generated app, add `--observe` to the installed tool’s `dev` or `test` command.
 
 [source,powershell]
 ----
-roc windows.roc -- dev --observe
-roc windows.roc -- dev --observe=build/todos.db
-roc windows.roc -- test --observe
+roc run windows dev --observe
+roc run windows dev --observe=build/todos.db
+roc run windows test --observe
 ----
 
 `dev --observe` records each launch to the default path. With
@@ -205,7 +205,7 @@ Calls outside a turn or job use `turn_id = 0`. The `turns` and `ticks`
 tables also report their own totals. Each sample records the live and
 peak Roc heap.
 
-When comparing specs, record with `roc windows.roc -- test --profile size --observe`.
+When comparing specs, record with `roc run windows test --profile size --observe`.
 The default `dev` profile can allocate much more per turn than a shipping
 build. See xref:apps.adoc#build-profiles[Choose a build profile].
 
@@ -370,6 +370,31 @@ SELECT
      FROM alloc_totals a JOIN threads t ON t.id = a.thread_id
      WHERE t.name = 'ui' AND a.turn_id <> 0) AS total_ui_alloc_mib;
 ----
+
+[#observatory-ci]
+== Check all example recordings
+
+From the repository root with the Windows host built, record the normal
+native run and pass its transcript to the same checker used by CI.
+
+[source,powershell]
+----
+blueprint run test-native -- --target x64mingw --observe | Tee-Object build/scenarios.log
+if ($LASTEXITCODE) { throw "Native scenarios failed" }
+python scripts/check_observatory.py build/scenarios.log
+----
+
+The checker reads only the artifact directories named in that run. It
+expects a recording for every example test including the TCP dev variant.
+Demos and live network tests stay separate. Rerun just the Python command
+to inspect the same recordings again.
+
+Missing, incomplete or corrupt recordings, lost workers, failed
+assertions and crashes fail the check. The budget sentry also flags
+unexpected whole-window redraws, paints inside a sync and excessive
+per-node work. Slow frames and the five longest post-mount syncs help
+identify where to investigate. Their duration varies with the runner,
+so timing alone does not fail CI.
 
 [#observatory-privacy]
 == Privacy

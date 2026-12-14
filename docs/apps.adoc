@@ -2,39 +2,89 @@
 = Build a Windows app
 
 [#get-started]
-== Create and package a starter app
+== Create and package Aurora
 
-Build Reading List and package it as an x64 Windows installer. You can
+Build Aurora, an audio and video player, and package it as an x64 Windows installer. You can
 build the MSI on Windows, macOS or Linux. To try the app, run the
 installer on Windows.
+
+These instructions cover the next release. If you are using 0.4.0,
+follow its https://github.com/lukewilliamboswell/roc-native-windows/releases/tag/0.4.0[published instructions].
 
 Install https://github.com/roc-lang/roc/releases/tag/0.1.0[Roc 0.1.0] as
 `roc`. On the
 https://github.com/lukewilliamboswell/roc-native-windows/releases[platform release page],
-check the compiler version and copy the URL of the
-`windows-VERSION-HASH.tar.zst` CLI bundle. In PowerShell, paste the
-copied bundle URL at the prompt.
+choose the matching release and copy the link to the
+`windows-VERSION-HASH.tar.zst` CLI bundle. Keep the full URL, including
+the hash. In PowerShell, paste it at the prompt.
 
 [source,powershell]
 ----
 $tool = Read-Host 'Windows CLI bundle URL'
-roc $tool -- init my-app
+roc install windows $tool
+roc run windows init my-app
 Set-Location my-app
-roc windows.roc -- package --target x64mingw --profile size
+roc run windows test --check
+roc run windows package --target x64mingw --profile size
 ----
 
+Roc builds the CLI once and saves it under the name `windows`. You can
+use `roc run windows` from any project. Pass arguments directly after
+`windows`. The CLI downloads and verifies `media-player-VERSION.bin`
+when you run `init`. The project includes the tracks, clips, icon and compiled
+visualizer shader. The bundled collection plays offline.
+
 Open `dist/my-app-x64mingw.msi` on Windows x64. After installation, launch
-Reading List from the Start menu. Enter a title and select Add. Select
-the row and use the toolbar to mark it read or remove it.
-To try a change to the app, run xref:apps.adoc#hot-reloading[`roc windows.roc -- dev`] in `my-app`
+Aurora from the Start menu. Select *Play* to hear the opening track and
+watch the visualization. Select *Signal* to try video playback.
+To try a change to the app, run xref:apps.adoc#hot-reloading[`roc run windows dev`] in `my-app`
 on Windows, edit the source and press *Ctrl+R* in the app.
 
-The starter keeps the Roc Signals view in `src/`, pure decisions in a
-separate `logic/` package, and its image, icon and font in `assets/`.
-Edit the view in `src/main.roc` or change the reading-list rules in
-`logic/ReadingList.roc`. Use `init --simple my-app` for a single-file
-counter. From a checkout, run `roc cli/windows.roc -- init my-app` at the
-repository root to use the local platform.
+Edit the Roc Signals view in `src/main.roc`. The `logic/` package contains
+queue navigation and audio analysis in `Player.roc` and seeking in
+`Transport.roc`. The catalog in `assets.json` names files under `assets/`.
+
+To start with Counter and skip the media download, run
+`roc run windows init --simple my-counter` in the parent directory.
+The CLI fetches the smaller `counter-VERSION.bin` with its artwork and tests.
+
+[#cli-commands]
+=== Work on a project
+
+Run these commands in the directory containing `src/main.roc`.
+
+[cols="2,3",options="header"]
+|===
+| Command | Result
+| `roc run windows dev` | On Windows, open the app and press *Ctrl+R* to rebuild.
+| `roc run windows test --check` | Check the source, run Roc tests and validate scenario files on any build host.
+| `roc run windows test` | On Windows, also run the native scenarios.
+| `roc run windows build` | Write an executable and its assets under `build/`.
+| `roc run windows package` | Write an MSI to `dist/`. Add `--format zip` for a portable archive.
+|===
+
+[#upgrade-cli]
+=== Try a newer release
+
+Roc stores installed tools separately from its package cache, by compiler
+version. Repeat the install after switching compiler versions. Installing
+the same URL under the same name again reuses the tool. Roc 0.1.0 rejects
+a different URL under that name. Install the new CLI alongside the old one
+and run its checks in the app directory.
+
+[source,powershell]
+----
+$next = Read-Host 'New Windows CLI bundle URL'
+roc install windows_next $next
+roc run windows_next test --check
+----
+
+Use `windows_next` in place of `windows` to keep using this CLI. It selects
+the MSI packager for that release. Existing apps keep the platform URL in
+`src/main.roc`. To upgrade an app, update its `pf: platform` declaration to
+the matching `roc-native-windows-VERSION-HASH.tar.zst` URL from the same
+release and run `roc run windows_next test` on Windows. Keep the old URL
+in version control so you can test the previous combination again.
 
 [#choose-a-windows-target]
 == Choose a Windows build target
@@ -69,7 +119,7 @@ and checks its SHA-256 before running it.
 `--profile size` as in the quick start. The default `speed` build can
 crash in Roc 0.1.0's lambda-set solver.
 
-The CLI in this checkout passes `--opt=speed` and `--specialize=no` for
+The current CLI passes `--opt=speed` and `--specialize=no` for
 the default `speed` profile. This keeps LLVM speed optimizations and
 avoids the crash. If you invoke `roc build` directly,
 include both flags. Specialization can also miscompile `List.map` over UI
@@ -80,7 +130,7 @@ development. `test` uses `dev` unless you specify another profile.
 
 [WARNING]
 ====
-`roc windows.roc -- test --observe` defaults to `--profile dev`. Under the
+`roc run windows test --observe` defaults to `--profile dev`. Under the
 dev backend, Roc turn latency and per-turn allocations are much higher than
 in an optimised build. Pass `--profile size` whenever you profile turns,
 allocations or CI performance budgets with `test --observe`.
@@ -92,9 +142,9 @@ in the MSI or ZIP.
 
 [source,sh]
 ----
-roc windows.roc -- build --target arm64mingw
-roc windows.roc -- package --profile size
-roc windows.roc -- test --profile size --observe
+roc run windows build --target arm64mingw
+roc run windows package --profile size
+roc run windows test --profile size --observe
 ----
 
 [#build-values]
@@ -119,9 +169,9 @@ Anyone with the executable can inspect embedded values. See
 === Keep the values in one module
 
 Give one module the files and the parser, so the rest of the app sees only
-typed values. The
-https://github.com/lukewilliamboswell/roc-native-windows/tree/main/tests/variants-fixture[Variants fixture]
-keeps its values in `src/Build.roc`.
+typed values. The xref:apps.adoc#examples[TCP example] does this in
+`src/Server.roc` for its host and loopback settings. For a build label,
+service address and debug flag, you could use `src/Build.roc`.
 
 [source,roc]
 ----
@@ -184,7 +234,7 @@ problem.
 [#build-variants]
 === Choose a build variant
 
-Roc has no conditional import, so the launcher decides which file sits at
+Roc has no conditional import, so the CLI decides which file sits at
 the imported path. Keep each variant in its own folder under `config/`.
 Before Roc reads the app, `build`, `dev`, `test` and `package` copy one
 variant to `config/selected/` and say which:
@@ -196,15 +246,15 @@ config/
   dev/build.txt             committed
   dev/local.example.txt     committed; copy to local.txt
   dev/local.txt             git-ignored
-  selected/                 git-ignored; written by the launcher
+  selected/                 git-ignored; written by the CLI
 ----
 
 [source,sh]
 ----
-roc windows.roc -- build                  # config/release/
-roc windows.roc -- build --config staging # config/staging/
-roc windows.roc -- dev                    # config/dev/ if it exists
-roc windows.roc -- package                # config/release/
+roc run windows build                  # config/release/
+roc run windows build --config staging # config/staging/
+roc run windows dev                    # config/dev/ if it exists
+roc run windows package                # config/release/
 ----
 
 * `build`, `test` and `package` use `release` unless you pass `--config`.
@@ -215,7 +265,7 @@ every variant meant only for your machine that way.
 * Every variant needs every file the app imports. The release variant
 holds release values, not empty gaps.
 * A file named `<name>.example.<ext>` stands for a git-ignored
-`<name>.<ext>` beside it. If that file is missing, the launcher stops
+`<name>.<ext>` beside it. If that file is missing, the CLI stops
 before Roc runs and says to copy the example.
 * `dev` copies its variant again before each rebuild, so *Ctrl+R* picks up
 an edited file in `config/dev/`. Do not edit `config/selected/`: the next
@@ -223,17 +273,17 @@ build replaces it.
 * Specs and `test --check` use the committed `release` variant unless you
 pass `--config`, so they see the same values on every machine.
 * Add `config/selected/` and every personal file to `.gitignore`.
-* If the app has no `config/` folder, omit `--config`. The launcher treats
+* If the app has no `config/` folder, omit `--config`. The CLI treats
 non-hidden folders under `config/` as variants, except for `selected/`.
 
-Tools that do not go through the launcher, such as `roc check`, `roc test`
+Tools that do not go through the CLI, such as `roc check`, `roc test`
 and the language server, read `config/selected/` as it is. On a clean
 checkout it does not exist yet, and they report the missing file until a
-launcher command has run once. `roc windows.roc -- test --check` selects
+CLI command has run once. `roc run windows test --check` selects
 `release` and checks the app.
 
 Builds in one app folder share `config/selected/`. If another build
-replaces it while Roc is reading it, the launcher fails the build that
+replaces it while Roc is reading it, the CLI fails the build that
 lost and asks you to build again, so an EXE never mixes two variants. Run
 one build at a time in an app folder, including a `dev` session's
 *Ctrl+R*.
@@ -336,18 +386,18 @@ From the app directory on Windows, start a development session.
 
 [source,powershell]
 ----
-roc windows.roc -- dev
+roc run windows dev
 ----
 
-The launcher builds with Roc's `--opt=dev` backend. Each session has its own
+The CLI builds with Roc's `--opt=dev` backend. Each session has its own
 temporary directory under `build/dev/`. It stages the executable, packaged
 assets, catalog, and manifest settings together, as in a normal build.
 The target defaults to the architecture running Roc. Use `--target` to
 select another Windows architecture when your machine can launch it.
 
-Save your changes and press *Ctrl+R* in an app window. The launcher closes the
+Save your changes and press *Ctrl+R* in an app window. The CLI closes the
 app, rebuilds it from disk, and starts a new process. If the build fails, the
-terminal reports the errors and the launcher restarts the last successful
+terminal reports the errors and the CLI restarts the last successful
 build. The new process opens fresh windows and starts with fresh in-memory
 signals, session storage, and effects. Local app storage on disk survives.
 Close the app normally to end the development session.
@@ -420,7 +470,7 @@ separate grants.
 The host checks the list when the app starts. More than 64 origins, an
 origin with a path, credentials or another scheme, a port of 0, or the
 same origin listed twice in any spelling stops the app with a message
-naming the entry. The launcher rejects `capabilities` in `windows.json`.
+naming the entry. The CLI rejects `capabilities` in `windows.json`.
 Declare the origins in `grants`.
 
 The host checks each request before starting network work or supplying a
@@ -501,24 +551,22 @@ templates supply the grants for their own capabilities.
 [#test-an-app]
 == Check an app
 
-In the generated Reading List project, run the portable checks and
-the two Star suites' Roc expectations from the app directory.
+In the generated Aurora project, run the portable checks and the
+roc-star target's expectations from the app directory.
 
 [source,sh]
 ----
-roc windows.roc -- test --check
+roc run windows test --check
 roc test tests/star/correctness.roc
-roc test tests/star/perf.roc
 ----
 
 `test --check` runs Roc expectations and validates spec syntax. On
-Windows, use `roc windows.roc -- test` to run the behaviour specs.
-For projects generated with the CLI in this checkout, the Reading List
-README also shows how to run generated inputs and benchmarks with
-roc-star 0.10.0 on Windows x64, Linux x64 and Apple Silicon macOS.
-The 0.4.0 starter uses an earlier test harness.
+Windows, use `roc run windows test` to run the behaviour specs.
+The player scenarios use a silent endpoint and a virtual clock. Use the
+live player to check sound and video sync. The roc-star target checks
+tone generation, queue navigation and seeking across generated inputs.
 
-The separate `roc windows.roc -- fuzz` command requires a roc-fuzz target
+The separate `roc run windows fuzz` command requires a roc-fuzz target
 at `tests/fuzz/main.roc`, as in the Files example. On Apple Silicon macOS
 or Linux x64 it runs each target for ten seconds. Use `fuzz --check` to
 run the declared cases once.
@@ -1108,7 +1156,7 @@ Paths are relative to `assets/`.
 ----
 {
   "logo": "images/logo.png",
-  "title-font": "fonts/CrimsonText-Bold.ttf"
+  "response-font": "fonts/IBMPlexMono-Regular.ttf"
 }
 ----
 
@@ -1118,14 +1166,14 @@ asset path. For an image's signal parameter, use
 lookup for a command icon, shader, texture, or font. Existing literal
 paths still work and remain useful for computed paths.
 
-Both `roc windows.roc -- test --check` and `build` validate the asset tree and
+Both `roc run windows test --check` and `build` validate the asset tree and
 every declared path. During a build, staging runs before Roc compiles, and
 the previous executable is replaced only after staging succeeds. Those
 checks enforce regular files, Windows-safe path components, supported media
 headers, and size limits, while Windows still verifies decoding and font or
 shader compatibility at load time.
 
-Because the launcher embeds the name-to-path catalog in the executable, the
+Because the CLI embeds the name-to-path catalog in the executable, the
 app opens requested files directly without scanning directories at startup.
 Names computed by Roc resolve on use, and an unknown or missing asset uses
 the consuming control's normal fallback.
@@ -1134,34 +1182,34 @@ the consuming control's normal fallback.
 == Package an app for distribution
 
 Set app and MSI metadata in `windows.json` at the app root, beside
-`windows.roc`. The `id`, `publisher`, and asset filenames must use ASCII.
+`src/`. The `id`, `publisher`, and asset filenames must use ASCII.
 
 [cols="1,3",options="header"]
 |===
 | Field | Requirement and behaviour
-| `id` | Stable lowercase reverse-DNS identifier, up to 96 ASCII bytes. The starter generates an example ID from the project name. Replace it before publishing and keep it across upgrades.
+| `id` | Stable lowercase reverse-DNS identifier, up to 96 ASCII bytes. The CLI generates an example ID from the project name. Replace it before publishing and keep it across upgrades.
 | `version` | Three-part MSI product version (such as `"1.0.0"`).
 | `publisher` | Nonempty ASCII publisher name of up to 64 bytes.
 | `aumid` | Optional application user model ID for the Start shortcut and Action Center. Use the same `app_id` as xref:guide-desktop-integration.adoc#action-center-notifications[`Grants.notifications`].
 | `display_name` | Optional Windows-safe ASCII name (up to 64 bytes; defaults to the executable's basename). Sets the initial window title, MSI product name, and Start shortcut label; the ZIP retains the title in the executable resource.
-| `icon` | Optional catalog name or `.ico` path relative to `assets/` used to brand the staged executable on both Windows architectures (reused for both MSI and ZIP). Supply a multi-size `.ico` for the window, Start shortcut, and Explorer; the Reading List scaffold includes a starter icon you can replace.
+| `icon` | Optional catalog name or `.ico` path relative to `assets/` used to brand the staged executable on both Windows architectures (reused for both MSI and ZIP). Supply a multi-size `.ico` for the window, Start shortcut, and Explorer. Aurora maps `app-icon` to `aurora.ico` in `assets.json`.
 |===
 
 [source,json]
 ----
 {
-  "id": "com.example.reading-list",
+  "id": "com.example.my-app",
   "version": "1.0.0",
   "publisher": "Example",
-  "display_name": "Reading List",
-  "icon": "reading-list.ico"
+  "display_name": "Aurora",
+  "icon": "app-icon"
 }
 ----
 
 [source,sh]
 ----
-roc windows.roc -- package --target x64mingw --profile size
-roc windows.roc -- package --target arm64mingw --profile size --format zip
+roc run windows package --target x64mingw --profile size
+roc run windows package --target arm64mingw --profile size --format zip
 ----
 
 Use `--id`, `--app-version`, or `--publisher` to override a field for one
@@ -1178,7 +1226,7 @@ the executable, `assets/`, and any top-level `LICENSE` or
 [#code-signed-releases]
 === Code-signed releases and CI
 
-`roc windows.roc -- package` builds and packages an unsigned executable in
+`roc run windows package` builds and packages an unsigned executable in
 one step. When shipping Authenticode-signed Windows releases, sign the
 executable *before* packing it into the MSI so the installed `.exe` carries
 a valid signature, and then sign the `.msi` itself:
@@ -1187,20 +1235,20 @@ a valid signature, and then sign the `.msi` itself:
 +
 [source,powershell]
 ----
-roc windows.roc -- build --profile size --target x64mingw
+roc run windows build --profile size --target x64mingw
 ----
 . Sign `build/x64mingw/<app>.exe` with `signtool.exe` (or your signing
   service) and verify the signature.
 . Package the staged directory (`build/x64mingw`) into an MSI with the
   pinned `roc-windows-msi` packager binary from the matching `msi-<version>`
   release. Create `dist/` if necessary. This example packages `my-app.exe`
-  for an app that declares `Acme.ReadingList`. Substitute the values from
+  for an app that declares `Acme.Aurora`. Substitute the values from
   `windows.json` and omit `--aumid` and its value if the app has no AUMID.
 +
 [source,powershell]
 ----
 New-Item -ItemType Directory -Force dist | Out-Null
-roc-windows-msi x64mingw my-app com.example.my-app 1.0.0 Example build/x64mingw dist/my-app-x64mingw.msi "Reading List" --aumid Acme.ReadingList
+roc-windows-msi x64mingw my-app com.example.my-app 1.0.0 Example build/x64mingw dist/my-app-x64mingw.msi "Aurora" --aumid Acme.Aurora
 ----
 . Sign `dist/<app>-x64mingw.msi` with `signtool.exe` and verify both the
   MSI signature and the installed executable signature.
@@ -1210,37 +1258,51 @@ CI jobs and git worktrees sometimes need a different relative path to
 job to reuse one prebuilt platform bundle. Set `ROC_WINDOWS_PLATFORM_SOURCE`
 to the exact platform path declared in `src/main.roc` (absolute or relative
 to the app directory) and `ROC_WINDOWS_PLATFORM_BUNDLE` to the replacement
-bundle URL or local `platform/main.roc` path. The launcher forwards both to
+bundle URL or local `platform/main.roc` path. The CLI forwards both to
 Roc via `--replace-dep` for `build`, `dev`, `test`, and `package` without
 editing app source files.
 
 [#examples]
 == Choose an example
 
+Download `roc-windows-examples-VERSION.zip` from the
+https://github.com/lukewilliamboswell/roc-native-windows/releases[same release]
+as your xref:apps.adoc#get-started[installed CLI]. Extract the whole archive.
+It includes `README.md`, `LICENSE`, `THIRD_PARTY_LICENSES.md` and one project
+per folder under `examples/`. Each project pins its released platform.
+
+For example, open PowerShell in the extracted directory on Windows and run
+the Fluent 2 Gallery.
+
+[source,powershell]
+----
+Set-Location examples/fluent
+roc run windows test --check
+roc run windows dev
+----
+
 [cols="1,3",options="header"]
 |===
 | Example | What it demonstrates
-| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/starter[Reading List] | A pure logic package, behaviour specs and Star tests for reading-list edits and their cost
-| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/counter[Counter] | Local state and a label updated by button actions
-| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/fluent[Fluent 2 Gallery] | Fluent 2 controls, themes and adaptive layouts
-| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/files[Files] | File selection, text and raster previews, contrast adjustment, image comparison and SHA-256
-| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/http[HTTP] | WinHTTP requests and bounded response previews
-| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/appearance[Appearance] | Light, dark and themed appearances derived from app state, with toggle switches
-| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/tcp[TCP] | Connections from worker tasks: `connect_tls!` to any host on port 443, a connection kept in state and reused across requests, a response streamed line by line, a distinct message for each failure, and a dev variant that grants a loopback test server
-| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/graphics[Graphics] | Vector canvases from Roc data: a 12,000-sample time series decimated to the chart's width with a sparkline, a node graph with clickable stages, and a region map with hover, picking and a companion data table
-| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/operating-review[Operating Review] | Freeze one report and export CSV, SVG, Excel, Word and PDF files.
-| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/portfolio-review[Portfolio Review] | Select a proposal in a diagram and follow it through a change in ranking.
-| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/service-operations[Service Operations] | Follow a process through a diagram and select steps by keyboard.
-| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/media-player[Media Player] | Play local audio and video in Aurora, seek through tracks and switch between the waveform and music visualization.
-| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/shaders[Shaders] | Animate a Direct3D shader and respond to pointer input.
-| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/clipboard-history[Clipboard History] | Watch for new clipboard entries and inspect text and images.
-| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/database-browser[Database Browser] | Query a SQLite database in a worker.
-| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/device-configurator[Device Configurator] | Discover serial and HID devices and inspect reports.
-| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/system-monitor[System Monitor] | Track resource use by process.
-| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/terminal-workspace[Terminal Workspace] | Run an interactive shell in a Windows pseudoconsole.
+| Aurora (`media-player`) | The default project. Play audio and video, seek through tracks and switch between waveform and music visualization. Explore the pure logic package, behaviour specs and roc-star tests.
+| Counter (`counter`) | Local state and a label updated by button actions
+| Fluent 2 Gallery (`fluent`) | Fluent 2 controls, adaptive layouts, live theme and density changes, and window sizing
+| Files (`files`) | File selection, text and raster previews, contrast adjustment, image comparison and SHA-256
+| HTTP (`http`) | WinHTTP requests and bounded response previews
+| TCP (`tcp`) | Connections from worker tasks: `connect_tls!` to any host on port 443, a connection kept in state and reused across requests, a response streamed line by line, a distinct message for each failure, and a dev variant that grants a loopback test server
+| Graphics (`graphics`) | Vector canvases from Roc data: a 12,000-sample time series decimated to the chart's width with a sparkline, a node graph with clickable stages, and a region map with hover, picking and a companion data table
+| Harbourline (`business-dashboard`) | Run a 13-week cold chain, assess investments, trace dispatch delays and export a frozen financial report.
+| Shaders (`shaders`) | Animate a Direct3D shader and respond to pointer input.
+| Clipboard History (`clipboard-history`) | Watch for new clipboard entries and inspect text and images.
+| Database Browser (`database-browser`) | Query a SQLite database in a worker.
+| Device Configurator (`device-configurator`) | Discover serial and HID devices and inspect reports.
+| System Monitor (`system-monitor`) | Track resource use by process.
+| Terminal Workspace (`terminal-workspace`) | Run an interactive shell in a Windows pseudoconsole.
 |===
 
-For behaviour specs that cover more platform services, see
+Contributors can find additional behaviour specs in the
+https://github.com/lukewilliamboswell/roc-native-windows[source checkout].
+They cover
 `tests/todos-fixture` (forms, dates, tray and notifications),
 `tests/workers-fixture` (worker reconciliation, CSV export and multi-page
 printing), `tests/variants-fixture` (compile-time build variants)

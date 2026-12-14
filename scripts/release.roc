@@ -83,15 +83,13 @@ ReleaseError : [
 	ReadFileFailed({ what : Str, detail : Str }),
 	CargoManifestMissingVersion,
 	StampAssetsFailed,
-	LauncherTooLarge,
-	StampChecksumFailed,
 	ListAssetsFailed(Str),
 	ExpectedSingleCliBundle,
 	RenameCliBundleFailed(Str),
 	PinnedHashMismatch(Str),
 	PinFile(PinError),
 	PackagerBase(BaseUrlError),
-	EmptyStarterManifest,
+	EmptyScaffoldManifest,
 	RustHostLibFailed(Str),
 	StepRunFailed({ label : Str, detail : Str }),
 	StepExited({ label : Str, status : Str }),
@@ -119,15 +117,13 @@ format_release_error = |err| match err {
 	ReadFileFailed({ what, detail }) => "Could not read ${what}: ${detail}"
 	CargoManifestMissingVersion => "packaging/Cargo.toml has no version"
 	StampAssetsFailed => "Could not stamp the release assets into windows.roc"
-	LauncherTooLarge => "The generated windows.roc exceeds 1 MiB. Reduce the embedded scaffold before staging the release."
-	StampChecksumFailed => "Could not stamp the launcher checksum into the tool bundle"
 	ListAssetsFailed(detail) => "Could not list staged release assets: ${detail}"
 	ExpectedSingleCliBundle => "Expected one content-addressed CLI archive from roc bundle"
 	RenameCliBundleFailed(detail) => "Could not name the CLI bundle: ${detail}"
 	PinnedHashMismatch(file) => "${file} does not match its SHA-256 in ${pin_path}"
 	PinFile(pin_err) => "${pin_path}: ${format_pin_error(pin_err)}"
 	PackagerBase(BaseUrlMissingVersion({ version, packager_version })) => "The base URL must end with /${version} so the packager URLs can point to msi-${packager_version} beside it"
-	EmptyStarterManifest => "The starter manifest is empty"
+	EmptyScaffoldManifest => "The scaffold manifest is empty"
 	RustHostLibFailed(detail) => "Could not find the Rust host libraries: ${detail}"
 	StepRunFailed({ label, detail }) => "${label}: ${detail}"
 	StepExited({ label, status }) => "${label}: ${status}"
@@ -260,47 +256,46 @@ assemble! = |staging, version, base, archive, archive_name, out, packagers, loca
 	# MAJOR.MINOR.PATCH occurrence before the content hash in a URL.
 	bundle_version = version.replace_each(".", "_")
 	platform_name = "roc-native-windows-${bundle_version}-${archive_name}"
-	launcher_name = "windows-${version}.roc"
 	copy!(archive, "${assets}/${platform_name}")?
 	packager_entries = if (packagers.is_empty()) built_packagers!(work, assets, base)? else pinned_packagers!(assets, base, version, packagers, local)?
 	copy!("LICENSE", "${assets}/LICENSE-${version}.txt")?
 	copy!("THIRD_PARTY_LICENSES.md", "${assets}/THIRD_PARTY_LICENSES-${version}.md")?
 	source = Path.read_utf8!(Path.utf8("cli/windows.roc")) ? |error| ReadFileFailed({ what: "cli/windows.roc", detail: Str.inspect(error) })
 	platform_url = "${base}/${platform_name}"
-	launcher_url = "${base}/${launcher_name}"
-	scaffold = embed_scaffold!()?
+	target = System.target!()
+	python = match target.os() {
+		Windows(_) => "python"
+		_ => "python3"
+	}
+	step!(cmd(python, ["scripts/release-examples.py", "--platform-url", platform_url, "--output", "${assets}/roc-windows-examples-${version}.zip"]), "stage the release examples")?
+	player = stage_scaffold!("media-player", version, assets, base)?
+	counter = stage_scaffold!("counter", version, assets, base)?
 	packager_source = "release_packagers = [${Str.join_with(packager_entries, ", ")}]"
 	version_source = "release_version = \"${version}\""
 	lines = source.split_on("\n").map(
 		|line| match line {
 			"release_version = \"development\"" => version_source
 			"release_platform = \"\"" => "release_platform = \"${platform_url}\""
-			"release_launcher = \"\"" => "release_launcher = \"${launcher_url}\""
 			"release_packagers = []" => packager_source
-			"release_scaffold = []" => scaffold
+			"release_scaffold = []" => "release_scaffold = ${player.entries}"
+			"release_scaffold_url = \"\"" => "release_scaffold_url = \"${player.url}\""
+			"release_scaffold_sha256 = \"\"" => "release_scaffold_sha256 = \"${player.digest}\""
+			"simple_scaffold = []" => "simple_scaffold = ${counter.entries}"
+			"simple_scaffold_url = \"\"" => "simple_scaffold_url = \"${counter.url}\""
+			"simple_scaffold_sha256 = \"\"" => "simple_scaffold_sha256 = \"${counter.digest}\""
 			other => other
 		},
 	)
 	text = Str.join_with(lines, "\n")
-	if !text.contains(version_source) or !text.contains(platform_url) or !text.contains(launcher_url) or !text.contains(packager_source) or !text.contains(scaffold) {
+	if !text.contains(version_source) or !text.contains(platform_url) or !text.contains(packager_source) or ![player, counter].all(|template| text.contains(template.entries) and text.contains(template.url) and text.contains(template.digest)) {
 		return Err(StampAssetsFailed)
 	}
 	entry = "${work}/main.roc"
 	write!(entry, text)?
 	roc = Env.var_str!("ROC_WINDOWS_ROC") ?? "roc"
-	step!(cmd(roc, ["fmt", entry]), "format the release launcher")?
-	step!(cmd(roc, ["test", entry]), "check the release launcher")?
-	launcher = Path.read_utf8!(Path.utf8(entry)) ? |error| ReadFileFailed({ what: "the stamped launcher", detail: Str.inspect(error) })
-	# Keep this bound aligned with the launcher download in cli/windows.roc.
-	if launcher.count_utf8_bytes() > 1024 * 1024 {
-		return Err(LauncherTooLarge)
-	}
-	copy!(entry, "${assets}/${launcher_name}")?
-	digest = Crypto.SHA256.hash(launcher.to_utf8()).to_hex()
-	tool_source = Str.join_with(launcher.split_on("\n").map(|line| if (line == "release_launcher_sha256 = \"\"") "release_launcher_sha256 = \"${digest}\"" else line), "\n")
-	if (!tool_source.contains(digest)) return Err(StampChecksumFailed)
-	write!(entry, tool_source)?
-	step!(cmd(roc, ["bundle", "--output-dir", assets, "main.roc"]).cwd(staging), "bundle the URL-runnable release tool")?
+	step!(cmd(roc, ["fmt", entry]), "format the release CLI")?
+	step!(cmd(roc, ["test", entry]), "check the release CLI")?
+	step!(cmd(roc, ["bundle", "--output-dir", assets, "main.roc"]).cwd(staging), "bundle the installable release tool")?
 	entries = Path.list!(Path.utf8(assets)) ? |error| ListAssetsFailed(Str.inspect(error))
 	bundles = entries.keep_oks(|path| Path.filename(path).map_ok(Path.display)).keep_if(bundle_name)
 	hashed_name = match bundles {
@@ -390,17 +385,22 @@ packager_release_base : Str, Str, Str -> Try(Str, BaseUrlError)
 packager_release_base = |base, version, packager_version|
 	if (base.ends_with("/${version}")) Ok("${base.drop_suffix(version)}msi-${packager_version}") else Err(BaseUrlMissingVersion({ version, packager_version }))
 
-embed_scaffold! = || {
-	root = "examples/starter"
-	manifest = Path.read_utf8!(Path.utf8("${root}/scaffold.txt")) ? |error| ReadFileFailed({ what: "the starter manifest", detail: Str.inspect(error) })
+# Only the paths, boundaries and digest go into the installed CLI. A release
+# downloads the selected project's bytes in manifest order in one request.
+stage_scaffold! = |example, version, assets, base| {
+	root = "examples/${example}"
+	name = "${example}-${version}.bin"
+	manifest = Path.read_utf8!(Path.utf8("${root}/scaffold.txt")) ? |error| ReadFileFailed({ what: "${example} scaffold manifest", detail: Str.inspect(error) })
 	var $entries = []
+	var $payload = []
 	for path in manifest.split_on("\n").map(Str.trim).drop_if(Str.is_empty) {
-		bytes = Path.read_bytes!(Path.utf8("${root}/${path}")) ? |error| ReadFileFailed({ what: "starter file ${path}", detail: Str.inspect(error) })
-		values = Str.join_with(bytes.map(U8.to_str), ", ")
-		$entries = $entries.append("{ path: ${Str.inspect(path)}, bytes: [${values}] }")
+		bytes = Path.read_bytes!(Path.utf8("${root}/${path}")) ? |error| ReadFileFailed({ what: "scaffold file ${path}", detail: Str.inspect(error) })
+		$entries = $entries.append("{ path: ${Str.inspect(path)}, length: ${bytes.len().to_str()} }")
+		$payload = $payload.concat(bytes)
 	}
-	if ($entries.is_empty()) return Err(EmptyStarterManifest)
-	Ok("release_scaffold = [${Str.join_with($entries, ", ")}]")
+	if ($entries.is_empty()) return Err(EmptyScaffoldManifest)
+	Path.write_bytes!(Path.utf8("${assets}/${name}"), $payload) ? |error| FsFailed({ action: "Could not write ${name}", detail: Str.inspect(error) })
+	Ok({ entries: "[${Str.join_with($entries, ", ")}]", url: "${base}/${name}", digest: Crypto.SHA256.hash($payload).to_hex() })
 }
 
 build_packager! = |target, work| {

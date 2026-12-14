@@ -15,7 +15,7 @@ on:
         type: boolean
         default: false
       standalone:
-        description: Validate Reading List generated from a staged release
+        description: Validate Aurora generated from a staged release
         type: boolean
         default: false
 
@@ -234,7 +234,12 @@ jobs:
         shell: pwsh
         run: |
           tests/serve-bundle.ps1 -Directory dist/platform
-          blueprint run test-native -- --target x64mingw
+          $log = Join-Path $env:RUNNER_TEMP "windows-scenarios.log"
+          blueprint run test-native -- --target x64mingw --observe | Tee-Object -FilePath $log
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m unittest discover -s scripts -p test_check_observatory.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/check_observatory.py $log
       - name: Verify native scenarios against a fresh mount
         env:
           ROC_HOST_ANIMATIONS: '0'
@@ -244,7 +249,7 @@ jobs:
           tests/serve-bundle.ps1 -Directory dist/platform
           blueprint run test-native-verify -- --target x64mingw
       - name: Verify the frozen report in all five saved formats
-        run: python examples/operating-review/tests/check_exports.py
+        run: python examples/business-dashboard/tests/check_exports.py
       - name: Probe Windows UI Automation (Tier 1 Headless)
         if: ${{ !cancelled() && !inputs.accessibility }}
         shell: pwsh
@@ -256,7 +261,7 @@ jobs:
         shell: pwsh
         run: |
           tests/serve-bundle.ps1 -Directory dist/platform
-          blueprint run test-accessibility -- -Target x64mingw -Mode Full -FreshStarter -BuildProfile dev
+          blueprint run test-accessibility -- -Target x64mingw -Mode Full -FreshPlayer -BuildProfile dev
 
   # The host's unit tests on Windows on Arm, with ARM64 clock preemption
   # (Tier 1) opted in, so the preemption tests run on real ARM64. ARM64 apps
@@ -385,10 +390,10 @@ jobs:
       - name: Probe Windows UI Automation
         if: matrix.suite == 'accessibility'
         shell: powershell
-        run: tests/accessibility/run.ps1 -Target arm64mingw -Mode Full -FreshStarter -BuiltApps "$env:RUNNER_TEMP/windows-arm64-validation/accessibility"
+        run: tests/accessibility/run.ps1 -Target arm64mingw -Mode Full -FreshPlayer -BuiltApps "$env:RUNNER_TEMP/windows-arm64-validation/accessibility"
 
   windows-standalone:
-    name: Windows x64 standalone Reading List
+    name: Windows x64 standalone Aurora
     needs: stage-windows
     if: ${{ !cancelled() && inputs.standalone && needs.stage-windows.outputs.preview_artifact != '' }}
     runs-on: windows-2025

@@ -6,6 +6,9 @@ on:
       - .github/workflows/release.yml
       - docs/releases/**
       - packaging/**
+      - cli/**
+      - examples/**
+      - scripts/release-examples.py
       - scripts/release.roc
       - scripts/release_evidence.roc
       - scripts/release_notes.roc
@@ -207,53 +210,18 @@ jobs:
         with:
           name: windows-release-preview
           path: ${{ runner.temp }}/windows-release-preview
-      - name: Bootstrap, test, and package Reading List
+      - name: Bootstrap, test, and package Aurora
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $rocVersion = (& roc version).Trim()
-          Write-Host "Verifying Reading List starter with: $rocVersion"
+          Write-Host "Verifying Aurora scaffold with: $rocVersion"
           if ($rocVersion -ne "Roc compiler version $env:ROC_RELEASE_VERSION") {
             throw "Expected Roc compiler version $env:ROC_RELEASE_VERSION, got $rocVersion"
           }
           $release = Join-Path $env:RUNNER_TEMP 'windows-release-preview'
-          $tools = @(Get-ChildItem -LiteralPath $release -File -Filter 'windows-*.tar.zst')
-          if ($tools.Count -ne 1) { throw "Expected one standalone tool bundle in $release." }
-          $launchers = @(Get-ChildItem -LiteralPath $release -File -Filter 'windows-*.roc')
-          if ($launchers.Count -ne 1) { throw "Expected one standalone launcher in $release." }
-          $stamped = Select-String -LiteralPath $launchers[0].FullName -Pattern 'release_launcher = "http://127\.0\.0\.1:(\d+)/' | Select-Object -First 1
-          if (-not $stamped) { throw "Expected a 127.0.0.1 release_launcher URL in $($launchers[0].FullName)." }
-          $port = $stamped.Matches[0].Groups[1].Value
-          $url = "http://127.0.0.1:$port/$($tools[0].Name)"
-          $log = Join-Path $env:RUNNER_TEMP 'preview-server.log'
-          # Build the loopback server first, so the wait below covers only its start.
-          $serve = Join-Path $env:RUNNER_TEMP 'serve.exe'
-          roc build scripts/serve.roc "--output=$serve"
-          if ($LASTEXITCODE -ne 0) { throw 'Could not build scripts/serve.roc.' }
-          $server = Start-Process -FilePath $serve -ArgumentList @($release, '--port', $port) `
-            -WindowStyle Hidden -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
-          try {
-            $ready = $false
-            for ($attempt = 0; $attempt -lt 50 -and -not $ready; $attempt++) {
-              try {
-                Invoke-WebRequest -Uri $url -Method Head -UseBasicParsing | Out-Null
-                $ready = $true
-              } catch {
-                Start-Sleep -Milliseconds 200
-              }
-            }
-            if (-not $ready) {
-              Get-Content $log, "$log.err" -ErrorAction SilentlyContinue | Write-Error
-              throw 'The release preview server did not start.'
-            }
-            tests/accessibility/standalone.ps1 `
-              -ReleaseUrl $url `
-              -TestInstaller -ArmInstallersDirectory "$env:RUNNER_TEMP/arm-installers"
-          } finally {
-            if ($server -and -not $server.HasExited) {
-              Stop-Process -Id $server.Id -Force
-            }
-          }
+          tests/accessibility/standalone.ps1 -ReleaseDirectory $release `
+            -TestInstaller -ArmInstallersDirectory "$env:RUNNER_TEMP/arm-installers"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: arm-installers
@@ -273,7 +241,7 @@ jobs:
         with:
           name: arm-installers
           path: ${{ runner.temp }}/arm-installers
-      - name: Install, launch, upgrade, and uninstall Reading List
+      - name: Install, launch, upgrade, and uninstall Aurora
         shell: pwsh
         run: tests/accessibility/installer.ps1 -PackageDirectory "$env:RUNNER_TEMP/arm-installers" -Target arm64mingw
 

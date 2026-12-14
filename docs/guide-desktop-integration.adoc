@@ -2,8 +2,10 @@
 = Integrate with the Windows desktop
 
 Use the system tray to keep a window available while the user works elsewhere.
-For a running example with a tray menu and saved window placement, run
-`blueprint run example -- fluent` from the repository root.
+Extract the xref:apps.adoc#examples[examples ZIP] and run
+`roc run windows dev` in `examples/fluent` on Windows to try the tray
+menu. Open *Inspector* to see the current window size and DPI.
+Run the same command in `examples/http` to try saving window placement.
 
 [#desktop-grants]
 == Choose the grants your app needs
@@ -344,7 +346,7 @@ Ui.window(
 [#testing-desktop-integrations]
 == Test desktop integrations
 
-Run `roc windows.roc -- test` in a generated app. The runner simulates
+Run `roc run windows test` in a generated app. The runner simulates
 the tray, Action Center, printer dialogs and second launches so you can
 exercise these workflows without changing the user's desktop. See
 xref:spec-runner.adoc#write-a-spec[Write a behaviour spec].
@@ -387,7 +389,6 @@ For a working spec, open the `tests/specs` directory under the corresponding app
 | `tests/todos-fixture` | Follow a deep link into a running app, restore a hidden window and react to a notification.
 | `examples/files` | Forward launch files to an existing window and print a scene.
 | `tests/workers-fixture` | Send a notification and print a multi-page report.
-| `examples/fluent` | Open the tray menu and restore saved window placement.
+| `examples/fluent` | Open the tray menu, toggle *Theme Inspector* and change the window bounds in *Appearance*.
 | `examples/http` | Open a deep link and restore window placement.
-| `examples/starter` | Save and restore window placement.
 |===

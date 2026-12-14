@@ -1,7 +1,7 @@
 # Device Configurator
 
-Run `blueprint run example -- device-configurator` from the repository root
-on Windows. The app discovers COM ports and matching HID collections on
+Run `roc run windows dev` from this directory on Windows.
+The app discovers COM ports and matching HID collections on
 startup. It defaults to Virtual Echo Device. Applying settings or sending
 a command in that mode leaves the physical ports alone.
 
@@ -42,7 +42,7 @@ reports) and all padding required by the device.
 
 ## Automated checks
 
-Run `roc ../../cli/windows.roc -- test --target x64mingw` here. The specs
+Run `roc run windows test --target x64mingw` here. The specs
 use transcripts under `tests/fixtures` for devices, reports, timeouts and
 hotplug events. They exercise a denied product ID through a saved path.
 No spec sends data to hardware. The roc-star target under `tests/star`

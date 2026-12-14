@@ -5,6 +5,20 @@
 
 See link:0.4.0.adoc[the 0.4.0 release notes] for changes in that version.
 
+== Install the Windows CLI and try the examples
+
+Use the release command `roc install windows <bundle-url>` once per compiler
+version. Run `roc run windows init my-player` for Aurora or
+`roc run windows init --simple my-counter` for Counter. The CLI downloads
+and verifies the chosen project. Run `roc run windows dev`, `test`, `build`
+or `package` in the project directory. No project-local launcher is needed.
+
+To upgrade, install the new bundle under a fresh shorthand such as
+`windows_next`. Update the platform URL in `src/main.roc` separately and
+run `roc run windows_next test`. The examples ZIP pins every app to the
+release platform. Only contributors building from this repository need
+to build the platform from source.
+
 == Update grids, text fields and toast timers
 
 * Give each `Ui.data_grid` a stable `id` unique within its window, such as
@@ -43,9 +57,9 @@ Run these examples from the repository root on Windows.
 [cols="3,4",options="header"]
 |===
 | Command | What to try
-| `blueprint run example -- operating-review` | Trace a freight overrun to its effect on profit and export a revised forecast.
-| `blueprint run example -- portfolio-review` | Change the weight of a selection criterion and follow a proposal as its rank changes.
-| `blueprint run example -- service-operations` | Trace a late dispatch to a stock recount and inspect each hand-off.
+| `blueprint run example -- business-dashboard` | Run Harbourline for a quarter. Test weekly decisions against simulated demand, trace service failures, rank investments and export financial reports.
+| `blueprint run example -- fluent` | Open Appearance to compare themes and test window constraints.
+| `blueprint run example -- media-player` | Choose Sync test to compare audio and video timing.
 |===
 
 === Choose a view
@@ -82,14 +96,14 @@ same geometry and can include ordered rows and keys.
 `Evidence.evaluate` checks keyed calculations and tracks estimates.
 `Reports.freeze` binds visible cells to row and column keys and redacts
 source references by default. Use `Reports.csv` for CSV. For Excel, Word
-or PDF, import the corresponding writer in your app. Operating Review
+or PDF, import the corresponding writer in your app. Harbourline
 uses the same frozen rows for editable charts, connected shapes, a
 static preview and paginated briefs.
 
 == Test correctness and growth
 
 With https://github.com/lukewilliamboswell/roc-star/releases/tag/0.10.0[roc-star 0.10.0],
-`blueprint run test-star` runs 13 seeded campaigns directly on Windows x64,
+`blueprint run test-star` runs 10 seeded campaigns directly on Windows x64,
 Linux x64 and Apple Silicon macOS. Each campaign generates 10,000 inputs.
 `blueprint run check` includes these campaigns.
 
@@ -97,11 +111,6 @@ Run `blueprint run bench-viz` separately to check how chart, plot and
 diagram planners scale. On Windows, Star measures elapsed time and reports
 allocations. Short timings can vary. CI checks the growth limits on Linux
 and requires a verdict for every workload.
-
-The Reading List starter compares sequences of edits with a reference
-model and measures how the cost of edits grows with the list. It now
-keeps entries in insertion order and indexes titles to avoid scanning
-the list on each edit.
 
 == System monitoring, databases and terminals
 

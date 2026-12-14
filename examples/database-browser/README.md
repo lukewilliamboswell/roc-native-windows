@@ -1,6 +1,6 @@
 # Database Browser
 
-Run `blueprint run example -- database-browser` from the repository root.
+Run `roc run windows dev` from this directory on Windows.
 The browser opens `assets/sample.db` through `Files.open_asset` and
 `Sqlite.open_readonly_file!`. The sample tracks 50,000 requests across four
 projects. To recreate it, run `tools/sample.sql` against an empty SQLite file.
@@ -38,7 +38,7 @@ a statement. Avoid saving secrets.
 
 ## Test
 
-From this directory, run `roc ../../cli/windows.roc -- test --target x64mingw`
+From this directory, run `roc run windows test --target x64mingw`
 with the local platform built. The native scenario uses the packaged sample
 and saves queries under the scenario's temporary directory. The pure Roc
 target in `tests/star/correctness.roc` checks identifier quoting, parameter

@@ -4,12 +4,15 @@
 :toclevels: 2
 
 Build a Windows desktop app in Roc on Windows, macOS or Linux.
-Follow xref:apps.adoc#get-started[Create and package a starter app] to
-build the Reading List installer, then run it on Windows x64 or ARM64.
+Follow xref:apps.adoc#get-started[Create and package Aurora] to install
+the CLI and build a media player installer. Use
+`roc run windows init --simple my-counter` for a smaller app or
+xref:apps.adoc#examples[download the examples ZIP] to try an existing project.
 
 [cols="2,5",options="header"]
 |===
 | Task | Guide
+| Manage a project | xref:apps.adoc#cli-commands[Build, run and package an app] or xref:apps.adoc#upgrade-cli[try a newer release].
 | Design a window | Start with xref:ui.adoc#controls[Fluent 2 controls]. Use xref:guide-shells-and-grids.adoc#shells-and-grids[shells and grids] for large collections or xref:guide-forms-and-formatting.adoc#forms-and-formatting[forms and formatting] for data entry.
 | Explain a result | xref:guide-graphics-charts-maps.adoc#graphics-charts-maps[Draw a chart or map], then xref:visual-reviews.adoc#visual-reviews[trace a figure to its source and save a report].
 | Use Windows services | xref:security.adoc#security[Choose grants] and xref:guide-desktop-integration.adoc#desktop-integration[add tray menus, notifications or printing].

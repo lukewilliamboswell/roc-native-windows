@@ -8,7 +8,7 @@ To see what an app pays for a feature it uses, compare the Bar, Tree and Report 
 [#viz-cost-measurements]
 == Measurements
 
-We built the Windows executables with Roc 0.1.0 and the dependencies in Operating Review.
+We built the Windows executables with Roc 0.1.0 and the dependencies in the Harbourline report writers.
 The https://github.com/lukewilliamboswell/roc-native-windows/commit/e4d9069ad4f68b5cc36cd27f4e0c5ba7771982ed[recorded measurements]
 use that revision's Windows host. Compare builds from the same checkout when measuring a change in size.
 Counter and Unused are total file sizes in bytes.
@@ -35,7 +35,7 @@ A menu that routes to every export format keeps all three writers reachable.
 
 Each column below shows the increase in bytes over Counter.
 The last three columns include the sheet itself.
-The fixture imports roc-xlsx 0.3.0-rc2 directly, as Operating Review does.
+The fixture imports roc-xlsx 0.3.0-rc2 directly, as the dashboard does.
 
 [cols="2,2,2,2,2",options="header"]
 |===

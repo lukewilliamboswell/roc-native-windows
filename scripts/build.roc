@@ -19,11 +19,11 @@ zig_version = "0.17.1"
 
 zig_probe_cache = "build/link-inputs/zig-cache"
 
-examples = ["starter", "counter", "files", "http", "appearance", "tcp", "graphics", "fluent", "clipboard-history", "database-browser", "shaders", "system-monitor", "terminal-workspace", "media-player", "device-configurator", "operating-review", "portfolio-review", "service-operations"]
+examples = ["counter", "files", "http", "tcp", "graphics", "fluent", "clipboard-history", "database-browser", "shaders", "system-monitor", "terminal-workspace", "media-player", "device-configurator", "business-dashboard"]
 
 star_families = ["charts", "plots", "diagrams"]
 
-star_examples = ["starter", "database-browser", "shaders", "system-monitor", "terminal-workspace", "media-player", "device-configurator", "operating-review", "portfolio-review", "service-operations"]
+star_examples = ["database-browser", "shaders", "system-monitor", "terminal-workspace", "media-player", "device-configurator", "business-dashboard"]
 
 # The host benchmark app (scripts/bench.roc). It is checked and built for x64
 # alongside the examples, never shipped, and its scenarios run only through the
@@ -136,11 +136,11 @@ BuildError : [
 
 format_build_error : BuildError -> Str
 format_build_error = |err| match err {
-	Usage(TestNative) => "Usage: scripts/build.roc -- test-native [--target TARGET] [--skip-expects]\n       scripts/build.roc -- test-native --target TARGET --stage DIR"
+	Usage(TestNative) => "Usage: scripts/build.roc -- test-native [--target TARGET] [--skip-expects] [--observe]\n       scripts/build.roc -- test-native --target TARGET --stage DIR"
 	Usage(TestAccessibility) => "Usage: scripts/build.roc -- test-accessibility [run.ps1 options]\n       scripts/build.roc -- test-accessibility --target TARGET --stage DIR"
 	Usage(TestNativeVerify) => "Usage: scripts/build.roc -- test-native-verify [--target TARGET] [--skip-expects]"
 	Usage(RunExample) => "Usage: scripts/build.roc -- run <name> [--dev] [--skip-host] [--target x64mingw|arm64mingw] [--config CONFIG]\nExamples: ${Str.join_with(examples, ", ")}"
-	Usage(General) => "Usage: scripts/build.roc -- check | check-docs | test-star | prepare-star | bench-viz [charts|plots|diagrams] | build | bundle | run <name> [--dev] [--skip-host] [--target TARGET] [--config CONFIG] | test-native [--target TARGET] [--skip-expects] | test-native-verify [--target TARGET] [--skip-expects] | test-accessibility"
+	Usage(General) => "Usage: scripts/build.roc -- check | check-docs | test-star | prepare-star | bench-viz [charts|plots|diagrams] | build | bundle | run <name> [--dev] [--skip-host] [--target TARGET] [--config CONFIG] | test-native [--target TARGET] [--skip-expects] [--observe] | test-native-verify [--target TARGET] [--skip-expects] | test-accessibility"
 	WindowsOnly(TestNative) => "Run the test-native task on Windows"
 	WindowsOnly(TestAccessibility) => "Run test-accessibility in an interactive Windows desktop session"
 	WindowsOnly(RunExample) => "Run an example on Windows"
@@ -208,9 +208,9 @@ dispatch! = |args, roc| match args {
 		parsed = parse_run_options(options)?
 		run_example!(roc, parsed)
 	}
-	["test-native", .. as options] => match options.drop_if(|arg| arg == "--skip-expects") {
+	["test-native", .. as options] => match options.drop_if(|arg| arg == "--skip-expects" or arg == "--observe") {
 		[] | ["--target", "x64mingw"] | ["--target", "arm64mingw"] => test_native!(roc, options, Bool.False)
-		["--target", target, "--stage", dir] => {
+		["--target", target, "--stage", dir] if !options.contains("--observe") => {
 			found = windows_targets.find_first(|t| t.roc == target) ? |_| Usage(TestNative)
 			stage_native!(roc, found, dir)
 		}
@@ -298,7 +298,7 @@ expect parse_run_options(["fluent", "--skip-host"]) == Ok({ name: "fluent", mode
 expect parse_run_options(["tcp", "--config", "dev"]) == Ok({ name: "tcp", mode: Launch, host_build: RebuildHost, target: "x64mingw", config: "dev" })
 
 ## `--target arm64mingw` selects the ARM64 Windows target.
-expect parse_run_options(["starter", "--target", "arm64mingw"]) == Ok({ name: "starter", mode: Launch, host_build: RebuildHost, target: "arm64mingw", config: "" })
+expect parse_run_options(["media-player", "--target", "arm64mingw"]) == Ok({ name: "media-player", mode: Launch, host_build: RebuildHost, target: "arm64mingw", config: "" })
 
 ## Missing example name returns the `run` usage error.
 expect parse_run_options([]) == Err(Usage(RunExample))
@@ -483,7 +483,7 @@ test_star! = |roc| {
 	for family in star_families {
 		star_campaign!(roc, can_fuzz, "viz-${family}", "tests/star/${family}/correctness.roc")?
 	}
-	workloads = ["examples/starter/tests/star/perf.roc"].concat(star_families.map(|family| "tests/star/${family}/perf.roc"))
+	workloads = star_families.map(|family| "tests/star/${family}/perf.roc")
 	for source in workloads {
 		step!(roc, ["check", source])?
 		step!(roc, ["test", source])?
@@ -675,20 +675,19 @@ stage_native! = |roc, target, out| {
 # keep the two lists in step.
 accessibility_apps = [
 	("counter", "examples/counter"),
-	("starter", "examples/starter"),
+	("media-player", "examples/media-player"),
 	("todos", "tests/todos-fixture"),
 	("files", "examples/files"),
 	("http", "examples/http"),
 	("workers", "tests/workers-fixture"),
-	("appearance", "examples/appearance"),
 	("progress", "tests/accessibility/progress"),
 	("fluent", "examples/fluent"),
 	("graphics", "examples/graphics"),
-	("service-operations", "examples/service-operations"),
+	("business-dashboard", "examples/business-dashboard"),
 	("virtual-grid", "tests/accessibility/virtual-grid"),
 ]
 
-# Build the accessibility probe apps, and a freshly generated Reading List,
+# Build the accessibility probe apps, and a freshly generated Aurora,
 # for `target` into `out/accessibility/<name>` for `run.ps1 -BuiltApps` on a
 # Windows machine of that architecture. Works on any host OS.
 stage_accessibility! = |roc, target, out| {
@@ -696,13 +695,13 @@ stage_accessibility! = |roc, target, out| {
 		app_tool!(roc, dir, ["build", "--target", target.roc, "--profile", "dev"])?
 		copy_tree!("${dir}/build/${target.roc}", "${out}/accessibility/${name}")?
 	}
-	generated = "build/accessibility-stage/reading-list"
+	generated = "build/accessibility-stage/media-player"
 	if Path.exists!(Path.utf8(generated)) ?? Bool.False {
 		Path.delete_all!(Path.utf8(generated)) ? |error| FsFailed({ action: "Could not clean ${generated}", detail: Str.inspect(error) })
 	}
 	step!(roc, ["cli/windows.roc", "--", "init", "--platform", "platform/main.roc", generated])?
-	run!(command(roc, ["windows.roc", "--", "build", "--target", target.roc, "--profile", "dev"]).cwd(Path.utf8(generated)), "${generated}: build --target ${target.roc}")?
-	copy_tree!("${generated}/build/${target.roc}", "${out}/accessibility/fresh-starter")
+	app_tool!(roc, generated, ["build", "--target", target.roc, "--profile", "dev"])?
+	copy_tree!("${generated}/build/${target.roc}", "${out}/accessibility/fresh-player")
 }
 
 # Copy the directory `source` into `destination`, recursively.
@@ -1106,7 +1105,7 @@ build! = |roc| {
 	}
 	# The dev backend links every host feature. Audit optional imports in
 	# optimized apps, including a fixture that calls both launch APIs without grants.
-	for example in ["starter", "http", "files", "tcp", "system-monitor", "terminal-workspace", "media-player", "shaders", "database-browser", "device-configurator", "operating-review", "portfolio-review", "service-operations"] {
+	for example in ["counter", "http", "files", "tcp", "system-monitor", "terminal-workspace", "media-player", "shaders", "database-browser", "device-configurator", "business-dashboard"] {
 		app_tool!(roc, "examples/${example}", ["build", "--target", "x64mingw", "--profile", "size"])?
 		check_linked_features!("examples/${example}/build/x64mingw/${example}.exe", example)?
 	}
@@ -1199,7 +1198,7 @@ check_linked_features! = |path, example| {
 	# Windows desktop integration features (Tray, Notifications, Print,
 	# SingleInstance) are independently vtable-gated behind their respective
 	# `Grants.*` entries (D11): each binary may link only the desktop features
-	# it explicitly grants, while `starter`, `http`, `tcp`, and `native-input`
+	# it explicitly grants, while `counter`, `http`, `tcp`, and `native-input`
 	# must dead-strip all four.
 	has_tray = example == "desktop-features"
 	has_notifications = example == "desktop-features"

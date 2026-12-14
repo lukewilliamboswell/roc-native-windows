@@ -1,7 +1,8 @@
 [#forms-and-formatting]
 = Build validated forms and localized formatting
 
-Run `blueprint run example -- fluent` from the repository root and try
+Extract the xref:apps.adoc#examples[examples ZIP] and run
+`roc run windows dev` in `examples/fluent` on Windows. Try
 the *Owner email* and *Support phone* fields. Use `pf.Forms` for the fields and validation.
 Read the user's Windows regional settings with `pf.System` and reuse them
 with `pf.Format` for display and CSV export.
@@ -321,7 +322,6 @@ Ui.vstack({}, [locale_watch, Ui.text(csv_body)])
 | `examples/fluent` | Try number boxes, linked sliders, masked inputs, suggestions, tags, date ranges and the wizard. Compare en-US, de-DE and ja-JP formatting.
 | `tests/workers-fixture` | Enter a numeric expression and export a grid to CSV in a worker.
 | `examples/tcp` | Validate the connection form and display bytes and elapsed time.
-| `examples/starter` | Enter an existing title to see live feedback.
 |===
 
 Run `roc docs platform/main.roc` and inspect `pf.Forms`, `pf.Format`, `pf.System`, and `pf.Ui` for complete type signatures and validator helpers.

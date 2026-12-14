@@ -8,7 +8,7 @@ $installerTimeoutMs = 300000
 $packages = (Resolve-Path -LiteralPath $PackageDirectory).Path
 $scratch = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) "roc-windows-msi-$([Guid]::NewGuid())")
 $installDirectory = Join-Path $scratch.FullName 'installed'
-$installedExe = Join-Path $installDirectory 'reading-list.exe'
+$installedExe = Join-Path $installDirectory 'media-player.exe'
 $productCodes = [Collections.Generic.List[string]]::new()
 $observeSettings = @{}
 foreach ($name in @('ROC_HOST_OBSERVE', 'ROC_HOST_OBSERVE_DETAIL')) {
@@ -101,18 +101,18 @@ function Invoke-Installer($operation, $package, $log, $destination, [int[]] $acc
 $passed = $false
 try {
     foreach ($version in @('1.0.0', '1.0.1')) {
-        $msi = Join-Path $packages "reading-list-$Target-$version.msi"
-        $digestFile = Join-Path $packages "reading-list-$Target-$version.exe.sha256"
+        $msi = Join-Path $packages "media-player-$Target-$version.msi"
+        $digestFile = Join-Path $packages "media-player-$Target-$version.exe.sha256"
         $expected = (Get-Content -LiteralPath $digestFile -Raw).Trim()
         $code = Get-ProductCode $msi
         if (!$productCodes.Contains($code)) { $productCodes.Add($code) }
         Invoke-Installer '/i' $msi (Join-Path $scratch.FullName "install-$version.log") $installDirectory
         if ((Get-FileHash -LiteralPath $installedExe).Hash -ne $expected) {
-            throw "Installed Reading List $version differs from the built executable."
+            throw "Installed Aurora $version differs from the built executable."
         }
         $app = Start-Process -FilePath $installedExe -WorkingDirectory $installDirectory -PassThru
         try {
-            if (!$app.WaitForInputIdle(10000) -or $app.HasExited) { throw "Installed Reading List $version failed to start." }
+            if (!$app.WaitForInputIdle(10000) -or $app.HasExited) { throw "Installed Aurora $version failed to start." }
         } finally {
             if (!$app.HasExited -and (!$app.CloseMainWindow() -or !$app.WaitForExit(2000))) {
                 $app.Kill()
@@ -143,7 +143,7 @@ try {
     }
     if ($passed) {
         if ($uninstallErrors) { throw $uninstallErrors[0] }
-        if ($leftover) { throw 'Uninstall left the Reading List executable in place.' }
+        if ($leftover) { throw 'Uninstall left the Aurora executable in place.' }
     }
 }
-Write-Output "PASS Reading List MSI install, upgrade, launch, and uninstall ($Target)."
+Write-Output "PASS Aurora MSI install, upgrade, launch, and uninstall ($Target)."

@@ -2,11 +2,12 @@
 = Link a chart to a selected row
 
 Use the same business key for a table row and the marks that describe it.
-Run `blueprint run example -- portfolio-review` from the repository root.
-Open *Investment* and choose *Funding variance*.
-The first bid for Last mile is $10,000 below its allocation.
-The revised bid leaves $20,000 available.
-Activate the lower bar to inspect that bid, then select *Last mile* in *Underlying figures* to highlight both bids for that workstream.
+In the xref:apps.adoc#examples[examples ZIP], open
+`examples/business-dashboard` and run `roc run windows dev` on Windows.
+In *Investment*, select *Funding* and choose *Funding variance*.
+The first bid for Refrigeration exceeds its allocation by $65,000.
+The revised bid narrows the gap to $55,000.
+Activate the lower bar to inspect that bid, then select *Refrigeration* in the table to highlight both bids for that workstream.
 
 [#chart-mark-handler]
 == Migrate a mark handler
@@ -16,8 +17,7 @@ Replace uses of `series` and `index` from the old callback with `Viz.key(pick)` 
 Native mark IDs identify geometry within the current chart.
 Keep the business key in app state, since filtering changes the visible order.
 
-Import `pf.Charts`, `pf.Engine` and `pf.Viz`. This example uses two of the
-three workstreams in Portfolio Review. `selected` is a `Viz.Pick` cell and
+Import `pf.Charts`, `pf.Engine` and `pf.Viz`. This example compares two delivery workstreams. `selected` is a `Viz.Pick` cell and
 `revision` is a `Signal(ctx, U64)`.
 Increment the revision when replacing the data, changing group membership or filtering the series.
 The error branch leaves the existing selection intact.

@@ -184,16 +184,18 @@ Both modes run each probe twice by default, with animations forced on
 and off through `ROC_HOST_ANIMATIONS`. Select a single run with
 `-Motion On`, `-Motion Off` or `-Motion System`.
 
-Run `blueprint run test-accessibility -- -FreshStarter` to include a new
-Reading List project. For a particular mode, example or existing starter
+Run `blueprint run test-accessibility -- -FreshPlayer` to include a new
+Aurora project. For a particular mode, example or existing player
 project, call `tests/accessibility/run.ps1` from the repository root.
+The `-Player` option builds a supplied project with
+xref:apps.adoc#get-started[the installed CLI] using `roc run windows build`.
 
 [source,powershell]
 ----
 powershell.exe -NoProfile -File tests/accessibility/run.ps1 -Mode Headless
-powershell.exe -NoProfile -File tests/accessibility/run.ps1 -Mode Full -FreshStarter
+powershell.exe -NoProfile -File tests/accessibility/run.ps1 -Mode Full -FreshPlayer
 powershell.exe -NoProfile -Command "& ./tests/accessibility/run.ps1 -Example workers,virtual-grid"
-powershell.exe -NoProfile -File tests/accessibility/run.ps1 -Mode Full -Example starter -Starter C:\work\reading-list
+powershell.exe -NoProfile -File tests/accessibility/run.ps1 -Mode Full -Example media-player -Player C:\work\my-player
 ----
 
 [#probe-coverage]
@@ -205,16 +207,15 @@ The default suite covers these examples and fixtures.
 |===
 | Example / fixture | Tier 1 (`-Mode Headless`) | Tier 2 (`-Mode Full`)
 | `counter` | `Decrease`, `Reset`, `Increase` buttons (`FrameworkId == "AccessKit"`), `Invoke` updates `Count: 1`. | Tab and Shift+Tab traversal across all buttons; Space activates the focused button.
-| `starter` | `Title` `LabeledBy` and `ValuePattern`, `Status filter` `ComboBox` `ExpandCollapse`, `Titles` `HeaderItem` (`Status`), `Grid`/`Table`/`Selection`, `Mark read`/`Mark unread`. | Keyboard focus on `Title` and traversal through toolbar and report rows.
+| `media-player` | Set `Volume` to 32 through `RangeValue`, mute the player, start and pause `Sync test`, then check the `Seek` range and `Unmute` button. | Move keyboard focus to `Volume` before setting its value.
 | `todos` | `New due date` and `New due time` `LabeledBy` and `HelpText`, repeated invalid date `NotificationEvent`, indeterminate `Complete all visible tasks` check box, modal `Notes` `TextPattern`. | Keyboard civil date validation, `Choose date` popup open/Escape focus restore, modal `Notes` Cancel focus restore.
 | `files` | `Picked files` list, enabled/disabled radio buttons, `Fingerprint` tab, described image properties, read-only `Contents` `TextPattern` (`IsReadOnlyAttribute`), `TreeItem` `ExpandCollapse`. | Native file picker focus restoration and keyboard arrow navigation on the comparison slider.
 | `http` | Loopback `Fetch` pending `"Fetching..."` and single `"HTTP 200..."` `LiveRegionChanged` events plus visible progress indicator. | `FocusedElement` stays on `URL` before and after HTTP completion (no focus steal).
 | `workers` | `Stock counts` `Grid`/`Table`/`HeaderItem`/`Selection`, read-only vs editable cells, invalid `"-2"` edit `HelpText` + `NotificationEvent` keeping committed value, stable `RuntimeId` across `Reverse order`, retired cell unavailable error. | Cell `SetFocus`, `F2` inline editor parented under the cell with draft text and validation `HelpText`, `Escape` focus restoration.
-| `appearance` | `Dark` radio `SelectionItem`, `Theme` `ComboBox` `ExpandCollapse`, conditional `Accent hue` slider enablement, toggle switches, plain `TabItem` names. | Keyboard focus and Space toggling of switches.
 | `progress` | `Transfer progress` `ProgressBar` (`RangeValue.IsReadOnly == true`, 25% value). | Read-only indicator (covered by Tier 1).
-| `fluent` | `Expander`, `DataGrid`, `TreeView`, `MenuButton` (`MenuOpened`/`MenuClosed`, `ControllerFor`), modal `ContentDialog` (`WindowOpened`/`Close`), `InfoBar`/`Toast` (`NotificationEvent`), `SearchBox` (`LabeledBy`), sliders. | Keyboard `MenuButton` open/arrow/Escape focus restore and modal `ContentDialog` Tab trap + Escape focus restore.
+| `fluent` | Appearance controls, maximize and restore with compact bounds, `Expander`, `DataGrid`, `TreeView`, `MenuButton` (`MenuOpened`/`MenuClosed`, `ControllerFor`), modal `ContentDialog` (`WindowOpened`/`Close`), `InfoBar`/`Toast` (`NotificationEvent`), `SearchBox` (`LabeledBy`), sliders. | Keyboard switch toggles, `MenuButton` open/arrow/Escape focus restore and modal `ContentDialog` Tab trap + Escape focus restore.
 | `graphics` | Retained canvas (`GraphicsDocument`/`Image`), labelled layers, virtual `GraphicsSymbol` marks (`PositionInSet`/`SizeOfSet`), bounded high-density series exposure. | Tab into canvas and arrow-key mark traversal updating `FocusedElement`.
-| `service-operations` | Invoke Order intake in the diagram and check the selected row. Select Stock check from the table and read the updated status. | Same checks with the input desktop available.
+| `business-dashboard` | Open Service operations. Invoke Order intake in the diagram and check the selected row. Select Stock check from the table and read the updated status. | Same checks with the input desktop available.
 | `virtual-grid` | 100,000 logical rows across 4 columns (`Row`, `Code`, `Group`, `Value`), bounded `FindAll` (`< 250 ms`, `<= 80` rows), `ScrollPattern`, `ItemContainer.FindItemByProperty(Name, "Row 75000")` (`< 50 ms`, off-screen `VirtualizedItem`), `Realize()` + `Grid.GetItem(75000, 1)` preserving `RuntimeId`. | `SetFocus` on realized row `75,000` cell and Down arrow tracking smoothly to row `75,001`.
 |===
 
@@ -224,22 +225,21 @@ The default suite covers these examples and fixtures.
 Test on Windows 11 24H2 or later on x64 and ARM64. Record the Windows
 build, architecture, screen reader version, display scale (100%, 150% or
 200%), Windows Text Size (100% or 150%) and contrast theme (Aquatic or
-Desert). Use a fresh Reading List project from the standalone initializer.
+Desert). Use a fresh Aurora project from the standalone initializer.
 Record native Windows results separately from cross-builds and Wine runs.
 
 * [ ] *Accessibility Insights FastPass (Automated Checks and Tab Stops).*
-  Confirm zero errors on `starter`, `todos`, `files`, `workers`,
-  `appearance`, `fluent`, and `graphics`. Verify in Live Inspect that
+  Confirm zero errors on `media-player`, `todos`, `files`, `workers`,
+  `fluent`, and `graphics`. Verify in Live Inspect that
   every `TextField`, `TextArea`, `SearchBox`, `DatePicker`, and
   `TimePicker` exposes `LabeledBy` pointing to its visible label, and
   that every `ListView` and `DataGrid` column header reports
   `ControlType: HeaderItem` inside `Header`.
 * [ ] *Narrator (Win+Ctrl+Enter, Scan Mode Off and On).*
-** `starter`: Tab to `Title` and hear `"Title, edit"`; type `"Dune"` and
-   verify character echo; Tab to `Status filter`, open with `Alt+Down`,
-   and verify item speech; add an item and navigate `Titles` with
-   `Ctrl+Alt+Arrow` to verify column header (`"Status"`) plus cell value
-   announcements.
+** `media-player` — Tab to `Volume` and verify Narrator reads the slider
+   name and value. Use the arrow keys to adjust it. Activate `Mute` and
+   listen for `Unmute`. Start `Sync test`, pause the clip and check that
+   Narrator announces the `Seek` value as it changes.
 ** `todos`: Enter `"1900-02-29"` and press `Enter`; hear
    `"Enter a valid date."` immediately; press `Enter` a second time and
    confirm the error is re-announced. Open `Choose date` with `Enter`,
@@ -262,7 +262,7 @@ Record native Windows results separately from cross-builds and Wine runs.
 ** `graphics`: Tab into the Node Graph canvas, press `Right`/`Left`, and
    verify Narrator announces each stage mark with `"X of Y"`.
 * [ ] *NVDA 2024+ (Focus Mode and Object Navigation).*
-** Repeat the `starter`, `todos`, `workers`, `files`, `http`, and
+** Repeat the `media-player`, `todos`, `workers`, `files`, `http`, and
    `fluent` checks above.
 ** Verify `files` read-only `Contents` preview speaks `"read only"` and
    supports word and line reading (`Ctrl+Right`, `Down`), and verify the
@@ -273,14 +273,14 @@ Record native Windows results separately from cross-builds and Wine runs.
 ** Verify `virtual-grid` (100,000 rows) opens promptly without pausing NVDA and speaks row and column coordinates accurately after
    `PageDown` and `Ctrl+End`.
 * [ ] *JAWS 2024+ (PC Cursor and Table Layer `Insert+Space, T`).*
-** Verify `workers` `DataGrid` and `starter` `ListView` support JAWS
+** Verify the `workers` `DataGrid` and the `fluent` Control catalog `ListView` support JAWS
    Table Layer navigation, reading column headers automatically via
    `ITableItemProvider::GetColumnHeaderItems`.
 ** Verify `todos` validation errors and `fluent` toasts speak via
    `UiaRaiseNotificationEvent`.
 ** Verify `fluent` password fields announce only masked characters.
 * [ ] *Display, Text Size, and High Contrast matrix.*
-** Repeat `starter` and `fluent` at 150% DPI, 150% Windows Text Size,
+** Repeat `media-player` and `fluent` at 150% DPI, 150% Windows Text Size,
    mixed monitor DPI when available, and High Contrast Aquatic,
    verifying UI Automation bounding rectangles align accurately with
    rendered controls in Accessibility Insights.

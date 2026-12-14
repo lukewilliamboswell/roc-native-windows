@@ -60,20 +60,29 @@ Command : [Help, Init(Str, Str, Bool), Build(BuildOptions), Dev(DevOptions), Tes
 
 ScaffoldFile : { path : Str, bytes : List(U8) }
 
+ScaffoldEntry : { path : Str, length : U64 }
+
 # scripts/release.roc replaces these defaults with the release's exact assets.
 release_version = "development"
 
 release_platform = ""
 
-release_launcher = ""
-
-release_launcher_sha256 = ""
-
 release_packagers : List({ system : Str, url : Str, sha256 : Str })
 release_packagers = []
 
-release_scaffold : List(ScaffoldFile)
+release_scaffold : List(ScaffoldEntry)
 release_scaffold = []
+
+release_scaffold_url = ""
+
+release_scaffold_sha256 = ""
+
+simple_scaffold : List(ScaffoldEntry)
+simple_scaffold = []
+
+simple_scaffold_url = ""
+
+simple_scaffold_sha256 = ""
 
 main! : List(OsStr.OsStr) => Try({}, [Exit(I32)])
 main! = |raw_args| {
@@ -83,18 +92,18 @@ main! = |raw_args| {
 	command = match Cli.parse_or_display_message(parser, args, OsStr.to_raw) {
 		Ok(found) => found
 		Err(Help(message)) | Err(Version(message)) => {
-			Stdout.line!(message) ?? {}
+			Stdout.line!(installed_usage(message)) ?? {}
 			return Ok({})
 		}
 		Err(InvalidUsage(message)) => {
-			Stderr.line!(message) ?? {}
+			Stderr.line!(installed_usage(message)) ?? {}
 			return Err(Exit(2))
 		}
 	}
 	match execute!(command) {
 		Ok({}) => Ok({})
 		Err(problem) => {
-			Stderr.line!("windows.roc: ${explain(problem)}") ?? {}
+			Stderr.line!("windows: ${explain(problem)}") ?? {}
 			Err(Exit(1))
 		}
 	}
@@ -130,7 +139,25 @@ parser =
 	)
 
 description =
-	\\Create, build, develop, test and package Roc Win32 apps with roc windows.roc.
+	\\Create and ship native Windows apps with Roc.
+	\\
+	\\  roc run windows init my-app
+	\\  cd my-app
+	\\  roc run windows dev
+	\\  roc run windows test
+	\\  roc run windows build
+	\\  roc run windows package --format zip
+	\\
+	\\Init creates Aurora, a media player. Add --simple for Counter.
+	\\Install with roc install windows <tool-bundle-url> from the release notes.
+	\\Try a newer CLI alongside the current one with a fresh name.
+	\\
+	\\  roc install windows_next <new-tool-bundle-url>
+	\\  roc run windows_next test
+	\\
+	\\The CLI chooses the MSI packager. Existing apps keep the platform pinned
+	\\in src/main.roc. To upgrade the app, change its platform URL to the new
+	\\platform bundle and rerun the tests.
 	\\
 	\\Run build, dev, test and package from the app directory. The entry point
 	\\is src/main.roc, or main.roc for an existing single-file application.
@@ -143,7 +170,7 @@ description =
 	\\runs on Apple Silicon Macs and can create either Windows installer.
 	\\Choose the Windows architecture with --target.
 	\\
-	\\  roc windows.roc -- package --target arm64mingw
+	\\  roc run windows package --target arm64mingw
 	\\
 	\\Build output goes in build/<target>/. Packages go in dist/.
 	\\Set ROC_WINDOWS_ROC to use a particular Roc compiler instead of roc on PATH.
@@ -163,11 +190,11 @@ init_command : SubCmd.SubcommandParserConfig(Command)
 init_command =
 	SubCmd.finish(
 		{
-			simple: Opt.flag({ short: "", long: "simple", help: "Create a minimal counter with no separate logic or test directories." }),
+			simple: Opt.flag({ short: "", long: "simple", help: "Start with Counter, its artwork and button tests." }),
 			source: Opt.str({
 				short: "",
 				long: "platform",
-				help: "Path to platform/main.roc from the working directory, or an HTTPS bundle URL. Defaults to ROC_WINDOWS_PLATFORM or platform/main.roc.",
+				help: "Platform bundle URL or local path. Defaults to ROC_WINDOWS_PLATFORM, then the installed release's platform or the checkout's platform/main.roc.",
 				default: Value(""),
 			}),
 			dir: Param.str({
@@ -176,7 +203,7 @@ init_command =
 				default: Value("."),
 			}),
 		}.Cli,
-		{ name: "init", description: "Create the reading-list starter with a logic package, behaviour specs and fuzz tests.", mapper: |{ dir, source, simple }| Init(dir, source, simple) },
+		{ name: "init", description: "Create the Aurora media player with offline tracks, video clips, a logic package and tests.", mapper: |{ dir, source, simple }| Init(dir, source, simple) },
 	)
 
 build_command : Str, Str, (BuildOptions -> Command) -> SubCmd.SubcommandParserConfig(Command)
@@ -358,10 +385,15 @@ parse_text = |args| {
 	Cli.parse_or_display_message(parser, given, |arg| Utf8(arg))
 }
 
+# Weaver accepts a single word as the parser name. Only expand it in usage
+# lines so command examples, descriptions and version output stay intact.
+installed_usage : Str -> Str
+installed_usage = |message| message.replace_each("\n  windows ", "\n  roc run windows ")
+
 help_text =
 	match parse_text(["--help"]) {
-		Err(Help(message)) => message
-		_ => crash "Weaver did not produce help for windows.roc."
+		Err(Help(message)) => installed_usage(message)
+		_ => crash "Weaver did not produce help for roc run windows."
 	}
 
 execute! : Command => Try({}, _)
@@ -457,7 +489,7 @@ dev_session! = |target, variant, parent, observe| {
 				return Err(BuildRecovery(path))
 			}
 			Err(problem) => {
-				Stderr.line!("windows.roc: ${Str.inspect(problem)}. Reopening the last successful build.")?
+				Stderr.line!("windows: ${Str.inspect(problem)}. Reopening the last successful build.")?
 				{}
 			}
 		}
@@ -2852,51 +2884,19 @@ init! = |dir, requested, simple| {
 	configured = env!("ROC_WINDOWS_PLATFORM")
 	source = [requested, configured, release_platform].find_first(|candidate| !candidate.is_empty()) ?? "platform/main.roc"
 	main_path = "${dir}/src/main.roc"
-	tool_path = "${dir}/windows.roc"
-	var $local_name = ""
-	for candidate in ["windows-${release_version}.roc", "windows.roc", "cli/windows.roc"] {
-		if Path.is_file!(Path.utf8(candidate))? {
-			$local_name = candidate
-			break
-		}
-	}
-	local_path = Path.utf8($local_name)
-	launcher_source = match (release_launcher_sha256, $local_name, dir) {
-		("", "", _) | ("", "windows.roc", ".") => Skip
-		("", _, _) => Local
-		(_, _, _) => Release
-	}
 	source_ref = platform_source!(source, "${dir}/src")?
-	files = if simple {
-		[{ path: "src/main.roc", bytes: simple_counter(source_ref).to_utf8() }]
+	template = if simple {
+		scaffold!("counter", simple_scaffold, simple_scaffold_url, simple_scaffold_sha256)?
 	} else {
-		template = scaffold!(release_scaffold)?
-		project = app_name(Path.absolute!(Path.utf8(dir))?.display())
-		template.map(
-			|file|
-				if file.path == "src/main.roc" {
-					{ ..file, bytes: starter_entry(file.bytes, source_ref) }
-				} else if file.path == app_manifest {
-					text = Str.from_utf8_lossy(file.bytes).replace_each("\"com.example.reading-list\"", "\"com.example.${project}\"")
-					{ ..file, bytes: text.to_utf8() }
-				} else file,
-		)
+		scaffold!("media-player", release_scaffold, release_scaffold_url, release_scaffold_sha256)?
 	}
+	project = app_name(Path.absolute!(Path.utf8(dir))?.display())
+	files = template.map(|file| project_file(file, source_ref, project))
 	all = files.append({ path: ".gitignore", bytes: "/build/\n/dist/\n/.roc-fuzz/\n".to_utf8() })
-	for destination in all.map(|file| "${dir}/${file.path}").concat(if (launcher_source == Skip) [] else [tool_path]) {
+	for destination in all.map(|file| "${dir}/${file.path}") {
 		if Path.exists!(Path.utf8(destination))? {
 			return Err(InitConflict(destination))
 		}
-	}
-	launcher = match launcher_source {
-		Release => {
-			bytes = download!(release_launcher, 1024 * 1024)?
-			if Crypto.SHA256.hash(bytes).to_hex() != release_launcher_sha256 {
-				return Err(DownloadDigest(release_launcher))
-			}
-			bytes
-		}
-		Local | Skip => []
 	}
 	for file in all {
 		destination = Path.utf8("${dir}/${file.path}")
@@ -2904,34 +2904,80 @@ init! = |dir, requested, simple| {
 		Path.create_all!(parent)?
 		Path.write_bytes!(destination, file.bytes)?
 	}
-	match launcher_source {
-		Release => Path.write_bytes!(Path.utf8(tool_path), launcher)?
-		Local => {
-			_ = Path.copy!(local_path, Path.utf8(tool_path))?
-		}
-		Skip => {}
-	}
-	Stdout.line!("Created ${main_path}. Run roc windows.roc build from ${dir}.")
+	Stdout.line!("Created ${main_path}. From ${dir}, build with roc run windows build.")
 }
 
-scaffold! : List(ScaffoldFile) => Try(List(ScaffoldFile), _)
-scaffold! = |embedded| match embedded {
-	[] => {
-		root = "examples/starter"
+scaffold! : Str, List(ScaffoldEntry), Str, Str => Try(List(ScaffoldFile), _)
+scaffold! = |example, entries, url, sha256| {
+	if url.is_empty() {
+		root = "examples/${example}"
 		manifest = Path.read_utf8!(Path.utf8("${root}/scaffold.txt")) ? |_| MissingScaffold
+		paths = manifest.split_on("\n").map(Str.trim).drop_if(Str.is_empty)
+		check_scaffold_paths(paths)?
 		var $files = []
-		for path in manifest.split_on("\n").map(Str.trim).drop_if(Str.is_empty) {
+		for path in paths {
 			bytes = Path.read_bytes!(Path.utf8("${root}/${path}"))?
 			$files = $files.append({ path, bytes })
 		}
-		Ok($files)
+		return Ok($files)
 	}
-	files => Ok(files)
+	bytes = download!(url, 16 * 1024 * 1024)?
+	if Crypto.SHA256.hash(bytes).to_hex() != sha256 {
+		return Err(DownloadDigest(url))
+	}
+	unpack_scaffold(entries, bytes)
 }
 
-starter_entry : List(U8), Str -> List(U8)
-starter_entry = |entry, source|
-	Str.from_utf8_lossy(entry).replace_each("../../../platform/main.roc", source).to_utf8()
+check_scaffold_paths : List(Str) -> Try({}, [InvalidScaffold])
+check_scaffold_paths = |paths| {
+	if (!paths.contains("src/main.roc") or !paths.contains(app_manifest)) return Err(InvalidScaffold)
+	var $seen = ["windows.roc", ".gitignore"]
+	for path in paths {
+		key = ascii_lower(path)
+		if (!path.split_on("/").all(valid_asset_name) or $seen.contains(key)) return Err(InvalidScaffold)
+		$seen = $seen.append(key)
+	}
+	Ok({})
+}
+
+# Validate every boundary before taking any slices. Comparing with the
+# remaining length also keeps an oversized manifest length from wrapping.
+unpack_scaffold : List(ScaffoldEntry), List(U8) -> Try(List(ScaffoldFile), [InvalidScaffold])
+unpack_scaffold = |entries, bytes| {
+	check_scaffold_paths(entries.map(|entry| entry.path))?
+	var $remaining = bytes.len()
+	for entry in entries {
+		if (entry.length > $remaining) return Err(InvalidScaffold)
+		$remaining = $remaining - entry.length
+	}
+	if ($remaining != 0) return Err(InvalidScaffold)
+	var $offset = 0.U64
+	var $files = []
+	for entry in entries {
+		part = bytes.sublist({ start: $offset, len: entry.length })
+		$files = $files.append({ path: entry.path, bytes: part })
+		$offset = $offset + entry.length
+	}
+	Ok($files)
+}
+
+project_file : ScaffoldFile, Str, Str -> ScaffoldFile
+project_file = |file, source, project| match file.path {
+	"src/main.roc" => {
+		text = Str.from_utf8_lossy(file.bytes).replace_each("../../../platform/main.roc", source)
+		{ ..file, bytes: text.to_utf8() }
+	}
+	"windows.json" => {
+		id = "\"com.example.${project}\""
+		text = Str.from_utf8_lossy(file.bytes).replace_each("\"com.example.mediaplayer\"", id).replace_each("\"com.example.counter\"", id)
+		{ ..file, bytes: text.to_utf8() }
+	}
+	"README.md" => {
+		text = Str.from_utf8_lossy(file.bytes).replace_each("../../docs/images/", "https://raw.githubusercontent.com/lukewilliamboswell/roc-native-windows/main/docs/images/")
+		{ ..file, bytes: text.to_utf8() }
+	}
+	_ => file
+}
 
 platform_source! : Str, Str => Try(Str, _)
 platform_source! = |source, from| {
@@ -3009,35 +3055,6 @@ app_name = |root| {
 	}
 }
 
-simple_counter : Str -> Str
-simple_counter = |source_ref|
-	\\app [main, grants] { pf: platform "${source_ref}" }
-	\\
-	\\import pf.Engine exposing [Elem, In, Root, State]
-	\\import pf.Grants
-	\\import pf.Ui
-	\\
-	\\main : Engine.Program(_)
-	\\main = Engine.program(|| Engine.state(0.I64, view))
-	\\
-	\\grants = Grants.none
-	\\
-	\\view : State(In(Root, I64), I64) -> Elem(In(Root, I64))
-	\\view = |count|
-	\\	Ui.vstack(
-	\\		{ padding: 16 },
-	\\		[
-	\\			Ui.text(count.signal().map(|n| n.to_str())),
-	\\			Ui.button("+", { on_press: count.update(increment) }),
-	\\		],
-	\\	)
-	\\
-	\\increment : I64 -> I64
-	\\increment = |count| count + 1
-	\\
-	\\expect increment(41) == 42
-	\\
-
 explain = |problem|
 	match problem {
 		BadExecutable(reason) => "Roc did not produce a usable Windows executable (${reason})."
@@ -3049,7 +3066,8 @@ explain = |problem|
 		RecordRequiresWindows => "Recording requires a Windows x64 or ARM64 machine."
 		MissingFuzz => "Expected a roc-fuzz app at tests/fuzz/main.roc."
 		FuzzHost => "The bundled roc-fuzz suite runs on Apple Silicon macOS or x64 Linux."
-		MissingScaffold => "Use the released tool or run init from the platform checkout. Pass --simple for a minimal counter."
+		MissingScaffold => "Use the released tool or run init from the platform checkout to load the example files."
+		InvalidScaffold => "The example file list or payload length is invalid. Check the release or the example's scaffold.txt."
 		DevRequiresWindows => "Dev requires a Windows x64 or ARM64 machine. You can use build here."
 		CompilerMissing(compiler) => "Could not find ${compiler}. Put Roc on PATH or set ROC_WINDOWS_ROC."
 		PackagerMissing(helper) => "Could not find ${helper}. Put roc-windows-msi on PATH or set ROC_WINDOWS_MSI to its path. From a platform checkout, build it with blueprint run packager."
@@ -3110,7 +3128,7 @@ expect {
 		\\    (expect-checked (within (test-id "row") (checkbox "Read")) #t)
 		\\    (stub-http "OK" :url "http://localhost/" :status 201 :headers (("content-type" "text/plain")))
 		\\    (expect-request 1 :method "GET" :timeout 25)
-		\\    (expect-work (set-window-pos = 0) (invalidate <= 4))
+		\\    (expect-work (set-window-pos = 0) (invalidate <= 4) (redraw-material = 0))
 		\\    (fail-http "refused" :kind network :detail "Connection refused")))
 		\\
 	spec_parse("demo.scm", source).map_ok(
@@ -3127,7 +3145,7 @@ expect {
 			("expect-checked", ["2", "test-id", "row", "checkbox", "Read", "true"]),
 			("stub-http", ["http://localhost/", "201", "", "1", "content-type", "text/plain"]),
 			("expect-request", ["1", "2", "method", "GET", "timeout", "25"]),
-			("expect-work", ["set-window-pos", "=", "0", "invalidate", "<=", "4"]),
+			("expect-work", ["set-window-pos", "=", "0", "invalidate", "<=", "4", "redraw-material", "=", "0"]),
 			("fail-http", ["network", "Connection refused"]),
 		],
 	})
@@ -3291,8 +3309,41 @@ expect {
 		_ => Bool.False
 	}
 }
-expect parse_text(["init", "--platform", "platform/main.roc", "starter"]) == Ok(Init("starter", "platform/main.roc", Bool.False))
-expect parse_text(["init", "starter", "--simple", "--platform", "platform/main.roc"]) == Ok(Init("starter", "platform/main.roc", Bool.True))
+expect help_text.contains("\n  roc run windows [") and help_text.contains("roc install windows_next")
+expect match parse_text(["init", "--help"]) {
+	Err(Help(message)) => installed_usage(message).contains("\n  roc run windows init [--simple]")
+	_ => Bool.False
+}
+expect parse_text(["init", "--platform", "platform/main.roc", "player"]) == Ok(Init("player", "platform/main.roc", Bool.False))
+expect parse_text(["init", "counter", "--simple", "--platform", "platform/main.roc"]) == Ok(Init("counter", "platform/main.roc", Bool.True))
+expect {
+	entries = [{ path: "src/main.roc", length: 1 }, { path: "windows.json", length: 2 }, { path: "assets/sample.wav", length: 3 }]
+	unpack_scaffold(entries, [65, 123, 125, 0, 255, 0]) == Ok([
+		{ path: "src/main.roc", bytes: [65] },
+		{ path: "windows.json", bytes: [123, 125] },
+		{ path: "assets/sample.wav", bytes: [0, 255, 0] },
+	])
+}
+expect {
+	entries = [{ path: "src/main.roc", length: 1 }, { path: "windows.json", length: 2 }]
+	unpack_scaffold(entries, [65, 123]) == Err(InvalidScaffold)
+		and unpack_scaffold(entries, [65, 123, 125, 0]) == Err(InvalidScaffold)
+		and unpack_scaffold(entries.append({ path: "asset", length: 18446744073709551615 }), [65, 123, 125]) == Err(InvalidScaffold)
+}
+expect {
+	paths = ["src/main.roc", "windows.json"]
+	["../other", "assets/../other", "Assets//music", "src/Main.roc", "windows.roc", ".gitignore"].all(|invalid| check_scaffold_paths(paths.append(invalid)) == Err(InvalidScaffold))
+}
+expect {
+	file = { path: "src/main.roc", bytes: "{ logic: \"../logic/main.roc\", pf: platform \"../../../platform/main.roc\" }".to_utf8() }
+	project_file(file, "../../platform/main.roc", "player").bytes == "{ logic: \"../logic/main.roc\", pf: platform \"../../platform/main.roc\" }".to_utf8()
+}
+expect ["mediaplayer", "counter"].all(
+	|example| {
+		file = { path: "windows.json", bytes: "{\"id\":\"com.example.${example}\",\"icon\":\"app-icon\"}".to_utf8() }
+		project_file(file, "unused", "test-app").bytes == "{\"id\":\"com.example.test-app\",\"icon\":\"app-icon\"}".to_utf8()
+	},
+)
 expect parse_text(["build", "--config", "staging"]) == Ok(Build({ config: "staging", target: "", optimization: Speed }))
 expect parse_text(["dev", "--config=dev-local", "--observe"]) == Ok(Dev({ config: "dev-local", observe: "1", target: "" }))
 expect parse_text(["package", "--config", "release", "--format", "zip"]) == Ok(Package({ config: "release", target: "", optimization: Speed, format: Zip, id: "", version: "", publisher: "" }))
@@ -3788,7 +3839,7 @@ expect {
 	pe_input_resources(pack_resource_tree(tables, base), base) == Ok(tables)
 }
 
-expect parse_metadata("{\"display_name\":\"Reading List\"}").map_ok(|settings| settings.display_name) == Ok(Ok("Reading List"))
+expect parse_metadata("{\"display_name\":\"Media Player\"}").map_ok(|settings| settings.display_name) == Ok(Ok("Media Player"))
 expect parse_metadata("{\"display_name\":\"bad/name\"}").is_err()
 expect parse_metadata("{\"aumid\":\"Acme.TodoApp\"}").map_ok(|settings| settings.aumid) == Ok(Ok("Acme.TodoApp"))
 expect parse_metadata("{\"aumid\":\"Single\"}").is_err()
@@ -3797,7 +3848,7 @@ expect ["", "Árbol", "A|B", "Reserved [X]", "CON", "Ends in space "].all(|name|
 
 expect {
 	old = { id: 10, names: [{ id: 1, languages: [{ id: 0, code_page: 0, bytes: [1, 2, 3] }] }] }
-	title = display_name_resource("Reading List")
+	title = display_name_resource("Media Player")
 	match merge_resources([old], [title]) {
 		Ok(resources) => pe_input_resources(pack_resource_tree(resources, 4096), 4096) == Ok([{ id: 10, names: old.names.concat(title.names) }])
 		Err(_) => Bool.False

@@ -6,30 +6,35 @@
 Put one named `(test ...)` or `(demo ...)` form in each
 `tests/specs/*.scm` file. Place input data under `tests/fixtures/`.
 A spec can look up a control by its type and caption or accessible
-label. This scenario adds and checks one item in the Starter app.
+label. This scenario advances Aurora's virtual clock and verifies that
+pausing stops playback.
 
 [source,scheme]
 ----
-(test "mark a title read"
+(test "pause the opening track"
+  (setup (window-size 1160 760))
   (steps
-    (fill (text-field "Title") "Roc guide")
-    (click (button "Add"))
-    (expect-row-selected (list-view "Titles") "Roc guide")
-    (click (button "Mark read"))
-    (expect-status "1 visible" "0 unread")))
+    (await-work)
+    (click (button "Play"))
+    (advance-time 2300)
+    (expect-visible (text "0:02"))
+    (click (button "Pause"))
+    (advance-time 1200)
+    (expect-visible (text "0:02"))))
 ----
 
-Run these commands in a generated app. In a repository example, replace
-`windows.roc` with `../../cli/windows.roc`. Use the launcher that matches
-your platform bundle so the runner can read its plans.
+Run these commands in a generated app or a project from the
+xref:apps.adoc#examples[examples ZIP]. Use the
+xref:apps.adoc#get-started[installed CLI] matching your platform bundle
+so the runner can read its plans.
 
 [cols="2,3",options="header"]
 |===
 | Command | What it checks
-| `roc windows.roc -- test --check` | Check source, run Roc `expect` tests and validate test and demo syntax on any build host.
-| `roc windows.roc -- test` | On Windows, build the scenario executable and run each test in `tests/specs/` in a fresh process. A failure names the spec and step.
-| `roc windows.roc -- test --target arm64mingw` | Run native ARM64 scenarios on Windows on Arm with the x64 compiler under emulation.
-| `roc windows.roc -- test --specs tests/live` | Run a separate directory of specs. Keep tests that depend on a real server here so they only run when requested.
+| `roc run windows test --check` | Check source, run Roc `expect` tests and validate test and demo syntax on any build host.
+| `roc run windows test` | On Windows, build the scenario executable and run each test in `tests/specs/` in a fresh process. A failure names the spec and step.
+| `roc run windows test --target arm64mingw` | Run native ARM64 scenarios on Windows on Arm with the x64 compiler under emulation.
+| `roc run windows test --specs tests/live` | Run a separate directory of specs. Keep tests that depend on a real server here so they only run when requested.
 |===
 
 Add `--skip-expects` if another machine already ran the Roc tests.
@@ -39,7 +44,7 @@ The runner still checks the source and runs the native scenarios.
 default in an app with build variants. Pass `--config dev` for specs
 that need development grants. For example, the TCP app grants access to
 its loopback server in the `dev` variant. Run
-`roc ../../cli/windows.roc -- test --config dev --specs tests/dev`
+`roc run windows test --config dev --specs tests/dev`
 from `examples/tcp` to replay its fixtures.
 
 Keyboard and mouse actions use the named controls on the scenario's UI
@@ -61,8 +66,8 @@ control by its visible label. `expect-text` compares the full text with LF
 line endings. `fill` works on editable areas. Use `"first\nsecond"` for
 multiline content.
 
-Use `(select (combo-box "Status filter") "unread")` to propose a choice and
-`(expect-selection (combo-box "Status filter") "unread")` to assert the current
+Use `(select (combo-box "Theme") "iris")` to propose a choice and
+`(expect-selection (combo-box "Theme") "iris")` to assert the current
 selection. Both forms use the choice key. An empty string represents
 no selection for a drop-down or list box. Select a tab by key with
 `(select (tabs "File details") "fingerprint")`. A locator scoped to the tabs
@@ -87,8 +92,8 @@ string to `select-row` or `expect-row-selected` to clear or verify an empty
 selection. Use `expect-list-rows` with the row keys in display order,
 or with just the locator for an empty report. `expect-sort` checks the
 sort arrow of a list view or data grid:
-`(expect-sort (list-view "Titles") "title" ascending)`, `descending`, or
-`(expect-sort (list-view "Titles") "")` for no arrow.
+`(expect-sort (list-view "Control catalog") "name" ascending)`, `descending`, or
+`(expect-sort (list-view "Control catalog") "")` for no arrow.
 
 Date and time steps compare the committed typed value across locales.
 Use `no-date` and `no-time` to set or assert the unset state.
@@ -213,7 +218,7 @@ mode and determinate position. `(expect-taskbar-progress indeterminate)`
 checks the requested window progress. It works without a Windows
 taskbar button.
 
-Use `(expect-status "2 visible" "1 unread")` to check the native
+Use `(expect-status "Query saved" "SQLite")` to check the native
 status panes in order. Narrow windows may have fewer trailing panes.
 An empty `(expect-status)` asserts that the app has no status bar.
 `(text "...")` also finds an info bar, by its title, its message, or
@@ -668,8 +673,9 @@ order, then virtual time.
 On Windows, `record-fixtures` starts the programs named by
 `process-fixture` and connects to the endpoints named by `tcp-fixture`.
 It writes their output to the fixture files named in the spec. Back up
-any hand edits first. For example, in `tests/cmd-app`, build the bundled
-tool as described in its README, then run this command.
+any hand edits first. Contributors can try this in `tests/cmd-app` in
+the source checkout. Build the bundled tool as described in its README,
+then run this command.
 
 [source,powershell]
 ----
@@ -715,7 +721,7 @@ directory.
 
 [source,powershell]
 ----
-roc ../../cli/windows.roc -- record-fixtures --config dev tests/dev/reuse.scm
+roc run windows record-fixtures --config dev tests/dev/reuse.scm
 ----
 
 When recording, `job-inputs` saves each job's random bytes and clock
@@ -737,12 +743,13 @@ input and all the work it started. `BOUND` is
 
 [source,scheme]
 ----
+(select (list-box "Categories") "appearance")
 (set-slider (slider "Volume") 80)
 (expect-work (invalidate <= 1) (redraw = 0) (set-window-pos = 0) (dwm-set = 0))
 ----
 
-This example uses the Volume slider in
-`examples/appearance/tests/specs/preview.scm`. The slider updates a
+This example uses the *Volume* slider in
+`examples/fluent/tests/specs/appearance-preview.scm`. The slider updates a
 progress bar without moving a window or changing the window frame.
 
 [cols="2,4",options="header"]
@@ -750,13 +757,17 @@ progress bar without moving a window or changing the window frame.
 | What to measure | Counters
 | Work in Roc | `roc-turn`, `command-bytes`
 | Tree edits, window plans and resource updates | `tree-scan`, `tree-shift`, `plan-visit`, `bridge-visit`
-| Window position and redraw requests | `set-window-pos`, `frame-changed`, `invalidate`, `invalidate-erase`, `redraw`, `redraw-all`, `redraw-bulk`
+| Window position and redraw requests | `set-window-pos`, `frame-changed`, `invalidate`, `invalidate-erase`, `redraw`, `redraw-all`, `redraw-bulk`, `redraw-material`
 | Window messages | `paint`, `erase`, `nc-paint`
 | Image jobs | `raster-queued`, `raster-dropped`, `raster-backlog`
 | Scene rendering | `scene-raster` (pixels), `scene-upload` (bytes), `layer-cache-hit` and `layer-cache-miss` (canvas frames)
 | Buffer and geometry decoding | `buffer-prepare`, `geometry-prepare`
 | Virtual lists and dragging | `virtual-window-shift`, `sticky-resolve`, `dnd-hit-test`, `a11y-virtual-nodes`
 |===
+
+`redraw-material` counts the frame redraws caused by a change of window
+backdrop material. Each also counts toward `redraw-all`. A change to a
+shader parameter alone should leave `redraw-material` at zero.
 
 `host/src/work.rs` lists every counter. Use `set-window-pos-redundant`,
 `set-text-redundant` and `dwm-set-redundant` to catch writes that repeat
@@ -767,7 +778,7 @@ the requests themselves. See xref:contributing.adoc#work-budgets[Budget native w
 [#work-report]
 === Read the work report
 
-Run `roc windows.roc -- test --observe` and each spec run records to
+Run `roc run windows test --observe` and each spec run records to
 `observatory.db` in its artifacts directory under `build/specs/`. A
 scenario run records whenever `ROC_HOST_OBSERVE` is set. Each
 `expect-work` step, and the mount, adds one row to the capture's
@@ -785,7 +796,7 @@ sqlite3 -readonly -header -column tests/workers-fixture/build/specs/effects-1a2b
 |===
 |Column |Holds
 
-|`spec`, `test` |The spec file (`ROC_WINDOWS_SPEC_FILE`, which `windows.roc test` sets) and the test's name.
+|`spec`, `test` |The spec file (`ROC_WINDOWS_SPEC_FILE`, which `roc run windows test` sets) and the test's name.
 |`step`, `args`, `line`, `column` |The measured step's command, its plan arguments as a JSON array of strings, and its source position. The mount, before the first step, is step `mount` at line 0.
 |`start_ns`, `end_ns` |When the step began and when the `expect-work` checked it.
 |`gdi_before`, `gdi_after`, `user_before`, `user_after` |The process's GDI and USER handle counts from `GetGuiResources` as the step began and at the `expect-work`.
@@ -816,12 +827,12 @@ under `build/specs/`. Use a test's control assertions for repeatable
 checks across themes and display settings.
 
 A `(demo ...)` scenario uses real timing. It is validated with the test
-suite and executed by the explicit `record` command. The starter's
-`tests/specs/demo.scm` adds and marks an item.
+suite and executed by the explicit `record` command. In the Counter project
+generated with `init --simple`, record the demo that changes and resets the count.
 
 [source,sh]
 ----
-roc windows.roc -- record tests/specs/demo.scm --format gif
+roc run windows record tests/specs/demo.scm --format gif
 ----
 
 GIF is the default. Use `--format png` for frames. The artifacts are under

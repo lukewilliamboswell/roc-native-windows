@@ -7,6 +7,7 @@
     (expect-visible (text "Shell: Expanded · Density: Standard"))
     (expect-visible (text "Subtree Density Scope"))
     (expect-visible (text "Compact scope (28 DIP)"))
+    (expect-visible (text "Standard scope (32 DIP)"))
     (expect-visible (text "Comfortable scope (40 DIP)"))
     (expect-visible (text "Advanced Custom Control"))
 

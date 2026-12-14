@@ -6,9 +6,9 @@ param(
     # drives the real input desktop with SendInput and foreground changes,
     # so it only runs when asked for.
     [ValidateSet("Headless", "Full")] [string] $Mode = "Headless",
-    [ValidateSet("counter", "starter", "todos", "files", "http", "workers", "appearance", "progress", "fluent", "graphics", "service-operations", "virtual-grid")] [string[]] $Example,
-    [string] $Starter,
-    [switch] $FreshStarter,
+    [ValidateSet("counter", "media-player", "todos", "files", "http", "workers", "progress", "fluent", "graphics", "business-dashboard", "virtual-grid")] [string[]] $Example,
+    [string] $Player,
+    [switch] $FreshPlayer,
     [string] $BuiltApps,
     # Each probe runs with the app's animations forced on and forced off
     # (ROC_HOST_ANIMATIONS), so results never depend on this machine's
@@ -273,11 +273,11 @@ if (-not $Target) {
     $Target = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64" -or $env:PROCESSOR_ARCHITEW6432 -eq "ARM64") { "arm64mingw" } else { "x64mingw" }
 }
 if (-not $Example) {
-    $Example = @("counter", "starter", "todos", "files", "http", "workers", "appearance", "progress", "fluent", "graphics", "service-operations", "virtual-grid")
+    $Example = @("counter", "media-player", "todos", "files", "http", "workers", "progress", "fluent", "graphics", "business-dashboard", "virtual-grid")
 }
 $repo = (Resolve-Path (Join-Path $PSScriptRoot "../..")).Path
 if ($BuiltApps) {
-    if ($Starter) { throw "-Starter and -BuiltApps cannot be combined." }
+    if ($Player) { throw "-Player and -BuiltApps cannot be combined." }
     $BuiltApps = (Resolve-Path -LiteralPath $BuiltApps).Path
 }
 $env:ROC_WINDOWS_ROC = $Roc
@@ -295,7 +295,11 @@ function Invoke-ExampleProbe($name, $directory, $tool, $label, $builtDirectory) 
     Push-Location -LiteralPath $directory
     try {
         if (-not $builtDirectory) {
-            & $Roc $tool -- build --target $Target --profile $BuildProfile
+            if ($tool) {
+                & $Roc $tool -- build --target $Target --profile $BuildProfile
+            } else {
+                & $Roc run windows build --target $Target --profile $BuildProfile
+            }
             if ($LASTEXITCODE -ne 0) { throw "Could not build $label for $Target." }
             $builtDirectory = "build/$Target"
         }
@@ -369,9 +373,9 @@ $privateDesktop = if ($effectiveMode -eq "Headless") { [RocPrivateDesktop]::new(
 $failures = @()
 foreach ($name in $Example) {
     try {
-        if ($Starter -and $name -eq "starter") {
-            $directory = (Resolve-Path $Starter).Path
-            Invoke-ExampleProbe $name $directory (Join-Path $directory "windows.roc") "supplied starter"
+        if ($Player -and $name -eq "media-player") {
+            $directory = (Resolve-Path $Player).Path
+            Invoke-ExampleProbe $name $directory $null "supplied media player"
         } else {
             $directory = if ($name -eq "progress") {
                 Join-Path $PSScriptRoot "progress"
@@ -399,25 +403,25 @@ foreach ($name in $Example) {
     }
 }
 
-if ($FreshStarter) {
+if ($FreshPlayer) {
     $scratch = Join-Path $repo "build/accessibility-$([Guid]::NewGuid().ToString('N'))"
-    $directory = Join-Path $scratch "reading-list"
+    $directory = Join-Path $scratch "media-player"
     try {
         if ($BuiltApps) {
-            $directory = Join-Path $BuiltApps "fresh-starter"
-            Invoke-ExampleProbe "starter" $directory $null "fresh starter" $directory
+            $directory = Join-Path $BuiltApps "fresh-player"
+            Invoke-ExampleProbe "media-player" $directory $null "fresh media player" $directory
         } else {
             Push-Location $repo
             try {
                 & $Roc $launcher -- init --platform platform/main.roc $directory
-                if ($LASTEXITCODE -ne 0) { throw "Could not initialize the fresh Reading List project." }
+                if ($LASTEXITCODE -ne 0) { throw "Could not initialize the fresh Aurora project." }
             } finally {
                 Pop-Location
             }
-            Invoke-ExampleProbe "starter" $directory (Join-Path $directory "windows.roc") "fresh starter"
+            Invoke-ExampleProbe "media-player" $directory $launcher "fresh media player"
         }
     } catch {
-        $failures += "fresh starter ($Target, $effectiveMode): $_"
+        $failures += "fresh media player ($Target, $effectiveMode): $_"
     } finally {
         if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
     }

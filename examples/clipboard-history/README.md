@@ -1,6 +1,6 @@
 # Clipboard History
 
-Run `blueprint run example -- clipboard-history` from the repository root on Windows.
+Run `roc run windows dev` from this directory on Windows.
 The app keeps up to 50 entries in memory. Minimizing it to the tray leaves
 capture running. Choose **Pause Capture** before copying anything sensitive.
 
@@ -39,22 +39,22 @@ sets the window appearance and layout.
 
 ## Test
 
-Run the Roc checks from the repository root.
+Run the Roc checks from this directory.
 
 ```sh
-roc test examples/clipboard-history/logic/History.roc
-roc check examples/clipboard-history/src/main.roc
-roc test examples/clipboard-history/src/main.roc
+roc test logic/History.roc
+roc check src/main.roc
+roc test src/main.roc
 ```
 
-From `examples/clipboard-history`, run the Windows scenario with a
+Run the Windows scenario with a
 simulated clipboard. [The spec](tests/specs/clipboard-history.scm)
 uses `set-clipboard-text` and `set-clipboard-image` to supply the samples.
 
 ```sh
 # Validate spec syntax
-roc ../../cli/windows.roc -- test --check
+roc run windows test --check
 
 # Run deterministic native behavior tests on Windows
-roc ../../cli/windows.roc -- test --target x64mingw
+roc run windows test --target x64mingw
 ```

@@ -110,6 +110,7 @@ ops! {
     VirtualWindowShift = "virtual-window-shift",
     StickyResolve = "sticky-resolve",
     DndHitTest = "dnd-hit-test",
+    RedrawMaterial = "redraw-material",
 }
 
 const N: usize = Op::ALL.len();
@@ -718,7 +719,13 @@ pub(crate) mod sentry {
             .filter(|&&op| work.get(op) > allowed)
             .map(|&op| Finding::PerNode(op, work.get(op)))
             .collect();
-        let redraws = work.get(Op::RedrawAllChildren) + work.get(Op::RedrawBulk);
+        // A backdrop material switch redraws the frame independently of
+        // the window's appearance attribute. Discount only that call, so
+        // extra redraws and synchronous paints still produce findings.
+        let redraws = work
+            .get(Op::RedrawAllChildren)
+            .saturating_sub(work.get(Op::RedrawMaterial))
+            + work.get(Op::RedrawBulk);
         if redraws > 0 && !restyle {
             findings.push(Finding::WholeRedraw(redraws));
         }
@@ -948,6 +955,18 @@ mod tests {
         let redraw = work(&[(Op::RedrawAllChildren, 1)]);
         assert_eq!(judge(&redraw, 1, 0, false), [Finding::WholeRedraw(1)]);
         assert!(judge(&redraw, 1, 0, true).is_empty());
+        let material = work(&[(Op::RedrawAllChildren, 1), (Op::RedrawMaterial, 1)]);
+        assert!(judge(&material, 1, 0, false).is_empty());
+        let extra = work(&[
+            (Op::RedrawAllChildren, 2),
+            (Op::RedrawMaterial, 1),
+            (Op::RedrawBulk, 1),
+            (Op::Paint, 1),
+        ]);
+        assert_eq!(
+            judge(&extra, 1, 0, false),
+            [Finding::WholeRedraw(2), Finding::PaintInSync(1)]
+        );
         // Top-level bulk redraws are also flagged as WholeRedraw so nothing
         // can bypass the sentry by suspending/redrawing a top-level HWND.
         let bulk = work(&[(Op::SetRedraw, 2), (Op::RedrawBulk, 1)]);

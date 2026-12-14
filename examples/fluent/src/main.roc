@@ -24,12 +24,15 @@ main = Engine.program_store(
 grants = Grants.use([Grants.direct3d, Grants.clipboard, Grants.files, Grants.tray])
 
 initial_appearance : GalleryData.AppearanceChoice
-initial_appearance = {
-	mode: "system",
-	theme: "default",
-	backdrop: "mica",
-	density: "standard",
-}
+initial_appearance = GalleryData.default_appearance
+
+initial_bounds : GalleryData.BoundsPreset
+initial_bounds = GalleryPreset
+
+Preview : { appearance : GalleryData.AppearanceChoice, bounds : GalleryData.BoundsPreset }
+
+initial_preview : Preview
+initial_preview = { appearance: initial_appearance, bounds: initial_bounds }
 
 initial_breakpoint_value : Dashboard.Breakpoint
 initial_breakpoint_value = Expanded
@@ -117,6 +120,18 @@ store = Engine.store(
 		# Shell, breakpoints, placement, tray, overlays & accessibility
 		appearance: Engine.cell(initial_appearance),
 		prev_theme: Engine.cell("default"),
+		bounds: Engine.cell(initial_bounds),
+		show_settings: Engine.cell(Bool.False),
+		saved_preview: Engine.cell(initial_preview),
+		appearance_status: Engine.cell("Save a snapshot for this session."),
+		previews: Engine.cell(Bool.True),
+		notifications: Engine.cell(Bool.True),
+		volume: Engine.cell(60.I32),
+		sample_page: Engine.cell("recent"),
+		recent: Engine.cell(Ui.Selection.Selected("report")),
+		syncing: Engine.cell(Bool.False),
+		sample_banner: Engine.cell(Bool.True),
+		contrast_range: Engine.cell(Ui.RangeValue.{ low: 20, high: 75 }),
 		breakpoint: Engine.cell(initial_breakpoint_value),
 		placement: Engine.cell(initial_placement),
 		category: Engine.cell("tokens"),
@@ -309,12 +324,8 @@ apply_palette_command = |cur, key| match key {
 	"cat:layout" => [cells.category.set("layout"), announce_polite("Navigated to Layout & Navigation")]
 	"cat:status-overlays" => [cells.category.set("status-overlays"), announce_polite("Navigated to Status & Overlays")]
 	"cat:graphics" => [cells.category.set("graphics"), announce_polite("Navigated to Graphics & Surfaces")]
-	"theme:default" => apply_theme(cur.theme, "default")
-	"theme:iris" => apply_theme(cur.theme, "iris")
-	"theme:forest" => apply_theme(cur.theme, "forest")
-	"theme:amber" => apply_theme(cur.theme, "amber")
-	"theme:rose" => apply_theme(cur.theme, "rose")
-	"theme:slate" => apply_theme(cur.theme, "slate")
+	"cat:appearance" => [cells.category.set("appearance"), announce_polite("Navigated to Appearance")]
+	theme if theme.starts_with("theme:") => apply_theme(cur.theme, theme.drop_prefix("theme:"))
 	"mode:light" => [cells.appearance.update(|a| { ..a, mode: "light" }), push_toast("Light mode active", "Switched color scheme to Light.", Info)]
 	"mode:dark" => [cells.appearance.update(|a| { ..a, mode: "dark" }), push_toast("Dark mode active", "Switched color scheme to Dark.", Info)]
 	"density:compact" => [cells.appearance.update(|a| { ..a, density: "compact" }), push_toast("Compact density", "28 DIP compact spacing active.", Info)]
@@ -341,7 +352,8 @@ view = |initial_bp| {
 			appearance: appearance.map(GalleryData.appearance_for),
 			title: Engine.const(Title("Fluent 2 Gallery")),
 			startup: { size: Size({ width: 1120, height: 740 }) },
-			min_size: Engine.const(Constrained({ width: Dip(480), height: Dip(480) })),
+			min_size: cells.bounds.signal().map(GalleryData.min_bounds_for),
+			max_size: cells.bounds.signal().map(GalleryData.max_bounds_for),
 			on_placement_change: Handle(Engine.handle(|p| [cells.placement.set(p)])),
 			tray: Tray({
 				key: "fluent-tray",
@@ -381,30 +393,34 @@ view = |initial_bp| {
 				}),
 			}),
 			status_bar: StatusBar(
-				Dashboard.status_bar({
-					text: status_category,
-					trailing: [
-						{
-							text: status_theme,
-							width: 196,
-							dot: Engine.const(Dot(Accent)),
-							tooltip: Engine.const("Click to toggle Theme Inspector drawer"),
-							on_press: OnPress(Engine.handle(|_| [cells.inspector_open.update(|o| !o)])),
-						},
-						{
-							text: status_mode,
-							width: 112,
-							tooltip: Engine.const("Click to cycle Light / Dark / System mode"),
-							on_press: OnPress(Engine.handle(|_| [cells.appearance.update(|a| { ..a, mode: GalleryData.next_mode(a.mode) })])),
-						},
-						{
-							text: status_backdrop,
-							width: 152,
-							tooltip: Engine.const("Click to cycle Mica / Mica Alt / Acrylic / Solid / Glow"),
-							on_press: OnPress(Engine.handle(|_| [cells.appearance.update(|a| { ..a, backdrop: GalleryData.next_backdrop(a.backdrop) })])),
-						},
-					],
-				}),
+				Engine.when(
+					breakpoint.map(|bp| bp == Compact),
+					|| Dashboard.status_bar({ text: status_category, trailing: [{ text: status_mode, width: 112 }] }),
+					|| Dashboard.status_bar({
+						text: status_category,
+						trailing: [
+							{
+								text: status_theme,
+								width: 196,
+								dot: Engine.const(Dot(Accent)),
+								tooltip: Engine.const("Click to toggle Theme Inspector drawer"),
+								on_press: OnPress(Engine.handle(|_| [cells.inspector_open.update(|o| !o)])),
+							},
+							{
+								text: status_mode,
+								width: 112,
+								tooltip: Engine.const("Click to cycle Light / Dark / System mode"),
+								on_press: OnPress(Engine.handle(|_| [cells.appearance.update(|a| { ..a, mode: GalleryData.next_mode(a.mode) })])),
+							},
+							{
+								text: status_backdrop,
+								width: 152,
+								tooltip: Engine.const("Click to cycle Mica / Mica Alt / Acrylic / Solid / Glow"),
+								on_press: OnPress(Engine.handle(|_| [cells.appearance.update(|a| { ..a, backdrop: GalleryData.next_backdrop(a.backdrop) })])),
+							},
+						],
+					}),
+				),
 			),
 			toast_layer: ToastLayer(
 				Dashboard.toast_stack({
@@ -537,122 +553,133 @@ top_bar = || {
 		],
 	)
 
+	mode_picker = || Ui.combo_box(
+		{
+			label: "Mode",
+			selected: appearance.map(|a| Selected(a.mode)),
+			on_select: Engine.handle(
+				|sel| match sel {
+					Selected(mode) => [cells.appearance.update(|a| { ..a, mode })]
+					NoSelection => []
+				},
+			),
+		},
+		Ui.options([
+			choice("light", "Light"),
+			choice("dark", "Dark"),
+			choice("system", "System"),
+		]),
+	)
+	theme_picker = || Ui.combo_box(
+		{
+			label: "Theme",
+			selected: appearance.map(|a| Selected(a.theme)),
+			on_select: Engine.handle(
+				|sel| match sel {
+					Selected(theme) => [
+						cells.toasts.update(|q| q.dismiss_action("undo-theme")),
+						cells.appearance.update(|a| { ..a, theme }),
+					]
+					NoSelection => []
+				},
+			),
+		},
+		Ui.options(GalleryData.themes.map(|t| choice(t.key, t.label))),
+	)
+	backdrop_picker = || Ui.combo_box(
+		{
+			label: "Backdrop",
+			selected: appearance.map(|a| Selected(a.backdrop)),
+			on_select: Engine.handle(
+				|sel| match sel {
+					Selected(backdrop) => [cells.appearance.update(|a| { ..a, backdrop })]
+					NoSelection => []
+				},
+			),
+		},
+		Ui.options([
+			choice("mica", "Mica"),
+			choice("mica-alt", "Mica Alt"),
+			choice("acrylic", "Acrylic"),
+			choice("solid", "Solid"),
+			choice("glow", "Ambient Glow"),
+		]),
+	)
+	density_picker = || Ui.combo_box(
+		{
+			label: "Density",
+			selected: appearance.map(|a| Selected(a.density)),
+			on_select: Engine.handle(
+				|sel| match sel {
+					Selected(density) => [cells.appearance.update(|a| { ..a, density })]
+					NoSelection => []
+				},
+			),
+		},
+		Ui.options([
+			choice("compact", "Compact"),
+			choice("standard", "Standard"),
+			choice("comfortable", "Comfortable"),
+		]),
+	)
+
 	Ui.panel(
 		design.top_bar_panel,
 		Ui.vstack(
 			design.top_bar_stack,
 			[
-				Ui.hstack(
-					design.top_bar_row,
-					[
-						Ui.hstack(
-							design.brand_row,
-							[
-								Ui.icon({ glyph: Engine.const(Home), size: 18, tone: Engine.const(Accent) }),
-								Dashboard.breadcrumb_bar({
-									items: breadcrumbs,
-									on_navigate: Engine.handle(|key| [cells.category.set(if (key == "root") "tokens" else key)]),
-									label: Engine.const("Gallery location"),
-								}),
-								Ui.badge(
-									{ bp: breakpoint, d: appearance.map(|a| a.density) }.Signal.map(
-										|s| "${GalleryData.breakpoint_label(s.bp)} · ${GalleryData.density_label(s.d)}",
-									),
-									{ tone: Engine.const(Accent) },
-								),
-							],
+				Engine.when(
+					breakpoint.map(|bp| bp == Compact),
+					|| Ui.expander(
+						{
+							title: Engine.const("Theme settings"),
+							expanded: cells.show_settings.signal(),
+							on_toggle: Engine.handle(|expanded| [cells.show_settings.set(expanded)]),
+						},
+						Ui.grid(
+							{ columns: FixedColumns(2), column_gap: 8, row_gap: 6 },
+							[mode_picker(), theme_picker(), backdrop_picker(), density_picker()],
 						),
-						Ui.hstack(
-							design.controls_row,
-							[
-								Ui.panel(
-									design.picker_slot,
-									Ui.combo_box(
-										{
-											label: "Mode",
-											selected: appearance.map(|a| Selected(a.mode)),
-											on_select: Engine.handle(
-												|sel| match sel {
-													Selected(mode) => [cells.appearance.update(|a| { ..a, mode })]
-													NoSelection => []
-												},
-											),
-										},
-										Ui.options([
-											choice("light", "Light"),
-											choice("dark", "Dark"),
-											choice("system", "System"),
-										]),
-									),
+					),
+					|| Ui.hstack(
+						design.top_bar_row,
+						[
+							Engine.when(
+								breakpoint.map(|bp| bp == Medium),
+								|| Ui.empty(),
+								|| Ui.hstack(
+									design.brand_row,
+									[
+										Ui.icon({ glyph: Engine.const(Home), size: 18, tone: Engine.const(Accent) }),
+										Dashboard.breadcrumb_bar({
+											items: breadcrumbs,
+											on_navigate: Engine.handle(|key| [cells.category.set(if (key == "root") "tokens" else key)]),
+											label: Engine.const("Gallery location"),
+										}),
+									],
 								),
-								Ui.panel(
-									design.theme_slot,
-									Ui.combo_box(
-										{
-											label: "Theme",
-											selected: appearance.map(|a| Selected(a.theme)),
-											on_select: Engine.handle(
-												|sel| match sel {
-													Selected(theme) => [
-														cells.toasts.update(|q| q.dismiss_action("undo-theme")),
-														cells.appearance.update(|a| { ..a, theme }),
-													]
-													NoSelection => []
-												},
-											),
-										},
-										Ui.options(GalleryData.themes.map(|t| choice(t.key, t.label))),
-									),
-								),
-								Ui.panel(
-									design.picker_slot,
-									Ui.combo_box(
-										{
-											label: "Backdrop",
-											selected: appearance.map(|a| Selected(a.backdrop)),
-											on_select: Engine.handle(
-												|sel| match sel {
-													Selected(backdrop) => [cells.appearance.update(|a| { ..a, backdrop })]
-													NoSelection => []
-												},
-											),
-										},
-										Ui.options([
-											choice("mica", "Mica"),
-											choice("mica-alt", "Mica Alt"),
-											choice("acrylic", "Acrylic"),
-											choice("solid", "Solid"),
-											choice("glow", "Ambient Glow"),
-										]),
-									),
-								),
-								Ui.panel(
-									design.density_slot,
-									Ui.combo_box(
-										{
-											label: "Density",
-											selected: appearance.map(|a| Selected(a.density)),
-											on_select: Engine.handle(
-												|sel| match sel {
-													Selected(density) => [cells.appearance.update(|a| { ..a, density })]
-													NoSelection => []
-												},
-											),
-										},
-										Ui.options([
-											choice("compact", "Compact"),
-											choice("standard", "Standard"),
-											choice("comfortable", "Comfortable"),
-										]),
-									),
-								),
-							],
-						),
-					],
+							),
+							Ui.hstack(
+								design.controls_row,
+								[
+									Ui.panel(design.picker_slot, mode_picker()),
+									Ui.panel(design.theme_slot, theme_picker()),
+									Ui.panel(design.backdrop_slot, backdrop_picker()),
+									Ui.panel(design.density_slot, density_picker()),
+								],
+							),
+						],
+					),
 				),
 				Dashboard.command_bar({
 					label: Engine.const("Gallery actions"),
-					max_primary: breakpoint.map(|bp| if (bp == Compact) 2 else 5),
+					max_primary: breakpoint.map(
+						|bp| match bp {
+							Compact => 1
+							Medium => 2
+							_ => 5
+						},
+					),
 					primary: [
 						Command({
 							key: "cmd-palette",
@@ -728,7 +755,6 @@ nav_category_entries = GalleryData.categories.map(
 		key: cat.key,
 		label: Engine.const(cat.label),
 		icon: cat.icon,
-		badge: Engine.const(Label(cat.badge)),
 		tooltip: Engine.const(cat.label),
 	}),
 )
@@ -786,7 +812,7 @@ sidebar_header_controls = || {
 								NoSelection => []
 							},
 						),
-						visible_rows: 7,
+						visible_rows: 8,
 					},
 					Ui.options_s(filtered.map(|cats| cats.map(|c| choice(c.key, c.label)))),
 				),
@@ -805,7 +831,7 @@ sidebar_header_controls = || {
 sidebar_footer_card : () -> Elem(Engine.StoreRoot(_))
 sidebar_footer_card = || {
 	appearance = cells.appearance.signal()
-	active_theme = appearance.map(|a| GalleryData.find_theme(a.theme))
+	active_theme = appearance.map(GalleryData.resolved_theme)
 	Ui.panel(
 		design.sidebar_meta_card,
 		Ui.vstack(
@@ -819,13 +845,6 @@ sidebar_footer_card = || {
 					],
 				),
 				Ui.text_with(active_theme.map(|t| t.summary), design.caption),
-				Ui.divider({}),
-				Dashboard.persona({
-					name: Engine.const("Ada Lovelace"),
-					secondary: Engine.const("Fluent 2 Reviewer"),
-					size: Sm,
-					presence: Engine.const(Presence(Available)),
-				}),
 			],
 		),
 	)
@@ -871,7 +890,7 @@ shell_navigation = |breakpoint| {
 inspector_drawer : () -> Elem(Engine.StoreRoot(_))
 inspector_drawer = || {
 	appearance = cells.appearance.signal()
-	active_theme = appearance.map(|a| GalleryData.find_theme(a.theme))
+	active_theme = appearance.map(GalleryData.resolved_theme)
 	breakpoint = cells.breakpoint.signal()
 	placement = cells.placement.signal()
 
@@ -978,8 +997,9 @@ content_pane = || {
 						Ui.divider({}),
 						Engine.switch(
 							category,
-							["tokens", "basic-input", "text-pickers", "collections", "layout", "status-overlays", "graphics"],
+							GalleryData.categories.map(|item| item.key),
 							|key| match key {
+								"appearance" => appearance_page()
 								"basic-input" => basic_input_page()
 								"text-pickers" => text_pickers_page()
 								"collections" => collections_page()
@@ -1013,12 +1033,318 @@ card = |title, caption, body| Ui.panel(
 	),
 )
 
+## Restore the complete gallery snapshot, including live window bounds.
+restore_preview : Preview, Str -> List(Engine.Write(_))
+restore_preview = |snapshot, message| [
+	cells.appearance.set(snapshot.appearance),
+	cells.bounds.set(snapshot.bounds),
+	cells.toasts.update(|q| q.dismiss_action("undo-theme")),
+	cells.appearance_status.set(message),
+	announce_polite(message),
+]
+
+appearance_page : () -> Elem(Engine.StoreRoot(_))
+appearance_page = || {
+	appearance = cells.appearance.signal()
+	preview = { appearance, bounds: cells.bounds.signal() }.Signal
+	active = appearance.map(GalleryData.resolved_theme)
+	Ui.vstack(
+		design.card_stack,
+		[
+			Ui.panel(
+				design.preview_panel,
+				Ui.hstack(
+					{ align: Center, justify: SpaceBetween, spacing: 10, stack_below: 615 },
+					[
+						Ui.vstack(
+							design.tight,
+							[
+								Ui.hstack(
+									design.row,
+									[
+										Ui.text_with(active.map(|theme| theme.label), design.section_title),
+										Ui.badge(active.map(|theme| theme.accent_hex), { tone: Engine.const(Accent) }),
+									],
+								),
+								Ui.status_text(cells.appearance_status.signal(), { text: design.caption }),
+							],
+						),
+						Ui.wrap(
+							design.wrap_row,
+							[
+								Ui.button(
+									"Save",
+									{
+										icon: Engine.const(IconGlyph(Save)),
+										emphasis: Accent,
+										on_press: Engine.handle_by(
+											preview,
+											|snapshot, _| {
+												theme = GalleryData.find_theme(snapshot.appearance.theme)
+												message = "Saved ${theme.label} for this session."
+												[cells.saved_preview.set(snapshot), cells.appearance_status.set(message), announce_polite(message)]
+											},
+										),
+									},
+								),
+								Ui.button("Revert", { on_press: Engine.handle_by(cells.saved_preview.signal(), |saved, _| restore_preview(saved, "Restored the saved preview.")) }),
+								Ui.button("Reset", { emphasis: Subtle, on_press: Engine.handle(|_| restore_preview(initial_preview, "Restored gallery defaults.")) }),
+							],
+						),
+					],
+				),
+			),
+			Ui.grid(
+				design.section_grid,
+				[
+					card(
+						"Accent and palette",
+						"Turn off Custom palette to use Windows surface colors.",
+						[
+							Ui.toggle_switch(
+								"Custom palette",
+								{
+									checked: appearance.map(|a| a.custom_palette),
+									on_change: Engine.handle(|custom_palette| [cells.appearance.update(|a| { ..a, custom_palette })]),
+								},
+							),
+							Ui.toggle_switch(
+								"Custom accent",
+								{
+									checked: appearance.map(|a| a.custom_accent),
+									on_change: Engine.handle(|custom_accent| [cells.appearance.update(|a| { ..a, custom_accent })]),
+								},
+							),
+							Ui.slider(
+								appearance.map(|a| a.hue),
+								{
+									label: "Accent hue",
+									range: { min: 0, max: 359 },
+									step: 5,
+									enabled: appearance.map(|a| a.custom_accent or a.border == "custom"),
+									on_change: Engine.handle(|hue| [cells.appearance.update(|a| { ..a, hue })]),
+								},
+							),
+						],
+					),
+					card(
+						"Window frame",
+						"Windows 11 supports border colors and rounded corners.",
+						[
+							Ui.toggle_switch(
+								"Accent title bar",
+								{
+									checked: appearance.map(|a| a.accent_caption),
+									on_change: Engine.handle(|accent_caption| [cells.appearance.update(|a| { ..a, accent_caption })]),
+								},
+							),
+							Ui.grid(
+								design.field_grid,
+								[
+									Ui.combo_box(
+										{
+											label: "Window border",
+											selected: appearance.map(|a| Selected(a.border)),
+											on_select: Engine.handle(
+												|value| match value {
+													Selected(border) => [cells.appearance.update(|a| { ..a, border })]
+													NoSelection => []
+												},
+											),
+										},
+										Ui.options([choice("system", "System"), choice("accent", "Accent"), choice("custom", "Custom hue"), choice("none", "None")]),
+									),
+									Ui.combo_box(
+										{
+											label: "Window corners",
+											selected: appearance.map(|a| Selected(a.corners)),
+											on_select: Engine.handle(
+												|value| match value {
+													Selected(corners) => [cells.appearance.update(|a| { ..a, corners })]
+													NoSelection => []
+												},
+											),
+										},
+										Ui.options([choice("system", "System"), choice("rounded", "Rounded"), choice("small", "Small rounded"), choice("square", "Square")]),
+									),
+								],
+							),
+						],
+					),
+				],
+			),
+			window_bounds_card(),
+			sample_controls(),
+		],
+	)
+}
+
+window_bounds_card : () -> Elem(Engine.StoreRoot(_))
+window_bounds_card = || {
+	preset_button = |label, value| Ui.button(
+		Engine.const(label),
+		{ on_press: Engine.handle(|_| [cells.bounds.set(value)]) },
+	)
+	card(
+		"Window size",
+		"Drag an edge to test the limits. Maximize fills the work area. Restore brings the limits back.",
+		[
+			Ui.wrap(
+				design.wrap_row,
+				[
+					preset_button("Unbounded", UnboundedPreset),
+					preset_button("Min 640×480", Min640x480Preset),
+					preset_button("Compact 480×360..800×600", CompactRangePreset),
+				],
+			),
+			Ui.hstack(
+				design.row_between,
+				[
+					Ui.text_with(
+						cells.bounds.signal().map(
+							|bounds| match bounds {
+								GalleryPreset => "Gallery minimum 480×480 DIP"
+								UnboundedPreset => "Unbounded"
+								Min640x480Preset => "Minimum 640×480 DIP"
+								CompactRangePreset => "Active bounds: 480×360 .. 800×600 DIP (re-clamps live)"
+							},
+						),
+						design.caption,
+					),
+					Ui.text_with(cells.placement.signal().map(|p| "${p.width.to_str()} × ${p.height.to_str()} DIP"), design.mono_caption),
+				],
+			),
+		],
+	)
+}
+
+## The platform also respects the Windows animation setting.
+loading_sample : Dashboard.SkeletonShape -> Elem(Engine.StoreRoot(_))
+loading_sample = |shape| Engine.switch(
+	cells.feat_motion.signal(),
+	[Bool.True, Bool.False],
+	|animated| Dashboard.skeleton({ shape, animated }),
+)
+
+sample_controls : () -> Elem(Engine.StoreRoot(_))
+sample_controls = || {
+	volume = cells.volume.signal()
+	Ui.grid(
+		design.section_grid,
+		[
+			card(
+				"Live preview",
+				"Change themes above to compare the same controls.",
+				[
+					Ui.checkbox("Show file previews", { checked: cells.previews.signal(), on_change: Engine.handle(|on| [cells.previews.set(on)]) }),
+					Ui.toggle_switch("Notifications", { checked: cells.notifications.signal(), on_change: Engine.handle(|on| [cells.notifications.set(on)]) }),
+					Ui.slider(volume, { label: "Volume", on_change: Engine.handle(|level| [cells.volume.set(level)]) }),
+					Ui.progress_bar(volume.map(|level| Determinate({ completed: level.to_u64_wrap(), total: 100 })), { label: "Volume level", height: 4 }),
+					Ui.hstack(
+						design.row,
+						[
+							Ui.toggle_switch("Sync themes", { checked: cells.syncing.signal(), on_change: Engine.handle(|on| [cells.syncing.set(on)]) }),
+							Ui.progress_ring(
+								cells.syncing.signal().map(|on| if (on) Indeterminate else Determinate({ completed: 3, total: 4 })),
+								{ label: "Theme sync" },
+							),
+						],
+					),
+					Ui.toggle_switch(
+						"Animate placeholders",
+						{
+							checked: cells.feat_motion.signal(),
+							on_change: Engine.handle(|on| [cells.feat_motion.set(on)]),
+						},
+					),
+					loading_sample(TextLine({ width: Fill })),
+				],
+			),
+			Ui.panel(
+				design.card,
+				Ui.tabs(
+					{
+						label: "Sample pages",
+						selected: cells.sample_page.signal(),
+						on_select: Engine.handle(|key| [cells.sample_page.set(key)]),
+					},
+					[
+						Ui.tab_with("recent", "Recent", { icon: Engine.const(IconGlyph(File)) }),
+						Ui.tab_with("components", "Components", { badge: Engine.const(Badge("New")) }),
+						Ui.tab("about", "About"),
+					],
+					Engine.switch(
+						cells.sample_page.signal(),
+						["recent", "components", "about"],
+						|key| match key {
+							"recent" => Ui.list_box(
+								{
+									label: "Recent files",
+									selected: cells.recent.signal(),
+									on_select: Engine.handle(|selection| [cells.recent.set(selection)]),
+									visible_rows: 4,
+								},
+								Ui.options([choice("report", "Quarterly report.docx"), choice("budget", "Budget.xlsx"), choice("photo", "Harbour at dusk.jpg"), choice("notes", "Meeting notes.txt")]),
+							)
+							"components" => Ui.vstack(
+								design.group,
+								[
+									Engine.when(
+										cells.sample_banner.signal(),
+										|| Ui.info_bar({
+											severity: Engine.const(Informational),
+											title: Engine.const("Sample controls"),
+											message: Engine.const("Try a different accent while the range is selected."),
+											dismiss: Dismissible(Engine.handle(|_| [cells.sample_banner.set(Bool.False)])),
+										}),
+										|| Ui.link("Restore info bar", { on_press: Engine.handle(|_| [cells.sample_banner.set(Bool.True)]) }),
+									),
+									Ui.range_slider(
+										cells.contrast_range.signal(),
+										{
+											label: Engine.const("Accent contrast range"),
+											range: { min: 0, max: 100 },
+											step: 5,
+											bins: Engine.const([2, 5, 9, 14, 18, 22, 19, 15, 11, 8, 6, 4]),
+											on_change: Engine.handle(|next| [cells.contrast_range.set(next)]),
+										},
+									),
+									Ui.text_with(cells.contrast_range.signal().map(|r| "Selected window: ${r.low.to_str()}% to ${r.high.to_str()}%"), design.caption),
+								],
+							)
+							_ => Ui.text_with("The preview keeps its state as you change the window. Save and Revert apply only to appearance and size limits.", design.subtitle)
+						},
+					),
+				),
+			),
+		],
+	)
+}
+
 # --- 1. Tokens & Themes ---
+
+density_tile : Ui.Density, Str, Str -> Elem(Engine.StoreRoot(_))
+density_tile = |density, label, size| Dashboard.density_scope(
+	density,
+	Ui.panel(
+		design.inset_box,
+		Ui.hstack(
+			design.row_between,
+			[
+				Ui.text_with(Engine.const("${label} scope (${size})"), design.label_strong),
+				Ui.button(
+					Engine.const("${label} action"),
+					{ on_press: Engine.handle(|_| [push_toast("${label} density", "This control is ${size} tall.", Info)]) },
+				),
+			],
+		),
+	),
+)
 
 tokens_page : () -> Elem(Engine.StoreRoot(_))
 tokens_page = || {
 	appearance = cells.appearance.signal()
-	active_theme = appearance.map(|a| GalleryData.find_theme(a.theme))
+	active_theme = appearance.map(GalleryData.resolved_theme)
 	adv_open = cells.adv_flyout_open.signal()
 	adv_clicks = cells.adv_swatch_clicks.signal()
 
@@ -1129,49 +1455,14 @@ tokens_page = || {
 				[
 					card(
 						"Subtree Density Scope",
-						"Dashboard.density_scope overrides Compact vs Comfortable inside one window.",
+						"These controls keep their local density when the window density changes.",
 						[
 							Ui.grid(
 								design.section_grid,
 								[
-									Dashboard.density_scope(
-										Compact,
-										Ui.panel(
-											design.inset_box,
-											Ui.vstack(
-												design.tight,
-												[
-													Ui.text_with("Compact scope (28 DIP)", design.label_strong),
-													Ui.button(
-														"Compact action",
-														{
-															emphasis: Standard,
-															on_press: Engine.handle(|_| [push_toast("Compact density", "Triggered inside Dashboard.density_scope(Compact).", Info)]),
-														},
-													),
-												],
-											),
-										),
-									),
-									Dashboard.density_scope(
-										Comfortable,
-										Ui.panel(
-											design.inset_box,
-											Ui.vstack(
-												design.tight,
-												[
-													Ui.text_with("Comfortable scope (40 DIP)", design.label_strong),
-													Ui.button(
-														"Comfortable action",
-														{
-															emphasis: Accent,
-															on_press: Engine.handle(|_| [push_toast("Comfortable density", "Triggered inside Dashboard.density_scope(Comfortable).", Info)]),
-														},
-													),
-												],
-											),
-										),
-									),
+									density_tile(Compact, "Compact", "28 DIP"),
+									density_tile(Standard, "Standard", "32 DIP"),
+									density_tile(Comfortable, "Comfortable", "40 DIP"),
 								],
 							),
 						],
@@ -1432,7 +1723,7 @@ basic_input_page = || {
 									),
 									Ui.divider({}),
 									Ui.checkbox("Rounded 8 DIP corners", { checked: feat_a, on_change: Engine.handle(|v| [cells.feat_rounded.set(v)]) }),
-									Ui.checkbox("Smooth ease-out motion", { checked: feat_b, on_change: Engine.handle(|v| [cells.feat_motion.set(v)]) }),
+									Ui.checkbox("Animate placeholders", { checked: feat_b, on_change: Engine.handle(|v| [cells.feat_motion.set(v)]) }),
 									Ui.checkbox("High-visibility focus ring", { checked: feat_c, on_change: Engine.handle(|v| [cells.feat_focus.set(v)]) }),
 								],
 							),
@@ -1714,7 +2005,7 @@ text_pickers_page = || {
 
 	token_summary = appearance.map(
 		|a| {
-			theme = GalleryData.find_theme(a.theme)
+			theme = GalleryData.resolved_theme(a)
 			"theme=${theme.key} accent=${theme.accent_hex} mode=${a.mode} backdrop=${a.backdrop}"
 		},
 	)
@@ -2988,8 +3279,8 @@ status_overlays_page = || {
 						"Skeleton Loading States",
 						"Dashboard.skeleton shimmer placeholders aligned with Fluent 2 card geometry.",
 						[
-							Dashboard.skeleton({ shape: TextBlock({ lines: 3, last_line_pct: 65 }) }),
-							Dashboard.skeleton({ shape: KpiCardPlaceholder }),
+							loading_sample(TextBlock({ lines: 3, last_line_pct: 65 })),
+							loading_sample(KpiCardPlaceholder),
 						],
 					),
 					card(
@@ -3373,7 +3664,7 @@ graphics_page = || {
 			),
 			card(
 				"Core Analytical Charts",
-				"Charts.{line_chart, bar_chart, donut_chart} adapting across Light, Dark, and all 6 Fluent themes.",
+				"Charts.{line_chart, bar_chart, donut_chart} adapting across Light, Dark, and all gallery themes.",
 				[
 					Charts.legend({
 						items: Engine.const([

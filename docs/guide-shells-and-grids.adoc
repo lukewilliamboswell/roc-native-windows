@@ -1,7 +1,8 @@
 [#shells-and-grids]
 = Build adaptive shells and large data grids
 
-Run `blueprint run example -- fluent` from the repository root. Narrow
+Extract the xref:apps.adoc#examples[examples ZIP] and run
+`roc run windows dev` in `examples/fluent` on Windows. Narrow
 the window until the side pane becomes an icon rail, then a menu button.
 `pf.Dashboard` handles this transition. Use `pf.Ui` for document tabs
 and virtualized collections, and `pf.Advanced` for custom grid tracks,
@@ -338,9 +339,8 @@ xref:accessibility.adoc#virtualized-collections[Virtualized collections accessib
 [cols="2,4",options="header"]
 |===
 | App | What to try
-| `examples/fluent` | Open the command palette, switch document tabs, reorder items and compare the list, grid and tree views.
+| `examples/fluent` | Compare local densities in *Tokens & Themes*. Set window size limits in *Appearance*, then resize the gallery. Try reordering rows and columns in *Collections & Data*.
 | `tests/workers-fixture` | Paste a range of counts, edit a cell, select rows with checkboxes and export CSV in a worker.
-| `examples/appearance` | Compare `Compact`, `Standard` and `Comfortable` scopes in one window.
 | `bench/app` | Inspect `virtual-grid-100k` and `sticky-grid-scroll` for pinned columns, custom cells and sticky totals.
 |===
 

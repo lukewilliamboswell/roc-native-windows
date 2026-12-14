@@ -1,7 +1,8 @@
 [#graphics-charts-maps]
 = Draw vector graphics, charts, and maps
 
-Run `blueprint run example -- graphics` from the repository root to explore a
+Extract the xref:apps.adoc#examples[examples ZIP] and run
+`roc run windows dev` in `examples/graphics` on Windows to explore a
 sensor trace and a regional map. Use `pf.Charts` for standard charts,
 `pf.GeoMap` for maps or `pf.Canvas` to draw your own layers. Drawing vector graphics
 requires no grant. Copying to the clipboard and saving files
@@ -270,7 +271,7 @@ thresholds, the spatial index and world bounds.
 
 [source,powershell]
 ----
-roc windows.roc -- rgeo-info assets/counties.rgeo
+roc run windows rgeo-info assets/counties.rgeo
 ----
 
 === Raster underlays

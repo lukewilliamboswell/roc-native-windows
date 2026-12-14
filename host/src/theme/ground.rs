@@ -210,6 +210,9 @@ pub(crate) fn apply(window: HWND, ground: Option<(Material, COLORREF)>) -> bool 
         crate::native::dwm_set_dword(window, DWMWA_SYSTEMBACKDROP_TYPE as u32, DWMSBT_AUTO as u32);
         extend_frame(window, 0);
     }
+    // This one frame redraw belongs to the material switch. Neither
+    // palette changes nor shader parameter updates need this allowance.
+    crate::work::count(crate::work::Op::RedrawMaterial);
     crate::native::redraw(
         window,
         RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,

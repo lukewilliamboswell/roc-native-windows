@@ -1,6 +1,6 @@
 # Terminal Workspace
 
-From the repository root, run `blueprint run example -- terminal-workspace`.
+Run `roc run windows dev` from this directory on Windows.
 The app opens PowerShell 7 if `pwsh.exe` is on PATH and falls back to Windows
 PowerShell. Choose **Command Prompt** or **WSL** in the profile picker, then
 select **New tab**. WSL needs a local installation and a default distribution.
@@ -40,9 +40,12 @@ scrollback, alternate screens, IME composition and full terminal emulation.
 
 ## Tests
 
-From this directory run `roc ../../cli/windows.roc -- test --target x64mingw`.
+From this directory run `roc run windows test --target x64mingw`.
 The Windows spec uses a deterministic line editor. It echoes input, prints
 dimensions on resize and recognizes `echo`, `cls`, Ctrl+C and `exit`. It
-never runs a process. The host tests in `host/src/effects/cmd/tests/pty.rs`
-exercise real consoles. The roc-star target in `tests/star/correctness.roc`
+never runs a process. The roc-star target in `tests/star/correctness.roc`
 checks arbitrary byte boundaries and the screen bounds after resizing.
+
+## In the platform checkout
+
+The host tests in `host/src/effects/cmd/tests/pty.rs` exercise real consoles.

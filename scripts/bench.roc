@@ -26,13 +26,13 @@ import cli.System
 usage = "Usage: scripts/bench.roc -- --charts BASELINE_CHECKOUT [--repeat N] [--only NAME] | [--large] [--repeat N] [--sizes N,N,...] [--only SCENARIO] [--no-examples | --examples-only] [--update-baseline] [--target x64mingw|arm64mingw]"
 
 examples = [
-	("starter", "examples/starter"),
+	("media-player", "examples/media-player"),
 	("counter", "examples/counter"),
 	("todos", "tests/todos-fixture"),
 	("workers", "tests/workers-fixture"),
 	("files", "examples/files"),
 	("http", "examples/http"),
-	("appearance", "examples/appearance"),
+	("fluent", "examples/fluent"),
 ]
 
 baseline_path = "bench/baseline.json"

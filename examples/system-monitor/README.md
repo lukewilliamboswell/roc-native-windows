@@ -1,7 +1,7 @@
 # System Monitor
 
-Run `blueprint run example -- system-monitor` from the repository root on
-Windows. `Grants.telemetry` lets the app and its dependencies see what other
+Run `roc run windows dev` from this directory on Windows.
+`Grants.telemetry` lets the app and its dependencies see what other
 programs are running. No administrator privileges are needed.
 
 Performance keeps 60 readings. The horizontal axis counts samples. Memory
@@ -29,9 +29,13 @@ CPU use. Protected processes can have zero counters. The table stops at
 
 ## Automated checks
 
-Run `roc ../../cli/windows.roc -- test --target x64mingw` here to exercise
+Run `roc run windows test --target x64mingw` here to exercise
 the virtual clock, pause and resume, process sorting and filtering. The
-scenario reads synthetic counters. Run `cargo test --manifest-path
-host/Cargo.toml --lib telemetry` from the repository root for Windows API
-checks. The roc-star target in `tests/star/correctness.roc` checks history
+scenario reads synthetic counters. The roc-star target in
+`tests/star/correctness.roc` checks history
 rollover and full-width byte comparisons.
+
+## In the platform checkout
+
+Run `cargo test --manifest-path host/Cargo.toml --lib telemetry` from the
+repository root for Windows API checks.

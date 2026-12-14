@@ -1,6 +1,8 @@
 # Aurora
 
-Run `blueprint run example -- media-player` from the repository root. Aurora opens stopped on **Polymorphic Defunctionalization** by Luke Boswell. Press **Play** to hear the track and watch the light trails respond. The collection works offline.
+On Windows, start with `roc run windows dev` from this directory. If you need the tool, copy the `roc install windows` command from the [release notes](https://github.com/lukewilliamboswell/roc-native-windows/releases). Installing a newer tool leaves the platform in `src/main.roc` unchanged.
+
+Aurora opens stopped on **Polymorphic Defunctionalization** by Luke Boswell. Press **Play** to hear the track and watch the light trails respond. The collection works offline.
 
 ![Aurora playing Polymorphic Defunctionalization with the music and video queue alongside](../../docs/images/media-player.png)
 
@@ -57,11 +59,21 @@ Aurora uses `Grants.audio` and `Grants.video` for playback, `Grants.files` for l
 
 ## Test
 
-Run `roc ../../cli/windows.roc -- test --target x64mingw` here. The scenarios cover playback, folder and file selection, switching between audio and video, seeking, stepping, fullscreen, output and tone controls. The [sync scenario](tests/specs/sync-test.scm) checks restart, mute and queue behavior. The runner uses a silent endpoint, a checkerboard video and a ten-second virtual clock for every item. Use the live player to judge sync.
+Use `roc run windows test --check` to check the app and scenario files. On Windows, `roc run windows test` exercises playback, folder and file selection, switching between audio and video, seeking, stepping, fullscreen, output and tone controls. The [sync scenario](tests/specs/sync-test.scm) checks restart, mute and queue behavior. The runner uses a silent endpoint, a checkerboard video and a ten-second virtual clock for every item. Use the live player to judge sync.
 
 To verify the bundled clip, run `python tools/sync_test.py` with FFmpeg on PATH. It decodes both streams and checks that each beep starts within 1 ms of the corresponding flash in the file. Add `--generate` to rebuild the clip with Pillow 10.1+ and FFmpeg with libx264. Playing the clip requires none of these tools.
 
-Run `blueprint run test-star` from the repository root for the generated checks. The [Aurora campaign](tests/star/correctness.roc) checks oscillator continuity and bounds, visualization levels, queue navigation and seek behavior.
+The [Aurora campaign](tests/star/correctness.roc) checks oscillator continuity and bounds, visualization levels, queue navigation and seek behavior. Run `roc test tests/star/correctness.roc` for the fixed expectations. To exercise 10,000 generated inputs on Windows x64, run these commands in PowerShell.
+
+```powershell
+New-Item -ItemType Directory -Force build
+roc build --fuzz tests/star/correctness.roc --output=build/checks.exe
+./build/checks.exe run --runs=10000 --seed=1
+```
+
+## Package
+
+Set the publisher and app ID in [windows.json](windows.json). Run `roc run windows package --target x64mingw --format zip` to build a Windows x64 ZIP. Keep [the recording credits](THIRD_PARTY_LICENSES.md) with the bundled MP3.
 
 ## Recording credits
 

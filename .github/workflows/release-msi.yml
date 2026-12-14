@@ -105,7 +105,7 @@ jobs:
             echo
             echo "Each binary runs on the named build machine and produces Windows x64 or ARM64 installers."
             echo "Platform releases pin these files by SHA-256 in \`packaging/msi-release.sha256\`,"
-            echo "and \`windows.roc -- package\` downloads and checks the right one automatically."
+            echo "and \`roc run windows package\` downloads and checks the right one automatically."
             echo
             echo '```'
             grep -E '  roc-windows-msi-[^ ]+$' release/SHA256SUMS | grep -v '\.spdx\.json$'

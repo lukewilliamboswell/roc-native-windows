@@ -1,6 +1,13 @@
 (test "Each toast gets four seconds from its first visible frame"
   (setup (window-size 1120 740))
   (steps
+    ; Replacing an edit invalidates its Undo, even when the same theme returns.
+    (select (combo-box "Theme") "library")
+    (click (button "Apply Iris"))
+    (expect-visible (button "Undo"))
+    (select (combo-box "Theme") "terminal")
+    (select (combo-box "Theme") "iris")
+    (expect-absent (button "Undo"))
     (select (combo-box "Theme") "forest")
     (click (button "Apply Iris"))
     (expect-selection (combo-box "Theme") "iris")

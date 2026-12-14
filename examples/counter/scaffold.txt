@@ -1,0 +1,9 @@
+LICENSE
+README.md
+assets.json
+assets/counter.ico
+assets/counter.png
+src/main.roc
+tests/specs/counter.scm
+tests/specs/demo.scm
+windows.json

@@ -94,7 +94,7 @@ roc_dependencies = [
 ]
 
 # The files whose package URLs the Roc dependencies above must match.
-roc_configuration = ["Blueprint.roc", "platform/main.roc", "cli/windows.roc", "examples/files/tests/fuzz/main.roc", "examples/starter/tests/star/correctness.roc", "examples/starter/tests/star/perf.roc"]
+roc_configuration = ["Blueprint.roc", "platform/main.roc", "cli/windows.roc", "examples/files/tests/fuzz/main.roc", "examples/media-player/tests/star/correctness.roc"]
 
 main! = |raw_args| {
 	args = if (raw_args.first() == Ok(OsStr.from_str("--"))) raw_args.drop_first(1) else raw_args
@@ -1385,7 +1385,7 @@ glob_one = |names, prefix| match names.keep_if(|name| name.starts_with(prefix) a
 }
 
 ## Evidence for a platform release: the platform bundle, the CLI bundle,
-## its launcher and the notices.
+## its project templates, examples and notices.
 collect! : Str, Str, Str => Try({}, Str)
 collect! = |directory, version, base| {
 	root = root!()?
@@ -1394,9 +1394,10 @@ collect! = |directory, version, base| {
 	names = listed.keep_oks(|path| Path.filename(path).map_ok(Path.display))
 	platform_name = glob_one(names, "roc-native-windows-${bundle_version}-")?
 	tool = glob_one(names, "windows-${bundle_version}-")?
-	launcher = "windows-${version}.roc"
+	examples = "roc-windows-examples-${version}.zip"
 	notice_names = ["LICENSE-${version}.txt", "THIRD_PARTY_LICENSES-${version}.md"]
-	expected = [platform_name, tool, launcher].concat(notice_names)
+	scaffolds = ["media-player", "counter"]
+	expected = [platform_name, tool, examples].concat(scaffolds.map(|name| "${name}-${version}.bin")).concat(notice_names)
 	staged!(directory, expected)?
 	if !base.ends_with("/${version}") {
 		return Err("the base URL must end with /${version}")
@@ -1409,7 +1410,7 @@ collect! = |directory, version, base| {
 			url: "${packager_base}/${name}",
 			license: "UPL-1.0",
 			sha: sha256,
-			comment: "Downloaded and checked by windows.roc -- package on the matching build machine.",
+			comment: "Downloaded and checked by roc run windows package on the matching build machine.",
 		},
 	)
 	{ commit, created } = provenance!()?
@@ -1431,15 +1432,33 @@ collect! = |directory, version, base| {
 	spdx!(release, platform_name, $components, $links, "The Windows x64 and ARM64 host archive inventories use the resolved Cargo graph. Toolchain runtime symbol composition is incomplete. Contact ${repo}/issues.")?
 
 	tool_deps = ["basic-cli", "http", "weaver", "roc-zip", "roc-crc32", "roc-deflate", "roc-ansi", "path", "roc-fuzz", "roc-star", "rocsat"].map_try(|name| roc_package(roc, name))?
-	wrapper = { ..component("Reading List scaffold", version), url: repo, license: "UPL-1.0", comment: "Embedded by scripts/release.roc from examples/starter/scaffold.txt." }
-	platform_dep = { ..component(platform_name, version), url: "${base}/${platform_name}", sha: digest!(platform_path)? }
-	for cli in [tool, launcher] {
-		links = [link(Subject, "CONTAINS", Component(wrapper), "Embedded starter"), link(Subject, "DEPENDS_ON", Component(platform_dep), "Downloaded when building apps")]
-			.concat(tool_deps.map(|dep| link(Subject, "DEPENDS_ON", Component(dep), "Roc package dependency or dependency of the embedded scaffold")))
-			.append(link(Component(roc.compiler), "BUILD_DEPENDENCY_OF", Subject, "Validates the source and bundles the release tool"))
-			.concat(packagers.map(|packager| link(Subject, "DEPENDS_ON", Component(packager), "MSI packager from the pinned msi release")))
-		spdx!(release, cli, [wrapper, platform_dep, roc.compiler].concat(tool_deps).concat(packagers), links, "Roc source and scaffold dependency inventory. Supplier native runtime and further transitive Roc package coverage are incomplete. Contact ${repo}/issues.")?
+	var $templates = []
+	for example in scaffolds {
+		name = "${example}-${version}.bin"
+		manifest = read_text!("examples/${example}/scaffold.txt")?
+		var $members = []
+		var $contents = []
+		for path in manifest.split_on("\n").map(Str.trim).drop_if(Str.is_empty) {
+			file = "examples/${example}/${path}"
+			bytes = Path.read_bytes!(Path.utf8(file)) ? |error| "Could not read ${file}: ${Str.inspect(error)}"
+			$contents = $contents.concat(bytes)
+			license = if (path == "assets/tracks/polymorphic-defunctionalization.mp3") "CC-BY-4.0" else "UPL-1.0"
+			$members = $members.append({ ..component(path, version), license, sha: Crypto.SHA256.hash(bytes).to_hex() })
+		}
+		sha = digest!("${directory}/${name}")?
+		if sha != Crypto.SHA256.hash($contents).to_hex() {
+			return Err("Staged ${name} differs from the manifest")
+		}
+		$templates = $templates.append({ ..component(name, version), url: "${base}/${name}", sha })
+		spdx!(release, name, $members, $members.map(|member| link(Subject, "CONTAINS", Component(member), "Scaffold file")), "Files in examples/${example}/scaffold.txt order.")?
 	}
+	platform_dep = { ..component(platform_name, version), url: "${base}/${platform_name}", sha: digest!(platform_path)? }
+	tool_links = $templates.map(|template| link(Subject, "DEPENDS_ON", Component(template), "Downloaded by init for the selected example")).append(link(Subject, "DEPENDS_ON", Component(platform_dep), "Downloaded when building apps"))
+		.concat(tool_deps.map(|dep| link(Subject, "DEPENDS_ON", Component(dep), "Roc package dependency or dependency of a scaffold")))
+		.append(link(Component(roc.compiler), "BUILD_DEPENDENCY_OF", Subject, "Validates the source and bundles the release tool"))
+		.concat(packagers.map(|packager| link(Subject, "DEPENDS_ON", Component(packager), "MSI packager from the pinned msi release")))
+	spdx!(release, tool, $templates.concat([platform_dep, roc.compiler]).concat(tool_deps).concat(packagers), tool_links, "Roc source and scaffold dependency inventory. Supplier native runtime and further transitive Roc package coverage are incomplete. Contact ${repo}/issues.")?
+	spdx!(release, examples, [platform_dep], [link(Subject, "DEPENDS_ON", Component(platform_dep), "Each example imports the published platform bundle")], "Source examples and test assets. See the included attribution files. Per-example package and media inventories are incomplete.")?
 	finish!(release, sources.notices, sort_text(notice_names), expected.len())
 }
 

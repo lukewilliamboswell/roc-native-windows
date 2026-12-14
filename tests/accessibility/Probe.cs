@@ -521,16 +521,15 @@ public static class RocWindowsAccessibility
             switch (example)
             {
                 case "counter": Counter(window, uia, interactive); break;
-                case "starter": Starter(window, uia, interactive); break;
+                case "media-player": MediaPlayer(window, interactive); break;
                 case "todos": Todos(window, uia, interactive); break;
                 case "files": Files(window, uia, interactive); break;
                 case "http": Http(window, uia, interactive); break;
                 case "progress": Progress(window, uia, interactive); break;
                 case "workers": Workers(window, uia, interactive); break;
-                case "appearance": Appearance(window, uia, interactive); break;
                 case "fluent": Fluent(window, uia, interactive); break;
                 case "graphics": Graphics(window, uia, interactive); break;
-                case "service-operations": ServiceOperations(window); break;
+                case "business-dashboard": BusinessDashboard(window); break;
                 case "virtual-grid": VirtualGrid(window, uia, interactive); break;
                 default: throw new ArgumentOutOfRangeException("example", "Unknown accessibility probe target: " + example);
             }
@@ -549,8 +548,8 @@ public static class RocWindowsAccessibility
 
     private static bool NeedsForeground(string example)
     {
-        return example == "counter" || example == "starter" || example == "todos" || example == "files"
-            || example == "http" || example == "workers" || example == "appearance"
+        return example == "counter" || example == "media-player" || example == "todos" || example == "files"
+            || example == "http" || example == "workers"
             || example == "fluent" || example == "graphics" || example == "virtual-grid";
     }
 
@@ -766,16 +765,13 @@ public static class RocWindowsAccessibility
     }
 
     // -------------------------------------------------------------------------
-    // 2. Appearance
+    // Fluent appearance settings
     // -------------------------------------------------------------------------
-    private static void Appearance(AutomationElement root, IUIAutomation5 uia, bool interactive)
+    private static void Appearance(AutomationElement root, bool interactive)
     {
-        var dark = Find(root, "Dark", ControlType.RadioButton);
-        var mode = Pattern<SelectionItemPattern>(dark, SelectionItemPattern.Pattern);
-        Require(!mode.Current.IsSelected, "Dark mode is selected before the probe chooses it.");
-        mode.Select();
-        WaitFor("Dark mode is selected", () => mode.Current.IsSelected ? dark : null);
-
+        SelectListItem(Find(root, "Categories", ControlType.List), "Appearance");
+        var mode = Find(root, "Mode", ControlType.ComboBox);
+        Require(mode.Current.IsEnabled, "The Mode combo box is disabled.");
         var theme = Find(root, "Theme", ControlType.ComboBox);
         Require(theme.Current.IsEnabled, "The Theme combo box is disabled.");
         var themeExpand = Pattern<ExpandCollapsePattern>(theme, ExpandCollapsePattern.Pattern);
@@ -866,78 +862,33 @@ public static class RocWindowsAccessibility
     }
 
     // -------------------------------------------------------------------------
-    // 3. Starter (Reading List)
-    // -------------------------------------------------------------------------
-    private static void Starter(AutomationElement root, IUIAutomation5 uia, bool interactive)
+    // Aurora opens with playback stopped. Check its controls without
+    // producing sound or changing the machine's output device.
+    private static void MediaPlayer(AutomationElement root, bool interactive)
     {
-        var title = Find(root, "Title", ControlType.Edit);
-        RequireLabeledBy(title, "Title");
-        if (interactive) FocusControl(title);
-
-        using (var change = new AutoResetEvent(false))
-        {
-            AutomationPropertyChangedEventHandler handler = (sender, args) =>
-            {
-                if (Equals(args.NewValue, "Accessibility proof"))
-                {
-                    try { change.Set(); } catch (ObjectDisposedException) {}
-                }
-            };
-            Automation.AddAutomationPropertyChangedEventHandler(title, TreeScope.Element, handler, ValuePattern.ValueProperty);
-            try
-            {
-                SetValue(title, "Accessibility proof");
-                Require(change.WaitOne(4000), "Title Value did not raise its property change event.");
-                Require(Value(title) == "Accessibility proof" && title.Current.Name == "Title",
-                        "Title did not retain its name when its Value changed.");
-            }
-            finally { Automation.RemoveAutomationPropertyChangedEventHandler(title, handler); }
-        }
-
-        var statusFilter = Find(root, "Status filter", ControlType.ComboBox);
-        Pattern<ExpandCollapsePattern>(statusFilter, ExpandCollapsePattern.Pattern);
-
-        Invoke(Find(root, "Add", ControlType.Button));
-        var report = Find(root, "Titles", ControlType.Table, ControlType.DataGrid, ControlType.List);
-        Find(report, "Status", ControlType.HeaderItem);
-        var row = Find(report, "Accessibility proof", ControlType.ListItem, ControlType.DataItem);
-        if (report.Current.ControlType == ControlType.Table || report.Current.ControlType == ControlType.DataGrid)
-        {
-            var grid = Pattern<GridPattern>(report, GridPattern.Pattern);
-            WaitFor("Titles table GridPattern dimensions", () =>
-                grid.Current.ColumnCount >= 2 && grid.Current.RowCount >= 1 ? report : null,
-                () => String.Format("Observed GridPattern dimensions: {0}x{1}.",
-                    grid.Current.RowCount, grid.Current.ColumnCount));
-            var table = Pattern<TablePattern>(report, TablePattern.Pattern);
-            var headers = table.Current.GetColumnHeaders();
-            Require(headers != null && headers.Any(item => item.Current.Name == "Status" && item.Current.ControlType == ControlType.HeaderItem),
-                    "Titles TablePattern.GetColumnHeaders() did not include the Status HeaderItem.");
-        }
-
-        var selection = Pattern<SelectionItemPattern>(row, SelectionItemPattern.Pattern);
-        selection.Select();
-        WaitFor("Reading List row selected", () => selection.Current.IsSelected ? row : null);
-
-        var commands = new[] { ControlType.Button, ControlType.MenuItem };
-        var mark = Find(root, "Mark read", commands);
-        WaitFor("Mark read enabled after selection", () => mark.Current.IsEnabled ? mark : null);
-        Invoke(mark);
-        Func<string> describe = () => "Buttons: " + Describe(root, ControlType.Button) +
-            ". Menu items: " + Describe(root, ControlType.MenuItem) +
-            ". Status: " + Describe(root, ControlType.StatusBar);
-        var unmark = Find(root, "Mark unread", commands, describe);
-        Require(unmark.Current.IsEnabled, "Mark unread is disabled for the selected title.");
-        Require(selection.Current.IsSelected, "Marking the title lost the report selection.");
-        Invoke(unmark);
-        mark = Find(root, "Mark read", commands, describe);
-        Require(mark.Current.IsEnabled, "Mark read did not remain enabled after unmarking the title.");
-        Require(selection.Current.IsSelected, "Unmarking the title lost the report selection.");
-
-        if (interactive)
-        {
-            FocusControl(statusFilter);
-            FocusControl(mark);
-        }
+        var volume = Find(root, "Volume", ControlType.Slider);
+        if (interactive) FocusControl(volume);
+        var range = Pattern<RangeValuePattern>(volume, RangeValuePattern.Pattern);
+        Require(!range.Current.IsReadOnly && range.Current.Minimum == 0 && range.Current.Maximum == 100,
+                "Aurora volume must expose a writable 0 to 100 range.");
+        range.SetValue(32);
+        WaitFor("Volume reaches 32", () => Math.Abs(range.Current.Value - 32) < 0.001 ? volume : null);
+        Invoke(Find(root, "Mute", ControlType.Button));
+        Find(root, "Unmute", ControlType.Button);
+        Find(root, "Play", ControlType.Button);
+        Find(root, "Sync test", ControlType.Button);
+        Invoke(Find(root, "Sync test", ControlType.Button));
+        Find(root, "Pause", ControlType.Button);
+        Invoke(Find(root, "Pause", ControlType.Button));
+        Find(root, "Play", ControlType.Button);
+        Find(root, "Unmute", ControlType.Button);
+        var seek = Find(root, "Seek", ControlType.Slider);
+        // The slider's range is fixed. It becomes enabled once the decoder
+        // reports a duration for the selected clip.
+        WaitFor("Sync clip has a duration", () => seek.Current.IsEnabled ? seek : null);
+        var seekRange = Pattern<RangeValuePattern>(seek, RangeValuePattern.Pattern);
+        Require(!seekRange.Current.IsReadOnly && seekRange.Current.Maximum > 0,
+                "The sync clip must have a seekable timeline.");
     }
 
     // -------------------------------------------------------------------------
@@ -1438,6 +1389,27 @@ public static class RocWindowsAccessibility
         // SearchBox in sidebar: verify LabeledBy -> visible "Search gallery" label.
         var search = Find(root, "Search gallery", ControlType.Edit);
         RequireLabeledBy(search, "Search gallery");
+        using (var change = new AutoResetEvent(false))
+        {
+            AutomationPropertyChangedEventHandler handler = (sender, args) =>
+            {
+                if (Equals(args.NewValue, "Accessibility proof"))
+                {
+                    try { change.Set(); } catch (ObjectDisposedException) {}
+                }
+            };
+            Automation.AddAutomationPropertyChangedEventHandler(search, TreeScope.Element, handler, ValuePattern.ValueProperty);
+            try
+            {
+                SetValue(search, "Accessibility proof");
+                Require(change.WaitOne(4000), "Search gallery Value did not raise its property change event.");
+                Require(Value(search) == "Accessibility proof" && search.Current.Name == "Search gallery",
+                        "Search gallery did not retain its name when its Value changed.");
+            }
+            finally { Automation.RemoveAutomationPropertyChangedEventHandler(search, handler); }
+        }
+
+        SetValue(search, "");
 
         var categories = Find(root, "Categories", ControlType.List);
 
@@ -1598,6 +1570,7 @@ public static class RocWindowsAccessibility
                 FindDialog(root, "Apply Fluent 2 preset") == null &&
                 openDialog.Current.HasKeyboardFocus ? openDialog : null, ForegroundWindowDetails);
         }
+        Appearance(root, interactive);
     }
 
     // -------------------------------------------------------------------------
@@ -1785,10 +1758,12 @@ public static class RocWindowsAccessibility
     }
 
     // -------------------------------------------------------------------------
-    // 12. Service Operations
+    // Business dashboard
     // -------------------------------------------------------------------------
-    private static void ServiceOperations(AutomationElement root)
+    private static void BusinessDashboard(AutomationElement root)
     {
+        var workspace = Find(root, "Workspace", ControlType.Tab);
+        SelectTab(Find(workspace, "Service operations", ControlType.TabItem));
         var workflow = Find(root, "Team hand-offs", ControlType.Document);
         Require(workflow.Current.IsKeyboardFocusable, "The order workflow must be keyboard focusable.");
         var details = Find(root, "Details", ControlType.Table, ControlType.DataGrid, ControlType.List);

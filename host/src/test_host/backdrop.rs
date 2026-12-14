@@ -44,6 +44,8 @@ fn system_backdrop_applies_and_solid_restores() {
         c.attr(WINDOW, "backdrop", Some("solid"));
     });
     assert!(ground::current(window).is_none(), "{work}");
+    assert_eq!(work.get(Op::RedrawMaterial), 1, "{work}");
+    assert_eq!(work.get(Op::RedrawAllChildren), 1, "{work}");
 }
 
 // The Fluent gallery changes both accent and custom palette while the
@@ -78,6 +80,7 @@ fn fluent_palette_changes_preserve_the_composited_background() {
                     (Op::InvalidateErase, 0),
                     (Op::RedrawErase, 0),
                     (Op::RedrawAllChildren, 0),
+                    (Op::RedrawMaterial, 0),
                 ]);
             }
             crate::native::shown_by_app(host.window(), false);
@@ -102,7 +105,7 @@ fn assets() -> std::path::PathBuf {
         .parent()
         .unwrap()
         .join("examples")
-        .join("appearance")
+        .join("fluent")
         .join("assets")
 }
 
@@ -161,6 +164,7 @@ fn shader_backdrop_bakes_once_and_rebakes_on_param_change() {
         (Op::SetProp, 0),
         (Op::Invalidate, 0),
         (Op::DwmSet, 0),
+        (Op::RedrawMaterial, 0),
     ]);
     assert!(!crate::shader::ready(), "a parameter change bakes again");
     bake(&mut host);

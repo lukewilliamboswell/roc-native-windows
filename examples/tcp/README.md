@@ -1,6 +1,6 @@
 # Talk to a server over TCP
 
-Run `blueprint run example -- tcp` from the repository root on Windows.
+Run `roc run windows dev` from this directory on Windows.
 The app starts with `example.com` and uses `pf.Tcp` in worker tasks to send
 HTTP/1.1 requests.
 
@@ -24,17 +24,16 @@ and the view, and `src/TcpStyle.roc` for the appearance settings.
 
 ## Test and package
 
-Run these commands from the app directory in the platform checkout. In a
-standalone app, replace `../../cli/windows.roc` with `windows.roc`.
+Use these commands from the app directory with the installed Windows tool.
 
 ```sh
-roc ../../cli/windows.roc -- test --check
-roc ../../cli/windows.roc -- test
-roc ../../cli/windows.roc -- test --config dev --specs tests/dev
-roc ../../cli/windows.roc -- package --target x64mingw --format zip
+roc run windows test --check
+roc run windows test
+roc run windows test --config dev --specs tests/dev
+roc run windows package --target x64mingw --format zip
 ```
 
-Use `roc ../../cli/windows.roc -- dev` for the dev variant with the local server.
+Use `roc run windows dev` for the dev variant with the local server.
 
 ## Specs and fixtures
 
@@ -50,9 +49,9 @@ recordings match. In another terminal, run the following commands to
 record two requests on one connection and a 40-line response.
 
 ```sh
-roc ../../cli/windows.roc -- record-fixtures --config dev tests/dev/reuse.scm
-roc ../../cli/windows.roc -- record-fixtures --config dev tests/dev/stream.scm
+roc run windows record-fixtures --config dev tests/dev/reuse.scm
+roc run windows record-fixtures --config dev tests/dev/stream.scm
 ```
 
 `tests/live/badssl.scm` contacts badssl.com and example.com. Keep it out
-of CI. To run it locally, use `roc ../../cli/windows.roc -- test --specs tests/live`.
+of CI. To run it locally, use `roc run windows test --specs tests/live`.

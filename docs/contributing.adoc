@@ -3,7 +3,7 @@
 [#verify-native-windows]
 == Run the examples on Windows
 
-To build a new app, start with xref:apps.adoc#get-started[Create and package a starter app].
+To build a new app, start with xref:apps.adoc#get-started[Create and package Aurora].
 To work on the platform, run the commands below from the repository root.
 
 Install https://github.com/lukewilliamboswell/roc-blueprint/releases/tag/0.15.0[Blueprint 0.15.0]
@@ -30,10 +30,10 @@ blueprint run example -- fluent
 [cols="2,3",options="header"]
 |===
 | Command | When to use it
-| `blueprint run example -- fluent --dev` | Press Ctrl+R in `windows.roc dev` to rebuild after an edit.
+| `blueprint run example -- fluent --dev` | Press Ctrl+R in the running app to rebuild after an edit.
 | `blueprint run example -- fluent --skip-host` | Reuse the host and link inputs after a Roc-only change.
 | `blueprint run example -- tcp --config dev` | Select a build variant under the app's `config/` directory.
-| `blueprint run example -- starter --target arm64mingw` | Run the ARM64 app on Windows on Arm. The default target is `x64mingw`.
+| `blueprint run example -- media-player --target arm64mingw` | Run the ARM64 app on Windows on Arm. The default target is `x64mingw`.
 |===
 
 === Run the suite
@@ -70,7 +70,7 @@ the staged scenarios and accessibility probes.
 [source,powershell]
 ----
 tests/run-staged-scenarios.ps1 -Directory C:\arm64\scenarios
-tests/accessibility/run.ps1 -Target arm64mingw -FreshStarter -BuiltApps C:\arm64\accessibility
+tests/accessibility/run.ps1 -Target arm64mingw -FreshPlayer -BuiltApps C:\arm64\accessibility
 ----
 
 === Check a pull request
@@ -100,7 +100,7 @@ The CI workflow has three manual options.
 
 `accessibility`:: Run the interactive UI Automation probe on Windows x64.
 `windows_arm`:: Stage ARM64 scenarios on macOS and run them on Windows on Arm. Select `accessibility` too for the ARM64 probe.
-`standalone`:: Stage a release preview on macOS and verify a generated Reading List project on Windows x64 with a fresh Roc cache.
+`standalone`:: Stage a release preview on macOS and verify a generated Aurora project on Windows x64 with a fresh Roc cache.
 
 === Verify a release
 
@@ -131,13 +131,13 @@ GPU, follow the walkthrough in the corresponding example's README.
 Keep pure decisions in an app's `logic/` package. Import it in both
 `src/main.roc` and `tests/star/correctness.roc`. The latter uses
 https://github.com/lukewilliamboswell/roc-star[roc-star]. For example,
-the Reading List test checks every edit against a separate model.
+Aurora checks tone synthesis, queue navigation and seeking.
 
 Run `blueprint run test-star` to check all the pure Roc targets separately.
 The full `blueprint run check` task includes the same checks.
 On Windows x64, Linux x64 and Apple Silicon macOS, roc-star 0.10.0
 runs the seeded campaigns natively. Docker is unnecessary. Each of the
-ten example apps and three visualization families runs 10,000 generated
+seven example apps and three visualization families runs 10,000 generated
 inputs with seed 1. Other hosts run only type checks and `expect` tests.
 
 To repeat one campaign on Windows after `blueprint run test-star`, open
@@ -146,7 +146,7 @@ Keep the report and any failing input under `build/`.
 
 [source,powershell]
 ----
-Push-Location build/star/starter
+Push-Location build/star/media-player
 ./campaign.exe run --seed=1 --runs=10000 --agent
 Pop-Location
 ----
@@ -155,9 +155,9 @@ On Linux or macOS, build and run the same target from the checkout.
 
 [source,shell]
 ----
-mkdir -p build/star/starter
-roc build --fuzz examples/starter/tests/star/correctness.roc --output=build/star/starter/campaign
-cd build/star/starter
+mkdir -p build/star/media-player
+roc build --fuzz examples/media-player/tests/star/correctness.roc --output=build/star/media-player/campaign
+cd build/star/media-player
 ./campaign run --seed=1 --runs=10000 --agent
 ----
 
@@ -204,7 +204,8 @@ and time measurements when a check fails.
 [#local-downstream-checkout]
 === Develop a downstream app against a local checkout
 
-Use a local bundle to test a platform change in another app. The launcher
+Use a local bundle to test a platform change in another app. The
+xref:apps.adoc#get-started[installed CLI]
 passes the replacement to Roc with `--replace-dep` for `build`, `dev`,
 `test` and `package`. The app keeps its usual platform declaration, even
 when you run it from a worktree at a different directory depth.
@@ -232,8 +233,8 @@ blueprint run serve -- dist/platform
 $env:ROC_WINDOWS_PLATFORM_SOURCE = (Resolve-Path ../roc-native-windows/platform/main.roc).Path
 $archive = Read-Host "Archive filename from dist/platform (including .tar.zst)"
 $env:ROC_WINDOWS_PLATFORM_BUNDLE = "http://127.0.0.1:8000/$archive"
-roc windows.roc -- test --profile size --observe
-roc windows.roc -- build --profile size --target x64mingw
+roc run windows test --profile size --observe
+roc run windows build --profile size --target x64mingw
 ----
 
 To use the app's original dependency again, close the second terminal or
@@ -250,7 +251,7 @@ Windows on Arm.
 [source,powershell]
 ----
 blueprint run test-native -- --target x64mingw
-blueprint run test-accessibility -- -FreshStarter
+blueprint run test-accessibility -- -FreshPlayer
 ----
 
 The accessibility probes run on a private desktop by default, so they
@@ -260,8 +261,9 @@ drive their windows directly and ignore real input.
 
 Run `blueprint run test-accessibility -- -Mode Full` for interactive
 keyboard checks. The C probes in `tests/native-keyboard/` target older
-builds with child windows. Repeat the Reading List accessibility check on a project created by the standalone
-release launcher. In `windows.roc dev`, press Ctrl+R after a valid edit
+builds with child windows. Repeat the Aurora accessibility check on a
+project created by the installed CLI. In `roc run windows dev`, press
+Ctrl+R after a valid edit
 and then after a syntax error. Verify that a valid edit starts a fresh
 app instance and a failed build reopens the last successful executable.
 Record cross-build, Wine, and native Windows results separately.
@@ -324,8 +326,8 @@ If Workers reports `Expecting object to be local`, inspect the failing
 operation and exception details in the probe log.
 
 |Fonts and themes
-|Private packaged fonts and app-owned themes. Standalone init carries
-the Reading List theme, its Crimson Text title font and its assets.
+|Private packaged fonts and app-owned themes. HTTP bundles IBM Plex Mono.
+Standalone `init` includes Aurora's player assets and theme.
 |Verify the selected faces, glyph fallback, Text size and DPI across
 multiple windows. Check a generated app and an installed app with
 clean OS font settings.
@@ -408,6 +410,7 @@ message says nothing about how many rows the scene rendered.
 
 |`tree-scan`, `tree-shift` |wire-tree child lookups and reference scans, and siblings shifted during edits
 |`plan-visit`, `bridge-visit` |nodes the window planner or the raster and buffer bridges inspect
+|`redraw-material` |frame redraws requested when switching the window backdrop material
 |`virtual-window-shift` |changes to the range of rows a virtual list displays
 |`sticky-resolve`, `dnd-hit-test` |sticky position calculations and drag-and-drop hit tests
 |`a11y-virtual-nodes` |virtual nodes the host exposes to accessibility clients
@@ -440,7 +443,7 @@ In a spec, `(expect-work ...)` asserts the previous step's work. See
 xref:spec-runner.adoc#expect-work[Assert native work]. Choose budgets
 that hold now and would fail on the regression they guard. Check that
 by reverting the fix locally. When `ROC_HOST_OBSERVE` is set, as
-`roc windows.roc -- test --observe` does, a scenario run records each
+`roc run windows test --observe` does, a scenario run records each
 `expect-work` step's work in the observatory's `spec_steps` table, since
 the CLI keeps a passing spec's output to itself. A row names the step
 and holds its counters, span times, GDI and USER handle counts before
@@ -495,7 +498,7 @@ them. See xref:observatory.adoc#observatory[Record and read performance].
 
 The budget sentry watches every native sync of a running app and logs
 any whose work is out of proportion to its change. It is on in dev
-builds (`windows.roc dev`, whose executable carries the development
+builds (`roc run windows dev`, whose executable carries the development
 marker). Shipped apps and specs leave it off by default
 because specs assert their own budgets. Set `ROC_HOST_BUDGET_SENTRY=0`
 to silence it, or `=1` to turn it on for any build. Off, it costs one
@@ -514,8 +517,11 @@ sync when one of these holds:
   nodes. See `work::sentry::judged` for the counters this limit covers.
 * The host redraws a window and all its children (`redraw-all` or
   `redraw-bulk`) without changing a window's appearance or opening or
-  closing a window.
-* The host handles `WM_PAINT` during a sync under the same conditions.
+  closing a window. Switching backdrop materials accounts for one
+  `redraw-all` per switch. The sentry still flags extra redraws.
+* The host handles `WM_PAINT` during a sync without changing a window's
+  appearance or opening or closing a window. A material switch alone
+  doesn't exempt a synchronous paint.
 * The sync takes more than 16 ms.
 
 The sentry skips the initial mount and logs at most once per second.
@@ -1002,7 +1008,7 @@ your range in `docs/allocations.adoc`.
   edit it by hand). The `extern "C"` functions stay in the host crate.
   Then extend `check_linked_features!` in `scripts/build.roc` so it
   shows that an app without the feature does not link it.
-  TCP: `platform/TcpHost.roc`, `roc_tcp_*`; the starter, HTTP and files
+  TCP: `platform/TcpHost.roc`, `roc_tcp_*`. The HTTP and Files
   examples import neither `secur32` nor `crypt32`, and `examples/tcp`
   imports both.
   Cmd: `platform/CmdHost.roc`, `roc_cmd_*`; those examples contain no
@@ -1225,12 +1231,12 @@ when preparing the next release.
 Copy the https://github.com/lukewilliamboswell/roc-native-windows/blob/main/docs/releases/template.adoc[release notes template]
 to `docs/releases/<version>.adoc`. Replace the title's version, write a
 short summary for app authors, and remove the template comments. Keep
-`{roc-version}`, `{platform-url}` and `{cli-url}` for the workflow to fill
+`{roc-version}`, `{platform-url}`, `{cli-url}` and `{examples-url}` for the workflow to fill
 from the tested compiler and staged assets. Use HTTPS links and keep the
 release notes self-contained for GitHub.
 
 The Release Windows platform workflow stages the public assets and a loopback
-preview, then uses the preview to bootstrap Reading List and test MSI
+preview, then uses the preview to bootstrap Aurora and test MSI
 installation, upgrade, launch, and removal on Windows x64 and ARM64. Run it
 on `main` with `publish` enabled to attest the staged files, verify the GitHub
 draft assets, and publish. The final job bootstraps from the public URLs.
@@ -1240,8 +1246,8 @@ A manual run uses the version supplied to the workflow.
 A platform release does not build the MSI packagers. It links to the
 packager release pinned in `packaging/msi-release.sha256`, which lists the
 SHA-256 of each of the six `roc-windows-msi-<version>-<system>` files. The
-staged `windows.roc` embeds their `msi-<version>` download URLs and
-checksums, and `windows.roc -- package` downloads the one for the build
+staged CLI embeds their `msi-<version>` download URLs and
+checksums, and `roc run windows package` downloads the one for the build
 machine and checks it. Releases that pin the same packager share its files.
 
 To move the platform to a new packager release, replace the pin with the
@@ -1252,6 +1258,14 @@ packager lines from that release's `SHA256SUMS`.
 gh release download msi-0.1.0 --pattern SHA256SUMS --output - \
   | grep -E '  roc-windows-msi-[^ ]+$' | grep -v '\.spdx\.json$' > packaging/msi-release.sha256
 ----
+
+Install Python 3 as `python` on Windows or `python3` on macOS and Linux.
+Stage the example changes in Git before testing a release.
+`scripts/release.roc` runs `scripts/release-examples.py` to build
+`roc-windows-examples-VERSION.zip` from the Git index. The script rewrites
+each app's platform URL to point to the staged platform. The ZIP includes
+the apps, assets and native scenarios described in
+xref:apps.adoc#examples[Choose an example].
 
 Download the pinned packagers and check them. Build the platform bundle
 and pass its generated path, the release version, the public asset base
@@ -1268,9 +1282,10 @@ blueprint run release -- --packagers dist/msi 0.1.1 dist/platform/HASH.tar.zst "
 
 The output directory must be new. Every attachment includes the version.
 The CLI and platform bundle use underscores in the version so Roc can
-read URLs containing a dotted release tag. The standalone launcher and
-the two license files use the dotted version. The scaffold writes the
-fetched launcher as `windows.roc`.
+read URLs containing a dotted release tag. The examples ZIP, project
+downloads and two license files use the dotted version. The release CLI verifies
+the selected project's download, `media-player-VERSION.bin` for Aurora or
+`counter-VERSION.bin` for `--simple`. Both projects use the installed tool.
 
 The release workflow then adds the license notices, an SPDX document for
 each file and `SHA256SUMS` to the staged directory. To do the same locally, run these from the repository root with Rust and
@@ -1304,11 +1319,29 @@ to check the first-user path.
 
 [source,sh]
 ----
-roc "http://127.0.0.1:8000/$TOOL_BUNDLE" -- init /tmp/windows-release-preview
-cd /tmp/windows-release-preview
-roc windows.roc -- test --check
-roc windows.roc -- package --target x64mingw
-roc windows.roc -- package --target arm64mingw
+(
+  set -e
+  preview=$(mktemp -d)
+  export ROC_INSTALL_DIR="$preview/tools"
+  export ROC_CACHE_DIR="$preview/cache"
+  roc install windows "http://127.0.0.1:8000/$TOOL_BUNDLE"
+  roc run windows init "$preview/player"
+  cd "$preview/player"
+  roc run windows test --check
+  roc run windows package --target x64mingw
+  roc run windows package --target arm64mingw
+)
+----
+
+On Windows x64, stop the preview server and use PowerShell 7 to run the
+standalone check. It starts its own loopback server on port 8000,
+installs the CLI in a temporary directory and builds and tests Aurora
+and Counter. It checks the platform pin and source in each archived
+example, then runs the Aurora accessibility probes on a private desktop.
+
+[source,powershell]
+----
+pwsh -NoProfile -File tests/accessibility/standalone.ps1 -ReleaseDirectory dist/release-preview
 ----
 
 Before a public release, verify the exact bytes to be published, include

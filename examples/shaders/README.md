@@ -1,6 +1,6 @@
 # Interactive Shader Studio
 
-Run `blueprint run example -- shaders` from the repository root on Windows. The four studies use
+Run `roc run windows dev` from this directory on Windows. The four studies use
 precompiled Direct3D 11 pixel shaders. The app needs no shader compiler.
 
 1. In **Cursor Field** and **Ripple Waves**, move the pointer and hold the
@@ -24,6 +24,6 @@ foreach ($file in Get-ChildItem shaders/*.hlsl) {
 }
 ```
 
-With the Windows host built, run `roc ../../cli/windows.roc -- test`
+Run `roc run windows test`
 from this directory. The scenario steps the virtual frame clock and
 compares pixels before and after pausing.

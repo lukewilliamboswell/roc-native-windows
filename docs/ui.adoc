@@ -479,7 +479,7 @@ short captions that fit at the smallest supported window width.
 
 Both push buttons and toolbar commands can display an ICO beside the
 caption. Pass an icon signal such as
-`icon: Engine.const(Ui.CommandIcon.IconAsset("reading-list.ico"))`.
+`icon: Engine.const(Ui.CommandIcon.IconAsset("aurora.ico"))`.
 Paths are relative to `assets/` and can include subdirectories.
 The default `NoIcon` omits the image. A missing or unreadable icon
 leaves the command caption and action available.
@@ -493,19 +493,18 @@ Each `Ui.list_row` needs a stable, unique key and one `Ui.list_cell` per
 column, in column order. Insert `Ui.list_group(label, { key })` between
 rows for a section header that users can't select.
 
-Reading List builds the following row for each book. The first cell shows
-the title. The second shows a status badge.
+The Fluent gallery's Control catalog builds one row per control. It uses
+a status badge in the third column.
 
 [source,roc]
 ----
 Ui.list_row(
-    { key: entry.title },
+    { key: entry.key },
     [
-        Ui.list_cell(entry.title, {}),
-        Ui.list_cell(
-            if (entry.read) "Read" else "Unread",
-            { tone: if (entry.read) Positive else Warning, presentation: Pill },
-        ),
+        Ui.list_cell(entry.name, {}),
+        Ui.list_cell(entry.category, { tone: Secondary }),
+        Ui.list_cell(entry.status, { tone: entry.tone, presentation: Pill }),
+        Ui.list_cell(entry.version, { tone: Secondary }),
     ],
 )
 ----
@@ -547,11 +546,12 @@ presses the column), and its spoken sort state (`Sorted ascending` or
 
 [source,roc]
 ----
-on_column_press: Handle(Engine.handle(|key| if (key == "title") [cells.sorted.update(|sorted| !sorted)] else [])),
-sort: cells.sorted.signal().map(|sorted| if (sorted) Ascending("title") else Unsorted),
+on_column_press: Handle(Engine.handle(|key| if (key == "name") [cells.sorted.update(|sorted| !sorted)] else [])),
+sort: cells.sorted.signal().map(|sorted| if (sorted) Ascending("name") else Unsorted),
 ----
 
-See xref:apps.adoc#examples[Reading List] for the complete example and specs.
+See the xref:apps.adoc#examples[Fluent gallery] and its `tests/specs/gallery.scm`
+scenario for the complete example.
 
 [#default-actions]
 == Default actions and mixed check boxes
@@ -732,11 +732,14 @@ single element as its content. Use a stack inside it to group several controls.
 resize.
 
 Counter keeps the default Windows look with a `Display` value in an
-`Inset` card. Reading List and Todos each define a palette, accent and
-caption in an app-owned style record, and tint only their entry panel.
-See Appearance for live theme switching. It derives one appearance signal
-from a mode, a theme preset and toggle switches, and its `Themes` module
-collects the example palettes for reuse.
+`Elevated` card. Files and Todos each define a palette, accent and
+caption in an app-owned style record.
+Run `roc run windows dev` in `examples/fluent` from the
+xref:apps.adoc#examples[examples ZIP] and select *Appearance*. Choose
+a theme, then turn on *Custom accent* and drag *Accent hue*. Switch to
+*Tokens & Themes* to see how the same accent looks on different surfaces.
+`examples/fluent/src/GalleryData.roc` defines the presets and converts
+the current settings into one `Ui.AppearanceProps` record.
 
 [#window-backdrops]
 === Window backdrops
@@ -787,9 +790,9 @@ baked shader backdrops without color-keyed layered child windows. Where
 DirectComposition is unavailable, the host falls back to GDI rendering
 over the window color or baked shader bitmap.
 
-The Appearance example's Backdrop box switches between the materials and
-an accent glow shader (`examples/appearance/shaders/glow.hlsl`) that bakes
-again when the accent hue changes.
+In the Fluent gallery, choose *Ambient Glow* under *Backdrop*. The shader
+in `examples/fluent/shaders/glow.hlsl` bakes again when the accent hue
+changes.
 
 [#card-backdrops]
 ==== Hero cards
@@ -807,8 +810,9 @@ backdrop for parameters that follow app state.
 
 System materials are whole-window effects in Windows, so a card cannot
 show Mica or Acrylic of its own. Contrast themes show a plain elevated
-card, as does a shader that fails to bake. The Appearance example's
-Shader surface sample is such a card.
+card, as does a shader that fails to bake. The *Save* panel on the Fluent
+gallery's *Appearance* page uses a fixed glow. Change the window backdrop
+to *Solid* to see the panel keep its own shader.
 
 [#packaged-fonts]
 === Packaged fonts
@@ -818,23 +822,24 @@ single static TrueType face under `assets/`, declare it in
 xref:apps.adoc#packaged-assets[the asset catalog] and define a text style
 your views can share.
 
-Reading List declares `"title-font": "fonts/CrimsonText-Bold.ttf"` and
-uses it for its page title.
+The HTTP example declares `"response-font": "fonts/IBMPlexMono-Regular.ttf"`
+for its response text. To reuse that font in a page title, select the same
+asset and family.
 
 [source,roc]
 ----
 page_title : Ui.TextProps
 page_title = {
-	style: Display,
+	style: Title,
 	tone: AccentText,
 	font: PackagedFont({
-		asset: Ui.asset("title-font"),
-		family: "Crimson Text",
-		face: Bold,
+		asset: Ui.asset("response-font"),
+		family: "IBM Plex Mono",
+		face: Regular,
 	}),
 }
 
-heading = Ui.text_with("Reading list", page_title)
+heading = Ui.text_with("Response headers", page_title)
 ----
 
 Choose `Regular` (the default), `Bold`, `Italic` or `BoldItalic` for
@@ -854,8 +859,7 @@ scaling applies only to individual labels and table cells.
 
 The ordinary build, ZIP, and MSI asset flow carries the font. Check that
 its license permits redistribution and keep the license text alongside
-the file. Reading List bundles Crimson Text Bold and HTTP bundles IBM
-Plex Mono Regular. Reading List, Todos and Workers collect colors,
+the file. HTTP, Todos and Workers collect colors,
 typography and layout choices in app-owned style records.
 
 [#raster-images]
@@ -1022,7 +1026,8 @@ enabled, `mouse_x` and `mouse_y` range from 0 to 1 from the upper left and
 Use `on_stats: Handle(handler)` to receive `frames_per_sec` and
 `frame_duration_ms` averaged over about half a second. Use
 `Ui.window`'s `on_system_facts` to pause decorative motion when Windows
-sets `reduced_motion`. Run `blueprint run example -- shaders` to try both
+sets `reduced_motion`. Run `roc run windows dev` in `examples/shaders` from
+the xref:apps.adoc#examples[examples ZIP] to try both
 in the Ambient Mesh tab.
 
 [#custom-surface-input]

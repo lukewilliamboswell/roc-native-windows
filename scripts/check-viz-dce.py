@@ -16,7 +16,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 COUNTER = ROOT / "examples/counter"
-REVIEW = ROOT / "examples/operating-review/src"
+REVIEW = ROOT / "examples/business-dashboard/src"
 TARGETS = {"x64mingw": 0x8664, "arm64mingw": 0xAA64}
 PROFILES = ("size", "speed")
 MARKERS = {
@@ -184,7 +184,7 @@ REPORT = """
 
 
 def writer_packages():
-    """Use Operating Review's actual writer pins. Counter and the platform stay independent."""
+    """Use Harbourline's actual writer pins. Counter and the platform stay independent."""
     for path in (ROOT / "platform/main.roc", COUNTER / "src/main.roc"):
         if re.search(r"/roc-(?:xlsx|docx|pdf|zip)/releases/", path.read_text(encoding="utf-8")):
             raise ValueError(f"{path} must not import document writers or ZIP")
@@ -192,7 +192,7 @@ def writer_packages():
     pins = dict(re.findall(r'(xlsx|docx|pdf):\s*"([^"]+)"', source))
     for name in ("xlsx", "docx", "pdf"):
         if f"/roc-{name}/releases/download/" not in pins.get(name, ""):
-            raise ValueError(f"Operating Review must pin roc-{name}")
+            raise ValueError(f"Harbourline must pin roc-{name}")
     return pins
 
 

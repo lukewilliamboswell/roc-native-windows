@@ -1,21 +1,23 @@
 [#visual-reviews]
 = Choose a chart or diagram for a decision
 
-A freight forecast of $7.5 million against a plan of $6 million is a $1.5 million increase in spending.
-The same change *reduces* forecast profit by $1.5 million.
-An analyst needs to see both signs and follow the number back to the invoice.
+Harbourline runs a cold chain for 13 weeks. A freight credit reduces spending
+and increases operating profit by the same amount. Use the ledger to see
+both signs and trace the forecast back to its source.
 
-Run `blueprint run example -- operating-review` from the repository root.
+Extract the xref:apps.adoc#examples[examples ZIP] and run
+`roc run windows dev` in `examples/business-dashboard` on Windows.
 
+. Open *Finance* in week 1. The baseline assumes no interventions.
 . Select *Freight* and check *Largest impact first*.
-. Move *Freight recovery* nine steps to the right. Freight falls to $6.6 million. Profit rises to $10.9 million, still $1.1 million below plan.
+. Move *Freight recovery* nine steps to the right. A $900 credit reduces freight from $64,143 to $63,243. Profit rises from $17,799 to $18,699.
 . Check *Selected driver only*, choose *Freeze for export* and click *Reset*.
-. Save the *CSV*. The freight row still shows 6.0 for plan, 6.6 for forecast and −0.6 for the impact on profit.
+. Save the *CSV*. The freight row still shows 64143 for plan, 63243 for forecast and 900 for the impact on profit.
 
 Use the `pf` platform import for charts, diagrams, evidence, snapshots, CSV
 and SVG. For Excel, Word or PDF, add the corresponding writer to the app.
-Rendering and generating report bytes need no grant. Operating Review
-uses `Grants.files` to save files. Service Operations uses `Grants.workers`
+Rendering and generating report bytes need no grant. Harbourline
+uses `Grants.files` to save files and `Grants.workers`
 to lay out diagrams in the background.
 
 [#review-compare]
@@ -56,14 +58,14 @@ Set `target` for a common reference.
 Use `Charts.bridge` for reconciled changes.
 Pass signed integer amounts with a common decimal scale, starting with `Opening` and ending with `Closing`.
 A `Mismatch` identifies the first incorrect balance with its key, expected amount and actual amount.
-The full ledger, including the missing invoice and unbalanced close, lives in `examples/operating-review`.
+The full ledger, including the missing invoice and unbalanced close, lives in `examples/business-dashboard`.
 
 [#review-plots]
 == Choose an analytical plot
 
 Import `pf.Plots`.
-The application in `examples/portfolio-review` contains working inputs for every constructor in this table.
-Run `blueprint run example -- portfolio-review`, choose a tab and switch the review lens.
+The application in `examples/business-dashboard` contains working inputs for every constructor in this table.
+In Harbourline, open *Investment* and switch the review lens.
 For example, vary one input at a time and hold the rest of the business case fixed.
 
 [source,roc]
@@ -142,8 +144,8 @@ drivers = Diagrams.tree({
 Pass `collapsed` keys and choose `TopDown` for a hierarchy with room below the root.
 Use `Diagrams.organisation` for secondary reporting links, keeping one primary parent per person.
 Supply measured card sizes for long names.
-Follow the navigation and fallback code in `examples/service-operations/src/Order.roc`.
-Run `blueprint run example -- service-operations` to inspect a late order.
+Follow the navigation and fallback code in `examples/business-dashboard/src/Order.roc`.
+In Harbourline, open *Service operations* to inspect a late order.
 
 [cols="2,3,5",options="header"]
 |===
@@ -163,7 +165,7 @@ Run `blueprint run example -- service-operations` to inspect a late order.
 . Store the selection in a `Viz.Pick` cell. Use `Viz.key` to find the matching row. A `Part` identifies the series and part within the row. A `Group` names a query at a revision, so resolve it against that revision only.
 . After a refresh, pass all known keys and the visible subset to `Viz.reconcile`. Keep its returned `value`. A filtered selection can reappear when the filter clears. A removed entity or expired query clears once. See xref:chart-activation.adoc#chart-activation[chart activation] for dense charts.
 . Use `Viz.annotate` for a keyed label, benchmark, band, brace, bracket, outline, event or numbered note. A missing anchor produces a warning and omits the note. Check the issue codes and keys before exporting.
-. Pair a table or outline with the chart using `Canvas.with_table`. In Service Operations, use the arrow keys and Enter to inspect a step, then F6 to reach the list. On narrow screens the list shows the full details.
+. Pair a table or outline with the chart using `Canvas.with_table`. In *Service operations*, use the arrow keys and Enter to inspect a step, then F6 to reach the list. On narrow screens the list shows the full details.
 
 This view shares the `selected` cell with a table. Set the same cell to
 `Entity(key)` when a user selects a row and to `Cleared` when they clear it.
@@ -185,7 +187,7 @@ Viz.view({
 Inside a worker call `System.measure_labels!(Viz.requests(plan))` to measure up to 4,096 single-line labels at once.
 This uses the same Windows UI font shaping and tabular digits as Canvas.
 Pass the returned widths in request order to `Viz.layout_with` or `Viz.reflow`.
-Service Operations measures node names and details before routing connectors.
+Harbourline measures node names and details before routing connectors.
 Headless layout without supplied widths uses estimates.
 Use measurements for the same typeface, text scale and locale as the intended output.
 Refresh them when the font, scale, locale or DPI changes.
@@ -262,7 +264,7 @@ a longer document, use `Reports.header` and `Reports.cell_text` to format
 its contents. The snapshot retains the reviewed data in memory. A writer
 may allocate an additional document model.
 
-In `examples/operating-review/src/main.roc`, the app declares `xlsx`
+In `examples/business-dashboard/src/main.roc`, the app declares `xlsx`
 (roc-xlsx), `docx` (roc-docx) and `pdf` (roc-pdf). The modules
 `Spreadsheet.roc`, `Word.roc` and `PrintReview.roc` belong to that app.
 For example, `Spreadsheet.roc` imports `xlsx.Xlsx` and passes the snapshot
@@ -271,7 +273,7 @@ tables to `Xlsx.create_tables`. An app that exports only CSV needs just
 
 [cols="2,3,4",options="header"]
 |===
-| Output | Call in Operating Review | What the recipient receives
+| Output | Call in Harbourline | What the recipient receives
 | CSV | `Reports.csv(snapshot)` | Visible values with formula-like text protected.
 | Spreadsheet | `Spreadsheet.workbook(snapshot)` | Typed cells and an editable chart bound to the Plan, Forecast and Impact columns by key.
 | Editable diagram | `Spreadsheet.diagram(snapshot)` | Movable account cards and connectors.

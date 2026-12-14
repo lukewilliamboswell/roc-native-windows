@@ -1,5 +1,5 @@
 ; Live only, and only on a developer's machine: it reaches badssl.com.
-;   roc ../../cli/windows.roc -- test --specs tests/live
+;   roc run windows test --specs tests/live
 ; untrusted-root.badssl.com is left out: Windows' chain engine can take
 ; over 15 seconds to give up on an unknown root there (curl with SChannel
 ; does too), so tests/specs/tls.scm covers that message from a fixture.

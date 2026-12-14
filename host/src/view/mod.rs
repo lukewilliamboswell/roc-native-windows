@@ -958,13 +958,11 @@ mod tests {
     use super::*;
     use crate::wire_builder::Commands;
 
-    fn appearance_assets() -> PathBuf {
+    fn example_assets() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
             .join("examples")
-            .join("appearance")
-            .join("assets")
     }
 
     fn sync_surface(surface: &mut Surface, tree: &Tree, content: Key, status: Option<Key>) {
@@ -1127,7 +1125,7 @@ mod tests {
             .attr(1, "layout-h", Some("100%"))
             .element(2, 1, 0, "prim-image")
             .attr(2, "spec-kind", Some("shader-view"))
-            .attr(2, "shader", Some("glow.cso"))
+            .attr(2, "shader", Some("fluent/assets/glow.cso"))
             .attr(2, "parameters", Some("hue=0.5\nstrength=1"))
             .attr(2, "shader-clock", Some("running"))
             .attr(2, "shader-fps", Some("30"))
@@ -1145,7 +1143,7 @@ mod tests {
             FontRegistry::default(),
         )
         .unwrap();
-        surface.set_assets(appearance_assets());
+        surface.set_assets(example_assets());
         sync_surface(&mut surface, &tree, tree.key(1).unwrap(), None);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while surface.shader_status(key).unwrap() == "pending" {
@@ -1201,19 +1199,23 @@ mod tests {
             // 2. Packaged asset `prim-image` (`spec-kind="asset-image"`)
             .element(3, 1, 0, "prim-image")
             .attr(3, "spec-kind", Some("asset-image"))
-            .attr(3, "asset", Some("appearance.png"))
+            .attr(3, "asset", Some("counter/assets/counter.png"))
             .attr(3, "layout-w", Some("40"))
             .attr(3, "layout-h", Some("40"))
             // 3. Card ShaderSurface (`prim-box` with `backdrop="shader\nglow.cso\n..."`)
             .element(4, 1, 0, "prim-box")
-            .attr(4, "backdrop", Some("shader\nglow.cso\nhue=0.6\nstrength=1"))
+            .attr(
+                4,
+                "backdrop",
+                Some("shader\nfluent/assets/glow.cso\nhue=0.6\nstrength=1"),
+            )
             .attr(4, "radius", Some("8"))
             .attr(4, "layout-w", Some("64"))
             .attr(4, "layout-h", Some("48"))
             // 4. `shader-view` (`prim-image` with `spec-kind="shader-view"`)
             .element(5, 1, 0, "prim-image")
             .attr(5, "spec-kind", Some("shader-view"))
-            .attr(5, "shader", Some("glow.cso"))
+            .attr(5, "shader", Some("fluent/assets/glow.cso"))
             .attr(5, "parameters", Some("hue=0.6\nstrength=1\ndark=0"))
             .attr(5, "layout-w", Some("64"))
             .attr(5, "layout-h", Some("48"));
@@ -1234,7 +1236,7 @@ mod tests {
             FontRegistry::default(),
         )
         .unwrap();
-        surface.set_assets(appearance_assets());
+        surface.set_assets(example_assets());
         sync_surface(&mut surface, &tree, root_key, None);
 
         // Deliver a solid orange 2x2 raster via `set_raster` + `sync_rasters`.
@@ -1254,7 +1256,7 @@ mod tests {
             let asset_size = host.node_image_natural_size(host_scene::NodeId(asset_key as u64));
             assert!(
                 asset_size.is_some_and(|(w, h)| w > 0 && h > 0),
-                "expected decoded appearance.png in SceneHost, got {asset_size:?}"
+                "expected decoded counter.png in SceneHost, got {asset_size:?}"
             );
         }
 

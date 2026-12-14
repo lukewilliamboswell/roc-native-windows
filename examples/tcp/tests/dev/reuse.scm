@@ -1,7 +1,7 @@
 ; Run with the dev variant, which grants the local test server:
-;   roc ../../cli/windows.roc -- test --config dev --specs tests/dev
+;   roc run windows test --config dev --specs tests/dev
 ; Recorded against tools/local_server.py with
-;   roc ../../cli/windows.roc -- record-fixtures --config dev tests/dev/reuse.scm
+;   roc run windows record-fixtures --config dev tests/dev/reuse.scm
 (test "one connection answers two requests, then disconnect drops it"
   (setup
     (window-size 900 900)
