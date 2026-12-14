@@ -631,6 +631,13 @@ test_native! = |roc, options, verify| {
 	for example in examples {
 		spec_tool!(roc, "examples/${example}", ["test"].concat(options), mode)?
 	}
+	# Exercise the decorative shader's system preference independently of
+	# the developer's desktop settings during the existing fresh-mount run.
+	if verify {
+		args = ["test", "--specs", "tests/reduced-motion", "--skip-expects"].concat(options.drop_if(|arg| arg == "--skip-expects"))
+		cmd = app_command!(roc, "examples/shaders", args).env("ROC_HOST_ANIMATIONS", "0").env("ROC_WINDOWS_SPEC_VERIFY", "fresh")
+		run!(cmd, "examples/shaders: verify reduced motion")?
+	}
 	for (dir, specs, variant) in variant_specs {
 		spec_tool!(roc, dir, ["test", "--config", variant, "--specs", specs].concat(options), mode)?
 	}

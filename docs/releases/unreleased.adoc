@@ -21,6 +21,9 @@ to build the platform from source.
 
 == Update grids, text fields and toast timers
 
+The command palette now uses theme colors for its search text, caret,
+placeholder and selection, including in Dark mode.
+
 * Give each `Ui.data_grid` a stable `id` unique within its window, such as
   `id: "inventory"`. Two grids can now reuse row keys without sharing
   accessibility cells. Dragging a column moves its heading, values and
@@ -199,8 +202,10 @@ note in this ten-second short sends a ring out from the rising sun.
 == Shaders and window preferences
 
 `Ui.shader_view` can animate a precompiled shader with `Grants.direct3d`.
-Use the display refresh rate or set a frame cap, read time and pointer
-coordinates in the shader, and receive frame statistics twice a second.
+Set `max_fps` to `DisplaySync`, `Cap(60)` or `Uncapped`. Numeric caps use
+high-resolution scheduling. Uncapped mode measures raw rendering throughput
+and previews as many frames as the display accepts. The shader can read
+time and pointer coordinates. The app can receive frame statistics twice a second.
 A hollow recording frame such as LICEcap's keeps the shader running.
 An opaque window covering the whole shader still suspends drawing.
 `Ui.window` now reports display and accessibility preferences through

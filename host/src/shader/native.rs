@@ -1,4 +1,4 @@
-use super::motion::{Clock, Live, Motion, Timeline};
+use super::motion::{Clock, Live, Motion, Pacing, Timeline};
 use super::worker::Worker;
 
 use crate::Result;
@@ -179,10 +179,7 @@ impl Inputs {
             sources,
             clock: node.attr("shader-clock").map(|state| Clock {
                 running: state == "running",
-                cap: node
-                    .attr("shader-fps")
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .map(|n| n.clamp(1, 240)),
+                pacing: Pacing::parse(node.attr("shader-fps")),
                 pointer: node.attr("shader-pointer") == Some("enabled"),
                 stats: node.attr("shader-stats") == Some("enabled"),
             }),
@@ -343,7 +340,9 @@ impl BackdropBake for NativeBackdrop {
             && motion.clock.running
             && let Some(mut time) = motion.stepped
         {
-            time.advance(std::time::Duration::from_millis(ms.into()), motion);
+            let delta = std::time::Duration::from_millis(ms.into());
+            time.advance(delta);
+            time.sample(delta, motion);
             motion.stepped = Some(time);
             self.sent = None;
             self.sync_pending();

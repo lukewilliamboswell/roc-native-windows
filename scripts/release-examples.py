@@ -46,7 +46,7 @@ def sources():
             r"examples/[a-z0-9-]+/(?:windows\.json|assets\.json|README\.md|LICENSE|"
             r"THIRD_PARTY_LICENSES\.md|(?:logic|src)/\w+\.roc|config/(?:dev|release)/\w+\.txt|"
             r"shaders/[\w-]+\.hlsli?|tools/[\w-]+\.(?:py|sql)|tests/[\w-]+\.py|"
-            r"tests/(?:star|fuzz)/\w+\.roc|tests/(?:dev|live|specs)/[\w-]+\.scm|"
+            r"tests/(?:star|fuzz)/\w+\.roc|tests/(?:dev|live|specs|reduced-motion)/[\w-]+\.scm|"
             r"(?:assets|tests/fixtures)/(?:[\w-]+/)*[^./\\]+\."
             r"(?:bin|cso|db|device|ico|jpg|md|mp3|mp4|png|tcp|ttf|txt|wav))", path
         ):

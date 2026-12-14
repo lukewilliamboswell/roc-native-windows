@@ -49,8 +49,13 @@ The image worker resamples large images to their display size and keeps
 the immutable source available for shader input. A separate Direct3D 11
 worker retains textures and coalesces pending changes for each view.
 For static views it reads back the committed frame for compositing in the
-scene. For animated views the worker renders directly into a flip-model
-swapchain. A child visual follows the node's position and ancestor clips.
+scene. Display-synced and capped animations draw into a flip-model
+swapchain. A high-resolution timer tracks numeric caps against successive
+deadlines. A late wake does not shift the entire schedule. Window changes
+and shutdown interrupt the wait. Uncapped benchmarks draw into a texture
+at the view's resolution, wait for GPU completion in batches of four and
+copy a preview only when the swapchain has room. A child visual follows
+the node's position and ancestor clips.
 Pointer events update one atomic sample. The shader reads it on the
 render thread, so moving the pointer alone requires no Roc event.
 Scenarios step the clock explicitly and read back each requested frame

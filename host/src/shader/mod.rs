@@ -9,6 +9,8 @@ mod motion;
 #[cfg(windows)]
 mod native;
 #[cfg(windows)]
+mod pacing;
+#[cfg(windows)]
 pub(crate) use motion::Live;
 #[cfg(windows)]
 mod worker;

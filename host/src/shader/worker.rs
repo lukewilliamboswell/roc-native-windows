@@ -1,6 +1,7 @@
 use super::d3d::{Driver, Gpu, Program, ViewGpu};
 use super::motion::Timeline;
 use super::native::{Display, Snapshot, Source};
+use super::pacing::{RenderWake, Schedule};
 use crate::Result;
 use crate::raster::{Pixels, decode_asset};
 use crate::shader::bytecode::{MAX_BYTES, Reflection, parameters};
@@ -30,11 +31,20 @@ struct Mailbox {
     visibility_changed: bool,
 }
 
-#[derive(Default)]
 struct Shared {
     state: Mutex<Mailbox>,
-    render: Condvar,
+    render: RenderWake,
     decode: Condvar,
+}
+
+impl Shared {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            state: Mutex::default(),
+            render: RenderWake::new()?,
+            decode: Condvar::new(),
+        })
+    }
 }
 
 pub(super) struct Worker {
@@ -45,7 +55,7 @@ pub(super) struct Worker {
 
 impl Worker {
     pub(super) fn start() -> Result<Self> {
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared::new()?);
         let mut worker = Self {
             shared: shared.clone(),
             render: None,
@@ -210,7 +220,7 @@ struct View {
     program: Result<Arc<Program>>,
     gpu: ViewGpu,
     timeline: Timeline,
-    last: Option<Instant>,
+    schedule: Schedule,
     failed: bool,
 }
 
@@ -224,7 +234,7 @@ impl View {
             program,
             gpu: ViewGpu::default(),
             timeline: Timeline::default(),
-            last: None,
+            schedule: Schedule::default(),
             failed: false,
         }
     }
@@ -239,7 +249,13 @@ impl View {
         }
         if self.wanted.motion.is_some() != wanted.motion.is_some() {
             self.timeline = Timeline::default();
-            self.last = None;
+        }
+        if self.wanted.clock != wanted.clock {
+            self.schedule = Schedule::default();
+            self.timeline.reset_sample();
+            if let Some(motion) = &wanted.motion {
+                *motion.live.stats.lock().unwrap() = None;
+            }
         }
         self.failed = false;
         self.wanted = wanted;
@@ -285,13 +301,11 @@ impl View {
             || !motion.clock.running
             || !motion.live.visible()
         {
-            self.last = None;
+            self.schedule = Schedule::default();
+            self.timeline.reset_sample();
             return None;
         }
-        let interval = motion.clock.cap.map_or(Duration::ZERO, |fps| {
-            Duration::from_secs_f64(1.0 / f64::from(fps))
-        });
-        self.last.map(|last| last + interval)
+        self.schedule.next
     }
 
     fn display(&mut self, gpu: &Result<Gpu>) -> Display {
@@ -308,11 +322,12 @@ impl View {
             if let Some(motion) = &self.wanted.motion {
                 if motion.stepped.is_none() && motion.clock.running && motion.live.visible() {
                     let now = Instant::now();
-                    if let Some(last) = self.last.replace(now) {
-                        self.timeline.advance(now.duration_since(last), motion);
+                    if let Some(delta) = self.schedule.start(now, motion.clock.pacing) {
+                        self.timeline.advance(delta);
                     }
                 } else {
-                    self.last = None;
+                    self.schedule = Schedule::default();
+                    self.timeline.reset_sample();
                 }
                 for (name, value) in motion.stepped.unwrap_or(self.timeline).uniforms(motion) {
                     if program.reflection.declares(name) {
@@ -328,6 +343,13 @@ impl View {
             }
             gpu.draw(&mut self.gpu, program, &textures, &parameters, &self.wanted)
         })();
+        if matches!(result, Ok(Display::Presented))
+            && self.schedule.next.is_some()
+            && let Some(motion) = &self.wanted.motion
+            && let Some(delta) = self.schedule.finish(Instant::now())
+        {
+            self.timeline.sample(delta, motion);
+        }
         self.failed = result.is_err();
         result.unwrap_or_else(Display::Failed)
     }
@@ -435,14 +457,12 @@ fn take_batch(
         && state.retired.is_empty()
         && !state.visibility_changed
     {
-        state = if let Some(deadline) = deadline {
-            let Some(wait) = deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            shared.render.wait_timeout(state, wait).unwrap().0
-        } else {
-            shared.render.wait(state).unwrap()
-        };
+        if deadline.is_some_and(|at| at <= Instant::now()) {
+            break;
+        }
+        drop(state);
+        shared.render.wait(deadline);
+        state = shared.state.lock().unwrap();
     }
     state.visibility_changed = false;
     if state.stop {
@@ -518,19 +538,27 @@ fn render_loop(shared: &Shared) {
     let mut programs: HashMap<(PathBuf, String), Arc<Program>> = HashMap::new();
     let mut gpu = DeviceLadder::<Gpu>::default();
     let mut deadline = Instant::now();
+    let mut flush_at = deadline;
     loop {
         let next = views.values_mut().filter_map(View::deadline).min();
+        // Uncapped views can produce tens of thousands of spans per second.
+        // Flush partial recording chunks before sleeping, or once per
+        // normal frame while busy. Full chunks already submit themselves.
+        if crate::observe::on() {
+            let now = Instant::now();
+            if now >= flush_at || next.is_none_or(|at| at > now) {
+                crate::observe::flush_thread();
+                flush_at = now + FRAME_INTERVAL;
+            }
+        }
         let Some((mut wanted, mut decoded, mut retired)) = take_batch(shared, next) else {
             return;
         };
         // Coalesce new input received during the normal 60 Hz frame interval.
-        if next.is_none()
-            && let Some(wait) = deadline.checked_duration_since(Instant::now())
-        {
-            let state = shared.state.lock().unwrap();
-            let _ = shared
-                .render
-                .wait_timeout_while(state, wait, |state| !state.stop);
+        if next.is_none() {
+            while deadline > Instant::now() && !shared.state.lock().unwrap().stop {
+                shared.render.wait(Some(deadline));
+            }
         }
         let live = {
             let mut state = shared.state.lock().unwrap();
@@ -614,7 +642,6 @@ fn render_loop(shared: &Shared) {
             retry = next_retry;
         }
         drop(batch);
-        crate::observe::flush_thread();
         deadline = Instant::now() + FRAME_INTERVAL;
     }
 }
@@ -731,7 +758,7 @@ mod tests {
 
     #[test]
     fn publish_is_idempotent_per_revision_and_drops_obsolete() {
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared::new().unwrap());
         {
             let mut state = shared.state.lock().unwrap();
             state.live.insert(1, 1);
@@ -775,7 +802,7 @@ mod tests {
 
     #[test]
     fn retire_then_resubmit_clears_stale_preparing_and_avoids_decode_deadlock() {
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared::new().unwrap());
         let mut views = Surfaces::<View>::new();
         let mut programs = HashMap::new();
         let src = Source::Asset("scan.png".into());

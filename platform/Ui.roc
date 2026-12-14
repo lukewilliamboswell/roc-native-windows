@@ -2458,12 +2458,15 @@ Ui := [].{
 
 	## A running shader advances while visible. A cap limits presentations per
 	## second to 1–240. DisplaySync follows the display refresh rate.
+	## Uncapped benchmarks shader throughput at the view's resolution. It can
+	## consume substantial GPU power. The screen shows only a preview.
 	ShaderAnimation(ctx) := {
 		playback : Signal(ctx, [Running, Paused]),
-		max_fps : [DisplaySync, Cap(U32)] ?? DisplaySync,
+		max_fps : [DisplaySync, Cap(U32), Uncapped] ?? DisplaySync,
 	}
 
-	## Average frame rate and interval over the last half second of playback.
+	## Average render rate and interval over the last half second of playback.
+	## In Uncapped mode these include offscreen frames that the monitor skips.
 	ShaderStats : { frames_per_sec : F32, frame_duration_ms : F32 }
 
 	## Give the packaged shader an accessible description and a display size. The default clock is static and filtering is linear.
@@ -2522,6 +2525,7 @@ shader_attrs = |props| match props.clock {
 				"shader-fps",
 				match animation.max_fps {
 					DisplaySync => "display"
+					Uncapped => "uncapped"
 					Cap(fps) => fps.to_str()
 				},
 			),

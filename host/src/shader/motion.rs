@@ -3,10 +3,35 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain1;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Pacing {
+    DisplaySync,
+    Cap(u32),
+    Uncapped,
+}
+
+impl Pacing {
+    pub(super) fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("uncapped") => Self::Uncapped,
+            value => value
+                .and_then(|s| s.parse::<u32>().ok())
+                .map_or(Self::DisplaySync, |fps| Self::Cap(fps.clamp(1, 240))),
+        }
+    }
+
+    pub(super) fn interval(self) -> Duration {
+        match self {
+            Self::Cap(fps) => Duration::from_secs_f64(1.0 / f64::from(fps)),
+            Self::DisplaySync | Self::Uncapped => Duration::ZERO,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Clock {
     pub(crate) running: bool,
-    pub(crate) cap: Option<u32>,
+    pub(super) pacing: Pacing,
     pub(crate) pointer: bool,
     pub(crate) stats: bool,
 }
@@ -62,10 +87,18 @@ pub(super) struct Timeline {
 }
 
 impl Timeline {
-    pub fn advance(&mut self, delta: Duration, motion: &Motion) {
+    pub fn advance(&mut self, delta: Duration) {
         self.delta = delta;
         self.elapsed += delta;
         self.frame += 1;
+    }
+
+    pub fn reset_sample(&mut self) {
+        self.sampled = Duration::ZERO;
+        self.samples = 0;
+    }
+
+    pub fn sample(&mut self, delta: Duration, motion: &Motion) {
         self.sampled += delta;
         self.samples += 1;
         if self.sampled >= Duration::from_millis(500) {
@@ -74,8 +107,7 @@ impl Timeline {
                 *motion.live.stats.lock().unwrap() = Some((fps, 1000.0 / fps));
                 crate::win32::wake_pump();
             }
-            self.samples = 0;
-            self.sampled = Duration::ZERO;
+            self.reset_sample();
         }
     }
 
@@ -100,11 +132,22 @@ impl Timeline {
 mod tests {
     use super::*;
     #[test]
+    fn pacing_requires_an_explicit_uncapped_request() {
+        assert_eq!(Pacing::parse(None), Pacing::DisplaySync);
+        assert_eq!(Pacing::parse(Some("display")), Pacing::DisplaySync);
+        assert_eq!(Pacing::parse(Some("other")), Pacing::DisplaySync);
+        assert_eq!(Pacing::parse(Some("uncapped")), Pacing::Uncapped);
+        assert_eq!(Pacing::parse(Some("0")), Pacing::Cap(1));
+        assert_eq!(Pacing::parse(Some("60")), Pacing::Cap(60));
+        assert_eq!(Pacing::parse(Some("999")), Pacing::Cap(240));
+    }
+
+    #[test]
     fn stepped_uniforms_clamp_coordinates_and_count_only_explicit_steps() {
         let mut motion = Motion {
             clock: Clock {
                 running: true,
-                cap: None,
+                pacing: Pacing::DisplaySync,
                 pointer: true,
                 stats: true,
             },
@@ -113,14 +156,16 @@ mod tests {
         };
         motion.live.point(-2.0, 1.5, true);
         let mut timeline = Timeline::default();
-        timeline.advance(Duration::from_millis(250), &motion);
+        timeline.advance(Duration::from_millis(250));
+        timeline.sample(Duration::from_millis(250), &motion);
         assert_eq!(
             timeline.uniforms(&motion).map(|(_, v)| v),
             [0.25, 0.25, 1.0, 0.0, 1.0, 1.0]
         );
         assert!(motion.live.stats.lock().unwrap().is_none());
         motion.clock.pointer = false;
-        timeline.advance(Duration::from_millis(250), &motion);
+        timeline.advance(Duration::from_millis(250));
+        timeline.sample(Duration::from_millis(250), &motion);
         assert_eq!(
             timeline.uniforms(&motion).map(|(_, v)| v),
             [0.5, 0.25, 2.0, 0.0, 0.0, 0.0]

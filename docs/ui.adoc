@@ -1015,16 +1015,26 @@ Ui.shader_view({
 })
 ----
 
-`playback` carries `Running` or `Paused`. The default `DisplaySync` follows
-the display. `Cap(n)` limits rendering to 1–240 frames per second. The
-clock stops while paused, minimized, hidden or fully clipped. An animated
+`playback` carries `Running` or `Paused`. Choose how the worker paces frames.
+
+[cols="1,4",options="header"]
+|===
+| `max_fps` | Behavior
+| `DisplaySync` | The default. Present at the display refresh rate when the shader can keep up.
+| `Cap(n)` | Limit rendering to 1–240 fps. The display refresh rate and rendering cost can lower the actual rate.
+| `Uncapped` | Benchmark at full view resolution without waiting for display refresh. The worker renders offscreen and shows a preview as the display allows. This can keep the GPU busy and draw substantial power.
+|===
+
+The clock stops while paused, minimized, hidden or fully clipped. An animated
 shader can declare `time` (elapsed seconds), `dt` (seconds since the previous
 frame), and `frame` (a counter starting at zero). With pointer uniforms
 enabled, `mouse_x` and `mouse_y` range from 0 to 1 from the upper left and
 `mouse_down` reports the left button as 0 or 1. They read zero when disabled.
 
 Use `on_stats: Handle(handler)` to receive `frames_per_sec` and
-`frame_duration_ms` averaged over about half a second. Use
+`frame_duration_ms` averaged over about half a second. The interval includes
+worker and GPU work and any pacing waits. In `Uncapped` mode the rate includes
+frames the monitor skips. Compare runs at the same view size and DPI. Use
 `Ui.window`'s `on_system_facts` to pause decorative motion when Windows
 sets `reduced_motion`. Run `roc run windows dev` in `examples/shaders` from
 the xref:apps.adoc#examples[examples ZIP] to try both
