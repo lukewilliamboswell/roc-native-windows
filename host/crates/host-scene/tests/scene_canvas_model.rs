@@ -711,6 +711,9 @@ mod viewport {
                     GestureState::Coasting { .. } => {
                         prop_assert!(policy.inertia && !reduced);
                     }
+                    GestureState::WheelZooming { .. } => {
+                        prop_assert!(!reduced);
+                    }
                     GestureState::Active { .. } | GestureState::Animating { .. } => {}
                 }
                 // invViewportClamped
@@ -868,9 +871,12 @@ mod cache {
                             prop_assert_eq!(k.content_rev, d.current.content_rev);
                             prop_assert_eq!((k.width_px, k.height_px), (d.current.width_px, d.current.height_px));
                             prop_assert_eq!(k.dpi_bits, d.current.dpi_bits);
-                            prop_assert_eq!(k.scale_x_bucket, d.current.scale_x_bucket);
-                            prop_assert_eq!(k.scale_y_bucket, d.current.scale_y_bucket);
-                            if !live {
+                            if live {
+                                prop_assert!(k.scale_x_bucket.abs_diff(d.current.scale_x_bucket) <= 2);
+                                prop_assert!(k.scale_y_bucket.abs_diff(d.current.scale_y_bucket) <= 2);
+                            } else {
+                                prop_assert_eq!(k.scale_x_bucket, d.current.scale_x_bucket);
+                                prop_assert_eq!(k.scale_y_bucket, d.current.scale_y_bucket);
                                 prop_assert_eq!(d.composite, Some(CacheComposite::Exact));
                             }
                         }

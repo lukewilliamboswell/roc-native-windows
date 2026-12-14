@@ -2,6 +2,7 @@ import engine.EngineHost
 import AdvancedPrimitives
 import Engine exposing [Attr, Elem, HandlerOf, Signal]
 import FluentControls
+import FluentLayout
 import FluentTokens
 import Format
 import Primitive
@@ -108,8 +109,8 @@ FluentDataGrid := [].{
 	## Decoding error for `edit`, `paste` and `select` event payloads.
 	GridEventError : [WrongFieldCount(U64), EmptyRowKey(GridEventField), InvalidColumn(GridEventField, Str)]
 
-	## How a column chooses its width (`Auto`, `Fixed`, `Fill`, or `Weighted`).
-	ColumnWidth : [Auto, Fixed(U32), Fill, Weighted(U32)]
+	## How a column chooses its width (`Auto`, `FitContent`, `Fixed`, `Fill`, or `Weighted`).
+	ColumnWidth : [Auto, FitContent, Fixed(U32), Fill, Weighted(U32)]
 
 	## The column whose header shows a sort arrow, and its direction.
 	ColumnSort : [Unsorted, Ascending(Str), Descending(Str)]
@@ -141,6 +142,13 @@ FluentDataGrid := [].{
 	## Shared 4-tone validation feedback.
 	Feedback : FluentControls.Feedback
 
+	## Font choice for grid cells (`Default` body UI font, system `Monospace`, or
+	## a packaged `.ttf`/`.otf` face from the app's assets directory).
+	CellFont : [Default, Monospace, PackagedFont(FluentLayout.PackagedFontProps)]
+
+	## Per-column font override (`Inherit` uses the grid's `cell_font`).
+	ColumnFont : [Inherit, Default, Monospace, PackagedFont(FluentLayout.PackagedFontProps)]
+
 	## A declared column summary used for pure header/CSV helpers.
 	GridColumn := {
 		key : Str,
@@ -148,6 +156,7 @@ FluentDataGrid := [].{
 		width : ColumnWidth ?? Auto,
 		align : [Start, Center, End] ?? Start,
 		numerals : [Proportional, Tabular] ?? Proportional,
+		font : ColumnFont ?? Inherit,
 		sortable : Bool ?? Bool.False,
 	}
 
@@ -657,6 +666,7 @@ FluentDataGrid := [].{
 		min_width : F32 ?? 48.0,
 		align : [Start, Center, End] ?? Start,
 		numerals : [Proportional, Tabular] ?? Proportional,
+		font : ColumnFont ?? Inherit,
 		sortable : Bool ?? Bool.False,
 		resizable : Bool ?? Bool.True,
 		reorderable : Bool ?? Bool.False,
@@ -737,6 +747,7 @@ FluentDataGrid := [].{
 		height : FluentControls.ControlHeight ?? AutoRows,
 		visible_rows : U32 ?? 8,
 		density : Density ?? Standard,
+		cell_font : CellFont ?? Default,
 		grid_lines : GridLines ?? Horizontal,
 		row_striping : Bool ?? Bool.False,
 		resizable_columns : Bool ?? Bool.True,
@@ -1216,6 +1227,7 @@ FluentDataGrid := [].{
 	column_width_word : ColumnWidth -> Str
 	column_width_word = |width| match width {
 		Auto => "auto"
+		FitContent => "fit-content"
 		Fixed(dip) => dip.to_str()
 		Fill => "fill"
 		Weighted(weight) => "fill:${weight.max(1).to_str()}"
@@ -1497,6 +1509,7 @@ FluentDataGrid := [].{
 		var $root_attrs = Primitive.static_layout_attrs(root_layout)
 		$root_attrs = $root_attrs.concat([
 			Engine.attr("spec-kind", "data-grid"),
+			Engine.attr("density", grid_density_word(props.density)),
 			Engine.attr_s("spec-label", props.label),
 			Engine.attr_s("spec-sort", sort_word_sig),
 			Engine.attr("label-visibility", if (props.label_visibility == Visible) "visible" else "hidden"),
@@ -1594,6 +1607,7 @@ reorder_key_list = |keys, source, target, placement| {
 default_width_for_column : FluentDataGrid.ColumnWidth -> F32
 default_width_for_column = |w| match w {
 	Auto => FluentDataGrid.default_column_width
+	FitContent => FluentDataGrid.default_column_width
 	Fixed(dip) => dip.to_f32().max(FluentDataGrid.min_column_width)
 	Fill => 160.0
 	Weighted(weight) => (weight.max(1).to_f32() * 120.0).max(FluentDataGrid.min_column_width)
@@ -1607,6 +1621,7 @@ column_track = |ctrl, col| {
 	} else {
 		match col.width {
 			Auto => MinMax(MinPx(col.min_width.max(80.0)), MaxFr(1.0))
+			FitContent => MinMax(MinPx(col.min_width), MaxContent)
 			Fixed(dip) => Px(dip.to_f32().max(col.min_width))
 			Fill => MinMax(MinPx(col.min_width.max(80.0)), MaxFr(1.0))
 			Weighted(w) => MinMax(MinPx(col.min_width.max(80.0)), MaxFr(w.max(1).to_f32()))
@@ -1982,14 +1997,13 @@ build_summary_row = |props, ctrl_sig, tracks_sig, col_meta, has_multi_checkbox| 
 			Summary(sig) => [
 				Engine.element(
 					"prim-text",
-					[
-						Engine.attr("text-style", "body-strong"),
+					grid_summary_font_attrs(resolve_grid_cell_font(col.font, props.cell_font)).concat([
 						Engine.attr("color", "@text.primary"),
 						Engine.attr("text-align", align_word(col.align)),
 						Engine.attr("text-numerals", numerals_word(col.numerals)),
 						Engine.attr("text-wrap", "ellipsis"),
 						Engine.attr("layout-grow", "1"),
-					],
+					]),
 					[Engine.text_s(sig)],
 				),
 			]
@@ -2436,7 +2450,7 @@ build_grid_cell = |props, col, col_idx, a11y_col_idx, key, row, row_key_sig, ctr
 			Engine.when(
 				is_editing_sig,
 				|| match col.editor {
-					ReadOnly => render_cell_display(col, key, row, value_sig, has_tone, tone_sig, has_pres, pres_sig)
+					ReadOnly => render_cell_display(col, props.cell_font, key, row, value_sig, has_tone, tone_sig, has_pres, pres_sig)
 					TextEditor({ placeholder, .. }) => render_inline_text_editor(col.heading.lift_row(), placeholder, draft_sig, props.controller, commit_str_handler(draft_sig))
 					NumberEditor(_) => render_inline_text_editor(col.heading.lift_row(), "", draft_sig, props.controller, commit_str_handler(draft_sig))
 					DateEditor({ placeholder, .. }) => render_inline_text_editor(col.heading.lift_row(), placeholder, draft_sig, props.controller, commit_str_handler(draft_sig))
@@ -2475,10 +2489,10 @@ build_grid_cell = |props, col, col_idx, a11y_col_idx, key, row, row_key_sig, ctr
 					}
 					CustomEditor(render) => render(key, row, Engine.handle(|_| [props.controller.update(|ctrl| ctrl.close_edit())]))
 				},
-				|| render_cell_display(col, key, row, value_sig, has_tone, tone_sig, has_pres, pres_sig),
+				|| render_cell_display(col, props.cell_font, key, row, value_sig, has_tone, tone_sig, has_pres, pres_sig),
 			)
 		} else {
-			render_cell_display(col, key, row, value_sig, has_tone, tone_sig, has_pres, pres_sig)
+			render_cell_display(col, props.cell_font, key, row, value_sig, has_tone, tone_sig, has_pres, pres_sig)
 		}
 
 	sticky_a = sticky_attrs_for_column(ctrl_sig, col_meta, col_idx, has_multi_checkbox)
@@ -2667,14 +2681,86 @@ render_inline_choice_editor = |heading, options, current_sig, key, row, controll
 	)
 }
 
-render_cell_display : FluentDataGrid.GridColumnDef(ctx, k, v), Signal(Engine.ViewRow(ctx, k), k), Engine.State(Engine.ViewRow(ctx, k), v), Signal(Engine.ViewRow(ctx, k), Str), Bool, Signal(Engine.ViewRow(ctx, k), FluentDataGrid.SemanticTone), Bool, Signal(Engine.ViewRow(ctx, k), FluentDataGrid.CellPresentation) -> Elem(Engine.ViewRow(ctx, k))
-render_cell_display = |col, key, row, value_sig, has_tone, tone_sig, has_pres, pres_sig| match col.cell {
+render_cell_display : FluentDataGrid.GridColumnDef(ctx, k, v), FluentDataGrid.CellFont, Signal(Engine.ViewRow(ctx, k), k), Engine.State(Engine.ViewRow(ctx, k), v), Signal(Engine.ViewRow(ctx, k), Str), Bool, Signal(Engine.ViewRow(ctx, k), FluentDataGrid.SemanticTone), Bool, Signal(Engine.ViewRow(ctx, k), FluentDataGrid.CellPresentation) -> Elem(Engine.ViewRow(ctx, k))
+render_cell_display = |col, table_font, key, row, value_sig, has_tone, tone_sig, has_pres, pres_sig| match col.cell {
 	CustomCell(render) => render(key, row)
-	TextCell(_) => render_text_cell(value_sig, has_tone, tone_sig, has_pres, pres_sig, col.align, col.numerals)
+	TextCell(_) => render_text_cell(value_sig, has_tone, tone_sig, has_pres, pres_sig, col.align, col.numerals, resolve_grid_cell_font(col.font, table_font))
 }
 
-render_text_cell : Signal(ctx, Str), Bool, Signal(ctx, FluentDataGrid.SemanticTone), Bool, Signal(ctx, FluentDataGrid.CellPresentation), [Start, Center, End], [Proportional, Tabular] -> Elem(ctx)
-render_text_cell = |value_sig, has_tone, tone_sig, has_pres, pres_sig, align, numerals| {
+resolve_grid_cell_font : FluentDataGrid.ColumnFont, FluentDataGrid.CellFont -> FluentDataGrid.CellFont
+resolve_grid_cell_font = |col_font, table_font| match col_font {
+	Inherit => table_font
+	Default => Default
+	Monospace => Monospace
+	PackagedFont(pf) => PackagedFont(pf)
+}
+
+grid_density_word : [Compact, Standard, Comfortable] -> Str
+grid_density_word = |density| match density {
+	Compact => "compact"
+	Standard => "standard"
+	Comfortable => "comfortable"
+}
+
+format_grid_size_scale_pct : U16 -> Str
+format_grid_size_scale_pct = |pct| {
+	clamped = pct.max(50).min(200)
+	whole = clamped // 100
+	rem = clamped % 100
+	rem_str = if (rem < 10) "0${rem.to_str()}" else rem.to_str()
+	"${whole.to_str()}.${rem_str}"
+}
+
+grid_font_attrs : FluentDataGrid.CellFont -> List(Attr(ctx))
+grid_font_attrs = |font| match font {
+	Default => [Engine.attr("text-style", "body")]
+	Monospace => [Engine.attr("text-style", "monospace")]
+	PackagedFont(pf) => {
+		var $attrs = [Engine.attr("text-style", "body")]
+		if !pf.asset.is_empty() {
+			$attrs = $attrs.append(Engine.attr("font-asset", pf.asset))
+		}
+		if !pf.family.is_empty() {
+			$attrs = $attrs.append(Engine.attr("font-family", pf.family))
+		}
+		if pf.size_scale_pct != 100 {
+			$attrs = $attrs.append(Engine.attr("font-size-scale", format_grid_size_scale_pct(pf.size_scale_pct)))
+		}
+		match pf.face {
+			Regular => $attrs
+			Bold => $attrs.append(Engine.attr("font-weight", "700"))
+			Italic => $attrs.append(Engine.attr("text-italic", "true"))
+			BoldItalic => $attrs.append(Engine.attr("font-weight", "700")).append(Engine.attr("text-italic", "true"))
+		}
+	}
+}
+
+grid_summary_font_attrs : FluentDataGrid.CellFont -> List(Attr(ctx))
+grid_summary_font_attrs = |font| match font {
+	Default => [Engine.attr("text-style", "body-strong")]
+	Monospace => [Engine.attr("text-style", "monospace")]
+	PackagedFont(pf) => {
+		var $attrs = [Engine.attr("text-style", "body-strong")]
+		if !pf.asset.is_empty() {
+			$attrs = $attrs.append(Engine.attr("font-asset", pf.asset))
+		}
+		if !pf.family.is_empty() {
+			$attrs = $attrs.append(Engine.attr("font-family", pf.family))
+		}
+		if pf.size_scale_pct != 100 {
+			$attrs = $attrs.append(Engine.attr("font-size-scale", format_grid_size_scale_pct(pf.size_scale_pct)))
+		}
+		match pf.face {
+			Regular => $attrs
+			Bold => $attrs.append(Engine.attr("font-weight", "700"))
+			Italic => $attrs.append(Engine.attr("text-italic", "true"))
+			BoldItalic => $attrs.append(Engine.attr("font-weight", "700")).append(Engine.attr("text-italic", "true"))
+		}
+	}
+}
+
+render_text_cell : Signal(ctx, Str), Bool, Signal(ctx, FluentDataGrid.SemanticTone), Bool, Signal(ctx, FluentDataGrid.CellPresentation), [Start, Center, End], [Proportional, Tabular], FluentDataGrid.CellFont -> Elem(ctx)
+render_text_cell = |value_sig, has_tone, tone_sig, has_pres, pres_sig, align, numerals, font| {
 	justify = match align {
 		Start => "start"
 		Center => "center"
@@ -2688,14 +2774,13 @@ render_text_cell = |value_sig, has_tone, tone_sig, has_pres, pres_sig, align, nu
 		}
 	text_elem = Engine.element(
 		"prim-text",
-		[
-			Engine.attr("text-style", "body"),
+		grid_font_attrs(font).concat([
 			color_attr,
 			Engine.attr("text-align", align_word(align)),
 			Engine.attr("text-numerals", numerals_word(numerals)),
 			Engine.attr("text-wrap", "ellipsis"),
 			Engine.attr("layout-min-w", "0"),
-		],
+		]),
 		[Engine.text_s(value_sig)],
 	)
 	inner =
@@ -3460,4 +3545,71 @@ expect {
 		and text.contains("2,6")
 		and text.contains("clip")
 		and !text.contains("overflow")
+}
+
+## Grid columns with `font: Monospace` emit `text-style="monospace"` on text cells and summary cells while leaving default columns on `"body"`.
+expect {
+	init_rows = match Engine.Table.from_list([
+		{ key: 1.U64, row: { name: "Widget", counted: 42.U64 } },
+	]) {
+		Ok(t) => t
+		Err(_) => Engine.Table.empty({})
+	}
+	ctrl = FluentDataGrid.GridController.init({ columns: ["item", "counted"] })
+	store = Engine.store(
+		TestEditGridStore,
+		{
+			rows: Engine.table(init_rows),
+			grid: Engine.cell(ctrl),
+		}.Engine.Cells,
+	)
+	cells = store.cells()
+	(_, wire, _) = (
+		EngineHost.driver(
+			EngineHost.program_raw_store(
+				{ max_inflight: 0 },
+				|_| {
+					start: store,
+					view: FluentDataGrid.data_grid(
+						FluentDataGrid.DataGridProps.{
+							label: Engine.const("Monospace counts"),
+							controller: cells.grid,
+							source: TableSource(
+								FluentDataGrid.TableSourceProps.{
+									table: cells.rows,
+									query: Engine.const({}),
+									plan: |_| { keep: |_, _| Bool.True, sort: |k, _| k },
+									row_key: |k| k.to_str(),
+								},
+							),
+							columns: [
+								FluentDataGrid.GridColumnDef.{
+									key: "item",
+									heading: Engine.const("Product"),
+									width: Fill,
+									cell: TextCell(FluentDataGrid.TextCellProps.{ value: |_, r| r.signal().map(|it| it.name) }),
+								},
+								FluentDataGrid.GridColumnDef.{
+									key: "counted",
+									heading: Engine.const("Counted"),
+									width: Fixed(96),
+									align: End,
+									numerals: Tabular,
+									font: Monospace,
+									cell: TextCell(FluentDataGrid.TextCellProps.{ value: |_, r| r.signal().map(|it| it.counted.to_str()) }),
+									summary: Summary(Engine.const("42")),
+								},
+							],
+						},
+					),
+				},
+			),
+		).init
+	)([])
+	text = Str.from_utf8_lossy(wire)
+
+	resolve_grid_cell_font(Inherit, Monospace) == Monospace
+		and resolve_grid_cell_font(Default, Monospace) == Default
+		and text.contains("monospace")
+		and text.contains("body")
 }

@@ -1967,20 +1967,31 @@ impl App {
         &mut self,
         hwnd: HWND,
         mut events: Vec<crate::scene::SceneWireEvent>,
+        from_input: bool,
     ) -> Result<()> {
         let surface = self.surface.for_handle(hwnd);
         if self.driven {
-            // Specs supply their own input. Layout still reports the real size
-            // of a mounted canvas, including changes after a split or resize.
-            // Never feed events from a fresh verification twin into the app.
-            events.retain(|event| event.event == "size");
+            // Specs supply their own input, so ignore physical OS input events.
+            // Host-driven layout (`size`) and animation/coast settlements
+            // (`viewport-change` via `SCENE_CHILD_EVENTS`) still deliver on
+            // mounted surfaces, never from a fresh verification twin.
+            events.retain(|event| {
+                event.event == "size" || (!from_input && event.event == "viewport-change")
+            });
             if surface.is_none() || events.is_empty() {
                 return Ok(());
             }
         }
         if let Some(id) = surface {
             if self.window_blocked(id) {
-                return Ok(());
+                // Modal dialogs block user input on the owner surface, never
+                // host-driven layout (`size`) or viewport-settlement notifications.
+                events.retain(|event| {
+                    event.event == "size" || (!from_input && event.event == "viewport-change")
+                });
+                if events.is_empty() {
+                    return Ok(());
+                }
             }
             let _ = self.select_surface(id);
         }
@@ -2353,6 +2364,7 @@ fn register_window_class() -> Result<()> {
         let instance = GetModuleHandleW(null());
         let window_class = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
@@ -2946,7 +2958,7 @@ pub(crate) unsafe extern "system" fn window_proc(
                 let Some(app) = state.as_mut() else {
                     return (Ok(()), Vec::new(), Vec::new());
                 };
-                let res = app.deliver_window_scene_events(hwnd, wire_events);
+                let res = app.deliver_window_scene_events(hwnd, wire_events, false);
                 let a11y = app.take_pending_a11y();
                 let announcements = app.take_pending_announcements();
                 (res, a11y, announcements)
@@ -3135,7 +3147,7 @@ pub(crate) unsafe extern "system" fn window_proc(
                         let Some(app) = state.as_mut() else {
                             return (Ok(()), Vec::new(), Vec::new());
                         };
-                        let res = app.deliver_window_scene_events(hwnd, wire_events);
+                        let res = app.deliver_window_scene_events(hwnd, wire_events, true);
                         let a11y = app.take_pending_a11y();
                         let announcements = app.take_pending_announcements();
                         (res, a11y, announcements)

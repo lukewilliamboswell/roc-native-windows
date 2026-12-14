@@ -45,7 +45,7 @@ Primitive := [].{
 	GridTrackMin : [MinPx(F32), MinPct(F32), MinAuto, MinContent, MaxContent]
 
 	## Maximum track sizing function inside `MinMax`.
-	GridTrackMax : [MaxPx(F32), MaxPct(F32), MaxFr(F32), MaxAuto, MinContent, MaxContent]
+	GridTrackMax : [MaxPx(F32), MaxPct(F32), MaxFr(F32), MaxAuto, MinContent, MaxContent, FitContentPx(F32)]
 
 	## Track sizing function valid inside `repeat(...)`.
 	GridTrackSimple : [SimplePx(F32), SimplePct(F32), SimpleFr(F32), SimpleAuto, SimpleMinMax(GridTrackMin, GridTrackMax)]
@@ -4733,6 +4733,7 @@ encode_grid_track_max = |t| match t {
 	MaxAuto => "auto"
 	MinContent => "min-content"
 	MaxContent => "max-content"
+	FitContentPx(v) => "fit-content(${v.to_str()}px)"
 }
 
 encode_grid_track_simple : Primitive.GridTrackSimple -> Str

@@ -411,6 +411,16 @@ impl SceneNode {
         )
     }
 
+    /// World-to-DIP mapping at the unzoomed rest viewport (`Viewport::REST`).
+    #[must_use]
+    pub fn rest_canvas_transform(&self) -> CanvasTransform {
+        CanvasTransform::compute_at(
+            self.content_rect(),
+            &self.canvas_props,
+            crate::canvas::Viewport::REST,
+        )
+    }
+
     /// Viewport drawn now: the live preview of a `prim-canvas`.
     #[must_use]
     pub fn live_viewport(&self) -> crate::canvas::Viewport {
@@ -816,10 +826,20 @@ pub struct Scene {
     smooth_scrolls: Vec<SmoothScrollAnim>,
     /// Active in-scene drag-and-drop state machine.
     drag_state: DragState,
+    /// Monotonic column-width watermarks for `layout-grid-sync="true"` scopes.
+    synced_grids: HashMap<NodeId, SyncedGridState>,
     /// Counters drained into `host/src/work.rs`.
     virtual_window_shifts: u64,
     sticky_resolves: u64,
     dnd_hit_tests: u64,
+}
+
+/// Monotonic intrinsic column-width state for one `layout-grid-sync="true"` scope
+/// so virtual scrolling stays stable without horizontal column jitter.
+#[derive(Clone, Debug, Default)]
+struct SyncedGridState {
+    spec_hash: u64,
+    watermarks: Vec<f32>,
 }
 
 /// A keyboard- or UIA-focused mark, with its place in navigation order so
@@ -922,6 +942,7 @@ impl Scene {
             scrollbar_hover: None,
             smooth_scrolls: Vec::new(),
             drag_state: DragState::Idle,
+            synced_grids: HashMap::new(),
             virtual_window_shifts: 0,
             sticky_resolves: 0,
             dnd_hit_tests: 0,
@@ -1246,6 +1267,7 @@ impl Scene {
         let Some(removed) = self.nodes.remove(&id) else {
             return;
         };
+        self.synced_grids.remove(&id);
         self.damage.mark_rect(removed.damage_bounds());
 
         // Detach from parent.
@@ -1909,6 +1931,20 @@ impl Scene {
                 let tracks = parse_grid_tracks(value);
                 if node.layout_props.grid_row_tracks != tracks {
                     node.layout_props.grid_row_tracks = tracks;
+                    layout_changed = true;
+                }
+            }
+            "layout-grid-sync" => {
+                let sync = parse_bool(value).unwrap_or(false);
+                if node.layout_props.grid_sync != sync {
+                    node.layout_props.grid_sync = sync;
+                    layout_changed = true;
+                }
+            }
+            "layout-viewport-fit" => {
+                let vf = parse_bool(value).unwrap_or(false);
+                if node.layout_props.viewport_fit != vf {
+                    node.layout_props.viewport_fit = vf;
                     layout_changed = true;
                 }
             }
@@ -2983,11 +3019,64 @@ impl Scene {
             }
         }
 
+        // Row-synchronized content-fitting column tracks (`layout-grid-sync="true"`):
+        // measure intrinsic max-content widths across header + mounted rows and
+        // apply identical resolved pixel tracks so independent grid rows align.
+        let synced_changed = resolve_synced_grid_columns(
+            &mut taffy,
+            &id_map,
+            nodes,
+            has_fonts,
+            font_cx,
+            layout_cx,
+            &mut self.synced_grids,
+            self.scale,
+            self.font_rev,
+        );
+        if synced_changed {
+            let _ = taffy.compute_layout_with_measure(
+                root_taffy,
+                available,
+                |inputs, _taffy_id, node_ctx, style| {
+                    measure_scene_node(
+                        nodes, has_fonts, font_cx, layout_cx, &inputs, node_ctx, style,
+                    )
+                },
+            );
+        }
+
         self.apply_taffy_layout(&taffy, &id_map, root_id, 0.0, 0.0, Affine::IDENTITY);
+        self.reclamp_canvas_viewports(&id_map);
         self.collect_and_resolve_sticky(root_id);
         self.refresh_text_caches(root_id);
         self.flush_pending_scroll_events();
         self.emit_size_events(&taffy, &id_map);
+    }
+
+    /// Re-clamp idle `bounds:clamp` canvases against their updated content
+    /// rects after layout (handles initial mount before first layout as well as
+    /// window/split-pane resizes).
+    fn reclamp_canvas_viewports(&mut self, id_map: &HashMap<NodeId, taffy::NodeId>) {
+        let mut canvases: Vec<NodeId> = id_map
+            .keys()
+            .copied()
+            .filter(|id| {
+                self.nodes
+                    .get(id)
+                    .is_some_and(|n| n.kind == NodeKind::Canvas && n.canvas_props.interaction.clamp)
+            })
+            .collect();
+        canvases.sort_unstable();
+        for id in canvases {
+            self.with_viewport(id, |state, policy, _, frame, _, _| {
+                if !frame.has_layout() || state.gesture.is_live() {
+                    return false;
+                }
+                let before = state.preview;
+                state.reclamp(policy, frame);
+                before != state.preview
+            });
+        }
     }
 
     fn emit_size_events(
@@ -3074,7 +3163,7 @@ impl Scene {
         if has_fixed_height {
             return false;
         }
-        if node.kind == NodeKind::Scroll {
+        if matches!(node.kind, NodeKind::Scroll | NodeKind::Canvas) {
             return true;
         }
         if node.kind != NodeKind::Box {
@@ -3120,7 +3209,8 @@ impl Scene {
         };
         let is_stack = node.layout_props.dir == LayoutDir::Stack && !node.layout_props.is_grid();
         let is_scroll = node.kind == NodeKind::Scroll;
-        let is_root_scroll = is_scroll && self.root == Some(node_id);
+        let is_root_scroll =
+            is_scroll && (self.root == Some(node_id) || node.layout_props.viewport_fit);
         let clip_overflow = node.paint_props.clip || is_scroll;
         let mut style = node.layout_props.to_taffy_style(
             parent.is_stack,
@@ -3237,7 +3327,9 @@ impl Scene {
         //   still pin footers at the bottom while compact windows expand and
         //   scroll via the root `prim-scroll` instead of overflowing behind
         //   sibling footers or status strips.
-        let mut node_constrains_height = has_fixed_height;
+        let mut node_constrains_height = has_fixed_height
+            || (self.root == Some(node_id)
+                && (height_is_pct_100 || node.layout_props.height == auto()));
         if parent.is_root_scroll && matches!(node.kind, NodeKind::Box | NodeKind::Scroll) {
             let has_inner_scroll = is_scroll || self.subtree_has_filling_scroll_or_canvas(node_id);
             let has_fill = has_inner_scroll
@@ -3952,6 +4044,15 @@ impl Scene {
                         }
                     }
                 }
+                if text_props.wrap == TextWrap::Ellipsis
+                    && let Some(rendered_w) = self.nodes.get(&node_id).and_then(|n| {
+                        n.cached_display_text.as_ref()?;
+                        let l = n.cached_text_layout.as_ref()?;
+                        Some(l.full_width().max(l.width()).ceil())
+                    })
+                {
+                    self.tighten_ellipsized_pill_parent(node_id, rendered_w);
+                }
             }
             NodeKind::TextEdit => {
                 let pad_h = self
@@ -3975,6 +4076,113 @@ impl Scene {
 
         for cid in children {
             self.refresh_text_caches(cid);
+        }
+    }
+
+    /// When an ellipsized `prim-text` truncates inside an auto-width pill/badge
+    /// `prim-box`, tighten the pill's horizontal box to hug the actual truncated
+    /// text width (preserving symmetric pill padding and grandparent alignment).
+    fn tighten_ellipsized_pill_parent(&mut self, text_id: NodeId, rendered_w: f32) {
+        use taffy::style::JustifyContent;
+
+        let Some((parent_id, text_pad_h, text_old_w)) = self.nodes.get(&text_id).and_then(|n| {
+            let pid = n.parent?;
+            Some((
+                pid,
+                n.layout_props.pad.left + n.layout_props.pad.right,
+                n.abs_rect.width() as f32,
+            ))
+        }) else {
+            return;
+        };
+        let Some((gp_id, p_pad_h, p_border_h, p_min_w, p_old_w)) =
+            self.nodes.get(&parent_id).and_then(|p| {
+                let is_auto_w =
+                    p.layout_props.width.into_raw().tag() == taffy::CompactLength::AUTO_TAG;
+                let has_pill_chrome = p.effective_fill().is_some()
+                    || p.paint_props.border_width.left > 0.0
+                    || p.paint_props.border_width.right > 0.0
+                    || p.paint_props.radius > 0.0;
+                if p.kind != NodeKind::Box
+                    || p.children.len() != 1
+                    || !is_auto_w
+                    || p.layout_props.grow > 0.0
+                    || p.layout_props.fill_width
+                    || !has_pill_chrome
+                {
+                    return None;
+                }
+                let min_w = if p.layout_props.min_width.into_raw().tag()
+                    == taffy::CompactLength::LENGTH_TAG
+                {
+                    p.layout_props.min_width.into_raw().value()
+                } else {
+                    0.0
+                };
+                Some((
+                    p.parent,
+                    p.layout_props.pad.left + p.layout_props.pad.right,
+                    p.paint_props.border_width.left + p.paint_props.border_width.right,
+                    min_w,
+                    p.abs_rect.width() as f32,
+                ))
+            })
+        else {
+            return;
+        };
+
+        let tight_text_w = (rendered_w + text_pad_h).min(text_old_w);
+        let tight_p_w = (tight_text_w + p_pad_h + p_border_h).max(p_min_w);
+        if tight_p_w + 1.0 >= p_old_w {
+            return;
+        }
+        let shrink = f64::from(p_old_w - tight_p_w);
+        let gp_justify = gp_id
+            .and_then(|id| self.nodes.get(&id))
+            .map_or(JustifyContent::START, |gp| gp.layout_props.justify);
+        let dx = match gp_justify {
+            JustifyContent::CENTER => shrink * 0.5,
+            JustifyContent::END | JustifyContent::FLEX_END => shrink,
+            _ => 0.0,
+        };
+
+        if let Some(p) = self.nodes.get_mut(&parent_id) {
+            let before = p.damage_bounds();
+            p.local_rect = Rect::new(
+                p.local_rect.x0 + dx,
+                p.local_rect.y0,
+                p.local_rect.x0 + dx + f64::from(tight_p_w),
+                p.local_rect.y1,
+            );
+            p.abs_rect = Rect::new(
+                p.abs_rect.x0 + dx,
+                p.abs_rect.y0,
+                p.abs_rect.x0 + dx + f64::from(tight_p_w),
+                p.abs_rect.y1,
+            );
+            p.base_abs_rect = p.abs_rect;
+            let after = p.damage_bounds();
+            self.damage.mark_rect(before);
+            self.damage.mark_rect(after);
+        }
+        if let Some(t) = self.nodes.get_mut(&text_id) {
+            let before = t.damage_bounds();
+            t.local_rect = Rect::new(
+                t.local_rect.x0,
+                t.local_rect.y0,
+                t.local_rect.x0 + f64::from(tight_text_w),
+                t.local_rect.y1,
+            );
+            t.abs_rect = Rect::new(
+                t.abs_rect.x0 + dx,
+                t.abs_rect.y0,
+                t.abs_rect.x0 + dx + f64::from(tight_text_w),
+                t.abs_rect.y1,
+            );
+            t.base_abs_rect = t.abs_rect;
+            let after = t.damage_bounds();
+            self.damage.mark_rect(before);
+            self.damage.mark_rect(after);
         }
     }
 
@@ -7892,6 +8100,437 @@ fn available_width(
     (parent_inner - margins).max(0.0)
 }
 
+#[derive(Clone, Copy, Debug)]
+enum SyncColTrack {
+    Fixed(f32),
+    FitContent { min_px: f32, max_px: Option<f32> },
+    Flex { min_px: f32, fr: f32 },
+}
+
+fn expand_grid_tracks(
+    tracks: &[taffy::style::GridTemplateComponent<String>],
+) -> Vec<taffy::style::TrackSizingFunction> {
+    let mut out = Vec::with_capacity(tracks.len());
+    for comp in tracks {
+        match comp {
+            taffy::style::GridTemplateComponent::Single(t) => out.push(*t),
+            taffy::style::GridTemplateComponent::Repeat(rep) => {
+                if let taffy::style::RepetitionCount::Count(n) = rep.count {
+                    for _ in 0..n {
+                        for t in &rep.tracks {
+                            if out.len() >= crate::attrs::MAX_GRID_TRACKS {
+                                return out;
+                            }
+                            out.push(*t);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn classify_sync_track(track: taffy::style::TrackSizingFunction, avail_w: f32) -> SyncColTrack {
+    let min_raw = track.min.into_raw();
+    let min_px = match min_raw.tag() {
+        taffy::CompactLength::LENGTH_TAG => min_raw.value().max(0.0),
+        taffy::CompactLength::PERCENT_TAG => (min_raw.value() * avail_w).max(0.0),
+        _ => 0.0,
+    };
+    let max_raw = track.max.into_raw();
+    match max_raw.tag() {
+        taffy::CompactLength::LENGTH_TAG => SyncColTrack::Fixed(max_raw.value().max(min_px)),
+        taffy::CompactLength::PERCENT_TAG => {
+            SyncColTrack::Fixed((max_raw.value() * avail_w).max(min_px))
+        }
+        taffy::CompactLength::FR_TAG => SyncColTrack::Flex {
+            min_px,
+            fr: max_raw.value().max(0.001),
+        },
+        taffy::CompactLength::FIT_CONTENT_PX_TAG => SyncColTrack::FitContent {
+            min_px,
+            max_px: Some(max_raw.value().max(min_px)),
+        },
+        taffy::CompactLength::FIT_CONTENT_PERCENT_TAG => SyncColTrack::FitContent {
+            min_px,
+            max_px: Some((max_raw.value() * avail_w).max(min_px)),
+        },
+        // `max-content`, `min-content`, or non-fr `auto` all size to content.
+        _ => SyncColTrack::FitContent {
+            min_px,
+            max_px: None,
+        },
+    }
+}
+
+fn hash_sync_spec(
+    tracks: &[taffy::style::TrackSizingFunction],
+    scale: f32,
+    font_rev: u64,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    tracks.len().hash(&mut h);
+    for t in tracks {
+        t.min.into_raw().tag().hash(&mut h);
+        t.min.into_raw().value().to_bits().hash(&mut h);
+        t.max.into_raw().tag().hash(&mut h);
+        t.max.into_raw().value().to_bits().hash(&mut h);
+    }
+    scale.to_bits().hash(&mut h);
+    font_rev.hash(&mut h);
+    h.finish()
+}
+
+fn collect_synced_grid_rows(
+    nodes: &HashMap<NodeId, SceneNode>,
+    id_map: &HashMap<NodeId, taffy::NodeId>,
+    node_id: NodeId,
+    is_root: bool,
+    out: &mut Vec<NodeId>,
+) {
+    let Some(node) = nodes.get(&node_id) else {
+        return;
+    };
+    if !is_root && node.layout_props.grid_sync {
+        // Nested sync scope owns its own descendants.
+        return;
+    }
+    if !is_root && node.layout_props.is_grid() && !node.layout_props.grid_tracks.is_empty() {
+        if id_map.contains_key(&node_id) {
+            out.push(node_id);
+        }
+        return;
+    }
+    for &cid in &node.children {
+        collect_synced_grid_rows(nodes, id_map, cid, false, out);
+    }
+}
+
+/// Intrinsic max-content width (in DIPs) of a cell subtree, using real Parley
+/// text measurement plus box padding, borders, gaps, and explicit dimensions.
+fn measure_subtree_max_content_width(
+    nodes: &HashMap<NodeId, SceneNode>,
+    node_id: NodeId,
+    has_fonts: bool,
+    font_cx: &mut FontContext,
+    layout_cx: &mut LayoutContext<ColorBrush>,
+) -> f32 {
+    let Some(node) = nodes.get(&node_id) else {
+        return 0.0;
+    };
+    if node.layout_props.pos == taffy::style::Position::Absolute {
+        return 0.0;
+    }
+    let margin_h = node.layout_props.margin.left + node.layout_props.margin.right;
+    let pad_h = node.layout_props.pad.left + node.layout_props.pad.right;
+    let border_h = node.paint_props.border_width.left + node.paint_props.border_width.right;
+    let explicit_w = if node.layout_props.width.into_raw().tag() == taffy::CompactLength::LENGTH_TAG
+    {
+        Some(node.layout_props.width.into_raw().value().max(0.0))
+    } else {
+        None
+    };
+    if let Some(w) = explicit_w {
+        return w + margin_h;
+    }
+    let min_w = if node.layout_props.min_width.into_raw().tag() == taffy::CompactLength::LENGTH_TAG
+    {
+        node.layout_props.min_width.into_raw().value().max(0.0)
+    } else {
+        0.0
+    };
+    let max_w = if node.layout_props.max_width.into_raw().tag() == taffy::CompactLength::LENGTH_TAG
+    {
+        Some(node.layout_props.max_width.into_raw().value().max(0.0))
+    } else {
+        None
+    };
+
+    let inner_w = match node.kind {
+        NodeKind::Text => {
+            let sz = measure_text_node(
+                node,
+                Size::NONE,
+                Size {
+                    width: AvailableSpace::MaxContent,
+                    height: AvailableSpace::MaxContent,
+                },
+                has_fonts,
+                font_cx,
+                layout_cx,
+            );
+            sz.width
+        }
+        NodeKind::TextEdit => {
+            let sz = measure_text_edit_node(
+                node,
+                Size::NONE,
+                Size {
+                    width: AvailableSpace::MaxContent,
+                    height: AvailableSpace::MaxContent,
+                },
+            );
+            sz.width
+        }
+        NodeKind::Image => node.image.as_ref().map_or(0.0, |img| img.width as f32),
+        NodeKind::Box | NodeKind::Scroll => {
+            let mut acc = 0.0f32;
+            let mut rel_count = 0usize;
+            let is_row = node.layout_props.dir == LayoutDir::Row && !node.layout_props.is_grid();
+            let gap = node.layout_props.col_gap.unwrap_or(node.layout_props.gap);
+            for &cid in &node.children {
+                if nodes
+                    .get(&cid)
+                    .is_none_or(|c| c.layout_props.pos == taffy::style::Position::Absolute)
+                {
+                    continue;
+                }
+                let cw =
+                    measure_subtree_max_content_width(nodes, cid, has_fonts, font_cx, layout_cx);
+                if is_row {
+                    if rel_count > 0 {
+                        acc += gap;
+                    }
+                    acc += cw;
+                    rel_count += 1;
+                } else {
+                    acc = acc.max(cw);
+                }
+            }
+            acc
+        }
+        NodeKind::Shape | NodeKind::Canvas | NodeKind::Layer => 0.0,
+    };
+
+    let mut total = (inner_w + pad_h + border_h).max(min_w);
+    if let Some(m) = max_w {
+        total = total.min(m);
+    }
+    total + margin_h
+}
+
+/// Resolve synchronized pixel track widths from column kinds, watermarks, and
+/// available inner width `avail_w`.
+fn distribute_synced_columns(
+    kinds: &[SyncColTrack],
+    watermarks: &[f32],
+    avail_w: f32,
+) -> Vec<f32> {
+    let n = kinds.len();
+    let mut widths = vec![0.0f32; n];
+    let mut sum_fixed_and_fit = 0.0f32;
+    let mut sum_flex_min = 0.0f32;
+    let mut flex_indices = Vec::new();
+
+    for (j, &kind) in kinds.iter().enumerate() {
+        match kind {
+            SyncColTrack::Fixed(px) => {
+                widths[j] = px;
+                sum_fixed_and_fit += px;
+            }
+            SyncColTrack::FitContent { min_px, max_px } => {
+                let mut desired = watermarks.get(j).copied().unwrap_or(0.0).ceil().max(min_px);
+                if let Some(m) = max_px {
+                    desired = desired.min(m.max(min_px));
+                }
+                widths[j] = desired;
+                sum_fixed_and_fit += desired;
+            }
+            SyncColTrack::Flex { min_px, .. } => {
+                widths[j] = min_px;
+                sum_flex_min += min_px;
+                flex_indices.push(j);
+            }
+        }
+    }
+
+    if sum_fixed_and_fit + sum_flex_min <= avail_w {
+        if !flex_indices.is_empty() {
+            // Water-filling: distribute remaining width by `fr` while honoring
+            // every flex column's `min_px`.
+            let mut remaining = (avail_w - sum_fixed_and_fit).max(0.0);
+            let mut active = flex_indices;
+            loop {
+                let total_fr: f32 = active
+                    .iter()
+                    .map(|&j| match kinds[j] {
+                        SyncColTrack::Flex { fr, .. } => fr,
+                        _ => 0.0,
+                    })
+                    .sum();
+                if total_fr <= 0.0 || active.is_empty() {
+                    break;
+                }
+                let mut locked_any = false;
+                active.retain(|&j| {
+                    if let SyncColTrack::Flex { min_px, fr } = kinds[j] {
+                        let share = remaining * (fr / total_fr);
+                        if share < min_px {
+                            widths[j] = min_px;
+                            remaining = (remaining - min_px).max(0.0);
+                            locked_any = true;
+                            return false;
+                        }
+                    }
+                    true
+                });
+                if !locked_any {
+                    for &j in &active {
+                        if let SyncColTrack::Flex { min_px, fr } = kinds[j] {
+                            widths[j] = (remaining * (fr / total_fr)).max(min_px);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    } else {
+        // Narrow container: lock flex columns at `min_px` and shrink only the
+        // slack above `min_px` on `FitContent` columns proportionally.
+        let excess = (sum_fixed_and_fit + sum_flex_min) - avail_w;
+        let shrinkable: f32 = kinds
+            .iter()
+            .enumerate()
+            .filter_map(|(j, k)| match *k {
+                SyncColTrack::FitContent { min_px, .. } => Some((widths[j] - min_px).max(0.0)),
+                _ => None,
+            })
+            .sum();
+        if shrinkable > 0.0 {
+            let keep_ratio = (1.0 - (excess / shrinkable).min(1.0)).max(0.0);
+            for (j, k) in kinds.iter().enumerate() {
+                if let SyncColTrack::FitContent { min_px, .. } = *k {
+                    let slack = (widths[j] - min_px).max(0.0);
+                    widths[j] = (min_px + slack * keep_ratio).floor().max(min_px);
+                }
+            }
+        }
+    }
+    widths
+}
+
+/// Synchronize content-fitting grid columns across header + mounted rows inside
+/// every `layout-grid-sync="true"` container. Returns `true` if any grid's
+/// tracks were rewritten and a second Taffy pass is needed.
+#[allow(clippy::too_many_arguments)]
+fn resolve_synced_grid_columns(
+    taffy: &mut TaffyTree<Option<NodeId>>,
+    id_map: &HashMap<NodeId, taffy::NodeId>,
+    nodes: &HashMap<NodeId, SceneNode>,
+    has_fonts: bool,
+    font_cx: &mut FontContext,
+    layout_cx: &mut LayoutContext<ColorBrush>,
+    synced_grids: &mut HashMap<NodeId, SyncedGridState>,
+    scale: f32,
+    font_rev: u64,
+) -> bool {
+    synced_grids.retain(|id, _| nodes.contains_key(id));
+    let mut scopes: Vec<NodeId> = id_map
+        .keys()
+        .copied()
+        .filter(|id| nodes.get(id).is_some_and(|n| n.layout_props.grid_sync))
+        .collect();
+    if scopes.is_empty() {
+        return false;
+    }
+    scopes.sort_unstable();
+
+    let mut any_changed = false;
+    for scope_id in scopes {
+        let Some(&scope_tid) = id_map.get(&scope_id) else {
+            continue;
+        };
+        let Ok(scope_layout) = taffy.layout(scope_tid) else {
+            continue;
+        };
+        let avail_w = scope_layout.content_box_width().max(0.0);
+        if avail_w <= 0.0 {
+            continue;
+        }
+
+        let mut grid_rows = Vec::new();
+        collect_synced_grid_rows(nodes, id_map, scope_id, true, &mut grid_rows);
+        if grid_rows.is_empty() {
+            continue;
+        }
+
+        let ref_template = &nodes[&grid_rows[0]].layout_props.grid_tracks;
+        let flat_tracks = expand_grid_tracks(ref_template);
+        if flat_tracks.is_empty() {
+            continue;
+        }
+        let kinds: Vec<SyncColTrack> = flat_tracks
+            .iter()
+            .map(|&t| classify_sync_track(t, avail_w))
+            .collect();
+        if !kinds
+            .iter()
+            .any(|k| matches!(k, SyncColTrack::FitContent { .. }))
+        {
+            continue;
+        }
+
+        let matching_rows: Vec<NodeId> = grid_rows
+            .into_iter()
+            .filter(|id| {
+                nodes
+                    .get(id)
+                    .is_some_and(|n| &n.layout_props.grid_tracks == ref_template)
+            })
+            .collect();
+        if matching_rows.is_empty() {
+            continue;
+        }
+
+        let num_cols = kinds.len();
+        let mut measured = vec![0.0f32; num_cols];
+        for &row_id in &matching_rows {
+            let Some(row_node) = nodes.get(&row_id) else {
+                continue;
+            };
+            for (j, &cell_id) in row_node.children.iter().take(num_cols).enumerate() {
+                if matches!(kinds[j], SyncColTrack::FitContent { .. }) {
+                    let w = measure_subtree_max_content_width(
+                        nodes, cell_id, has_fonts, font_cx, layout_cx,
+                    );
+                    measured[j] = measured[j].max(w);
+                }
+            }
+        }
+
+        let spec_hash = hash_sync_spec(&flat_tracks, scale, font_rev);
+        let state = synced_grids.entry(scope_id).or_default();
+        if state.spec_hash != spec_hash || state.watermarks.len() != num_cols {
+            state.spec_hash = spec_hash;
+            state.watermarks = vec![0.0; num_cols];
+        }
+        for j in 0..num_cols {
+            if matches!(kinds[j], SyncColTrack::FitContent { .. }) {
+                state.watermarks[j] = state.watermarks[j].max(measured[j]);
+            }
+        }
+
+        let resolved = distribute_synced_columns(&kinds, &state.watermarks, avail_w);
+        let locked_tracks: Vec<taffy::style::GridTemplateComponent<String>> = resolved
+            .iter()
+            .map(|&w| taffy::style_helpers::length(w))
+            .collect();
+
+        for row_id in matching_rows {
+            if let Some(&tid) = id_map.get(&row_id)
+                && let Ok(mut style) = taffy.style(tid).cloned()
+            {
+                style.grid_template_columns = locked_tracks.clone();
+                let _ = taffy.set_style(tid, style);
+                any_changed = true;
+            }
+        }
+    }
+    any_changed
+}
+
 /// `taffy` measure function for scene leaves (text, text-edit, and fixed boxes).
 fn measure_scene_node(
     nodes: &HashMap<NodeId, SceneNode>,
@@ -9417,5 +10056,362 @@ mod state_paint_tests {
 
         scene.set_attr(id, "overflow", "hidden");
         assert!(scene.node(id).unwrap().paint_props.clip);
+    }
+
+    #[test]
+    fn synced_grid_columns_fit_pills_align_header_and_rows_and_clamp_narrow() {
+        let mut scene = Scene::new();
+        let viewport = NodeId(1);
+        let header = NodeId(2);
+        let h0 = NodeId(3);
+        let h0_t = NodeId(4);
+        let h1 = NodeId(5);
+        let h1_t = NodeId(6);
+        let h2 = NodeId(7);
+        let h2_t = NodeId(8);
+
+        let row0 = NodeId(10);
+        let r0_c0 = NodeId(11);
+        let r0_c0_t = NodeId(12);
+        let r0_c1 = NodeId(13);
+        let r0_c1_pill = NodeId(14);
+        let r0_c1_t = NodeId(15);
+        let r0_c2 = NodeId(16);
+        let r0_c2_t = NodeId(17);
+
+        let row1 = NodeId(20);
+        let r1_c0 = NodeId(21);
+        let r1_c0_t = NodeId(22);
+        let r1_c1 = NodeId(23);
+        let r1_c1_pill = NodeId(24);
+        let r1_c1_t = NodeId(25);
+        let r1_c2 = NodeId(26);
+        let r1_c2_t = NodeId(27);
+
+        let tracks = "minmax(80px,1fr) minmax(40px,max-content) minmax(40px,max-content)";
+        scene.create_node(viewport, NodeKind::Scroll);
+        scene.set_attr(viewport, "scroll-axis", "y");
+        scene.set_attr(viewport, "scrollbar-mode", "hidden");
+        scene.set_attr(viewport, "layout-dir", "column");
+        scene.set_attr(viewport, "layout-w", "100%");
+        scene.set_attr(viewport, "layout-h", "100%");
+        scene.set_attr(viewport, "layout-grid-sync", "true");
+
+        for &grid_row in &[header, row0, row1] {
+            scene.create_node(grid_row, NodeKind::Box);
+            scene.set_attr(grid_row, "layout-display", "grid");
+            scene.set_attr(grid_row, "layout-grid-tracks", tracks);
+            scene.set_attr(grid_row, "layout-w", "100%");
+            scene.set_attr(grid_row, "layout-h", "32");
+        }
+
+        let make_text = |s: &mut Scene, id: NodeId, txt: &str| {
+            s.create_node(id, NodeKind::Text);
+            s.set_attr(id, "font-size", "14");
+            s.set_attr(id, "text-wrap", "ellipsis");
+            s.set_text(id, txt);
+        };
+        let make_cell = |s: &mut Scene, cell: NodeId, pad: &str| {
+            s.create_node(cell, NodeKind::Box);
+            s.set_attr(cell, "layout-dir", "row");
+            s.set_attr(cell, "layout-pad", pad);
+            s.set_attr(cell, "layout-min-w", "0");
+        };
+
+        make_cell(&mut scene, h0, "0,8");
+        make_text(&mut scene, h0_t, "File");
+        scene.set_children(h0, &[h0_t]);
+        make_cell(&mut scene, h1, "0,4");
+        make_text(&mut scene, h1_t, "Type");
+        scene.set_children(h1, &[h1_t]);
+        make_cell(&mut scene, h2, "0,4");
+        make_text(&mut scene, h2_t, "Rows");
+        scene.set_children(h2, &[h2_t]);
+        scene.set_children(header, &[h0, h1, h2]);
+
+        // Row 0 has a wide pill ("Shipments Manifest") that must fit untruncated.
+        make_cell(&mut scene, r0_c0, "0,8");
+        make_text(&mut scene, r0_c0_t, "orders_2026.csv");
+        scene.set_children(r0_c0, &[r0_c0_t]);
+        make_cell(&mut scene, r0_c1, "0,4");
+        scene.create_node(r0_c1_pill, NodeKind::Box);
+        scene.set_attr(r0_c1_pill, "layout-pad", "2,8");
+        scene.set_attr(r0_c1_pill, "fill", "#DFF6DDFF");
+        scene.set_attr(r0_c1_pill, "radius", "10");
+        make_text(&mut scene, r0_c1_t, "Shipments Manifest");
+        scene.set_children(r0_c1_pill, &[r0_c1_t]);
+        scene.set_children(r0_c1, &[r0_c1_pill]);
+        make_cell(&mut scene, r0_c2, "0,4");
+        make_text(&mut scene, r0_c2_t, "12,500");
+        scene.set_children(r0_c2, &[r0_c2_t]);
+        scene.set_children(row0, &[r0_c0, r0_c1, r0_c2]);
+
+        // Row 1 has a shorter pill ("Rates"); its column must stay aligned with row 0 + header.
+        make_cell(&mut scene, r1_c0, "0,8");
+        make_text(&mut scene, r1_c0_t, "rates.csv");
+        scene.set_children(r1_c0, &[r1_c0_t]);
+        make_cell(&mut scene, r1_c1, "0,4");
+        scene.create_node(r1_c1_pill, NodeKind::Box);
+        scene.set_attr(r1_c1_pill, "layout-pad", "2,8");
+        scene.set_attr(r1_c1_pill, "fill", "#DFF6DDFF");
+        scene.set_attr(r1_c1_pill, "radius", "10");
+        make_text(&mut scene, r1_c1_t, "Rates");
+        scene.set_children(r1_c1_pill, &[r1_c1_t]);
+        scene.set_children(r1_c1, &[r1_c1_pill]);
+        make_cell(&mut scene, r1_c2, "0,4");
+        make_text(&mut scene, r1_c2_t, "64");
+        scene.set_children(r1_c2, &[r1_c2_t]);
+        scene.set_children(row1, &[r1_c0, r1_c1, r1_c2]);
+
+        scene.set_children(viewport, &[header, row0, row1]);
+        scene.set_root(Some(viewport));
+        scene.layout(600.0, 200.0, 1.0);
+
+        // Header and both rows share bit-identical column origins and widths.
+        let h1_rect = scene.node(h1).unwrap().abs_rect;
+        let r0_c1_rect = scene.node(r0_c1).unwrap().abs_rect;
+        let r1_c1_rect = scene.node(r1_c1).unwrap().abs_rect;
+        assert!((h1_rect.x0 - r0_c1_rect.x0).abs() < 0.01);
+        assert!((h1_rect.width() - r0_c1_rect.width()).abs() < 0.01);
+        assert!((r0_c1_rect.x0 - r1_c1_rect.x0).abs() < 0.01);
+        assert!((r0_c1_rect.width() - r1_c1_rect.width()).abs() < 0.01);
+
+        // Col 1 expanded to fit the wide pill without truncation.
+        let pill_w = scene.node(r0_c1_pill).unwrap().abs_rect.width();
+        assert!(r0_c1_rect.width() >= pill_w + 8.0 - 0.5);
+        assert!(scene.node(r0_c1_t).unwrap().cached_display_text.is_none());
+
+        // Virtual scroll stability: removing row 0 keeps col 1 width via watermark.
+        let wide_col1_w = r0_c1_rect.width();
+        scene.set_children(viewport, &[header, row1]);
+        scene.layout(600.0, 200.0, 1.0);
+        assert!((scene.node(h1).unwrap().abs_rect.width() - wide_col1_w).abs() < 0.01);
+
+        // Narrow viewport clamps fit-content columns cleanly without exceeding 200 DIP.
+        scene.layout(200.0, 200.0, 1.0);
+        let h2_narrow = scene.node(h2).unwrap().abs_rect;
+        assert!(h2_narrow.x1 <= 200.5, "narrow table stays within viewport: {h2_narrow:?}");
+    }
+
+    #[test]
+    fn ellipsized_pill_tightens_to_hug_truncated_text_without_right_gap() {
+        let mut scene = Scene::new();
+        let row = NodeId(1);
+        let pill = NodeId(2);
+        let text = NodeId(3);
+
+        scene.create_node(row, NodeKind::Box);
+        scene.set_attr(row, "layout-dir", "row");
+        scene.set_attr(row, "layout-w", "88");
+        scene.set_attr(row, "layout-h", "32");
+        scene.set_attr(row, "layout-justify", "start");
+
+        scene.create_node(pill, NodeKind::Box);
+        scene.set_attr(pill, "layout-pad", "2,8");
+        scene.set_attr(pill, "fill", "#DFF6DDFF");
+        scene.set_attr(pill, "radius", "10");
+        scene.set_attr(pill, "layout-min-w", "0");
+
+        scene.create_node(text, NodeKind::Text);
+        scene.set_attr(text, "font-size", "14");
+        scene.set_attr(text, "text-wrap", "ellipsis");
+        scene.set_attr(text, "layout-min-w", "0");
+        scene.set_text(text, "WWWWWWWWWWWWWWWWWWWW");
+
+        scene.set_children(pill, &[text]);
+        scene.set_children(row, &[pill]);
+        scene.set_root(Some(row));
+        scene.layout(88.0, 32.0, 1.0);
+
+        let t_node = scene.node(text).unwrap();
+        let p_node = scene.node(pill).unwrap();
+        if t_node.cached_display_text.is_some() {
+            let rendered_w = t_node
+                .cached_text_layout
+                .as_ref()
+                .map_or(0.0, |l| l.full_width().max(l.width()).ceil());
+            // Pill hugs truncated text with exact 8px left + 8px right padding.
+            assert!(
+                (p_node.abs_rect.width() - f64::from(rendered_w + 16.0)).abs() <= 1.0,
+                "pill width {} should hug truncated text {} + 16",
+                p_node.abs_rect.width(),
+                rendered_w
+            );
+        }
+    }
+
+    #[test]
+    fn viewport_fit_scroll_inside_window_frame_constrains_canvas_and_scrolls_forms() {
+        let mut scene = Scene::new();
+        let frame = NodeId(1);
+        let main_col = NodeId(2);
+        let scroll = NodeId(3);
+        let status = NodeId(4);
+        let app_root = NodeId(5);
+        let tabs = NodeId(6);
+        let tab_panel = NodeId(7);
+        let split = NodeId(8);
+        let left_pane = NodeId(9);
+        let canvas = NodeId(10);
+        let footer = NodeId(11);
+        let right_pane = NodeId(12);
+        let list_scroll = NodeId(13);
+        let list_tall_child = NodeId(14);
+
+        scene.create_node(frame, NodeKind::Box);
+        scene.set_attr(frame, "layout-dir", "stack");
+        scene.set_attr(frame, "layout-w", "100%");
+        scene.set_attr(frame, "layout-h", "100%");
+
+        scene.create_node(main_col, NodeKind::Box);
+        scene.set_attr(main_col, "layout-dir", "column");
+        scene.set_attr(main_col, "layout-w", "100%");
+        scene.set_attr(main_col, "layout-h", "100%");
+
+        scene.create_node(scroll, NodeKind::Scroll);
+        scene.set_attr(scroll, "scroll-axis", "y");
+        scene.set_attr(scroll, "layout-dir", "column");
+        scene.set_attr(scroll, "layout-w", "100%");
+        scene.set_attr(scroll, "layout-grow", "1");
+        scene.set_attr(scroll, "layout-min-h", "0");
+        scene.set_attr(scroll, "layout-viewport-fit", "true");
+
+        scene.create_node(status, NodeKind::Box);
+        scene.set_attr(status, "layout-w", "100%");
+        scene.set_attr(status, "layout-h", "24");
+        scene.set_attr(status, "layout-shrink", "0");
+
+        scene.create_node(app_root, NodeKind::Box);
+        scene.set_attr(app_root, "layout-dir", "column");
+        scene.set_attr(app_root, "layout-w", "100%");
+
+        scene.create_node(tabs, NodeKind::Box);
+        scene.set_attr(tabs, "layout-dir", "column");
+        scene.set_attr(tabs, "layout-w", "100%");
+
+        scene.create_node(tab_panel, NodeKind::Box);
+        scene.set_attr(tab_panel, "layout-dir", "column");
+        scene.set_attr(tab_panel, "layout-w", "100%");
+
+        scene.create_node(split, NodeKind::Box);
+        scene.set_attr(split, "layout-dir", "row");
+        scene.set_attr(split, "layout-align", "stretch");
+        scene.set_attr(split, "layout-w", "100%");
+        scene.set_attr(split, "layout-grow", "1");
+        scene.set_attr(split, "layout-min-h", "0");
+
+        scene.create_node(left_pane, NodeKind::Box);
+        scene.set_attr(left_pane, "layout-dir", "column");
+        scene.set_attr(left_pane, "layout-grow", "1");
+        scene.set_attr(left_pane, "layout-min-h", "0");
+
+        scene.create_node(canvas, NodeKind::Canvas);
+        scene.set_attr(canvas, "layout-w", "100%");
+        scene.set_attr(canvas, "layout-grow", "1");
+        scene.set_attr(canvas, "layout-min-h", "0");
+
+        scene.create_node(footer, NodeKind::Box);
+        scene.set_attr(footer, "layout-w", "100%");
+        scene.set_attr(footer, "layout-h", "22");
+        scene.set_attr(footer, "layout-shrink", "0");
+
+        scene.create_node(right_pane, NodeKind::Box);
+        scene.set_attr(right_pane, "layout-dir", "column");
+        scene.set_attr(right_pane, "layout-w", "300");
+        scene.set_attr(right_pane, "layout-min-h", "0");
+
+        scene.create_node(list_scroll, NodeKind::Scroll);
+        scene.set_attr(list_scroll, "scroll-axis", "y");
+        scene.set_attr(list_scroll, "layout-w", "100%");
+        scene.set_attr(list_scroll, "layout-grow", "1");
+        scene.set_attr(list_scroll, "layout-min-h", "0");
+
+        // 2000 DIP tall inner list content must stay inside `list_scroll`, NOT blow out `scroll` or `canvas`.
+        scene.create_node(list_tall_child, NodeKind::Box);
+        scene.set_attr(list_tall_child, "layout-w", "100%");
+        scene.set_attr(list_tall_child, "layout-h", "2000");
+
+        scene.set_children(list_scroll, &[list_tall_child]);
+        scene.set_children(right_pane, &[list_scroll]);
+        scene.set_children(left_pane, &[canvas, footer]);
+        scene.set_children(split, &[left_pane, right_pane]);
+        scene.set_children(tab_panel, &[split]);
+        scene.set_children(tabs, &[tab_panel]);
+        scene.set_children(app_root, &[tabs]);
+        scene.set_children(scroll, &[app_root]);
+        scene.set_children(main_col, &[scroll, status]);
+        scene.set_children(frame, &[main_col]);
+        scene.set_root(Some(frame));
+        scene.layout(1280.0, 720.0, 1.0);
+
+        // Outer window scroll has 696 DIP (720 - 24 status bar) and ZERO vertical overflow.
+        let scroll_rect = scene.node(scroll).unwrap().abs_rect;
+        assert!((scroll_rect.height() - 696.0).abs() < 0.5);
+        assert_eq!(Scene::scroll_max_offsets(scene.node(scroll).unwrap()).1, 0.0);
+
+        // Canvas and micro-footer fit completely inside the visible 696 DIP workspace.
+        let canvas_rect = scene.node(canvas).unwrap().abs_rect;
+        let footer_rect = scene.node(footer).unwrap().abs_rect;
+        assert!((canvas_rect.height() - 674.0).abs() < 0.5);
+        assert!((footer_rect.y1 - 696.0).abs() < 0.5);
+
+        // Inner list scrolls the 2000 DIP content independently.
+        assert!(Scene::scroll_max_offsets(scene.node(list_scroll).unwrap()).1 > 1000.0);
+
+        // Switching to a tall non-filling form page inside the same window-frame still scrolls via `scroll`.
+        let form = NodeId(20);
+        let card = NodeId(21);
+        scene.create_node(form, NodeKind::Box);
+        scene.set_attr(form, "layout-dir", "column");
+        scene.set_attr(form, "layout-w", "100%");
+        scene.create_node(card, NodeKind::Box);
+        scene.set_attr(card, "layout-w", "100%");
+        scene.set_attr(card, "layout-h", "1400");
+        scene.set_children(form, &[card]);
+        scene.set_children(scroll, &[form]);
+        scene.layout(1280.0, 720.0, 1.0);
+        assert!(
+            Scene::scroll_max_offsets(scene.node(scroll).unwrap()).1 > 600.0,
+            "non-filling tall form must still scroll via window-scroll"
+        );
+    }
+
+    #[test]
+    fn stack_justify_center_horizontally_centers_fixed_child() {
+        let mut scene = Scene::new();
+        let thumb = NodeId(1);
+        let dot = NodeId(2);
+        scene.create_node(thumb, NodeKind::Box);
+        scene.set_attr(thumb, "layout-dir", "stack");
+        scene.set_attr(thumb, "layout-align", "center");
+        scene.set_attr(thumb, "layout-justify", "center");
+        scene.set_attr(thumb, "layout-w", "22");
+        scene.set_attr(thumb, "layout-h", "22");
+        scene.set_attr(thumb, "border-width", "1");
+
+        scene.create_node(dot, NodeKind::Shape);
+        scene.set_attr(dot, "layout-w", "12");
+        scene.set_attr(dot, "layout-h", "12");
+
+        scene.set_children(thumb, &[dot]);
+        scene.set_root(Some(thumb));
+        scene.layout(100.0, 100.0, 1.0);
+
+        let thumb_rect = scene.node(thumb).unwrap().abs_rect;
+        let dot_rect = scene.node(dot).unwrap().abs_rect;
+        assert!((thumb_rect.width() - 22.0).abs() < 0.01);
+        assert!((thumb_rect.height() - 22.0).abs() < 0.01);
+        assert!(
+            (dot_rect.center().x - thumb_rect.center().x).abs() < 0.01,
+            "dot center x ({}) must equal thumb center x ({})",
+            dot_rect.center().x,
+            thumb_rect.center().x
+        );
+        assert!(
+            (dot_rect.center().y - thumb_rect.center().y).abs() < 0.01,
+            "dot center y ({}) must equal thumb center y ({})",
+            dot_rect.center().y,
+            thumb_rect.center().y
+        );
     }
 }

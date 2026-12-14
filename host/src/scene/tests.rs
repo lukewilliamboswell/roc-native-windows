@@ -1876,10 +1876,20 @@ fn spec_pinch_wheel_and_drag_drive_a_canvas_like_real_input() {
     );
     assert!(!host.scene().has_active_transitions());
 
-    // Ctrl+wheel away from the user zooms in further about the pointer.
+    // Ctrl+wheel away from the user starts a smooth zoom-in animation about
+    // the pointer and settles to `("end", "wheel")` once its frames complete.
     host.spec_wheel(canvas, (0.5, 0.5), (0.0, -48.0), true)
         .unwrap();
+    assert!(host.scene().has_active_transitions());
+    let mut now = host.now_ms();
+    while host.scene_mut().step_transitions(now) {
+        now += 16;
+        host.collect_scene_events();
+        assert!(now < 10_000, "wheel zoom settled");
+    }
+    host.collect_scene_events();
     let wheel = viewport_changes(&mut host);
+    assert_eq!(wheel.first().map(|c| c.0.as_str()), Some("begin"));
     let (phase, _, _, zoomed, source) = wheel.last().unwrap().clone();
     assert_eq!((phase.as_str(), source.as_str()), ("end", "wheel"));
     assert!(zoomed > scale, "{wheel:?}");

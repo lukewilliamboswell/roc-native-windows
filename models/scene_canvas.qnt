@@ -406,8 +406,8 @@ module scene_canvas {
     else match new { | NoMark => [] | SomeMark(m) => [MarkFocus(m)] }
 
   /// Cache compatibility of the world-layer raster cache: same content, size and DPI,
-  /// same 2x bucket, and either the exact raster scale (pan) or a live zoom
-  /// gesture (scaled composite).
+  /// exact scale at rest, or within two 2x buckets (4x live scale ratio) during a live
+  /// zoom gesture (scaled composite).
   pure def cacheUsable(cached: CacheState, cur: CacheKey, live: bool): bool =
     match cached {
       | NoCache => false
@@ -415,8 +415,11 @@ module scene_canvas {
           k.contentRev == cur.contentRev
             and k.size == cur.size
             and k.dpi == cur.dpi
-            and scaleBucket(k.level) == scaleBucket(cur.level)
-            and (k.level == cur.level or live)
+            and (
+              (k.level == cur.level and scaleBucket(k.level) == scaleBucket(cur.level))
+                or (live and scaleBucket(k.level) - scaleBucket(cur.level) >= -2
+                    and scaleBucket(k.level) - scaleBucket(cur.level) <= 2)
+            )
     }
 
   /// Current shown marks.
@@ -1138,8 +1141,9 @@ module scene_canvas {
   }
 
   /// The cached `Pixmap` is composited only when content, size and DPI match
-  /// and the scale is in the same 2x bucket, exact at rest; a cache is never
-  /// newer than the content.
+  /// A composited cache matches the current content, size and DPI, exact at
+  /// rest or within two 2x buckets while live; a cache is never newer than the
+  /// content.
   val invCacheValidity: bool = all {
     match lastPaint {
       | NoPaint => true
@@ -1150,8 +1154,11 @@ module scene_canvas {
                 k.contentRev == p.current.contentRev
                   and k.size == p.current.size
                   and k.dpi == p.current.dpi
-                  and scaleBucket(k.level) == scaleBucket(p.current.level)
-                  and (p.live or k.level == p.current.level)
+                  and (
+                    (k.level == p.current.level and scaleBucket(k.level) == scaleBucket(p.current.level))
+                      or (p.live and scaleBucket(k.level) - scaleBucket(p.current.level) >= -2
+                          and scaleBucket(k.level) - scaleBucket(p.current.level) <= 2)
+                  )
           }
     },
     match cache { | NoCache => true | Cached(k) => k.contentRev <= contentRev },

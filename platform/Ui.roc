@@ -169,7 +169,10 @@ Ui := [].{
 					shrink: 1.0,
 					min_h: Px(0.0),
 				},
-				extra_attrs: [Engine.attr("spec-kind", "window-scroll")],
+				extra_attrs: [
+					Engine.attr("spec-kind", "window-scroll"),
+					Engine.attr("layout-viewport-fit", "true"),
+				],
 			},
 			[content],
 		)
@@ -1846,16 +1849,28 @@ Ui := [].{
 	tab_list : List(Choice) -> List(Tab(ctx))
 	tab_list = |choices| fresh_map(choices, |choice| Ui.tab(choice.key, Engine.const(choice.label)))
 
-	## How a report column chooses its width.
-	ColumnWidth : [Auto, Fixed(U32), Fill, Weighted(U32)]
+	## How a report column chooses its width (`FitContent` sizes to heading + cells across rows).
+	ColumnWidth : [Auto, FitContent, Fixed(U32), Fill, Weighted(U32)]
 
-	## A report column. Fixed widths are in device-independent pixels.
+	## Font choice for table/grid cells (`Default` body UI font, system `Monospace`,
+	## or a packaged `.ttf`/`.otf` face from the app's assets directory).
+	CellFont : FluentCollections.CellFont
+
+	## Per-column font override (`Inherit` uses the table's `cell_font`).
+	ColumnFont : FluentCollections.ColumnFont
+
+	## A report column. Widths, `min_width`, and optional `max_width` (`0` = uncapped)
+	## are in device-independent pixels. Set `font` to override the table's
+	## `cell_font` for this column while keeping column headers in the standard UI font.
 	Column := {
 		key : Str,
 		heading : Str,
 		width : ColumnWidth ?? Auto,
+		min_width : U32 ?? 20,
+		max_width : U32 ?? 0,
 		align : [Start, Center, End] ?? Start,
 		numerals : [Proportional, Tabular] ?? Proportional,
+		font : ColumnFont ?? Inherit,
 	}
 
 	## Semantic tone for a report cell's text or pill badge.
@@ -1901,6 +1916,7 @@ Ui := [].{
 		visible_rows : U32 ?? 8,
 		height : ControlHeight ?? AutoRows,
 		density : Density ?? Standard,
+		cell_font : CellFont ?? Default,
 		label_visibility : LabelVisibility ?? Visible,
 	}
 
@@ -1930,6 +1946,7 @@ Ui := [].{
 				visible_rows: props.visible_rows,
 				height: props.height,
 				density: props.density,
+				cell_font: props.cell_font,
 				extra_attrs: [Engine.attr("label-visibility", label_visibility_word(props.label_visibility))],
 			},
 			items,
@@ -1940,7 +1957,7 @@ Ui := [].{
 	ListRowProps := { key : Str, icon : CommandIcon ?? NoIcon }
 
 	## Props for `Ui.list_cell`.
-	ListCellProps := { tone : SemanticTone ?? Primary, presentation : CellPresentation ?? Plain }
+	ListCellProps := { tone : SemanticTone ?? Primary, presentation : CellPresentation ?? Plain, tooltip : Str ?? "" }
 
 	## A non-selectable section header row inside a `Ui.list_view`.
 	list_group : Str, { key : Str } -> ListItem
@@ -1952,7 +1969,7 @@ Ui := [].{
 
 	## One cell in a `Ui.list_view` row or `Ui.tree_grid` node.
 	list_cell : Str, ListCellProps -> ListCell
-	list_cell = |value, props| FluentCollections.ListCell.{ text: value, tone: props.tone, presentation: props.presentation }
+	list_cell = |value, props| FluentCollections.ListCell.{ text: value, tone: props.tone, presentation: props.presentation, tooltip: props.tooltip }
 
 	## Opaque controller for a pure-Roc virtualized `Ui.data_grid`. Hold one in
 	## an `Engine.cell(Ui.GridController.init({}))` inside your store.
@@ -2148,6 +2165,7 @@ Ui := [].{
 		visible_rows : U32 ?? 8,
 		height : ControlHeight ?? AutoRows,
 		density : Density ?? Standard,
+		cell_font : CellFont ?? Default,
 		label_visibility : LabelVisibility ?? Visible,
 	}
 
@@ -2168,6 +2186,7 @@ Ui := [].{
 			visible_rows: props.visible_rows,
 			height: props.height,
 			density: props.density,
+			cell_font: props.cell_font,
 			extra_attrs: [Engine.attr("label-visibility", label_visibility_word(props.label_visibility))],
 		},
 		nodes,
@@ -2825,8 +2844,11 @@ fluent_list_column = |column| FluentCollections.Column.{
 	key: column.key,
 	heading: column.heading,
 	width: column.width,
+	min_width: column.min_width,
+	max_width: column.max_width,
 	align: column.align,
 	numerals: column.numerals,
+	font: column.font,
 }
 
 fluent_grid_column : Ui.Column, Bool -> FluentDataGrid.GridColumn
@@ -2836,6 +2858,7 @@ fluent_grid_column = |column, sortable| FluentDataGrid.GridColumn.{
 	width: column.width,
 	align: column.align,
 	numerals: column.numerals,
+	font: column.font,
 	sortable,
 }
 
@@ -2898,6 +2921,7 @@ expect {
 column_width_word : Ui.ColumnWidth -> Str
 column_width_word = |width| match width {
 	Auto => "auto"
+	FitContent => "fit-content"
 	Fixed(dip) => dip.to_str()
 	Fill => "fill"
 	Weighted(weight) => "fill:${weight.max(1).to_str()}"
@@ -2936,12 +2960,13 @@ cell_presentation_word = |presentation| match presentation {
 expect {
 	actual = [
 		column_width_word(Auto),
+		column_width_word(FitContent),
 		column_width_word(Fixed(120)),
 		column_width_word(Fill),
 		column_width_word(Weighted(3)),
 		column_width_word(Weighted(0)),
 	]
-	actual == ["auto", "120", "fill", "fill:3", "fill:1"]
+	actual == ["auto", "fit-content", "120", "fill", "fill:3", "fill:1"]
 }
 
 ## Row density attributes encode Compact, Standard, and Comfortable.
@@ -4648,4 +4673,56 @@ expect {
 		ui_wire_contains(default_bytes, "unbounded"),
 	]
 		== List.repeat(True, 11)
+}
+
+## `Ui.Column` forwards `font: Monospace` and `Ui.list_view` forwards `cell_font: PackagedFont(...)`.
+expect {
+	col : Ui.Column
+	col = { key: "delta", heading: "Delta", width: FitContent, align: End, numerals: Tabular, font: Monospace }
+	fc = fluent_list_column(col)
+	gc = fluent_grid_column(col, Bool.True)
+	lv_bytes = ui_mount_wire_bytes(
+		|| Engine.state(
+			NoSelection,
+			|local| Ui.list_view(
+				{
+					label: Engine.const("Figures"),
+					columns: [
+						{ key: "label", heading: "Label", width: Fill },
+						col,
+					],
+					selected: local.signal(),
+					on_select: local.set_value(|_, next| next),
+				},
+				Engine.const([
+					Ui.list_row({ key: "r1" }, [Ui.list_cell("Total", {}), Ui.list_cell("$12.50", {})]),
+				]),
+			),
+		),
+	)
+	packaged_bytes = ui_mount_wire_bytes(
+		|| Engine.state(
+			NoSelection,
+			|local| Ui.list_view(
+				{
+					label: Engine.const("Figures"),
+					columns: [
+						{ key: "label", heading: "Label", width: Fill },
+						{ key: "amount", heading: "Amount", width: FitContent, align: End, numerals: Tabular },
+					],
+					selected: local.signal(),
+					on_select: local.set_value(|_, next| next),
+					cell_font: PackagedFont({ asset: "fonts/FiraCode-Regular.ttf", family: "Fira Code" }),
+				},
+				Engine.const([
+					Ui.list_row({ key: "r1" }, [Ui.list_cell("Total", {}), Ui.list_cell("12.50", {})]),
+				]),
+			),
+		),
+	)
+	fc.font == Monospace
+		and gc.font == Monospace
+		and ui_wire_contains(lv_bytes, "monospace")
+		and ui_wire_contains(packaged_bytes, "fonts/FiraCode-Regular.ttf")
+		and ui_wire_contains(packaged_bytes, "Fira Code")
 }

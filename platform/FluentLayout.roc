@@ -198,10 +198,16 @@ FluentLayout := [].{
 	TextTone : [PrimaryText, SecondaryText, AccentText, PositiveText, WarningText, CriticalText]
 
 	## A static TrueType (.ttf) or OpenType CFF (.otf) face in the app's assets directory.
+	## `size_scale_pct` optionally adjusts optical font size as a percentage of the active
+	## `text-style` size (default `100`, e.g. `92` to optically match a larger x-height
+	## monospace face to the UI font across all densities).
 	PackagedFontProps := {
 		asset : Str,
 		family : Str,
 		face : [Regular, Bold, Italic, BoldItalic] ?? Regular,
+		size_scale_pct : U16 ?? 100,
+	}.{
+		is_eq : _
 	}
 
 	## Typography for a label. The role supplies size and the Windows fallback.
@@ -1552,19 +1558,34 @@ text_width_attrs = |props|
 text_font_attrs : FluentLayout.TextFont -> List(Attr(ctx))
 text_font_attrs = |font| match font {
 	SystemFont => []
-	PackagedFont(packaged) => [
-		Engine.attr("font-asset", packaged.asset),
-		Engine.attr("font-family", packaged.family),
-		Engine.attr(
-			"font-face",
-			match packaged.face {
-				Regular => "regular"
-				Bold => "bold"
-				Italic => "italic"
-				BoldItalic => "bold-italic"
-			},
-		),
-	]
+	PackagedFont(packaged) => {
+		var $attrs = [
+			Engine.attr("font-asset", packaged.asset),
+			Engine.attr("font-family", packaged.family),
+			Engine.attr(
+				"font-face",
+				match packaged.face {
+					Regular => "regular"
+					Bold => "bold"
+					Italic => "italic"
+					BoldItalic => "bold-italic"
+				},
+			),
+		]
+		if packaged.size_scale_pct != 100 {
+			$attrs = $attrs.append(Engine.attr("font-size-scale", format_size_scale_pct(packaged.size_scale_pct)))
+		}
+		$attrs
+	}
+}
+
+format_size_scale_pct : U16 -> Str
+format_size_scale_pct = |pct| {
+	clamped = pct.max(50).min(200)
+	whole = clamped // 100
+	rem = clamped % 100
+	rem_str = if (rem < 10) "0${rem.to_str()}" else rem.to_str()
+	"${whole.to_str()}.${rem_str}"
 }
 
 scroll_view_static_attrs : {} -> List(Attr(ctx))

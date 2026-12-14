@@ -158,24 +158,136 @@ fn ctrl_wheel_zooms_about_the_pointer_within_the_zoom_range() {
         ..Modifiers::default()
     };
     // Plain wheel does not zoom.
+    s.set_now_ms(0);
     s.wheel(20.0, 20.0, 0.0, -48.0, Modifiers::default());
     assert_eq!(preview(&s), (0.0, 0.0, 1.0));
+
+    // Ctrl+wheel starts a smooth zoom animation toward exp(0.2) anchored at (20, 20).
     s.wheel(20.0, 20.0, 0.0, -48.0, ctrl);
+    assert!(s.has_active_transitions(), "wheel zoom animates smoothly");
+    let (tx0, ty0, scale0) = preview(&s);
+    assert!(scale0 > 1.0 && scale0 < 0.2f64.exp());
+    assert!((20.0 * scale0 + tx0 - 20.0).abs() < 1e-9);
+    assert!((20.0 * scale0 + ty0 - 20.0).abs() < 1e-9);
+
+    let mut now = 0u64;
+    while s.step_transitions(now) {
+        let (tx, ty, scale) = preview(&s);
+        // The point under the pointer stays locked on every animation frame.
+        assert!((20.0 * scale + tx - 20.0).abs() < 1e-6);
+        assert!((20.0 * scale + ty - 20.0).abs() < 1e-6);
+        now += 16;
+        assert!(now < 5_000, "wheel zoom settled within 5s");
+    }
     let (tx, ty, scale) = preview(&s);
     assert!((scale - 0.2f64.exp()).abs() < 1e-9);
-    // The point under the pointer stays put.
     assert!((20.0 * scale + tx - 20.0).abs() < 1e-9);
     assert!((20.0 * scale + ty - 20.0).abs() < 1e-9);
     let reported = changes(&mut s);
-    assert_eq!(
-        phases(&reported),
-        [ViewportPhase::Begin, ViewportPhase::End]
-    );
-    assert_eq!(reported[1].source, GestureSource::Wheel);
+    assert_eq!(reported.first().unwrap().phase, ViewportPhase::Begin);
+    assert_eq!(reported.last().unwrap().phase, ViewportPhase::End);
+    assert!(reported.iter().all(|c| c.source == GestureSource::Wheel));
+
+    // Rapid wheel ticks coalesce into one gesture and clamp to zoom:1..2.
     for _ in 0..10 {
+        now += 16;
+        s.set_now_ms(now);
         s.wheel(20.0, 20.0, 0.0, -48.0, ctrl);
     }
+    while s.step_transitions(now) {
+        now += 16;
+        assert!(now < 10_000);
+    }
     assert_eq!(preview(&s).2, 2.0, "clamped to zoom:1..2");
+    let burst = changes(&mut s);
+    assert_eq!(
+        burst.iter().filter(|c| c.phase == ViewportPhase::Begin).count(),
+        1,
+        "rapid wheel burst emits one Begin"
+    );
+    assert_eq!(
+        burst.iter().filter(|c| c.phase == ViewportPhase::End).count(),
+        1,
+        "rapid wheel burst emits one End after settling"
+    );
+}
+
+#[test]
+fn wheel_zoom_reverses_cleanly_and_honors_reduced_motion() {
+    // Short +1 / -1 reversal returns cleanly to exact 1.0x.
+    let mut s = scene("pan;zoom:1..8;wheel:zoom");
+    s.set_now_ms(0);
+    s.wheel(40.0, 40.0, 0.0, -48.0, Modifiers::default());
+    s.set_now_ms(16);
+    s.wheel(40.0, 40.0, 0.0, 48.0, Modifiers::default());
+    let mut now = 16u64;
+    while s.step_transitions(now) {
+        now += 16;
+        assert!(now < 5_000);
+    }
+    assert!((preview(&s).2 - 1.0).abs() < 1e-9);
+
+    // Reversing against a large zoom-in backlog pivots immediately downward.
+    s.set_now_ms(now);
+    for _ in 0..8 {
+        s.wheel(40.0, 40.0, 0.0, -48.0, Modifiers::default());
+    }
+    let scale_before_reverse = preview(&s).2;
+    now += 16;
+    s.set_now_ms(now);
+    s.wheel(40.0, 40.0, 0.0, 48.0, Modifiers::default());
+    assert!(
+        preview(&s).2 < scale_before_reverse,
+        "reversing wheel pivots immediately"
+    );
+
+    // Reduced motion jumps in one discrete step without animating.
+    let mut r = scene("pan;zoom:1..8;wheel:zoom");
+    r.set_reduced_motion(true);
+    r.set_now_ms(0);
+    r.wheel(20.0, 20.0, 0.0, -48.0, Modifiers::default());
+    assert!(!r.has_active_transitions());
+    assert!((preview(&r).2 - 0.2f64.exp()).abs() < 1e-9);
+    let reported = changes(&mut r);
+    assert_eq!(phases(&reported), [ViewportPhase::Begin, ViewportPhase::End]);
+}
+
+#[test]
+fn wheel_zoom_converges_promptly_with_large_projected_world_coordinates() {
+    // Projected geographic worlds sit millions of units away from (0, 0);
+    // convergence must measure screen-space drift at the visible center,
+    // not the world origin.
+    let mut s = Scene::new();
+    s.create_node(CANVAS, NodeKind::Canvas);
+    for (k, v) in [
+        ("layout-w", "1000"),
+        ("layout-h", "600"),
+        ("canvas-world", "12000000,-5500000,5500000,4500000"),
+        ("canvas-fit", "contain"),
+        ("canvas-y", "up"),
+        ("canvas-interaction", "pan;zoom:1..64;bounds:clamp;wheel:zoom"),
+    ] {
+        s.set_attr(CANVAS, k, v);
+    }
+    s.set_root(Some(CANVAS));
+    s.layout(1000.0, 600.0, 1.0);
+    assert_eq!(
+        preview(&s),
+        (0.0, 0.0, 1.0),
+        "setting canvas-world + bounds:clamp before first layout must preserve Viewport::REST"
+    );
+
+    s.set_now_ms(0);
+    for i in 0..6u64 {
+        s.set_now_ms(i * 16);
+        s.wheel(600.0, 350.0, 0.0, -48.0, Modifiers::default());
+    }
+    let mut now = 80u64;
+    while s.step_transitions(now) {
+        now += 16;
+        assert!(now < 450, "large-origin wheel zoom must settle promptly (still running at {now}ms)");
+    }
+    assert!((preview(&s).2 - (6.0 * 0.2f64).exp()).abs() < 1e-6);
 }
 
 #[test]
@@ -238,5 +350,49 @@ fn bounds_clamp_keeps_the_world_in_view() {
         preview(&s),
         (0.0, 0.0, 1.0),
         "the world already fills the box"
+    );
+}
+
+#[test]
+fn bounds_clamp_before_first_layout_preserves_rest_for_negative_y_up_world() {
+    let mut s = Scene::new();
+    s.create_node(CANVAS, NodeKind::Canvas);
+    for (k, v) in [
+        ("layout-w", "1080"),
+        ("layout-h", "821"),
+        ("canvas-world", "-2064157.6,-5306986.4,4771620.4,4488377.4"),
+        ("canvas-fit", "contain"),
+        ("canvas-y", "up"),
+        ("canvas-interaction", "pan;bounds:clamp;zoom:1..256;wheel:zoom;inertia"),
+    ] {
+        s.set_attr(CANVAS, k, v);
+    }
+    s.set_root(Some(CANVAS));
+    // Before layout runs, content_rect is empty — rest viewport must not drift.
+    assert_eq!(preview(&s), (0.0, 0.0, 1.0));
+    s.layout(1080.0, 821.0, 1.0);
+    assert_eq!(preview(&s), (0.0, 0.0, 1.0));
+
+    let xf = s.node(CANVAS).unwrap().canvas_transform();
+    let top_world = xf.world_to_dip * kurbo::Point::new(0.0, -818_609.0);
+    let bottom_world = xf.world_to_dip * kurbo::Point::new(0.0, -5_306_986.4);
+    let north_pt = xf.world_to_dip * kurbo::Point::new(1_176_309.0, -1_171_999.0);
+    let south_pt = xf.world_to_dip * kurbo::Point::new(1_287_504.0, -4_763_684.0);
+    assert!(top_world.y.abs() < 1e-3, "top edge at y=0, got {}", top_world.y);
+    assert!(
+        (bottom_world.y - 821.0).abs() < 1e-3,
+        "bottom edge at y=821, got {}",
+        bottom_world.y
+    );
+    // North point (~7.9% down) and south point (~87.9% down) both sit well inside 0..821.
+    assert!(
+        (north_pt.y / 821.0 - 0.0787).abs() < 0.005,
+        "north point ratio {}",
+        north_pt.y / 821.0
+    );
+    assert!(
+        (south_pt.y / 821.0 - 0.879).abs() < 0.005,
+        "south point ratio {}",
+        south_pt.y / 821.0
     );
 }

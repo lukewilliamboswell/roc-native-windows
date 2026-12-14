@@ -1363,6 +1363,7 @@ fn paint_canvas_layers(
     let content = canvas.content_rect();
     let radius = canvas.effective_radius();
     let canvas_transform = canvas.canvas_transform();
+    let rest_transform = canvas.rest_canvas_transform();
     let use_cache = canvas.canvas_props.cache;
     let live = canvas
         .viewport_state()
@@ -1412,6 +1413,7 @@ fn paint_canvas_layers(
             live,
             canvas_to_device: transform,
             transform: canvas_transform,
+            rest_transform,
             content,
             clip_rect,
             allow_pan_shift,
@@ -1435,9 +1437,24 @@ fn paint_canvas_layers(
     };
     match composite {
         Some(composite) => {
-            ctx.set_transform(composite.transform);
-            ctx.set_paint(composite.image);
-            ctx.fill_rect(&composite.rect);
+            let clipped = composite.clip_rect.is_some();
+            if let Some(cr) = composite.clip_rect {
+                ctx.set_transform(transform);
+                ctx.push_clip_layer(&rounded_rect_path(cr, 0.0));
+            }
+            if let Some(base) = composite.base {
+                ctx.set_transform(base.transform);
+                ctx.set_paint(base.image);
+                for rect in &base.rects {
+                    ctx.fill_rect(rect);
+                }
+            }
+            ctx.set_transform(composite.primary.transform);
+            ctx.set_paint(composite.primary.image);
+            ctx.fill_rect(&composite.primary.rect);
+            if clipped {
+                ctx.pop_layer();
+            }
             paint_world_hover_overlay(ctx, resources, scene, &world, &target);
         }
         None => paint_layer_list(ctx, resources, scene, &world, &target, LayerPass::Full),

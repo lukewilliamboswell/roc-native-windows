@@ -1418,6 +1418,7 @@ Dashboard := [].{
 		recent_keys : Signal(ctx, List(Str)) ?? Engine.const([]),
 		placeholder : Str ?? "Type a command or search...",
 		empty_text : Str ?? "No matching commands",
+		shortcut_key : Str ?? "k",
 		shortcut_hint : Str ?? "Ctrl+K",
 		register_shortcut : Bool ?? Bool.True,
 	}
@@ -1527,13 +1528,20 @@ Dashboard := [].{
 		fresh_map(sorted, |entry| entry.cmd)
 	}
 
-	## True when `key_ev` is the `Ctrl+K` command-palette toggle shortcut.
-	is_palette_toggle_key : Primitive.KeyEvent -> Bool
-	is_palette_toggle_key = |key_ev|
-		(key_ev.key == "k" or key_ev.key == "K")
+	## True when `key_ev` matches `Ctrl+<shortcut_key>` (case-insensitive ASCII,
+	## without Alt or Meta).
+	is_palette_shortcut_key : Str, Primitive.KeyEvent -> Bool
+	is_palette_shortcut_key = |shortcut_key, key_ev|
+		!shortcut_key.is_empty()
+			and ascii_lower_bytes(key_ev.key) == ascii_lower_bytes(shortcut_key)
 			and key_ev.mods.ctrl
 			and !key_ev.mods.alt
 			and !key_ev.mods.meta
+
+	## True when `key_ev` is the `Ctrl+K` command-palette toggle shortcut.
+	is_palette_toggle_key : Primitive.KeyEvent -> Bool
+	is_palette_toggle_key = |key_ev|
+		Dashboard.is_palette_shortcut_key("k", key_ev)
 
 	## Whether a key press inside an open [Dashboard.command_palette] should
 	## close the palette (`Enter` with results, `Escape` on an empty query, or
@@ -1544,14 +1552,15 @@ Dashboard := [].{
 			or (key_ev.key == "Enter" and count > 0)
 			or (key_ev.key == "Escape" and query.is_empty())
 
-	## Modal fuzzy-search command palette toggled by `Ctrl+K` (when
-	## `register_shortcut` is `True`), with keyboard result navigation and live
-	## screen-reader result-count announcements (`a11y-announce`).
+	## Modal fuzzy-search command palette toggled by `Ctrl+<shortcut_key>`
+	## (default `Ctrl+K`, when `register_shortcut` is `True`), with keyboard
+	## result navigation and live screen-reader result-count announcements
+	## (`a11y-announce`).
 	command_palette : CommandPaletteProps(ctx) -> Elem(ctx)
 		where [ctx.outside_rows : () -> Engine.OutsideRows(ctx)]
 	command_palette = |props| {
 		shortcut_hook = if props.register_shortcut {
-			toggle_chord = Engine.Chord.plain("k").with_ctrl()
+			toggle_chord = Engine.Chord.plain(props.shortcut_key).with_ctrl()
 			on_doc_key = props.on_open_change.from_payload_by(props.open, |is_open, _| !is_open)
 			Primitive.static_box(
 				{
@@ -1614,13 +1623,13 @@ Dashboard := [].{
 					.also(on_open_l.from_payload_by(Engine.const({}), |_, _| Bool.False))
 
 				on_key_local = local.set_value_by(
-					count_sig,
-					|s, count, ev| match ev {
-						Ok(key_ev) if props.register_shortcut and Dashboard.is_palette_toggle_key(key_ev) => { query: "", active: 0 }
+					{ count: count_sig, is_open: open_l }.Engine.Signal,
+					|s, { count, is_open }, ev| match ev {
+						Ok(key_ev) if props.register_shortcut and Dashboard.is_palette_shortcut_key(props.shortcut_key, key_ev) => { query: "", active: 0 }
 						Ok(key_ev) if key_ev.key == "ArrowDown" and count > 0 => { ..s, active: (s.active + 1) % count }
 						Ok(key_ev) if key_ev.key == "ArrowUp" and count > 0 => { ..s, active: if (s.active == 0) count - 1 else s.active - 1 }
 						Ok(key_ev) if key_ev.key == "Escape" and !s.query.is_empty() => { query: "", active: 0 }
-						Ok(key_ev) if key_ev.key == "Enter" and count > 0 => { query: "", active: 0 }
+						Ok(key_ev) if key_ev.key == "Enter" and (!is_open or count > 0) => { query: "", active: 0 }
 						_ => s
 					},
 				)
@@ -1638,20 +1647,20 @@ Dashboard := [].{
 				on_key_close = on_open_l.from_payload_by(
 					{ query: query_sig, count: count_sig }.Engine.Signal,
 					|{ query, count }, ev| match ev {
-						Ok(key_ev) if Dashboard.palette_key_closes(props.register_shortcut, query, count, key_ev) => Bool.False
+						Ok(key_ev) if (props.register_shortcut and Dashboard.is_palette_shortcut_key(props.shortcut_key, key_ev)) or (key_ev.key == "Enter" and count > 0) or (key_ev.key == "Escape" and query.is_empty()) => Bool.False
 						_ => Bool.True
 					},
 				)
 				on_palette_key = local.set_value(
 					|s, ev| match ev {
-						Ok(key_ev) if props.register_shortcut and Dashboard.is_palette_toggle_key(key_ev) => { query: "", active: 0 }
+						Ok(key_ev) if props.register_shortcut and Dashboard.is_palette_shortcut_key(props.shortcut_key, key_ev) => { query: "", active: 0 }
 						_ => s
 					},
 				).also(
 					on_open_l.from_payload_by(
 						Engine.const({}),
 						|_, ev| match ev {
-							Ok(key_ev) if props.register_shortcut and Dashboard.is_palette_toggle_key(key_ev) => Bool.False
+							Ok(key_ev) if props.register_shortcut and Dashboard.is_palette_shortcut_key(props.shortcut_key, key_ev) => Bool.False
 							_ => Bool.True
 						},
 					),
@@ -1680,7 +1689,8 @@ Dashboard := [].{
 							layout: Primitive.Layout.{ grow: 1.0, min_w: Px(0.0), min_h_token: "@size.control-h" },
 							a11y: Primitive.A11y.{ role: Role(TextInput), name: "Command palette search" },
 							on_input,
-							on_key_down: Handle(on_key_exec.also(on_key_close).also(on_key_local)),
+							on_key_down: Handle(on_key_close.also(on_key_exec).also(on_key_local)),
+							extra_attrs: [Engine.attr("spec-kind", "text-field")],
 						}),
 						keycap_pill("Esc"),
 					],
@@ -1758,7 +1768,10 @@ Dashboard := [].{
 												[
 													Primitive.static_text(
 														it.map(|r| r.cmd.title),
-														{ style: Primitive.TextPaint.{ text_style: "body", text_tone: "primary", wrap: Ellipsis } },
+														{
+															style: Primitive.TextPaint.{ text_style: "body", text_tone: "primary", wrap: Ellipsis },
+															extra_attrs: [Engine.attr("spec-kind", "text")],
+														},
 													),
 													Engine.when(
 														it.map(|r| !r.cmd.subtitle.is_empty()),
