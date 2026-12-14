@@ -667,6 +667,11 @@ test_traces! = |roc| {
 	if !(Path.is_file!(Path.utf8("${star_trace_platform}/main.roc")) ?? Bool.False) {
 		return Err(MissingStarTrace)
 	}
+	# The suites' own expects first: they check the recordings pinned beside
+	# each suite, the incomplete and unreadable ones among them.
+	for suite in ["tests/star/observatory/pump.roc", "tests/star/observatory/effects.roc", "examples/starter/tests/star/trace.roc"] {
+		step!(roc, ["test", suite])?
+	}
 	cmd_tool!("x86_64-windows-gnu")?
 	for example in examples {
 		spec_tool!(roc, "examples/${example}", ["test", "--validate"], "")?

@@ -1,0 +1,17 @@
+{"recording":{"version":1,"records":69,"lost":0,"ended":1,"rows":16,"meta":{"app":"Reading List","app_build":"fx64-c6439a546804bb6a","detail":"debug","driver":"live","full_buffer":"drop","host_build":"0.1.0","host_os":"windows","payload_encoding":"json","payloads":"hashed","trace_version":"2"}}}
+{"seq":2,"scope":"app","name":"reading_list.changed","value":"{\"len\":34,\"hash\":\"85643b98394c6daf\"}"}
+{"seq":3,"scope":"host","name":"turn","value":null}
+{"seq":14,"scope":"host","name":"turn","value":null}
+{"seq":22,"scope":"host","name":"turn","value":null}
+{"seq":26,"scope":"app","name":"reading_list.action","value":"{\"len\":19,\"hash\":\"8d121d65f878e782\"}"}
+{"seq":27,"scope":"app","name":"reading_list.changed","value":"{\"len\":45,\"hash\":\"7df5ad9881a98a9e\"}"}
+{"seq":28,"scope":"host","name":"turn","value":null}
+{"seq":33,"scope":"host","name":"turn","value":null}
+{"seq":41,"scope":"host","name":"turn","value":null}
+{"seq":45,"scope":"host","name":"turn","value":null}
+{"seq":53,"scope":"host","name":"turn","value":null}
+{"seq":57,"scope":"app","name":"reading_list.action","value":"{\"len\":19,\"hash\":\"338a252ff37b579b\"}"}
+{"seq":58,"scope":"app","name":"reading_list.changed","value":"{\"len\":57,\"hash\":\"c3d0f69522545f98\"}"}
+{"seq":59,"scope":"host","name":"turn","value":null}
+{"seq":64,"scope":"host","name":"turn","value":null}
+{"seq":69,"scope":"host","name":"run.end","value":null}

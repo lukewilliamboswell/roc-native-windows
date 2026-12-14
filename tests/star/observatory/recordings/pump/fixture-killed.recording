@@ -1,0 +1,10 @@
+{"recording":{"version":1,"records":14,"lost":0,"ended":0,"rows":9,"meta":{"app":"trace-fixture","app_build":"fx64-34d7e3586fdf730a","detail":"debug","driver":"live","full_buffer":"drop","host_build":"0.1.0","host_os":"windows","payload_encoding":"json","payloads":"full","trace_version":"2"}}}
+{"seq":1,"name":"turn","phase":"begin","outcome":null,"kind":"mount","pending":null,"private_turns":null,"effects_idle":null,"unsynced":null,"batch_open":null,"flush":null,"in_flight":null,"ending":null}
+{"seq":2,"name":"turn","phase":"end","outcome":"applied","kind":null,"pending":null,"private_turns":null,"effects_idle":null,"unsynced":null,"batch_open":null,"flush":null,"in_flight":null,"ending":null}
+{"seq":3,"name":"pump.disarm","phase":"point","outcome":null,"kind":null,"pending":0,"private_turns":0,"effects_idle":1,"unsynced":0,"batch_open":0,"flush":null,"in_flight":null,"ending":null}
+{"seq":4,"name":"pump.arm","phase":"point","outcome":"armed","kind":null,"pending":null,"private_turns":null,"effects_idle":null,"unsynced":null,"batch_open":null,"flush":null,"in_flight":null,"ending":null}
+{"seq":5,"name":"event.queued","phase":"point","outcome":"direct","kind":null,"pending":null,"private_turns":null,"effects_idle":null,"unsynced":null,"batch_open":null,"flush":null,"in_flight":null,"ending":null}
+{"seq":6,"name":"event.taken","phase":"point","outcome":"queue","kind":null,"pending":null,"private_turns":null,"effects_idle":null,"unsynced":null,"batch_open":null,"flush":null,"in_flight":null,"ending":null}
+{"seq":7,"name":"turn","phase":"begin","outcome":null,"kind":"event","pending":null,"private_turns":null,"effects_idle":null,"unsynced":null,"batch_open":null,"flush":null,"in_flight":null,"ending":null}
+{"seq":8,"name":"turn.returned","phase":"point","outcome":"ok","kind":null,"pending":null,"private_turns":null,"effects_idle":null,"unsynced":null,"batch_open":null,"flush":null,"in_flight":null,"ending":null}
+{"seq":14,"name":"turn","phase":"end","outcome":"applied","kind":null,"pending":null,"private_turns":null,"effects_idle":null,"unsynced":null,"batch_open":null,"flush":null,"in_flight":null,"ending":null}

@@ -491,8 +491,8 @@ The encoding is JSON, and `trace_meta.payload_encoding` says so in each
 capture. https://github.com/lukewilliamboswell/roc-cbor[roc-cbor]'s CBOR
 is the intended encoding once a Roc compiler bug that affects that
 package is fixed. No function of `Trace` names an encoding, so that
-change will not touch an app. A query or a suite that reads a payload
-should check `payload_encoding` first.
+change will not touch an app. A suite that reads a payload lists
+`payload_encoding` in its `needs`, and a query should check it first.
 
 The event's value is the user's data. It is kept only when the run
 records payloads: see xref:observatory.adoc#observatory-privacy[Privacy].
@@ -520,18 +520,38 @@ roc windows.roc -- test --validate
 ----
 PASS tests/specs\reading-list.scm
   Artifacts in C:\apps\starter\build\specs\reading-list-1a2b
-  trace host-effects: accepted, 1 rows
-  trace host-pump: accepted, 129 rows
-  trace trace: accepted, 34 rows
+  trace host-effects: accepted, 1 rows, reached 0 of 10 goals
+  trace host-pump: accepted, 129 rows, reached 0 of 7 goals
+  trace trace: accepted, 34 rows, reached 2 of 3 goals
 Executed 3 Win32 scenarios. 0 failed.
-Checked 3 recordings against 3 trace suites (host-effects, host-pump, trace): 9 accepted, 0 not accepted.
+Checked 3 recordings against 3 trace suites (host-effects, host-pump, trace): 9 accepted, 0 rejected, 0 incomplete, 0 unreadable, 0 not checked.
+  host-effects reached 0 of 10 goals; never reached: a job's answer is delivered; ...
+  host-pump reached 0 of 7 goals; never reached: the pump stops when idle; ...
+  trace reached 3 of 3 goals
 ----
 
-It exits with an error when a spec fails, or when a suite rejects a
-recording or cannot read it, and prints what the suite said: the rule a
-record broke, with the record. A run that did not end with `run.end` is
-rejected as unfinished, and one that lost records or kept no payloads a
-suite needs is unreadable.
+Each suite gives each recording one verdict, and only `accepted` passes:
+
+[cols="1,3",options="header"]
+|===
+|Verdict |Meaning
+
+|`accepted` |The recording is whole, it was made at settings the suite can use, and the run broke no rule.
+|`rejected` |The run broke a rule or held a record the machine refuses. The line names the rule, the record and the machine's state around it.
+|`incomplete` |The trace lost records, or the run wrote no `run.end`, as when its process is killed. The machine is not asked: `trace_integrity` decides this before any row is read. See xref:observatory.adoc#observatory-trace-complete[Check that a trace is whole].
+|`unreadable` |The run was recorded at a setting the suite's `needs` does not accept, such as `hashed` payloads for a suite that reads the app's values, or it holds a record this build does not know.
+|`not checked` |The suite gave no verdict: the run left no capture, or the query selected no rows.
+|===
+
+The command exits with an error when a spec fails or a check is not
+accepted. The summary counts each verdict, and the last line counts
+failed specs apart from checks, so a failed spec, a broken rule and a
+recording that is not whole can be told apart.
+
+A goal is a behavior a suite's machine looks for, such as "a running job
+is cancelled". The lines under the summary name the goals no accepted
+recording reached: those runs did not show that behavior, so they did not
+check the rules about it.
 
 A trace suite is a roc-star app `NAME.roc` with the query that selects
 its rows beside it as `queries/NAME.sql`. `test --validate` builds:
@@ -544,14 +564,18 @@ its rows beside it as `queries/NAME.sql`. `test --validate` builds:
 Each run records with the host's own steps (`detail` `debug`), which the
 pump's suite reads, full payloads and a buffer that waits. Each suite
 reads a copy of the capture under `trace/` in the run's artifact
-directory, with the rows it read beside it, so the capture itself stays
-as the host wrote it. Opening a capture creates SQLite's `-shm` and
+directory and saves the recording it checked beside it, as
+`trace/SUITE/recordings/0001-capture.recording`, so the capture itself
+stays as the host wrote it. The suite's `replay` and `show` commands
+repeat and print a verdict from that file. Opening a capture creates SQLite's `-shm` and
 `-wal` files beside it: validate a copy of one you want to keep
 unchanged.
 
 A spec that ends its run abnormally by design, such as one that crashes
 the page, fails as a spec. `--expect-failure` turns that around, so the
-recording of such a run can be checked:
+recording of such a run can be checked. It changes what a spec must do
+and nothing about the recording: a crash still writes `run.end`, and a
+recording that is `incomplete` is not accepted with the flag either.
 
 [source,powershell]
 ----
@@ -562,8 +586,22 @@ Each suite names its roc-star platform in its header, as every Roc app
 names its platform. The suites need a roc-star that has `validate`.
 Until a release has it, the host's suites and the starter's name
 `build/roc-star-trace/platform` in this checkout: copy a roc-star
-checkout's `platform` directory there. An app's suite reads each of the app's values into the app's own
-type with `Model.json_text`.
+checkout's `platform` directory there.
+
+A suite's `needs` lists the `trace_meta` settings its machine depends
+on, and a recording made at another setting is `unreadable`:
+
+[cols="1,2,3",options="header"]
+|===
+|Suite |Needs |Why
+
+|`pump.roc` |`trace_version` 2, `detail` `debug` |Most of the pump's records are debug records. A `boundary` run holds its turns without the events taken for them.
+|`effects.roc` |`trace_version` 2 |It reads boundary records and facts the host made, which every run holds at every setting.
+|The starter's `trace.roc` |`trace_version` 2, `payloads` `full`, `payload_encoding` `json` |It reads the app's values into the app's own types with the builtin `Json.parse`.
+|===
+
+Each lists `trace_version` because its decoder reads names, outcomes and
+endings as this version of the trace writes them.
 
 [#observatory-complete]
 == Check that a capture is complete

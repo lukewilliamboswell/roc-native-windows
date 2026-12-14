@@ -1,0 +1,17 @@
+{"recording":{"version":1,"records":26,"lost":0,"ended":1,"rows":16,"meta":{"app":"Reading List","app_build":"fx64-c6439a546804bb6a","detail":"boundary","driver":"live","full_buffer":"drop","host_build":"0.1.0","host_os":"windows","payload_encoding":"json","payloads":"full","trace_version":"2"}}}
+{"seq":2,"scope":"app","name":"reading_list.changed","value":"{\"count\":0,\"titles\":[],\"unread\":0}"}
+{"seq":3,"scope":"host","name":"turn","value":null}
+{"seq":5,"scope":"host","name":"turn","value":null}
+{"seq":7,"scope":"host","name":"turn","value":null}
+{"seq":9,"scope":"app","name":"reading_list.action","value":"{\"Add\":\"Roc guide\"}"}
+{"seq":10,"scope":"app","name":"reading_list.changed","value":"{\"count\":1,\"titles\":[\"Roc guide\"],\"unread\":1}"}
+{"seq":11,"scope":"host","name":"turn","value":null}
+{"seq":13,"scope":"host","name":"turn","value":null}
+{"seq":15,"scope":"host","name":"turn","value":null}
+{"seq":17,"scope":"host","name":"turn","value":null}
+{"seq":19,"scope":"host","name":"turn","value":null}
+{"seq":21,"scope":"app","name":"reading_list.action","value":"{\"Add\":\"API guide\"}"}
+{"seq":22,"scope":"app","name":"reading_list.changed","value":"{\"count\":2,\"titles\":[\"Roc guide\",\"API guide\"],\"unread\":2}"}
+{"seq":23,"scope":"host","name":"turn","value":null}
+{"seq":25,"scope":"host","name":"turn","value":null}
+{"seq":26,"scope":"host","name":"run.end","value":null}

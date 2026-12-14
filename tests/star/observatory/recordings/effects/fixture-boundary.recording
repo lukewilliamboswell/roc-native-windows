@@ -1,0 +1,13 @@
+{"recording":{"version":1,"records":28,"lost":0,"ended":1,"rows":12,"meta":{"app":"trace-fixture","app_build":"fx64-34d7e3586fdf730a","detail":"boundary","driver":"live","full_buffer":"drop","host_build":"0.1.0","host_os":"windows","payload_encoding":"json","payloads":"none","trace_version":"2"}}}
+{"seq":5,"name":"effect.requested","phase":"point","id":1,"outcome":null,"ending":null}
+{"seq":6,"name":"effect.queued","phase":"point","id":1,"outcome":null,"ending":null}
+{"seq":7,"name":"effect.run","phase":"begin","id":1,"outcome":null,"ending":null}
+{"seq":12,"name":"effect.cancelled","phase":"point","id":1,"outcome":null,"ending":null}
+{"seq":14,"name":"effect.run","phase":"end","id":1,"outcome":"cancelled","ending":null}
+{"seq":18,"name":"effect.requested","phase":"point","id":2,"outcome":null,"ending":null}
+{"seq":19,"name":"effect.queued","phase":"point","id":2,"outcome":null,"ending":null}
+{"seq":20,"name":"effect.run","phase":"begin","id":2,"outcome":null,"ending":null}
+{"seq":22,"name":"effect.run","phase":"end","id":2,"outcome":"ok","ending":null}
+{"seq":24,"name":"effect.answered","phase":"point","id":2,"outcome":"final","ending":null}
+{"seq":26,"name":"effect.delivered","phase":"point","id":2,"outcome":"final","ending":null}
+{"seq":28,"name":"run.end","phase":"point","id":0,"outcome":null,"ending":"exit"}

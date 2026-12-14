@@ -171,7 +171,8 @@ boundary cases. A passing campaign only covers the inputs it exercised.
 xref:observatory.adoc#observatory-trace[trace]: `effects.roc` for the
 effect lifecycle and `pump.roc` for the turn pump, with the rules of
 `models/effect_pool.qnt` and `models/host_pump.qnt`. `roc test` searches
-each machine's small world and checks the recordings pinned beside it.
+each machine's small world and checks the recordings pinned beside it,
+each one a `.recording` file as the suite's `validate` saved it.
 To check a host change, run every app's specs, record each run and
 check each recording against both machines and the app's own suite:
 
@@ -180,10 +181,11 @@ check each recording against both machines and the app's own suite:
 roc scripts/build.roc -- test-traces
 ----
 
-The task runs
+The task runs `roc test` on the three trace suites, then
 xref:observatory.adoc#observatory-trace-check[`test --validate`] in each
 app `test-native` runs, and stops at the first app with a failed spec or
-a recording that is not accepted. It needs a roc-star platform that has
+a recording that is not accepted: one a suite finds `rejected`,
+`incomplete` or `unreadable`. It needs a roc-star platform that has
 `validate` in `build/roc-star-trace/platform`. For one app, run
 `roc ../../cli/windows.roc -- test --validate` in its folder.
 
@@ -196,6 +198,15 @@ the host or the machine is wrong before changing either. A change that
 adds a crossing between the app and the host adds its trace record, and
 the record's row in
 xref:observatory.adoc#observatory-trace-records[What the trace records].
+
+To pin a recording, copy the file `validate` saved:
+`trace/SUITE/recordings/0001-capture.recording` in the run's artifact
+directory, which the command names for a recording it did not accept.
+Put it under the suite's `recordings/`, import it, add an `expect` on
+`Model.check_recording` and, for an accepted run, declare it in the
+suite's `examples`. Raise the `revision` of an example whose file you
+replace. When a machine comes to depend on a `trace_meta` setting, add
+the setting to its `needs`.
 
 === Check visualization correctness and growth
 

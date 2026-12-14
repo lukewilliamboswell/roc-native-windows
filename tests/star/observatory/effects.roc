@@ -6,15 +6,21 @@ app [target] { star: platform "../../../build/roc-star-trace/platform/main.roc" 
 #     roc test effects.roc
 #     roc build --fuzz effects.roc --output=effects.exe
 #     effects.exe validate CAPTURE.db --query-file=queries/effects.sql
+#     effects.exe show recordings/effects/http-cancel.recording
 #
-# `queries/effects.sql` selects a capture's rows, and each file
-# under `recordings/effects/` holds the rows of one run.
+# `queries/effects.sql` selects a capture's rows, and each file under
+# `recordings/effects/` is one run as `validate` saved it.
 
 import star.Fuzz
 import star.Model
-import "recordings/effects/http-cancel.jsonl" as http_cancel : List(U8)
-import "recordings/effects/http-simulated.jsonl" as http_simulated : List(U8)
-import "recordings/effects/workers-export.jsonl" as workers_export : List(U8)
+import "recordings/effects/http-cancel.recording" as http_cancel : List(U8)
+import "recordings/effects/http-simulated.recording" as http_simulated : List(U8)
+import "recordings/effects/workers-export.recording" as workers_export : List(U8)
+import "recordings/effects/fixture-boundary.recording" as fixture_boundary : List(U8)
+import "recordings/effects/fixture-killed.recording" as fixture_killed : List(U8)
+import "recordings/effects/fixture-exit-running.recording" as fixture_exit_running : List(U8)
+import "recordings/effects/fixture-page-crash.recording" as fixture_page_crash : List(U8)
+import "recordings/effects/terminal-workspace.recording" as terminal_workspace : List(U8)
 
 ## Whether an answer is an ask's last.
 Answer : [Final, Part]
@@ -385,47 +391,43 @@ checks = {
 }
 
 ## The columns `queries/effects.sql` selects.
-Row : { seq : U64, name : Str, phase : Str, id : U64, outcome : Try(Str, [Null]), ending : Try(Str, [Null]), lost : U64 }
+Row : { seq : U64, name : Str, phase : Str, id : U64, outcome : Try(Str, [Null]), ending : Try(Str, [Null]) }
 
-## A capture's rows as events. A record this build does not know is an
+## A recording's rows as events. A record this build does not know is an
 ## error, so a rule is never trusted over a run it half read.
-decode : List(U8) -> Try(List(Event), Str)
-decode = |bytes| {
-	rows : List(Row)
-	rows = Model.json_lines(bytes)?
-	Model.none_lost(rows, |row| row.lost)?
-	rows.map_try(
-		|row| match (row.name, row.phase, row.outcome) {
-			("effect.requested", _, _) => Ok(Requested(row.id))
-			("effect.queued", _, _) => Ok(Queued(row.id))
-			("effect.run", "begin", _) => Ok(RunBegan(row.id))
-			("effect.run", "end", Ok("cancelled")) => Ok(RunEnded(row.id, Stopped))
-			("effect.run", "end", Ok("evicted")) => Ok(RunEnded(row.id, Evicted))
-			("effect.run", "end", Ok("abandoned")) => Ok(RunEnded(row.id, Abandoned))
-			("effect.run", "end", Ok(_)) => Ok(RunEnded(row.id, Finished))
-			("effect.progress", _, _) => Ok(Progress(row.id))
-			("effect.completed", _, _) => Ok(Completed(row.id))
-			("effect.timed-out", _, _) => Ok(TimedOut(row.id))
-			("effect.answered", _, Ok("final")) => Ok(Answered(row.id, Final))
-			("effect.answered", _, Ok("progress")) => Ok(Answered(row.id, Part))
-			("effect.delivered", _, Ok("final")) => Ok(Delivered(row.id, Final))
-			("effect.delivered", _, Ok("progress")) => Ok(Delivered(row.id, Part))
-			("effect.cancelled", _, _) => Ok(Cancelled(row.id))
-			("effect.cancel-ignored", _, _) => Ok(CancelIgnored(row.id))
-			("spec.answer", _, Ok("answer")) => Ok(SpecAnswered(row.id, Answer))
-			("spec.answer", _, Ok("deadline")) => Ok(SpecAnswered(row.id, Deadline))
-			("spec.clock", _, _) => Ok(ClockMoved)
-			("run.end", _, _) => match row.ending {
-				Ok("exit") => Ok(Ended(Exit))
-				Ok("interrupted") => Ok(Ended(Interrupted))
-				Ok("error") => Ok(Ended(Error))
-				Ok("crash") => Ok(Ended(Crash))
-				_ => Err("row ${row.seq.to_str()}: run.end with no known ending")
-			}
-			_ => Err("row ${row.seq.to_str()}: not an effect record this build knows: ${row.name} ${row.phase}")
-		},
-	)
-}
+decode : { meta : Dict(Str, Str), rows : List(Row) } -> Try(List(Event), Str)
+decode = |{ meta: _, rows }| Model.map_rows(
+	rows,
+	|row| match (row.name, row.phase, row.outcome) {
+		("effect.requested", _, _) => Ok(Requested(row.id))
+		("effect.queued", _, _) => Ok(Queued(row.id))
+		("effect.run", "begin", _) => Ok(RunBegan(row.id))
+		("effect.run", "end", Ok("cancelled")) => Ok(RunEnded(row.id, Stopped))
+		("effect.run", "end", Ok("evicted")) => Ok(RunEnded(row.id, Evicted))
+		("effect.run", "end", Ok("abandoned")) => Ok(RunEnded(row.id, Abandoned))
+		("effect.run", "end", Ok(_)) => Ok(RunEnded(row.id, Finished))
+		("effect.progress", _, _) => Ok(Progress(row.id))
+		("effect.completed", _, _) => Ok(Completed(row.id))
+		("effect.timed-out", _, _) => Ok(TimedOut(row.id))
+		("effect.answered", _, Ok("final")) => Ok(Answered(row.id, Final))
+		("effect.answered", _, Ok("progress")) => Ok(Answered(row.id, Part))
+		("effect.delivered", _, Ok("final")) => Ok(Delivered(row.id, Final))
+		("effect.delivered", _, Ok("progress")) => Ok(Delivered(row.id, Part))
+		("effect.cancelled", _, _) => Ok(Cancelled(row.id))
+		("effect.cancel-ignored", _, _) => Ok(CancelIgnored(row.id))
+		("spec.answer", _, Ok("answer")) => Ok(SpecAnswered(row.id, Answer))
+		("spec.answer", _, Ok("deadline")) => Ok(SpecAnswered(row.id, Deadline))
+		("spec.clock", _, _) => Ok(ClockMoved)
+		("run.end", _, _) => match row.ending {
+			Ok("exit") => Ok(Ended(Exit))
+			Ok("interrupted") => Ok(Ended(Interrupted))
+			Ok("error") => Ok(Ended(Error))
+			Ok("crash") => Ok(Ended(Crash))
+			_ => Err("record ${row.seq.to_str()} is a run.end with no known ending")
+		}
+		_ => Err("record ${row.seq.to_str()} is not an effect record this build knows: ${row.name} ${row.phase}")
+	},
+)
 
 ## A job from request to delivery, pinned as events.
 expect Model.check_trace(machine, checks, [Requested(1), Queued(1), RunBegan(1), RunEnded(1, Finished), Answered(1, Final), Delivered(1, Final), Ended(Exit)]).is_accepted()
@@ -470,25 +472,72 @@ expect match Model.check_trace(machine, checks, [Requested(1)]) {
 	_ => Bool.False
 }
 
-## The recordings beside this file are accepted.
-accepted : List(U8) -> Try(Bool, Str)
-accepted = |bytes| Ok(Model.check_trace(machine, checks, decode(bytes)?).is_accepted())
-
-expect accepted(http_cancel) == Ok(Bool.True)
-
-expect accepted(workers_export) == Ok(Bool.True)
-
-expect accepted(http_simulated) == Ok(Bool.True)
-
-target = Model.trace_target({
+## What a recording is checked with.
+##
+## `needs` lists the one setting the machine depends on: the names,
+## outcomes and endings `decode` reads are those of trace version 2. Every
+## record the query selects is a boundary record, which the host writes at
+## both trace levels, and each carries only facts the host made, which it
+## writes at every payload setting. The rules hold of a spec run as of a
+## live one. So `detail`, `payloads` and `driver` are not listed.
+config : Model.TraceTarget(State, Event, Row)
+config = {
 	name: "effect lifecycle",
 	machine,
+	needs: [("trace_version", ["2"])],
 	decode,
 	allows,
 	finished: checks.finished,
 	examples: [
-		Fuzz.saved({ name: "an HTTP request replaced and cancelled", revision: "2", bytes: http_cancel }),
-		Fuzz.saved({ name: "two worker jobs", revision: "2", bytes: workers_export }),
-		Fuzz.saved({ name: "a spec answers a request and times another out", revision: "1", bytes: http_simulated }),
+		Fuzz.saved({ name: "an HTTP request replaced and cancelled", revision: "3", bytes: http_cancel }),
+		Fuzz.saved({ name: "two worker jobs", revision: "3", bytes: workers_export }),
+		Fuzz.saved({ name: "a spec answers a request and times another out", revision: "2", bytes: http_simulated }),
+		Fuzz.saved({ name: "a live run that cancels a running job", revision: "1", bytes: fixture_boundary }),
+		Fuzz.saved({ name: "a live run that exits with a job running", revision: "1", bytes: fixture_exit_running }),
+		Fuzz.saved({ name: "a live run whose page crashes with a job running", revision: "1", bytes: fixture_page_crash }),
+		Fuzz.saved({ name: "a spec that cancels asks already answered", revision: "1", bytes: terminal_workspace }),
 	],
-})
+}
+
+## Whether a recording is accepted and reaches exactly these goals.
+reaches : List(U8), List(Str) -> Bool
+reaches = |bytes, goals| match Model.check_recording(config, bytes) {
+	Accepted({ reached, .. }) => reached == goals
+	_ => Bool.False
+}
+
+## The recordings beside this file, pinned as they are: three spec runs and
+## the goals each reached.
+expect reaches(http_cancel, ["an ask is completed with no job", "a cancel reaches a live ask"])
+
+expect reaches(workers_export, ["a job's answer is delivered"])
+
+expect reaches(http_simulated, ["an ask is completed with no job", "a spec answers an ask", "an ask times out"])
+
+## A run nobody scripted, recorded at the `boundary` level with payloads
+## `none`: a job is cancelled while it runs and another delivers its answer.
+## The machine reads it as it reads a debug run, which is why `needs` lists
+## neither setting.
+expect reaches(fixture_boundary, ["a job's answer is delivered", "a cancel reaches a live ask", "a running job is cancelled"])
+
+## Three runs for the goals the others miss: a live run that exits while a
+## job waits behind another, a live run whose page crashes with a job
+## running, and the terminal workspace's spec, whose cancels find asks the
+## host had already answered. One goal is left that no recording of any
+## app's specs reaches, an answer queued before a cancel and delivered
+## after it, so `TARGET check` stays inconclusive.
+expect reaches(fixture_exit_running, ["a job's answer is delivered", "a job waits while another runs"])
+
+expect reaches(fixture_page_crash, ["the run crashes with a job running"])
+
+expect reaches(terminal_workspace, ["a job's answer is delivered", "an ask is completed with no job", "a cancel finds nothing live", "a job waits while another runs"])
+
+## A run whose process was killed with a job running wrote no end record.
+## The machine is not asked about it.
+expect Model.check_recording(config, fixture_killed) == Incomplete({ lost: 0, ended: Bool.False })
+
+## A recording made by a host with another vocabulary is refused before a
+## row is read.
+expect Model.check_recording({ ..config, needs: [("trace_version", ["3"])] }, http_cancel) == Unreadable("the recording's trace_version is \"2\", and this machine needs \"3\"")
+
+target = Model.trace_target(config)

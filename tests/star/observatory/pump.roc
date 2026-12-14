@@ -6,16 +6,21 @@ app [target] { star: platform "../../../build/roc-star-trace/platform/main.roc" 
 #     roc test pump.roc
 #     roc build --fuzz pump.roc --output=pump.exe
 #     pump.exe validate CAPTURE.db --query-file=queries/pump.sql
+#     pump.exe show recordings/pump/starter-live.recording
 #
 # `queries/pump.sql` selects a capture's rows, and each file under
-# `recordings/pump/` holds the rows of one run. The capture must be recorded
-# with `--host-observe-trace=debug`.
+# `recordings/pump/` is one run as `validate` saved it. The capture must be
+# recorded with `--host-observe-trace=debug`.
 
 import star.Fuzz
 import star.Model
-import "recordings/pump/http-simulated.jsonl" as http_simulated : List(U8)
-import "recordings/pump/starter-live.jsonl" as starter_live : List(U8)
-import "recordings/pump/workers-export.jsonl" as workers_export : List(U8)
+import "recordings/pump/http-simulated.recording" as http_simulated : List(U8)
+import "recordings/pump/starter-live.recording" as starter_live : List(U8)
+import "recordings/pump/workers-export.recording" as workers_export : List(U8)
+import "recordings/pump/starter-boundary.recording" as starter_boundary : List(U8)
+import "recordings/pump/fixture-killed.recording" as fixture_killed : List(U8)
+import "recordings/pump/fixture-page-crash.recording" as fixture_page_crash : List(U8)
+import "recordings/pump/window-tray.recording" as window_tray : List(U8)
 
 ## Where the pump took a turn's event from.
 Source : [Private, Opportunity, Queue, Input]
@@ -264,7 +269,8 @@ checks = {
 	finished: |state| state.ended,
 }
 
-## The columns `queries/pump.sql` selects.
+## The columns `queries/pump.sql` selects. A fact is NULL on the records
+## that do not carry it, and a JSON true or false arrives as 1 or 0.
 Row : {
 	seq : U64,
 	name : Str,
@@ -273,44 +279,33 @@ Row : {
 	kind : Try(Str, [Null]),
 	pending : Try(U64, [Null]),
 	private_turns : Try(U64, [Null]),
-	effects_idle : Try(U64, [Null]),
-	unsynced : Try(U64, [Null]),
-	batch_open : Try(U64, [Null]),
-	flush : Try(U64, [Null]),
-	in_flight : Try(U64, [Null]),
+	effects_idle : Try(Bool, [Null]),
+	unsynced : Try(Bool, [Null]),
+	batch_open : Try(Bool, [Null]),
+	flush : Try(Bool, [Null]),
+	in_flight : Try(Bool, [Null]),
 	ending : Try(Str, [Null]),
-	detail : Str,
-	lost : U64,
 }
 
-## A capture's rows as events. A record this build does not know, or a
-## capture without the debug records, is an error: the rules cannot be
-## trusted over a run half read.
-decode : List(U8) -> Try(List(Event), Str)
-decode = |bytes| {
-	rows : List(Row)
-	rows = Model.json_lines(bytes)?
-	Model.none_lost(rows, |row| row.lost)?
-	if rows.any(|row| row.detail != "debug") {
-		return Err("the capture holds no debug records: record it with --host-observe-trace=debug")
-	}
-	rows.map_try(event_of)
-}
+## A recording's rows as events. A record this build does not know is an
+## error: the rules cannot be trusted over a run half read.
+decode : { meta : Dict(Str, Str), rows : List(Row) } -> Try(List(Event), Str)
+decode = |{ meta: _, rows }| Model.map_rows(rows, event_of)
 
 event_of : Row -> Try(Event, Str)
 event_of = |row| {
-	unknown = Err("row ${row.seq.to_str()}: not a pump record this build knows: ${row.name} ${row.phase}")
+	unknown = Err("record ${row.seq.to_str()} is not a pump record this build knows: ${row.name} ${row.phase}")
 	match (row.name, row.phase, row.outcome) {
 		("spec.tick", _, _) => Ok(Ticked)
 		("effect.sent", _, _) => Ok(Sent)
 		("effect.drained", _, _) => Ok(Received)
 		("pump.arm", _, Ok("armed")) => Ok(Armed)
 		("pump.disarm", _, _) => match (row.pending, row.private_turns, row.effects_idle, row.unsynced, row.batch_open) {
-			(Ok(pending), Ok(private_turns), Ok(effects_idle), Ok(unsynced), Ok(batch_open)) => Ok(Disarmed({ pending, private_turns, effects_idle: effects_idle == 1, unsynced: unsynced == 1, batch_open: batch_open == 1 }))
+			(Ok(pending), Ok(private_turns), Ok(effects_idle), Ok(unsynced), Ok(batch_open)) => Ok(Disarmed({ pending, private_turns, effects_idle, unsynced, batch_open }))
 			_ => unknown
 		}
 		("pump.exit", _, _) => match (row.pending, row.in_flight) {
-			(Ok(pending), Ok(in_flight)) => Ok(Exited({ pending, in_flight: in_flight == 1 }))
+			(Ok(pending), Ok(in_flight)) => Ok(Exited({ pending, in_flight }))
 			_ => unknown
 		}
 		("event.queued", _, _) => Ok(Queued)
@@ -325,7 +320,7 @@ event_of = |row| {
 		("turn", "end", Ok("not-started")) => Ok(Finished(NotStarted))
 		("batch.open", _, _) => Ok(BatchOpened)
 		("batch.close", _, _) => match (row.flush, row.unsynced) {
-			(Ok(flush), Ok(unsynced)) => Ok(BatchClosed({ flush: flush == 1, unsynced: unsynced == 1 }))
+			(Ok(flush), Ok(unsynced)) => Ok(BatchClosed({ flush, unsynced }))
 			_ => unknown
 		}
 		("run.end", _, _) => match row.ending {
@@ -379,25 +374,81 @@ expect match Model.check_trace(machine, checks, [Queued, Queued, Taken(Queue), B
 	_ => Bool.False
 }
 
-## The recordings beside this file are accepted.
-accepted : List(U8) -> Try(Bool, Str)
-accepted = |bytes| Ok(Model.check_trace(machine, checks, decode(bytes)?).is_accepted())
-
-expect accepted(starter_live) == Ok(Bool.True)
-
-expect accepted(workers_export) == Ok(Bool.True)
-
-expect accepted(http_simulated) == Ok(Bool.True)
-
-target = Model.trace_target({
+## What a recording is checked with.
+##
+## `needs` lists the two settings the machine depends on. Most of the
+## pump's records are debug records: a run recorded at `boundary` holds its
+## turns and its end and none of the arming, queueing, taking and batching,
+## so the rules would be asked about half a run. And the names, outcomes
+## and endings `event_of` reads are those of trace version 2. The machine reads only facts the host made, which it writes at every
+## payload setting, and the rules hold of a spec run as of a live one, so
+## `payloads` and `driver` are not listed.
+config : Model.TraceTarget(State, Event, Row)
+config = {
 	name: "turn pump",
 	machine,
+	needs: [("trace_version", ["2"]), ("detail", ["debug"])],
 	decode,
 	allows,
 	finished: checks.finished,
 	examples: [
-		Fuzz.saved({ name: "a live run of the starter", revision: "2", bytes: starter_live }),
-		Fuzz.saved({ name: "two worker jobs in a spec", revision: "2", bytes: workers_export }),
-		Fuzz.saved({ name: "simulated answers and virtual time in a spec", revision: "1", bytes: http_simulated }),
+		Fuzz.saved({ name: "a live run of the starter", revision: "3", bytes: starter_live }),
+		Fuzz.saved({ name: "two worker jobs in a spec", revision: "3", bytes: workers_export }),
+		Fuzz.saved({ name: "simulated answers and virtual time in a spec", revision: "2", bytes: http_simulated }),
+		Fuzz.saved({ name: "a spec that quits from the tray", revision: "1", bytes: window_tray }),
+		Fuzz.saved({ name: "a live run whose page crashes", revision: "1", bytes: fixture_page_crash }),
 	],
-})
+}
+
+## An accepted run, as the state it ends in and the goals it reached.
+ends : State, List(Str) -> Model.TraceVerdict(State, Event)
+ends = |state, reached| Accepted({ state, reached, unreached: Model.goals(machine).drop_if(|goal| reached.contains(goal)) })
+
+at_rest : State
+at_rest = { ..machine.init, ended: Bool.True }
+
+## The recordings beside this file, pinned as they are. A live run of the
+## starter stops its pump when idle, is woken, and exits.
+expect Model.check_recording(config, starter_live) == ends(
+	{ ..at_rest, woken: Bool.True, exited: Bool.True },
+	["the pump stops when idle", "a stopped pump is woken by an event", "an event waits while a turn is in hand"],
+)
+
+## A spec run ends when its last step passes, before the pump exits. These
+## two keep their pumps armed throughout, so they reach few goals: they pin
+## the answers threads send and a spec's own ticks.
+expect Model.check_recording(config, workers_export) == ends(at_rest, [])
+
+expect Model.check_recording(config, http_simulated) == ends(at_rest, ["a batch spans two turns"])
+
+## Whether a recording is accepted and reaches exactly these goals.
+reaches : List(U8), List(Str) -> Bool
+reaches = |bytes, goals| match Model.check_recording(config, bytes) {
+	Accepted({ reached, .. }) => reached == goals
+	_ => Bool.False
+}
+
+## Two runs for the goals the others miss: a spec whose app quits with
+## work in hand, and a live run whose page crashes inside a turn. One goal
+## is left that no recording of any app's specs reaches, a spec's tick that
+## finds an event waiting, so `TARGET check` stays inconclusive.
+expect reaches(window_tray, ["the pump exits with work in hand"])
+
+expect reaches(fixture_page_crash, ["the pump stops when idle", "a stopped pump is woken by an event", "the run crashes inside a turn"])
+
+## The starter's run recorded at the `boundary` level holds its turns and
+## its end and nothing else of the pump, so `needs` refuses it. Without
+## `needs` the machine would blame the host for a turn that began with no
+## event taken, when the record of the taking was never made.
+expect Model.check_recording(config, starter_boundary) == Unreadable("the recording's detail is \"boundary\", and this machine needs \"debug\"")
+
+expect match Model.check_recording({ ..config, needs: [] }, starter_boundary) {
+	Violated({ rule: "one turn runs at a time", event: Began(Other), .. }) => Bool.True
+	_ => Bool.False
+}
+
+## A run whose process was killed wrote no end record. The machine is not
+## asked about it.
+expect Model.check_recording(config, fixture_killed) == Incomplete({ lost: 0, ended: Bool.False })
+
+target = Model.trace_target(config)

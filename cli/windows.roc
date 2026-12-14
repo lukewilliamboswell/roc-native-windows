@@ -213,7 +213,7 @@ test_command =
 		{
 			check: Opt.flag({ short: "", long: "check", help: "Check source, expects and spec syntax without launching the app." }),
 			config: config_option("Build variant: a folder under config/ to copy to config/selected/ before checking and building. Defaults to release. Ignored by apps without config/."),
-			expect_failure: Opt.flag({ short: "", long: "expect-failure", help: "The specs end their run abnormally by design, such as a crash: a spec that fails passes, and one that passes fails. Use it with --validate to check the recording of such a run." }),
+			expect_failure: Opt.flag({ short: "", long: "expect-failure", help: "The specs end their run abnormally by design, such as a crash: a spec that fails passes, and one that passes fails. Use it with --validate to check the recording of such a run. The run must still write its end record: a recording that is incomplete is not accepted." }),
 			failure_screenshot: Opt.flag({ short: "", long: "screenshot-on-failure", help: "Capture the failed step's window under build/specs/ on Windows." }),
 			observe: Opt.flag({ short: "", long: "observe", help: "Record each spec run to observatory.db in its artifact directory under build/specs/. See docs/observatory.adoc." }),
 			optimization: profile_option(Dev, "Roc build optimization for the scenario executable. Use dev (default) for the fastest build, or size or speed."),
@@ -723,8 +723,8 @@ test! = |options| {
 	capture = if (options.validate) Checked else if (options.observe) Recorded else NotRecorded
 	var $failed = 0.U64
 	var $recordings = 0.U64
-	var $accepted = 0.U64
-	var $refused = 0.U64
+	var $tally = no_checks
+	var $goals = suites.map(|suite| { suite: suite.name, declared: [], reached: [] })
 	for scenario in tests {
 		outcome = run_scenario!(program, scenario, "", options.failure_screenshot, capture, Replaying)
 		artifacts = match outcome {
@@ -755,23 +755,78 @@ test! = |options| {
 		}
 		if options.validate {
 			$recordings = $recordings + 1
-			checked = check_recording!(suites, artifacts)?
-			$accepted = $accepted + checked.accepted
-			$refused = $refused + checked.refused
+			for checked in check_recording!(suites, artifacts)? {
+				$tally = tallied($tally, checked.verdict)
+				$goals = $goals.map(|seen| if (seen.suite == checked.suite and checked.verdict == Accepted) with_goals(seen, checked.goals) else seen)
+			}
 		}
 	}
 	Stdout.line!("Executed ${tests.len().to_str()} Win32 scenarios. ${$failed.to_str()} failed.")?
 	if options.validate {
 		names = Str.join_with(suites.map(|suite| suite.name), ", ")
-		Stdout.line!("Checked ${$recordings.to_str()} recordings against ${suites.len().to_str()} trace suites (${names}): ${$accepted.to_str()} accepted, ${$refused.to_str()} not accepted.")?
+		Stdout.line!("Checked ${$recordings.to_str()} recordings against ${suites.len().to_str()} trace suites (${names}): ${tally_text($tally)}.")?
+		for seen in $goals.drop_if(|seen| seen.declared.is_empty()) {
+			Stdout.line!("  ${goals_line(seen)}")?
+		}
 	}
-	if $failed != 0 {
+	if refused($tally) != 0 {
+		Err(TraceCheckFailed({ specs: $failed, tally: $tally }))
+	} else if $failed != 0 {
 		Err(SpecSuiteFailed($failed))
-	} else if $refused != 0 {
-		Err(TraceCheckFailed($refused))
 	} else {
 		Ok({})
 	}
+}
+
+## What a trace suite said of one recording: the four verdicts of
+## roc-star's `validate`, and `NotChecked` for a recording the suite gave
+## no verdict on. Only `Accepted` passes. An `Incomplete` recording lost
+## records or has no end record, so no rule was checked over it, and
+## `--expect-failure` does not excuse it: a run that crashes by design
+## still writes its end record.
+TraceVerdict : [Accepted, Rejected, Incomplete, Unreadable, NotChecked]
+
+## How many checks ended in each verdict.
+TraceTally : { accepted : U64, rejected : U64, incomplete : U64, unreadable : U64, unchecked : U64 }
+
+no_checks : TraceTally
+no_checks = { accepted: 0, rejected: 0, incomplete: 0, unreadable: 0, unchecked: 0 }
+
+tallied : TraceTally, TraceVerdict -> TraceTally
+tallied = |tally, verdict| match verdict {
+	Accepted => { ..tally, accepted: tally.accepted + 1 }
+	Rejected => { ..tally, rejected: tally.rejected + 1 }
+	Incomplete => { ..tally, incomplete: tally.incomplete + 1 }
+	Unreadable => { ..tally, unreadable: tally.unreadable + 1 }
+	NotChecked => { ..tally, unchecked: tally.unchecked + 1 }
+}
+
+## The checks that did not accept their recording.
+refused : TraceTally -> U64
+refused = |tally| tally.rejected + tally.incomplete + tally.unreadable + tally.unchecked
+
+tally_text : TraceTally -> Str
+tally_text = |tally| "${tally.accepted.to_str()} accepted, ${tally.rejected.to_str()} rejected, ${tally.incomplete.to_str()} incomplete, ${tally.unreadable.to_str()} unreadable, ${tally.unchecked.to_str()} not checked"
+
+## A suite's goals over the recordings it has accepted so far: the goals
+## it declares, in its own order, and those some recording reached. Only
+## an accepted recording reaches a goal.
+SuiteGoals : { suite : Str, declared : List(Str), reached : List(Str) }
+
+with_goals : SuiteGoals, List({ name : Str, reached : Bool }) -> SuiteGoals
+with_goals = |seen, goals| {
+	suite: seen.suite,
+	declared: if (seen.declared.is_empty()) goals.map(|goal| goal.name) else seen.declared,
+	reached: seen.reached.concat(goals.keep_if(|goal| goal.reached and !seen.reached.contains(goal.name)).map(|goal| goal.name)),
+}
+
+## One suite's line under the summary. A goal no recording reached names a
+## behavior these runs did not show, and so did not check.
+goals_line : SuiteGoals -> Str
+goals_line = |seen| {
+	missed = seen.declared.drop_if(|name| seen.reached.contains(name))
+	count = "${seen.suite} reached ${(seen.declared.len() - missed.len()).to_str()} of ${seen.declared.len().to_str()} goals"
+	if (missed.is_empty()) count else "${count}; never reached: ${Str.join_with(missed, "; ")}"
 }
 
 ## A trace suite: a roc-star app whose `validate` command reads a capture
@@ -838,15 +893,22 @@ trace_suites! = |entry| {
 	Ok($suites)
 }
 
+## What a suite found in one recording: its verdict, the rows it read,
+## what it said of a recording it did not accept, where `validate` saved
+## the recording, and the suite's goals with whether this run reached each.
+Checked : { suite : Str, verdict : TraceVerdict, rows : U64, said : List(Str), saved : Str, goals : List({ name : Str, reached : Bool }) }
+
 ## Check the recording in a spec run's artifact directory against every
 ## suite. Each reads a copy under `trace/`, with the write-ahead log of a
-## run the host could not finish: reading a capture writes beside it.
-check_recording! : List(TraceSuite), Str => Try({ accepted : U64, refused : U64 }, _)
+## run the host could not finish: reading a capture writes beside it. The
+## verdict is read from the `report.json` that `validate` writes, and the
+## recording it saved stays beside it as `recordings/0001-capture.recording`.
+check_recording! : List(TraceSuite), Str => Try(List(Checked), _)
 check_recording! = |suites, directory| {
 	recording = Path.utf8(if (directory.is_empty()) "." else directory).join("observatory.db")
 	if directory.is_empty() or !(Path.is_file!(recording) ?? Bool.False) {
-		Stderr.line!("  trace: the run left no recording to check")?
-		return Ok({ accepted: 0, refused: suites.len() })
+		Stderr.line!("  trace: NOT CHECKED: the run left no recording")?
+		return Ok(suites.map(|suite| not_checked(suite.name)))
 	}
 	work = Path.utf8(directory).join("trace")
 	Path.create_all!(work)?
@@ -856,10 +918,10 @@ check_recording! = |suites, directory| {
 	if Path.is_file!(log) ?? Bool.False {
 		_ = Path.copy!(log, Path.utf8("${copy.display()}-wal"))?
 	}
-	var $accepted = 0.U64
-	var $refused = 0.U64
+	var $checked = []
 	for suite in suites {
-		args = ["validate", copy.display(), "--query-file=${suite.query}", "--report-dir=${work.join(suite.name).display()}"]
+		report = work.join(suite.name)
+		args = ["validate", copy.display(), "--query-file=${suite.query}", "--report-dir=${report.display()}"]
 		ran = Cmd.new(suite.program.to_os_str())
 			.args(args.map(OsStr.from_str))
 			.stdin(Null)
@@ -868,31 +930,84 @@ check_recording! = |suites, directory| {
 			.timeout(Duration.seconds(120))
 			.output_limit(MaxBytes(1_000_000))
 			.run!()
-		match ran {
-			Ok(outcome) if outcome.status == Exited(0) => {
-				$accepted = $accepted + 1
-				Stdout.line!("  trace ${suite.name}: ${validate_line(Str.from_utf8_lossy(outcome.stdout_bytes))}")?
-			}
+		found = match ran {
 			Ok(outcome) => {
-				$refused = $refused + 1
-				said = [Str.from_utf8_lossy(outcome.stdout_bytes).trim(), Str.from_utf8_lossy(outcome.stderr_bytes).trim()].drop_if(Str.is_empty)
-				Stderr.line!("  trace ${suite.name}: NOT ACCEPTED (${Str.inspect(outcome.status)})\n    ${Str.join_with(said, "\n").replace_each("\n", "\n    ")}")?
+				written = Path.read_utf8!(report.join("report.json")) ?? ""
+				match validate_report(suite.name, written) {
+					Ok(read) if agrees(read.verdict, outcome.status) => read
+					_ => {
+						said = [Str.from_utf8_lossy(outcome.stdout_bytes).trim(), Str.from_utf8_lossy(outcome.stderr_bytes).trim()].drop_if(Str.is_empty)
+						{ ..not_checked(suite.name), said: ["validate gave no verdict (${Str.inspect(outcome.status)})"].concat(said) }
+					}
+				}
 			}
-			Err(issue) => {
-				$refused = $refused + 1
-				Stderr.line!("  trace ${suite.name}: NOT CHECKED (${Str.inspect(issue)})")?
-			}
+			Err(issue) => { ..not_checked(suite.name), said: ["validate did not run (${Str.inspect(issue)})"] }
 		}
+		match found.verdict {
+			Accepted => Stdout.line!("  ${checked_line(found)}")?
+			_ => Stderr.line!("  ${checked_line(found)}")?
+		}
+		$checked = $checked.append(found)
 	}
-	Ok({ accepted: $accepted, refused: $refused })
+	Ok($checked)
 }
 
-## The verdict line of `validate`'s output: its verdict and row count.
-validate_line : Str -> Str
-validate_line = |output| match output.trim().split_on("\n").first().map_ok(|line| line.trim().split_on("\t")) {
-	Ok([verdict, _, rows, ..]) => "${verdict}, ${rows}"
-	Ok([verdict, ..]) if !verdict.is_empty() => verdict
-	_ => "no verdict"
+not_checked : Str -> Checked
+not_checked = |suite| { suite, verdict: NotChecked, rows: 0, said: [], saved: "", goals: [] }
+
+## Whether a verdict read from the report is the one the exit status of
+## `validate` gave: 0 when every recording is accepted, 1 when one is not.
+## A status of 2 says `validate` could not do all of its work, so no
+## verdict stands.
+agrees : TraceVerdict, _ -> Bool
+agrees = |verdict, status| match verdict {
+	Accepted => status == Exited(0)
+	NotChecked => Bool.False
+	_ => status == Exited(1)
+}
+
+## What `validate` wrote of one capture in its `report.json`
+## (`roc-star-validate/1`): one recording, and the suite's goals.
+ValidateReport : {
+	recordings : List({ verdict : Str, rows : U64, path : Str, messages : List(Str) }),
+	goals : { inventory : List({ name : Str, reached : Bool }) },
+}
+
+validate_report : Str, Str -> Try(Checked, Str)
+validate_report = |suite, source| {
+	report : ValidateReport
+	report = Json.parse(source) ? |_| "not a validate report"
+	match report.recordings {
+		[one] => {
+			verdict = match one.verdict {
+				"accepted" => Accepted
+				"rejected" => Rejected
+				"incomplete" => Incomplete
+				"unreadable" => Unreadable
+				other => {
+					return Err("the report gives a verdict this build does not know: ${other}")
+				}
+			}
+			Ok({ suite, verdict, rows: one.rows, said: one.messages, saved: one.path, goals: report.goals.inventory })
+		}
+		found => Err("the report holds ${found.len().to_str()} recordings, and a capture is one")
+	}
+}
+
+## One suite's line under a spec: the verdict, and for a recording it did
+## not accept what the suite said and the file that repeats it.
+checked_line : Checked -> Str
+checked_line = |checked| {
+	rows = "${checked.rows.to_str()} rows"
+	reasons = Str.join_with(checked.said, "\n").replace_each("\n", "\n    ")
+	detail = if (checked.saved.is_empty()) reasons else "${reasons}\n    saved as ${checked.saved}"
+	match checked.verdict {
+		Accepted => "trace ${checked.suite}: accepted, ${rows}, reached ${checked.goals.count_if(|goal| goal.reached).to_str()} of ${checked.goals.len().to_str()} goals"
+		Rejected => "trace ${checked.suite}: REJECTED, ${rows}\n    ${detail}"
+		Incomplete => "trace ${checked.suite}: INCOMPLETE, ${rows}\n    ${detail}"
+		Unreadable => "trace ${checked.suite}: UNREADABLE, ${rows}\n    ${detail}"
+		NotChecked => "trace ${checked.suite}: NOT CHECKED\n    ${reasons}"
+	}
 }
 
 ## Where `test` finds an app's specs unless `--specs` names another folder.
@@ -3208,7 +3323,10 @@ explain = |problem|
 		MissingEntry => "Expected src/main.roc or main.roc in the current directory."
 		SpecProblem(location, detail) => "${location}: ${detail}"
 		SpecSuiteFailed(count) => "${count.to_str()} native scenarios failed."
-		TraceCheckFailed(count) => "${count.to_str()} trace checks did not accept their recording."
+		TraceCheckFailed({ specs, tally }) => {
+			checks = "${refused(tally).to_str()} trace checks did not accept their recording: ${tally.rejected.to_str()} rejected, ${tally.incomplete.to_str()} incomplete, ${tally.unreadable.to_str()} unreadable, ${tally.unchecked.to_str()} not checked."
+			if (specs == 0) checks else "${specs.to_str()} native scenarios failed. ${checks}"
+		}
 		NoTraceSuites => "Found no trace suites to validate with: expected ${app_suite_dir}/NAME.roc with ${app_suite_dir}/queries/NAME.sql, or the host's beside the platform."
 		ScenarioStageUsage => "Use --stage-native with --target and without --check."
 		RecordRequiresWindows => "Recording requires a Windows x64 or ARM64 machine."
@@ -3408,8 +3526,27 @@ expect {
 expect host_suite_dir("src/main.roc", "app [main!] { pf: platform \"../../../platform/main.roc\" }") == "src/../../../tests/star/observatory"
 expect host_suite_dir("main.roc", "app [main!] {\n\tpf: platform \"platform/main.roc\",\n}") == "tests/star/observatory"
 expect host_suite_dir("src/main.roc", "app [main!] { pf: platform \"https://example.test/windows.tar.zst\" }") == ""
-expect validate_line("accepted\tcapture\t56 rows\n") == "accepted, 56 rows"
-expect validate_line("") == "no verdict"
+expect {
+	report = "{\"format\":\"roc-star-validate/1\",\"accepted\":1,\"goals\":{\"declared\":2,\"inventory\":[{\"name\":\"a job fails\",\"reached\":true,\"recordings\":1},{\"name\":\"two jobs run\",\"reached\":false,\"recordings\":0}]},\"recordings\":[{\"name\":\"capture\",\"verdict\":\"accepted\",\"rows\":56,\"path\":\"r/0001-capture.recording\",\"messages\":[],\"signal\":null}]}"
+	found = validate_report("host-pump", report)
+	found == Ok({ suite: "host-pump", verdict: Accepted, rows: 56, said: [], saved: "r/0001-capture.recording", goals: [{ name: "a job fails", reached: Bool.True }, { name: "two jobs run", reached: Bool.False }] }) and found.map_ok(checked_line) == Ok("trace host-pump: accepted, 56 rows, reached 1 of 2 goals")
+}
+expect {
+	report = "{\"goals\":{\"inventory\":[]},\"recordings\":[{\"verdict\":\"incomplete\",\"rows\":9,\"path\":\"r/0001-capture.recording\",\"messages\":[\"recording incomplete: the run did not end\"]}]}"
+	validate_report("host-pump", report).map_ok(checked_line) == Ok("trace host-pump: INCOMPLETE, 9 rows\n    recording incomplete: the run did not end\n    saved as r/0001-capture.recording")
+}
+expect validate_report("host-pump", "").is_err()
+expect validate_report("host-pump", "{\"goals\":{\"inventory\":[]},\"recordings\":[]}") == Err("the report holds 0 recordings, and a capture is one")
+expect agrees(Accepted, Exited(0)) and agrees(Incomplete, Exited(1)) and !agrees(Accepted, Exited(1)) and !agrees(Rejected, Exited(2))
+expect {
+	tally = [Accepted, Rejected, Incomplete, Incomplete, Unreadable, NotChecked].fold(no_checks, tallied)
+	refused(tally) == 5 and tally_text(tally) == "1 accepted, 1 rejected, 2 incomplete, 1 unreadable, 1 not checked"
+}
+expect {
+	first = with_goals({ suite: "trace", declared: [], reached: [] }, [{ name: "a", reached: Bool.False }, { name: "b", reached: Bool.True }])
+	second = with_goals(first, [{ name: "a", reached: Bool.False }, { name: "b", reached: Bool.True }])
+	goals_line(second) == "trace reached 1 of 2 goals; never reached: a" and goals_line(with_goals(second, [{ name: "a", reached: Bool.True }])) == "trace reached 2 of 2 goals"
+}
 expect observe_path("C:/caps/cap.db", 1) == "C:/caps/cap.db"
 expect observe_path("C:/caps/cap.db", 3) == "C:/caps/cap-3.db"
 expect observe_path("1", 3) == "1"

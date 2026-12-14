@@ -1,0 +1,17 @@
+{"recording":{"version":1,"records":67,"lost":0,"ended":1,"rows":16,"meta":{"app":"Reading List","app_build":"fx64-c6439a546804bb6a","detail":"debug","driver":"live","full_buffer":"drop","host_build":"0.1.0","host_os":"windows","payload_encoding":"json","payloads":"none","trace_version":"2"}}}
+{"seq":2,"scope":"app","name":"reading_list.changed","value":null}
+{"seq":3,"scope":"host","name":"turn","value":null}
+{"seq":10,"scope":"host","name":"turn","value":null}
+{"seq":18,"scope":"host","name":"turn","value":null}
+{"seq":22,"scope":"app","name":"reading_list.action","value":null}
+{"seq":23,"scope":"app","name":"reading_list.changed","value":null}
+{"seq":24,"scope":"host","name":"turn","value":null}
+{"seq":29,"scope":"host","name":"turn","value":null}
+{"seq":37,"scope":"host","name":"turn","value":null}
+{"seq":41,"scope":"host","name":"turn","value":null}
+{"seq":49,"scope":"host","name":"turn","value":null}
+{"seq":53,"scope":"app","name":"reading_list.action","value":null}
+{"seq":54,"scope":"app","name":"reading_list.changed","value":null}
+{"seq":55,"scope":"host","name":"turn","value":null}
+{"seq":60,"scope":"host","name":"turn","value":null}
+{"seq":67,"scope":"host","name":"run.end","value":null}

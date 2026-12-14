@@ -1,0 +1,4 @@
+{"recording":{"version":1,"records":14,"lost":0,"ended":0,"rows":3,"meta":{"app":"trace-fixture","app_build":"fx64-34d7e3586fdf730a","detail":"debug","driver":"live","full_buffer":"drop","host_build":"0.1.0","host_os":"windows","payload_encoding":"json","payloads":"full","trace_version":"2"}}}
+{"seq":10,"name":"effect.requested","phase":"point","id":1,"outcome":null,"ending":null}
+{"seq":11,"name":"effect.queued","phase":"point","id":1,"outcome":null,"ending":null}
+{"seq":12,"name":"effect.run","phase":"begin","id":1,"outcome":null,"ending":null}

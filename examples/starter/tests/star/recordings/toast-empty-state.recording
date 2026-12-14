@@ -1,0 +1,23 @@
+{"recording":{"version":1,"records":103,"lost":0,"ended":1,"rows":22,"meta":{"app":"Reading List","app_build":"fx64-96c22f20cb2f1a74","detail":"debug","driver":"spec","full_buffer":"wait","host_build":"0.1.0","host_os":"windows","payload_encoding":"json","payloads":"full","trace_version":"2"}}}
+{"seq":3,"scope":"app","name":"reading_list.changed","value":"{\"count\":0,\"titles\":[],\"unread\":0}"}
+{"seq":4,"scope":"host","name":"turn","value":null}
+{"seq":12,"scope":"host","name":"turn","value":null}
+{"seq":19,"scope":"app","name":"reading_list.action","value":"{\"Add\":\"Roc guide\"}"}
+{"seq":20,"scope":"app","name":"reading_list.changed","value":"{\"count\":1,\"titles\":[\"Roc guide\"],\"unread\":1}"}
+{"seq":21,"scope":"host","name":"turn","value":null}
+{"seq":30,"scope":"host","name":"turn","value":null}
+{"seq":39,"scope":"host","name":"turn","value":null}
+{"seq":50,"scope":"host","name":"turn","value":null}
+{"seq":57,"scope":"app","name":"reading_list.action","value":"{\"Toggle\":\"Roc guide\"}"}
+{"seq":58,"scope":"app","name":"reading_list.changed","value":"{\"count\":1,\"titles\":[\"Roc guide\"],\"unread\":0}"}
+{"seq":59,"scope":"host","name":"turn","value":null}
+{"seq":70,"scope":"app","name":"reading_list.action","value":"{\"Toggle\":\"Roc guide\"}"}
+{"seq":71,"scope":"app","name":"reading_list.changed","value":"{\"count\":1,\"titles\":[\"Roc guide\"],\"unread\":1}"}
+{"seq":72,"scope":"host","name":"turn","value":null}
+{"seq":81,"scope":"app","name":"reading_list.action","value":"{\"Remove\":\"Roc guide\"}"}
+{"seq":82,"scope":"app","name":"reading_list.changed","value":"{\"count\":0,\"titles\":[],\"unread\":0}"}
+{"seq":83,"scope":"host","name":"turn","value":null}
+{"seq":94,"scope":"app","name":"reading_list.action","value":"{\"Add\":\"Roc guide\"}"}
+{"seq":95,"scope":"app","name":"reading_list.changed","value":"{\"count\":1,\"titles\":[\"Roc guide\"],\"unread\":1}"}
+{"seq":96,"scope":"host","name":"turn","value":null}
+{"seq":103,"scope":"host","name":"run.end","value":null}
