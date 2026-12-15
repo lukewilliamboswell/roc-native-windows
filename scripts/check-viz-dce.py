@@ -213,25 +213,20 @@ def fixture(path, variant):
     if variant not in ("base", "pinned"):
         imports = IMPORTS
         helper += HELPERS
-    if variant == "unused" or "xlsx" in EXPECTED[variant]:
+    if variant in ("pinned", "unused") or "xlsx" in EXPECTED[variant]:
         pins = writer_packages()
-        packages = ["xlsx"]
+        # The two negative controls must declare exactly the same packages.
+        packages = ["xlsx", "docx", "pdf"] if variant in ("pinned", "unused", "report") else ["xlsx"]
+        declarations = "".join(f'{name}: "{pins[name]}", ' for name in packages)
+        main = main.replace("pf: platform", declarations + "pf: platform", 1)
+    if variant == "unused" or "xlsx" in EXPECTED[variant]:
         imports += "import xlsx.Xlsx\n"
         helper += SHEETS
         if variant in ("unused", "report"):
-            packages.extend(["docx", "pdf"])
             imports += "import Word\nimport PrintReview\n"
             helper += REPORT
             for module in ("Brief.roc", "Word.roc", "PrintReview.roc"):
                 shutil.copy2(REVIEW / module, src / module)
-    elif variant == "pinned":
-        # Measure the effect of changing only the manifest. Keep this
-        # separate from the original Counter versus unused-code check.
-        pins = writer_packages()
-        packages = ["xlsx", "docx", "pdf"]
-    if variant in ("pinned", "unused") or "xlsx" in EXPECTED[variant]:
-        declarations = "".join(f'{name}: "{pins[name]}", ' for name in packages)
-        main = main.replace("pf: platform", declarations + "pf: platform", 1)
     (src / "main.roc").write_text(main, encoding="utf-8")
     (src / "Probe.roc").write_text(imports + helper + "}\n", encoding="utf-8")
 
@@ -361,8 +356,10 @@ def inspect_run(path, target, profile, builds):
                 sections = result["sections"]
                 if sections[".text"]["virtual_bytes"] != base["sections"][".text"]["virtual_bytes"]:
                     errors.append(f"{stem} changed code size")
-                if variant == "unused" and sections[".text"] != base["sections"][".text"]:
-                    errors.append(f"{stem} changed .text compared to Counter")
+                # Package declarations alone can reorder functions. Isolate
+                # the effect of the helpers with an identical app manifest.
+                if variant == "unused" and sections[".text"] != results[f"pinned-{run}"]["sections"][".text"]:
+                    errors.append(f"{stem} changed .text compared to pinned-{run}")
             if variant in ("base", "pinned", "unused") and run == 2:
                 first = results[f"{variant}-1"]
                 if result["exe_bytes"] != first["exe_bytes"] or result["sections"][".text"] != first["sections"][".text"]:

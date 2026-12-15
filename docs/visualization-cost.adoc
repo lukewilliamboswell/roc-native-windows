@@ -39,9 +39,11 @@ For example, `chart-2` and `sheet-2` both report the change from `base-2`.
 == Investigate a failed comparison
 
 The audit builds each control twice and checks that its code is reproducible.
-The unused helpers must leave Counter's image size and machine code unchanged.
-If the file size matches but the code differs, compare the PE `.text` hashes,
-static imports and retained strings. Check the build that uses the feature
+Both `pinned` and `unused` must match Counter's image and code sizes.
+Changing the package declarations alone can change function addresses.
+To isolate the effect of the unused helpers, the audit compares the PE
+`.text` hashes of `pinned` and `unused`, which declare the same packages.
+If they differ, inspect the static imports and retained strings. Check the build that uses the feature
 before changing an expected marker. A missing marker there can mean the
 compiler or a library changed the string.
 
