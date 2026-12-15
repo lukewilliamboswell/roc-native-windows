@@ -1,4 +1,4 @@
-#!/usr/bin/env roc
+#!/usr/bin/env roc-stable
 app [main!] {
 	cli: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
 	roc: "0.1.0",
@@ -513,9 +513,8 @@ bench_viz! = |roc, families| {
 
 check! = |roc| {
 	step!("roc", ["fmt", "--check", "scripts"])?
-	# Pinned roc-nightly-2026-11-26-890d6c8 `roc fmt` sorts `requires` entries
-	# alphabetically, moving `grants` ahead of `[Store : st] for main` and
-	# producing syntax Roc's own parser rejects. Check every other platform module.
+	# Exclude the platform header while roc fmt moves grants ahead of
+	# [Store : st] for main, which must come first in requires.
 	platform_entries = Path.list!(Path.utf8("platform")) ? |error| FsFailed({ action: "Could not list platform source", detail: Str.inspect(error) })
 	platform_fmt_files = platform_entries
 		.keep_oks(|path| Path.filename(path).map_ok(Path.display))

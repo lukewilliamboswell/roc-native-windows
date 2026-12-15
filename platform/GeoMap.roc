@@ -1140,7 +1140,7 @@ exp_neg_f64 = |u| {
 	var $sum = 1.0.F64
 	var $n = 1.U8
 	while $n <= 14 {
-		$term = -$term * r / $n.to_f64()
+		$term = -($term * r) / $n.to_f64()
 		$sum = $sum + $term
 		$n = $n + 1
 	}

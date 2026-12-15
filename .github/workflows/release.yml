@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - .github/workflows/release.yml
+      - Blueprint.roc
+      - Blueprint.lock
       - docs/releases/**
       - packaging/**
       - cli/**
@@ -64,9 +66,9 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "RELEASE_VERSION=$version" >> "$GITHUB_ENV"
           echo "RELEASE_BASE_URL=https://github.com/$GITHUB_REPOSITORY/releases/download/$version" >> "$GITHUB_ENV"
-      - uses: ./.github/actions/setup-blueprint
+      - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
       - id: renderer
-        uses: lukewilliamboswell/roc-automation/actions/blueprint-tool@ca31a848926b19ec2aed867c481ef691b55aaeb8
+        uses: lukewilliamboswell/roc-automation/actions/blueprint-tool@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           task: docs-path
           label: Locked release notes renderer

@@ -4,16 +4,26 @@ import pf.Recipes
 
 tooling = { compiler: "0.1.0" }
 
-docs_tool = |system|
-	if (system == "x86_64-windows") Unavailable else Recipes.file("https://github.com/lukewilliamboswell/roc-automation/releases/download/tools-0.12.1/roc-docs-{system}")(system)
+docs_tool = Recipes.file("https://github.com/lukewilliamboswell/roc-automation/releases/download/tools-0.14.0/roc-docs-{system}")
 
 config = [
 	Name("roc-native-windows"),
 	Systems(["aarch64-darwin", "aarch64-linux", "x86_64-linux", "x86_64-windows"]),
+	# Repository scripts run with roc-stable. Their child processes use
+	# roc to build apps and generate bindings. Both use the same release.
+	Environment(
+		"release",
+		[
+			Programs([
+				Fetch("roc-stable", Recipes.roc_release(tooling.compiler)),
+				Fetch("roc", Recipes.roc_release(tooling.compiler)),
+			]),
+		],
+	),
 	Environment(
 		"dev",
 		[
-			Programs([Fetch("roc", Recipes.roc_release(tooling.compiler))]),
+			Extend("release"),
 			RocPackages([
 				"https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
 				"https://github.com/roc-lang/http/releases/download/1.0.0/6ZUwqYhCS8PU9Mo6MF7oV82ET2o7KYb57CLKDq4cq4sS.tar.zst",
@@ -34,30 +44,25 @@ config = [
 			Expect(["cargo", "rustc", "zig"]),
 		],
 	),
-	Environment(
-		"release",
-		[
-			Programs([Fetch("roc", Recipes.roc_release(tooling.compiler))]),
-		],
-	),
 	Environment("docs", [Programs([Fetch("roc-docs", docs_tool)])]),
 	Shell("default", [Use("dev")]),
-	Task("check", [Use("dev"), Run(["roc", "scripts/build.roc", "--", "check"])]),
-	Task("test-star", [Use("dev"), Run(["roc", "scripts/build.roc", "--", "test-star"])]),
-	Task("bench-viz", [Use("dev"), Run(["roc", "scripts/build.roc", "--", "bench-viz"])]),
-	Task("prepare-star", [Use("dev"), Run(["roc", "scripts/build.roc", "--", "prepare-star"])]),
-	Task("test-native", [Use("dev"), Run(["roc", "scripts/build.roc", "--", "test-native"])]),
-	Task("test-native-verify", [Use("dev"), Run(["roc", "scripts/build.roc", "--", "test-native-verify"])]),
+	Task("check", [Use("dev"), Run(["roc-stable", "scripts/build.roc", "--", "check"])]),
+	Task("test-star", [Use("dev"), Run(["roc-stable", "scripts/build.roc", "--", "test-star"])]),
+	Task("bench-viz", [Use("dev"), Run(["roc-stable", "scripts/build.roc", "--", "bench-viz"])]),
+	Task("prepare-star", [Use("dev"), Run(["roc-stable", "scripts/build.roc", "--", "prepare-star"])]),
+	Task("test-native", [Use("dev"), Run(["roc-stable", "scripts/build.roc", "--", "test-native"])]),
+	Task("test-native-verify", [Use("dev"), Run(["roc-stable", "scripts/build.roc", "--", "test-native-verify"])]),
 	Task("viz-dce", [Use("dev"), Run(["python", "scripts/check-viz-dce.py"])]),
-	Task("bench", [Use("release"), Run(["roc", "scripts/bench.roc", "--"])]),
-	Task("test-accessibility", [Use("release"), Run(["roc", "scripts/build.roc", "--", "test-accessibility"])]),
-	Task("test-models", [Use("release"), Run(["roc", "scripts/models.roc", "--"])]),
-	Task("build", [Use("dev"), Run(["roc", "scripts/build.roc", "--", "build"])]),
-	Task("example", [Use("dev"), Run(["roc", "scripts/build.roc", "--", "run"])]),
-	Task("bundle", [Use("dev"), Run(["roc", "scripts/build.roc", "--", "bundle"])]),
+	Task("bench", [Use("release"), Run(["roc-stable", "scripts/bench.roc", "--"])]),
+	Task("test-accessibility", [Use("release"), Run(["roc-stable", "scripts/build.roc", "--", "test-accessibility"])]),
+	Task("test-models", [Use("release"), Run(["roc-stable", "scripts/models.roc", "--"])]),
+	Task("build", [Use("dev"), Run(["roc-stable", "scripts/build.roc", "--", "build"])]),
+	Task("example", [Use("dev"), Run(["roc-stable", "scripts/build.roc", "--", "run"])]),
+	Task("bundle", [Use("dev"), Run(["roc-stable", "scripts/build.roc", "--", "bundle"])]),
 	Task("packager", [Use("dev"), Run(["cargo", "build", "--locked", "--release", "--manifest-path", "packaging/Cargo.toml"])]),
-	Task("release", [Use("release"), Run(["roc", "scripts/release.roc", "--"])]),
-	Task("serve", [Use("release"), Run(["roc", "scripts/serve.roc", "--"])]),
-	Task("docs", [Use("docs"), Run(["roc-docs", "build", "--workspace", ".", "--pdf-filename", "roc-native-windows.pdf", "--site-url", "https://lukewilliamboswell.github.io/roc-native-windows/"])]),
+	Task("release", [Use("release"), Run(["roc-stable", "scripts/release.roc", "--"])]),
+	Task("serve", [Use("release"), Run(["roc-stable", "scripts/serve.roc", "--"])]),
+	Task("docs", [Use("docs"), Run(["roc-docs", "build", "--workspace", ".", "--pdf-filename", "roc-native-windows.pdf", "--site-url", "https://lukewilliamboswell.github.io/roc-native-windows/", "--repository-url", "https://github.com/lukewilliamboswell/roc-native-windows"])]),
+	Task("docs-api", [Use("release"), Run(["roc", "docs", "--output=.docs-out/site/api", "--search-config=docs/search-config.tsv", "platform/main.roc"])]),
 	Task("docs-path", [Use("docs"), Run(["sh", "-c", "realpath \"$(command -v roc-docs)\""])]),
 ]
