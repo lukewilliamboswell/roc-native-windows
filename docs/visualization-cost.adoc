@@ -1,135 +1,60 @@
 [#visualization-cost]
 = What visualization adds to a Windows executable
 
-Unused helpers for charts, diagrams, spreadsheets, Word and PDF added *zero bytes* to Counter on x64 and ARM64 in both optimized profiles.
-Counter called a label formatter in the same module, and each unused helper could read the live count.
-To see what an app pays for a feature it uses, compare the Bar, Tree and Report columns below.
-
-[#viz-cost-measurements]
-== Measurements
-
-We built the Windows executables with Roc 0.1.0 and the dependencies in the Harbourline report writers.
-The https://github.com/lukewilliamboswell/roc-native-windows/commit/e4d9069ad4f68b5cc36cd27f4e0c5ba7771982ed[recorded measurements]
-use that revision's Windows host. Compare builds from the same checkout when measuring a change in size.
-Counter and Unused are total file sizes in bytes.
-The remaining columns show the additional bytes over Counter when the app calls the helper.
-
-[cols="2,2,2,2,2,2",options="header"]
-|===
-| Target and profile | Counter | Unused | Bar | Tree | Report
-| x64 size | 6,798,848 | 6,798,848 | 1,134,592 | 1,051,648 | 25,665,024
-| x64 speed | 8,009,216 | 8,009,216 | 2,070,016 | 1,854,464 | 35,792,896
-| ARM64 size | 5,597,184 | 5,597,184 | 986,624 | 912,384 | 23,642,112
-| ARM64 speed | 6,483,456 | 6,483,456 | 1,700,864 | 1,520,640 | 30,575,616
-|===
-
-The bar calls `Charts.bar_chart`. The tree mounts `Diagrams.tree` with `Viz.view`.
-Neither retained the SVG exporter or the diagnostic for blocked routes in the general graph layout.
-
-The report uses `Diagrams.directed`, SVG, evidence and a frozen snapshot.
-It also writes an editable Excel chart, Word tables and a tagged PDF.
-A menu that routes to every export format keeps all three writers reachable.
-
-[#viz-cost-excel]
-== What an Excel export costs
-
-Each column below shows the increase in bytes over Counter.
-The last three columns include the sheet itself.
-The fixture imports roc-xlsx 0.3.0-rc2 directly, as the dashboard does.
-
-[cols="2,2,2,2,2",options="header"]
-|===
-| Target and profile | Sheet | Editable chart | Connected cards | SVG and PNG preview
-| x64 size | 330,752 | 359,424 | 353,792 | 340,992
-| x64 speed | 612,864 | 700,416 | 672,768 | 647,168
-| ARM64 size | 267,264 | 289,792 | 284,160 | 274,432
-| ARM64 speed | 475,648 | 544,256 | 525,312 | 502,784
-|===
-
-The plain sheet retained none of the three drawing markers.
-Each drawing control retained only its own marker.
-For example, on x64 size, adding an editable chart to the plain sheet cost 28,672 bytes.
-
-[#viz-cost-controls]
-== Check the comparison
-
-The audit builds three controls twice. The first uses Counter’s existing dependencies.
-The second adds the writer declarations. The third also adds unused calls.
-We check the executable size, code size, installed assets, embedded resources and static imports against Counter.
-We also record the SHA-256 of the PE `.text` section for every build.
-Each control must reproduce its own machine code on the second build.
-The build with unused helpers must also match Counter byte for byte in `.text`.
-The declarations-only build matched too with roc-xlsx 0.3.0-rc2, though the
-audit allows its hash to differ from Counter's.
-
-If the size matches but the hash changes, compare the generated code.
-Even a documentation edit in a Roc module can change instruction addresses
-without adding code. Check the retained strings and imports to see which
-features the compiler kept.
-
-The static imports stayed at 378 symbols on x64 and 385 on ARM64.
-Each installation included 75,275 bytes of external assets.
-The embedded resource section had a virtual size of 1,160 bytes.
-The first check of Counter with an empty package cache fetched five packages.
-None of the document writers or their ZIP dependency was required.
-
-These measurements cover linked code. They exclude download time, compiler time and memory while exporting.
-In a separate 500,000-cell test the median peak working set was 94.02 MiB for 100,000 rows and five columns.
-The writer can consume one row at a time, but the snapshot retains all reviewed values.
-See `bench/report-snapshots.md` for the wide case and the cost of collecting a second copy.
+To estimate the cost of a chart, diagram or report, build Counter with
+and without that feature. Keep the compiler, host, target and optimization
+profile the same. A menu that can export to several formats keeps every
+writer it calls in the executable, even if the user never opens the menu.
 
 [#viz-cost-reproduce]
-== Reproduce the measurement
+== Measure executable size
 
-Stage `platform/targets/<target>/libhost.a` for each target using the repository build tasks. Run the following command from the repository root with Python 3 and Roc on `PATH`.
+Stage `platform/targets/<target>/libhost.a` for each target you want to
+check. From the repository root, with Python 3 and Roc on `PATH`, run
+the audit for one configuration.
 
 [source,shell]
 ----
-python scripts/check-viz-dce.py
+python scripts/check-viz-dce.py --target x64mingw --profile size
 ----
 
-Use `--target x64mingw --profile size` for one configuration. With both hosts staged, `--jobs 2` allows two configurations to run concurrently. The script builds the app through `cli/windows.roc` and reads PE files directly. Cross-compilation works without running the executables.
+Omit both options to check x64 and ARM64 with the size and speed
+profiles. The audit builds through `cli/windows.roc` and reads the
+Windows executables directly, so you can cross-compile.
 
-Each configuration produces thirteen executables under `build/dce-*`. The JSON report in `build/viz-dce.json` includes host and section hashes, raw and virtual sizes, timings, assets, retained strings and import changes. Unexpected markers, growth in an unused control or a failure to reproduce a control fail the check. If the compiler or platform changes a marker, first check the reachable control in the same profile.
+Open `build/viz-dce.json` and choose one target and profile under `results`.
+In `builds`, compare `delta_bytes` for entries with the same run suffix.
+For example, `chart-2` and `sheet-2` both report the change from `base-2`.
 
-[#viz-cost-growth]
-== How the planners scale
-
-Run `blueprint run test-star` from the repository root to check correctness.
-On Windows x64, Linux x64 and Apple Silicon macOS, the three visualization
-campaigns each run 10,000 generated inputs alongside the example campaigns.
-Other hosts run the checks and `expect` tests only.
-
-To measure growth, run `blueprint run bench-viz`. Both commands run
-directly on Windows with roc-star 0.10.0. Each benchmark has a linear
-growth limit. The command fails on a superlinear finding. Check the
-`max_growth.judged` field in each workload's report before counting a
-pass. A noisy timing sample can leave the result undecided. CI requires
-a verdict for every limit. See `bench/visualization-growth.md` for the
-measurements and instructions for rerunning one family.
-
-[cols="1,2,4",options="header"]
+[cols="1,3",options="header"]
 |===
-| Family | Workloads and sizes | Examples of independent checks
-| Charts | 15 workloads, six sizes each and eleven for line scenes, histograms and box summaries | Compare signed bars with their expected coordinates, check bridge balances and resolve clicks to the original row.
-| Plots | 28 workloads, five to ten sizes each | Check area ratios, confidence intervals, flow conservation, distribution order and scores. All 27 public plot constructors have correctness cases. Break-even takes scalar inputs and has no growth workload.
-| Diagrams | 13 workloads, five sizes each and eight for decision labels | Check graph reachability, connector endpoints, workday counts, state history, owner order and membership intersections.
+| Question | Builds to compare
+| Do unused helpers add code? | Compare `base` with `pinned` for package declarations and `unused` for helpers the app never calls.
+| How much does one view add? | Compare `bar` or `tree` with `base`.
+| What does an Excel drawing add? | Subtract the `sheet` delta from `chart`, `diagram` or `preview` to isolate the drawing.
+| What does a complete review add? | Compare `report` with `base`. The report includes a graph, SVG, a snapshot and Excel, Word and PDF writers.
 |===
 
-The benchmarks prepare their inputs before measurement.
-The wider sweeps distinguish fixed costs and changes at memory boundaries from sustained growth.
-Ranked peers, network routes and shared domains start at eight items and double while the layout fits the frame.
-The decision grid grows vertically after the first 512 labels so each new row has the same space.
-For a histogram both the observation count and the requested bin count grow.
-For a roadmap the number of tasks, closures and dependencies grows together.
-The chart suite also varies label count independently of the number of underlying data points.
+[#viz-cost-controls]
+== Investigate a failed comparison
 
-The measurements check the specified input shapes and sizes.
-They cannot guarantee worst-case complexity for every graph topology, spatial distribution or user-supplied callback.
-In particular, labels concentrated in a few spatial cells can require more overlap checks.
-The workloads cover Roc planning, picking and serialization. Use native scenarios for Windows rendering and interaction.
+The audit builds each control twice and checks that its code is reproducible.
+The unused helpers must leave Counter's image size and machine code unchanged.
+If the file size matches but the code differs, compare the PE `.text` hashes,
+static imports and retained strings. Check the build that uses the feature
+before changing an expected marker. A missing marker there can mean the
+compiler or a library changed the string.
 
 [#viz-cost-compile]
-== Compiler time
+== Measure compiler time
 
-Pass `--timings` to time four extra direct compiler invocations per configuration. Cold runs use `--no-cache`. Warm runs use the compilation cache populated by the preceding shipping builds. These runs exclude CLI resource packaging and keep downloaded packages on disk.
+Add `--timings` to compare direct compiler runs with and without unused
+helpers. Cold runs use `--no-cache`. Warm runs reuse the compilation cache.
+Both keep downloaded packages on disk and exclude CLI resource packaging.
+
+[#viz-cost-growth]
+== Measure runtime costs
+
+* For planning work, xref:contributing.adoc#visualization-growth[check growth across input sizes]. The result applies to the tested shapes. Dense clusters of labels, for example, can require more overlap checks.
+* For interaction latency, xref:contributing.adoc#benchmark-the-host[benchmark the host] with the same native gestures in both builds.
+* For export memory, xref:contributing.adoc#snapshot-memory[compare iteration with collection]. When the writer accepts an iterator, pass `snapshot.table().rows` directly to avoid keeping a second copy.

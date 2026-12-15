@@ -284,4 +284,4 @@ tables to `Xlsx.create_tables`. An app that exports only CSV needs just
 Use `Files` to save the result under the user's chosen name.
 Handle unsupported PDF characters and Excel precision errors before writing.
 If a chart fails to export, explain the error and let the user choose whether a static preview will do.
-See xref:visualization-cost.adoc#visualization-cost[the executable measurements] for the cost of opting into these writers.
+To compare writers, xref:visualization-cost.adoc#visualization-cost[measure the change in executable size] for your target and profile.
