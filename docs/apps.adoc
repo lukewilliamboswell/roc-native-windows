@@ -7,7 +7,7 @@
 Build an x64 Windows installer for Aurora, an audio and video player.
 You can create the MSI on Windows, macOS or Linux. Run it on Windows.
 
-These instructions cover the next release. If you are using 0.4.0,
+These instructions apply to 0.5.0. If you are using 0.4.0,
 follow its https://github.com/lukewilliamboswell/roc-native-windows/releases/tag/0.4.0[published instructions].
 
 Install https://github.com/roc-lang/roc/releases/tag/0.1.0[Roc 0.1.0] as

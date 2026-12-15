@@ -4,7 +4,7 @@ Build desktop apps for Windows x64 and ARM64 in Roc. [Roc Signals](https://githu
 
 ## Install the Windows tool
 
-These instructions cover the next release. For 0.4.0, follow its [published instructions](https://github.com/lukewilliamboswell/roc-native-windows/releases/tag/0.4.0).
+These instructions apply to 0.5.0. For 0.4.0, follow its [published instructions](https://github.com/lukewilliamboswell/roc-native-windows/releases/tag/0.4.0).
 
 Install [Roc 0.1.0](https://github.com/roc-lang/roc/releases/tag/0.1.0) on Windows, macOS or Linux. From the [platform release](https://github.com/lukewilliamboswell/roc-native-windows/releases), copy the full URL of the `windows-VERSION-HASH.tar.zst` bundle. Paste it at the PowerShell prompt below.
 
@@ -24,7 +24,7 @@ For a smaller project, run `roc run windows init --simple my-counter` in the par
 
 To try another release alongside your existing one, install its CLI under a new name such as `windows_next`. Installing a tool leaves existing apps pinned to their platform in `src/main.roc`. Follow the [upgrade guide](docs/apps.adoc#upgrade-cli) to move an app. After switching Roc versions, install the tool for that compiler.
 
-The [online manual](https://lukewilliamboswell.github.io/roc-native-windows/), [PDF](https://lukewilliamboswell.github.io/roc-native-windows/roc-native-windows.pdf) and [searchable API reference](https://lukewilliamboswell.github.io/roc-native-windows/api/) follow the main branch. The guides below describe this checkout. See [unreleased changes](docs/releases/unreleased.adoc) for features added since the last release.
+The [online manual](https://lukewilliamboswell.github.io/roc-native-windows/), [PDF](https://lukewilliamboswell.github.io/roc-native-windows/roc-native-windows.pdf) and [searchable API reference](https://lukewilliamboswell.github.io/roc-native-windows/api/) follow the main branch. The guides below describe this checkout. Read the [0.5.0 migration notes](docs/releases/0.5.0.adoc) before updating an existing app.
 
 | Task | Guide |
 | --- | --- |
