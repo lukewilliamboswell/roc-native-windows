@@ -7,6 +7,16 @@ Harbourline := [].{
 	## One dispatch decision. Only the capital purchase persists automatically.
 	Plan : { priority : Str, overtime : I32, response : Str, project : Str }
 
+	## A rejected purchase leaves the operating forecast in place.
+	Rejection : [
+		InvalidShifts,
+		InvalidPriority,
+		InvalidResponse,
+		UnknownProject,
+		AlreadyFunded(Str),
+		OverBudget(Str),
+	]
+
 	## Delivered pallets exclude both unfilled orders and spoilage.
 	Route : {
 		key : Str,
@@ -52,8 +62,7 @@ Harbourline := [].{
 		affected : Str,
 		routes : List(Route),
 		spend : I32,
-		valid : Bool,
-		warning : Str,
+		approval : [Approved, Rejected(Rejection)],
 		low : I32,
 		high : I32,
 		deviation : I32,
@@ -165,7 +174,7 @@ Harbourline := [].{
 			return game
 		}
 		close = report({ game, plan, actual: Bool.True })
-		if !close.valid {
+		if close.approval != Approved {
 			return game
 		}
 		history = game.history.append(close)
@@ -286,16 +295,16 @@ scenarios = |{ seed, week, central, actual }| {
 }
 
 ## A failed approval leaves the live plan and the capital balance untouched.
-approval : Harbourline.Game, Harbourline.Plan -> Try(I32, Str)
+approval : Harbourline.Game, Harbourline.Plan -> Try(I32, Harbourline.Rejection)
 approval = |game, plan| {
 	if plan.overtime < 0 or plan.overtime > 3 {
-		return Err("Choose between zero and three extra shifts.")
+		return Err(InvalidShifts)
 	}
 	if !["balanced", "north", "central", "south"].contains(plan.priority) {
-		return Err("Choose a dispatch priority.")
+		return Err(InvalidPriority)
 	}
 	if !["monitor", "reroute", "expedite"].contains(plan.response) {
-		return Err("Choose an incident response.")
+		return Err(InvalidResponse)
 	}
 	if plan.project == "none" {
 		return Ok(0)
@@ -303,15 +312,15 @@ approval = |game, plan| {
 	for initiative in Harbourline.initiatives {
 		if plan.project == initiative.key {
 			if game.funded.contains(initiative.key) {
-				return Err("${initiative.name} is already funded.")
+				return Err(AlreadyFunded(initiative.name))
 			}
 			if initiative.cost > game.budget {
-				return Err("${initiative.name} exceeds the remaining capital budget.")
+				return Err(OverBudget(initiative.name))
 			}
 			return Ok(initiative.cost)
 		}
 	}
-	Err("Choose an available initiative.")
+	Err(UnknownProject)
 }
 
 rate : I32, I32 -> I32
@@ -374,20 +383,30 @@ report : { game : Harbourline.Game, plan : Harbourline.Plan, actual : Bool } -> 
 report = |{ game, plan, actual }| {
 	week = game.week
 	event = incident(game.seed, week)
-	approval_result = approval(game, plan)
-	spend = approval_result ?? 0
-	warning = match approval_result {
-		Err(problem) => problem
-		Ok(_) => ""
+	# Keep the rejected selection in the editor. The report describes only
+	# the plan that produced its numbers, with no unapproved purchase.
+	review = match approval(game, plan) {
+		Ok(spend) => {
+			approval: Approved,
+			plan,
+			spend,
+		}
+		Err(problem) => {
+			approval: Rejected(problem),
+			plan: match problem {
+				UnknownProject | AlreadyFunded(_) | OverBudget(_) => { ..plan, project: "none" }
+				InvalidShifts | InvalidPriority | InvalidResponse => Harbourline.default_plan
+			},
+			spend: 0,
+		}
 	}
-	approved = if (warning.is_empty()) plan else Harbourline.default_plan
-	funded = if (spend > 0) game.funded.append(approved.project) else game.funded
-	response_cost = match approved.response {
+	funded = if (review.spend > 0) game.funded.append(review.plan.project) else game.funded
+	response_cost = match review.plan.response {
 		"reroute" => 2200.I32
 		"expedite" => 5000
 		_ => 0
 	}
-	lines = depots.map(|depot| prepare(depot, { plan: approved, funded, event, response_cost }))
+	lines = depots.map(|depot| prepare(depot, { plan: review.plan, funded, event, response_cost }))
 	stats = distribution(game.seed, week)
 	volumes = if actual {
 		scenarios({ seed: game.seed, week, central: stats.central, actual }).first() ?? crash "contract: one realized week"
@@ -404,7 +423,7 @@ report = |{ game, plan, actual }| {
 	losses = routes.fold(0.I32, |sum, row| sum + row.losses)
 	fixed_cost = depots.fold(0.I32, |sum, depot| sum + depot.fixed)
 	write_off = losses * 180
-	overtime_cost = approved.overtime * 2100
+	overtime_cost = review.plan.overtime * 2100
 	handling = cost - fixed_cost - overtime_cost - write_off - response_cost
 	profit = revenue - cost
 	misses = stats.samples.fold(
@@ -435,14 +454,13 @@ report = |{ game, plan, actual }| {
 		detail: event.detail,
 		affected: event.affected,
 		routes,
-		spend,
-		valid: warning.is_empty(),
-		warning,
+		spend: review.spend,
+		approval: review.approval,
 		low: stats.band.low,
 		high: stats.band.high,
 		deviation: stats.deviation,
 		risk: rate(misses, stats.samples.len().to_i32_wrap()),
-		plan,
+		plan: review.plan,
 	}
 }
 
@@ -450,7 +468,7 @@ report = |{ game, plan, actual }| {
 expect {
 	game = Harbourline.start(Harbourline.default_seed)
 	first = Harbourline.forecast(game, Harbourline.default_plan)
-	first.valid and first.routes.len() == 3 and first == Harbourline.forecast(game, Harbourline.default_plan)
+	first.approval == Approved and first.routes.len() == 3 and first == Harbourline.forecast(game, Harbourline.default_plan)
 }
 
 ## The opening forecast is reproducible across targets. Demand bands are
@@ -509,12 +527,27 @@ expect {
 		{ ..base, overtime: -1 },
 	] {
 		preview = Harbourline.forecast(with_fleet, plan)
-		if preview.valid or preview.warning.is_empty() or Harbourline.advance(with_fleet, plan) != with_fleet {
+		if preview.approval == Approved or Harbourline.advance(with_fleet, plan) != with_fleet {
 			crash "invalid commitment accepted"
 		}
 	}
 	after = Harbourline.advance(with_fleet, base)
 	after.budget == 50000 and after.funded == ["fleet"] and after.history.len() == 2
+}
+
+## A rejected cooling retrofit keeps the same shifts, response and depot priority as holding cash.
+expect {
+	week = Harbourline.advance(Harbourline.start(2026), { ..Harbourline.default_plan, project: "fleet" })
+	operations : Harbourline.Plan
+	operations = {
+		priority: "central",
+		response: "reroute",
+		overtime: 2,
+		project: "none",
+	}
+	hold = Harbourline.forecast(week, operations)
+	rejected = Harbourline.forecast(week, { ..operations, project: "chillers" })
+	rejected == { ..hold, approval: Rejected(OverBudget("Cooling retrofit")) }
 }
 
 ## A quarter can be won or lost from the same seed. Weekly plan history

@@ -116,7 +116,7 @@ header = || {
 				{
 					emphasis: Accent,
 					icon: Engine.const(IconGlyph(Codepoint(0xE72A))),
-					enabled: decision.map(|d| !d.game.finished and d.report.valid),
+					enabled: decision.map(|d| !d.game.finished and d.report.approval == Approved),
 					on_press: Engine.handle_by(decision, |d, _| advance(d.game, d.plan)),
 				},
 			),

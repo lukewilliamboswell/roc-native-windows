@@ -189,7 +189,27 @@ decisions = || {
 			),
 		),
 		Ui.text_with(plan.map(|p| Harbourline.initiatives.find_first(|i| i.key == p.project).map_ok(|i| i.effect) ?? "Invest once for benefits from this week through quarter end."), { tone: SecondaryText }),
-		Engine.when(report.map(|r| !r.valid), || Ui.text_with(report.map(|r| r.warning), { tone: CriticalText, style: BodyStrong }), || Ui.text_with(state.map2(report, |s, r| "Capital after close    ${Operations.money(if (s.game.finished) s.game.budget else s.game.budget - r.spend)}"), { style: BodyStrong, numerals: Tabular })),
+		Engine.when(
+			report.map(|r| r.approval == Approved),
+			|| Ui.text_with(
+				state.map2(report, |s, r| "Capital after close    ${Operations.money(if (s.game.finished) s.game.budget else s.game.budget - r.spend)}"),
+				{ style: BodyStrong, numerals: Tabular },
+			),
+			|| Ui.text_with(
+				report.map(
+					|r| match r.approval {
+						Approved => ""
+						Rejected(InvalidShifts) => "Choose between zero and three extra shifts."
+						Rejected(InvalidPriority) => "Choose a dispatch priority."
+						Rejected(InvalidResponse) => "Choose an incident response."
+						Rejected(UnknownProject) => "Choose an available initiative."
+						Rejected(AlreadyFunded(name)) => "${name} is already funded."
+						Rejected(OverBudget(name)) => "${name} exceeds the remaining capital budget."
+					},
+				),
+				{ tone: CriticalText, style: BodyStrong },
+			),
+		),
 	])
 }
 
