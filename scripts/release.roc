@@ -1,4 +1,4 @@
-#!/usr/bin/env roc
+#!/usr/bin/env roc-stable
 app [main!] {
 	cli: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
 	roc: "0.1.0",
@@ -268,8 +268,8 @@ assemble! = |staging, version, base, archive, archive_name, out, packagers, loca
 		_ => "python3"
 	}
 	step!(cmd(python, ["scripts/release-examples.py", "--platform-url", platform_url, "--output", "${assets}/roc-windows-examples-${version}.zip"]), "stage the release examples")?
-	player = stage_scaffold!("media-player", version, assets, base)?
-	counter = stage_scaffold!("counter", version, assets, base)?
+	player = stage_scaffold!("media-player", { version, assets, base })?
+	counter = stage_scaffold!("counter", { version, assets, base })?
 	packager_source = "release_packagers = [${Str.join_with(packager_entries, ", ")}]"
 	version_source = "release_version = \"${version}\""
 	lines = source.split_on("\n").map(
@@ -294,7 +294,8 @@ assemble! = |staging, version, base, archive, archive_name, out, packagers, loca
 	write!(entry, text)?
 	roc = Env.var_str!("ROC_WINDOWS_ROC") ?? "roc"
 	step!(cmd(roc, ["fmt", entry]), "format the release CLI")?
-	step!(cmd(roc, ["test", entry]), "check the release CLI")?
+	# Test the stamped manifests against the same path rules and byte limit as init.
+	step!(cmd(roc, ["test", entry]), "check the release CLI and both scaffold manifests")?
 	step!(cmd(roc, ["bundle", "--output-dir", assets, "main.roc"]).cwd(staging), "bundle the installable release tool")?
 	entries = Path.list!(Path.utf8(assets)) ? |error| ListAssetsFailed(Str.inspect(error))
 	bundles = entries.keep_oks(|path| Path.filename(path).map_ok(Path.display)).keep_if(bundle_name)
@@ -387,7 +388,8 @@ packager_release_base = |base, version, packager_version|
 
 # Only the paths, boundaries and digest go into the installed CLI. A release
 # downloads the selected project's bytes in manifest order in one request.
-stage_scaffold! = |example, version, assets, base| {
+stage_scaffold! : Str, { version : Str, assets : Str, base : Str } => Try({ entries : Str, url : Str, digest : Str }, _)
+stage_scaffold! = |example, { version, assets, base }| {
 	root = "examples/${example}"
 	name = "${example}-${version}.bin"
 	manifest = Path.read_utf8!(Path.utf8("${root}/scaffold.txt")) ? |error| ReadFileFailed({ what: "${example} scaffold manifest", detail: Str.inspect(error) })

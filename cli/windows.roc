@@ -62,6 +62,17 @@ ScaffoldFile : { path : Str, bytes : List(U8) }
 
 ScaffoldEntry : { path : Str, length : U64 }
 
+Scaffold : {
+	example : Str,
+	app_id : Str,
+	entries : List(ScaffoldEntry),
+	url : Str,
+	sha256 : Str,
+}
+
+scaffold_limit : U64
+scaffold_limit = 16 * 1024 * 1024
+
 # scripts/release.roc replaces these defaults with the release's exact assets.
 release_version = "development"
 
@@ -83,6 +94,24 @@ simple_scaffold = []
 simple_scaffold_url = ""
 
 simple_scaffold_sha256 = ""
+
+aurora_template : Scaffold
+aurora_template = {
+	example: "media-player",
+	app_id: "com.example.mediaplayer",
+	entries: release_scaffold,
+	url: release_scaffold_url,
+	sha256: release_scaffold_sha256,
+}
+
+counter_template : Scaffold
+counter_template = {
+	example: "counter",
+	app_id: "com.example.counter",
+	entries: simple_scaffold,
+	url: simple_scaffold_url,
+	sha256: simple_scaffold_sha256,
+}
 
 main! : List(OsStr.OsStr) => Try({}, [Exit(I32)])
 main! = |raw_args| {
@@ -2885,13 +2914,21 @@ init! = |dir, requested, simple| {
 	source = [requested, configured, release_platform].find_first(|candidate| !candidate.is_empty()) ?? "platform/main.roc"
 	main_path = "${dir}/src/main.roc"
 	source_ref = platform_source!(source, "${dir}/src")?
-	template = if simple {
-		scaffold!("counter", simple_scaffold, simple_scaffold_url, simple_scaffold_sha256)?
-	} else {
-		scaffold!("media-player", release_scaffold, release_scaffold_url, release_scaffold_sha256)?
-	}
+	template = if (simple) counter_template else aurora_template
 	project = app_name(Path.absolute!(Path.utf8(dir))?.display())
-	files = template.map(|file| project_file(file, source_ref, project))
+	# Decode and validate every substitution before creating any directories.
+	contents = scaffold!(template)?
+	files = contents.map_try(
+		|file| project_file(
+			file,
+			{
+				source: source_ref,
+				template_id: template.app_id,
+				project,
+				version: release_version,
+			},
+		),
+	)?
 	all = files.append({ path: ".gitignore", bytes: "/build/\n/dist/\n/.roc-fuzz/\n".to_utf8() })
 	for destination in all.map(|file| "${dir}/${file.path}") {
 		if Path.exists!(Path.utf8(destination))? {
@@ -2907,8 +2944,8 @@ init! = |dir, requested, simple| {
 	Stdout.line!("Created ${main_path}. From ${dir}, build with roc run windows build.")
 }
 
-scaffold! : Str, List(ScaffoldEntry), Str, Str => Try(List(ScaffoldFile), _)
-scaffold! = |example, entries, url, sha256| {
+scaffold! : Scaffold => Try(List(ScaffoldFile), _)
+scaffold! = |{ example, entries, url, sha256, .. }| {
 	if url.is_empty() {
 		root = "examples/${example}"
 		manifest = Path.read_utf8!(Path.utf8("${root}/scaffold.txt")) ? |_| MissingScaffold
@@ -2921,7 +2958,7 @@ scaffold! = |example, entries, url, sha256| {
 		}
 		return Ok($files)
 	}
-	bytes = download!(url, 16 * 1024 * 1024)?
+	bytes = download!(url, scaffold_limit)?
 	if Crypto.SHA256.hash(bytes).to_hex() != sha256 {
 		return Err(DownloadDigest(url))
 	}
@@ -2934,23 +2971,30 @@ check_scaffold_paths = |paths| {
 	var $seen = ["windows.roc", ".gitignore"]
 	for path in paths {
 		key = ascii_lower(path)
-		if (!path.split_on("/").all(valid_asset_name) or $seen.contains(key)) return Err(InvalidScaffold)
+		if !path.split_on("/").all(valid_asset_name) or $seen.any(|other| key == other or key.starts_with("${other}/") or other.starts_with("${key}/")) {
+			return Err(InvalidScaffold)
+		}
 		$seen = $seen.append(key)
 	}
 	Ok({})
 }
 
-# Validate every boundary before taking any slices. Comparing with the
-# remaining length also keeps an oversized manifest length from wrapping.
-unpack_scaffold : List(ScaffoldEntry), List(U8) -> Try(List(ScaffoldFile), [InvalidScaffold])
-unpack_scaffold = |entries, bytes| {
+## Check the stamped manifest against the download budget without overflowing.
+scaffold_length : List(ScaffoldEntry) -> Try(U64, [InvalidScaffold, ScaffoldTooLarge])
+scaffold_length = |entries| {
 	check_scaffold_paths(entries.map(|entry| entry.path))?
-	var $remaining = bytes.len()
+	var $length = 0.U64
 	for entry in entries {
-		if (entry.length > $remaining) return Err(InvalidScaffold)
-		$remaining = $remaining - entry.length
+		if (entry.length > scaffold_limit - $length) return Err(ScaffoldTooLarge)
+		$length = $length + entry.length
 	}
-	if ($remaining != 0) return Err(InvalidScaffold)
+	Ok($length)
+}
+
+unpack_scaffold : List(ScaffoldEntry), List(U8) -> Try(List(ScaffoldFile), [InvalidScaffold, ScaffoldTooLarge])
+unpack_scaffold = |entries, bytes| {
+	length = scaffold_length(entries)?
+	if (length != bytes.len()) return Err(InvalidScaffold)
 	var $offset = 0.U64
 	var $files = []
 	for entry in entries {
@@ -2961,22 +3005,39 @@ unpack_scaffold = |entries, bytes| {
 	Ok($files)
 }
 
-project_file : ScaffoldFile, Str, Str -> ScaffoldFile
-project_file = |file, source, project| match file.path {
-	"src/main.roc" => {
-		text = Str.from_utf8_lossy(file.bytes).replace_each("../../../platform/main.roc", source)
-		{ ..file, bytes: text.to_utf8() }
+Project : {
+	source : Str,
+	template_id : Str,
+	project : Str,
+	version : Str,
+}
+
+project_file : ScaffoldFile, Project -> Try(ScaffoldFile, [InvalidScaffoldUtf8(Str), InvalidTemplate(Str)])
+project_file = |file, { source, template_id, project, version }| {
+	if !["src/main.roc", app_manifest, "README.md"].contains(file.path) {
+		return Ok(file)
 	}
-	"windows.json" => {
-		id = "\"com.example.${project}\""
-		text = Str.from_utf8_lossy(file.bytes).replace_each("\"com.example.mediaplayer\"", id).replace_each("\"com.example.counter\"", id)
-		{ ..file, bytes: text.to_utf8() }
+	text = Str.from_utf8(file.bytes) ? |_| InvalidScaffoldUtf8(file.path)
+	output = match file.path {
+		"src/main.roc" => match text.split_on("pf: platform \"../../../platform/main.roc\"") {
+			[before, after] if before.starts_with("app ") and !before.contains("}") =>
+				"${before}pf: platform \"${source}\"${after}"
+			_ => return Err(InvalidTemplate(file.path))
+		}
+		"windows.json" => {
+			metadata = parse_metadata(text) ? |_| InvalidTemplate(file.path)
+			if (metadata.installer.id != template_id) return Err(InvalidTemplate(file.path))
+			match text.split_on("\"${template_id}\"") {
+				[before, after] => "${before}\"com.example.${project}\"${after}"
+				_ => return Err(InvalidTemplate(file.path))
+			}
+		}
+		_ => {
+			revision = if (version == "development") "main" else version
+			text.replace_each("../../docs/images/", "https://raw.githubusercontent.com/lukewilliamboswell/roc-native-windows/${revision}/docs/images/")
+		}
 	}
-	"README.md" => {
-		text = Str.from_utf8_lossy(file.bytes).replace_each("../../docs/images/", "https://raw.githubusercontent.com/lukewilliamboswell/roc-native-windows/main/docs/images/")
-		{ ..file, bytes: text.to_utf8() }
-	}
-	_ => file
+	Ok({ ..file, bytes: output.to_utf8() })
 }
 
 platform_source! : Str, Str => Try(Str, _)
@@ -3068,6 +3129,9 @@ explain = |problem|
 		FuzzHost => "The bundled roc-fuzz suite runs on Apple Silicon macOS or x64 Linux."
 		MissingScaffold => "Use the released tool or run init from the platform checkout to load the example files."
 		InvalidScaffold => "The example file list or payload length is invalid. Check the release or the example's scaffold.txt."
+		ScaffoldTooLarge => "The example payload exceeds the ${scaffold_limit.to_str()} byte download limit."
+		InvalidScaffoldUtf8(path) => "The example file ${path} is not valid UTF-8."
+		InvalidTemplate(path) => "Expected exactly one template platform import in src/main.roc and one matching app ID in windows.json. Check ${path}."
 		DevRequiresWindows => "Dev requires a Windows x64 or ARM64 machine. You can use build here."
 		CompilerMissing(compiler) => "Could not find ${compiler}. Put Roc on PATH or set ROC_WINDOWS_ROC."
 		PackagerMissing(helper) => "Could not find ${helper}. Put roc-windows-msi on PATH or set ROC_WINDOWS_MSI to its path. From a platform checkout, build it with blueprint run packager."
@@ -3316,34 +3380,121 @@ expect match parse_text(["init", "--help"]) {
 }
 expect parse_text(["init", "--platform", "platform/main.roc", "player"]) == Ok(Init("player", "platform/main.roc", Bool.False))
 expect parse_text(["init", "counter", "--simple", "--platform", "platform/main.roc"]) == Ok(Init("counter", "platform/main.roc", Bool.True))
+
+## Release staging runs this check on the stamped CLI before bundling it.
+expect {
+	if release_version == "development" {
+		[aurora_template, counter_template].all(|template| template.entries.is_empty() and template.url.is_empty())
+	} else {
+		for template in [aurora_template, counter_template] {
+			length = scaffold_length(template.entries)?
+			if length == 0 or template.url.is_empty() or template.sha256.count_utf8_bytes() != 64 {
+				crash "release scaffold must have a payload, URL and SHA-256"
+			}
+		}
+		Bool.True
+	}
+}
+
+## Each manifest length slices the exact bytes of its file, including binary assets.
 expect {
 	entries = [{ path: "src/main.roc", length: 1 }, { path: "windows.json", length: 2 }, { path: "assets/sample.wav", length: 3 }]
-	unpack_scaffold(entries, [65, 123, 125, 0, 255, 0]) == Ok([
+	files = unpack_scaffold(entries, [65, 123, 125, 0, 255, 0])?
+	files == [
 		{ path: "src/main.roc", bytes: [65] },
 		{ path: "windows.json", bytes: [123, 125] },
 		{ path: "assets/sample.wav", bytes: [0, 255, 0] },
-	])
+	]
 }
+
+## Truncation and extra bytes both invalidate the downloaded payload.
 expect {
 	entries = [{ path: "src/main.roc", length: 1 }, { path: "windows.json", length: 2 }]
 	unpack_scaffold(entries, [65, 123]) == Err(InvalidScaffold)
 		and unpack_scaffold(entries, [65, 123, 125, 0]) == Err(InvalidScaffold)
-		and unpack_scaffold(entries.append({ path: "asset", length: 18446744073709551615 }), [65, 123, 125]) == Err(InvalidScaffold)
 }
+
+## Check the total size, including limits where naive addition would wrap.
+expect {
+	entries = [{ path: "src/main.roc", length: scaffold_limit - 2 }, { path: "windows.json", length: 2 }]
+	length = scaffold_length(entries)?
+	length == scaffold_limit and [1.U64, U64.highest].all(|extra| scaffold_length(entries.append({ path: "asset", length: extra })) == Err(ScaffoldTooLarge))
+}
+
+## The generator reserves its own filenames and rejects conflicting paths.
 expect {
 	paths = ["src/main.roc", "windows.json"]
-	["../other", "assets/../other", "Assets//music", "src/Main.roc", "windows.roc", ".gitignore"].all(|invalid| check_scaffold_paths(paths.append(invalid)) == Err(InvalidScaffold))
+	[
+		"../other",
+		"assets/../other",
+		"Assets//music",
+		"src/Main.roc",
+		"src",
+		"windows.json/subfile",
+		"windows.roc",
+		".gitignore",
+	].all(|invalid| check_scaffold_paths(paths.append(invalid)) == Err(InvalidScaffold))
 }
+
+template_test = {
+	source: "../../platform/main.roc",
+	template_id: aurora_template.app_id,
+	project: "test-app",
+	version: "0.6.0",
+}
+
+## A generated README follows the release tag even after main moves on.
 expect {
-	file = { path: "src/main.roc", bytes: "{ logic: \"../logic/main.roc\", pf: platform \"../../../platform/main.roc\" }".to_utf8() }
-	project_file(file, "../../platform/main.roc", "player").bytes == "{ logic: \"../logic/main.roc\", pf: platform \"../../platform/main.roc\" }".to_utf8()
+	file = { path: "README.md", bytes: "[Preview](../../docs/images/preview.png)".to_utf8() }
+	output = project_file(file, template_test)?
+	output.bytes == "[Preview](https://raw.githubusercontent.com/lukewilliamboswell/roc-native-windows/0.6.0/docs/images/preview.png)".to_utf8()
 }
-expect ["mediaplayer", "counter"].all(
-	|example| {
-		file = { path: "windows.json", bytes: "{\"id\":\"com.example.${example}\",\"icon\":\"app-icon\"}".to_utf8() }
-		project_file(file, "unused", "test-app").bytes == "{\"id\":\"com.example.test-app\",\"icon\":\"app-icon\"}".to_utf8()
-	},
-)
+
+## Remap only the platform import and preserve the relative logic package.
+expect {
+	file = { path: "src/main.roc", bytes: "app [grants, main] { logic: \"../logic/main.roc\", pf: platform \"../../../platform/main.roc\" }".to_utf8() }
+	output = project_file(file, template_test)?
+	output.bytes == "app [grants, main] { logic: \"../logic/main.roc\", pf: platform \"../../platform/main.roc\" }".to_utf8()
+}
+
+## Both example IDs become the chosen app ID while the icon stays unchanged.
+expect {
+	for template in [aurora_template, counter_template] {
+		file = { path: app_manifest, bytes: "{\"id\":\"${template.app_id}\",\"icon\":\"app-icon\"}".to_utf8() }
+		output = project_file(file, { ..template_test, template_id: template.app_id })?
+		if output.bytes != "{\"id\":\"com.example.test-app\",\"icon\":\"app-icon\"}".to_utf8() {
+			crash "project_file: unexpected generated manifest"
+		}
+	}
+	Bool.True
+}
+
+## Refuse invalid UTF-8 in substituted files and leave binary assets untouched.
+expect {
+	asset = { path: "assets/music.mp3", bytes: [255, 0] }
+	output = project_file(asset, template_test)?
+	output == asset and ["src/main.roc", app_manifest, "README.md"].all(|path| project_file({ ..asset, path }, template_test) == Err(InvalidScaffoldUtf8(path)))
+}
+
+## Missing, ambiguous and out-of-header platform markers are invalid.
+expect {
+	path = "src/main.roc"
+	marker = "pf: platform \"../../../platform/main.roc\""
+	[
+		"app [main] { pf: platform \"other.roc\" }",
+		"app [main] { ${marker}, ${marker} }",
+		"app [main] {}\n# ${marker}",
+	].all(|text| project_file({ path, bytes: text.to_utf8() }, template_test) == Err(InvalidTemplate(path)))
+}
+
+## An app ID must match the selected template exactly once in the id field.
+expect [
+	"{}",
+	"{\"id\":\"com.example.counter\"}",
+	"{\"id\":\"other\",\"display_name\":\"com.example.mediaplayer\"}",
+	"{\"id\":\"com.example.mediaplayer\",\"display_name\":\"com.example.mediaplayer\"}",
+	"{\"id\":\"com.example.mediaplayer\"",
+].all(|text| project_file({ path: app_manifest, bytes: text.to_utf8() }, template_test) == Err(InvalidTemplate(app_manifest)))
 expect parse_text(["build", "--config", "staging"]) == Ok(Build({ config: "staging", target: "", optimization: Speed }))
 expect parse_text(["dev", "--config=dev-local", "--observe"]) == Ok(Dev({ config: "dev-local", observe: "1", target: "" }))
 expect parse_text(["package", "--config", "release", "--format", "zip"]) == Ok(Package({ config: "release", target: "", optimization: Speed, format: Zip, id: "", version: "", publisher: "" }))
