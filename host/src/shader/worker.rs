@@ -1,5 +1,7 @@
 use super::d3d::{Driver, Gpu, Program, ViewGpu};
+use super::motion::Timeline;
 use super::native::{Display, Snapshot, Source};
+use super::pacing::{RenderWake, Schedule};
 use crate::Result;
 use crate::raster::{Pixels, decode_asset};
 use crate::shader::bytecode::{MAX_BYTES, Reflection, parameters};
@@ -26,13 +28,23 @@ struct Mailbox {
     ready: Surfaces<u64>,
     retired: BTreeSet<u64>,
     stop: bool,
+    visibility_changed: bool,
 }
 
-#[derive(Default)]
 struct Shared {
     state: Mutex<Mailbox>,
-    render: Condvar,
+    render: RenderWake,
     decode: Condvar,
+}
+
+impl Shared {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            state: Mutex::default(),
+            render: RenderWake::new()?,
+            decode: Condvar::new(),
+        })
+    }
 }
 
 pub(super) struct Worker {
@@ -43,7 +55,7 @@ pub(super) struct Worker {
 
 impl Worker {
     pub(super) fn start() -> Result<Self> {
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared::new()?);
         let mut worker = Self {
             shared: shared.clone(),
             render: None,
@@ -70,6 +82,11 @@ impl Worker {
         state.live.insert(id, snapshot.revision);
         state.wanted.insert(id, snapshot);
         state.frames.remove(&id);
+        self.shared.render.notify_one();
+    }
+
+    pub(super) fn wake(&self) {
+        self.shared.state.lock().unwrap().visibility_changed = true;
         self.shared.render.notify_one();
     }
 
@@ -202,6 +219,9 @@ struct View {
     images: Option<Decoded>,
     program: Result<Arc<Program>>,
     gpu: ViewGpu,
+    timeline: Timeline,
+    schedule: Schedule,
+    failed: bool,
 }
 
 impl View {
@@ -213,6 +233,9 @@ impl View {
             images: None,
             program,
             gpu: ViewGpu::default(),
+            timeline: Timeline::default(),
+            schedule: Schedule::default(),
+            failed: false,
         }
     }
 
@@ -224,6 +247,17 @@ impl View {
         if self.wanted.shader != wanted.shader || self.wanted.assets != wanted.assets {
             self.program = cached_program(&wanted, programs);
         }
+        if self.wanted.motion.is_some() != wanted.motion.is_some() {
+            self.timeline = Timeline::default();
+        }
+        if self.wanted.clock != wanted.clock {
+            self.schedule = Schedule::default();
+            self.timeline.reset_sample();
+            if let Some(motion) = &wanted.motion {
+                *motion.live.stats.lock().unwrap() = None;
+            }
+        }
+        self.failed = false;
         self.wanted = wanted;
     }
 
@@ -258,6 +292,22 @@ impl View {
         }
     }
 
+    fn deadline(&mut self) -> Option<Instant> {
+        let motion = self.wanted.motion.as_ref()?;
+        if motion.stepped.is_some()
+            || self.failed
+            || self.needs_images()
+            || self.wanted.sources.contains(&Source::Waiting)
+            || !motion.clock.running
+            || !motion.live.visible()
+        {
+            self.schedule = Schedule::default();
+            self.timeline.reset_sample();
+            return None;
+        }
+        self.schedule.next
+    }
+
     fn display(&mut self, gpu: &Result<Gpu>) -> Display {
         let images = self.images.as_ref().unwrap();
         let result = (|| {
@@ -269,25 +319,39 @@ impl View {
                     parameters.entry(name.into()).or_insert(value);
                 }
             }
+            if let Some(motion) = &self.wanted.motion {
+                if motion.stepped.is_none() && motion.clock.running && motion.live.visible() {
+                    let now = Instant::now();
+                    if let Some(delta) = self.schedule.start(now, motion.clock.pacing) {
+                        self.timeline.advance(delta);
+                    }
+                } else {
+                    self.schedule = Schedule::default();
+                    self.timeline.reset_sample();
+                }
+                for (name, value) in motion.stepped.unwrap_or(self.timeline).uniforms(motion) {
+                    if program.reflection.declares(name) {
+                        parameters.entry(name.into()).or_insert(value);
+                    }
+                }
+            }
             let mut textures = [None, None];
             for (index, needed) in program.reflection.textures.iter().copied().enumerate() {
                 if needed {
                     textures[index] = images.images[index].clone().transpose()?;
                 }
             }
-            gpu.draw(
-                &mut self.gpu,
-                program,
-                &textures,
-                &parameters,
-                self.wanted.sampling,
-                self.wanted.size,
-            )
+            gpu.draw(&mut self.gpu, program, &textures, &parameters, &self.wanted)
         })();
-        match result {
-            Ok(frame) => Display::Rendered(frame),
-            Err(error) => Display::Failed(error),
+        if matches!(result, Ok(Display::Presented))
+            && self.schedule.next.is_some()
+            && let Some(motion) = &self.wanted.motion
+            && let Some(delta) = self.schedule.finish(Instant::now())
+        {
+            self.timeline.sample(delta, motion);
         }
+        self.failed = result.is_err();
+        result.unwrap_or_else(Display::Failed)
     }
 }
 
@@ -382,15 +446,25 @@ impl<G> DeviceLadder<G> {
     }
 }
 
-fn take_batch(shared: &Shared) -> Option<(Surfaces<Snapshot>, Surfaces<Decoded>, BTreeSet<u64>)> {
+fn take_batch(
+    shared: &Shared,
+    deadline: Option<Instant>,
+) -> Option<(Surfaces<Snapshot>, Surfaces<Decoded>, BTreeSet<u64>)> {
     let mut state = shared.state.lock().unwrap();
     while !state.stop
         && state.wanted.is_empty()
         && state.decoded.is_empty()
         && state.retired.is_empty()
+        && !state.visibility_changed
     {
-        state = shared.render.wait(state).unwrap();
+        if deadline.is_some_and(|at| at <= Instant::now()) {
+            break;
+        }
+        drop(state);
+        shared.render.wait(deadline);
+        state = shared.state.lock().unwrap();
     }
+    state.visibility_changed = false;
     if state.stop {
         return None;
     }
@@ -464,13 +538,27 @@ fn render_loop(shared: &Shared) {
     let mut programs: HashMap<(PathBuf, String), Arc<Program>> = HashMap::new();
     let mut gpu = DeviceLadder::<Gpu>::default();
     let mut deadline = Instant::now();
-    while let Some((mut wanted, mut decoded, mut retired)) = take_batch(shared) {
+    let mut flush_at = deadline;
+    loop {
+        let next = views.values_mut().filter_map(View::deadline).min();
+        // Uncapped views can produce tens of thousands of spans per second.
+        // Flush partial recording chunks before sleeping, or once per
+        // normal frame while busy. Full chunks already submit themselves.
+        if crate::observe::on() {
+            let now = Instant::now();
+            if now >= flush_at || next.is_none_or(|at| at > now) {
+                crate::observe::flush_thread();
+                flush_at = now + FRAME_INTERVAL;
+            }
+        }
+        let Some((mut wanted, mut decoded, mut retired)) = take_batch(shared, next) else {
+            return;
+        };
         // Coalesce new input received during the normal 60 Hz frame interval.
-        if let Some(wait) = deadline.checked_duration_since(Instant::now()) {
-            let state = shared.state.lock().unwrap();
-            let _ = shared
-                .render
-                .wait_timeout_while(state, wait, |state| !state.stop);
+        if next.is_none() {
+            while deadline > Instant::now() && !shared.state.lock().unwrap().stop {
+                shared.render.wait(Some(deadline));
+            }
         }
         let live = {
             let mut state = shared.state.lock().unwrap();
@@ -483,7 +571,20 @@ fn render_loop(shared: &Shared) {
             state.live.keys().copied().collect::<BTreeSet<_>>()
         };
         let batch = crate::work::span(crate::work::Span::ShaderRender);
-        let dirty = apply_batch(&mut views, &mut programs, &live, wanted, decoded, retired);
+        let mut dirty = apply_batch(&mut views, &mut programs, &live, wanted, decoded, retired);
+        for (&id, view) in &mut views {
+            if view
+                .wanted
+                .motion
+                .as_ref()
+                .is_some_and(|m| m.stepped.is_none() && m.clock.running && m.live.visible())
+                && !view.failed
+                && !view.needs_images()
+                && view.deadline().is_none_or(|at| at <= Instant::now())
+            {
+                dirty.insert(id);
+            }
+        }
         let mut retry = Vec::new();
         let mut lost = false;
         for id in dirty {
@@ -493,6 +594,12 @@ fn render_loop(shared: &Shared) {
             }
             if view.needs_images() {
                 view.prepare(id, shared);
+                continue;
+            }
+            if view
+                .deadline()
+                .is_some_and(|deadline| deadline > Instant::now())
+            {
                 continue;
             }
             if lost {
@@ -535,7 +642,6 @@ fn render_loop(shared: &Shared) {
             retry = next_retry;
         }
         drop(batch);
-        crate::observe::flush_thread();
         deadline = Instant::now() + FRAME_INTERVAL;
     }
 }
@@ -576,12 +682,14 @@ mod tests {
 
     fn snapshot(revision: u64, source: Source) -> Snapshot {
         Snapshot {
+            motion: None,
             revision,
             size: FrameSize {
                 width: 4,
                 height: 4,
             },
             inputs: Inputs {
+                clock: None,
                 assets: PathBuf::new(),
                 shader: "missing.cso".into(),
                 parameters: String::new(),
@@ -650,7 +758,7 @@ mod tests {
 
     #[test]
     fn publish_is_idempotent_per_revision_and_drops_obsolete() {
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared::new().unwrap());
         {
             let mut state = shared.state.lock().unwrap();
             state.live.insert(1, 1);
@@ -694,7 +802,7 @@ mod tests {
 
     #[test]
     fn retire_then_resubmit_clears_stale_preparing_and_avoids_decode_deadlock() {
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared::new().unwrap());
         let mut views = Surfaces::<View>::new();
         let mut programs = HashMap::new();
         let src = Source::Asset("scan.png".into());

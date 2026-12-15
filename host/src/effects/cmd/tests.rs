@@ -6,6 +6,8 @@
 //! only: one is a helper process another test starts, and one starts two
 //! thousand processes.
 
+mod pty;
+
 use super::*;
 use crate::effects::arena::{self, Region};
 use crate::effects::preempt::{
@@ -1300,7 +1302,7 @@ fn collect_propagates_pipe_failure_as_unavailable() {
             let token = mint_or_wait().expect("minted");
             assert!(process::fill(token.0, Child::Real(child)).is_ok());
             // Wait for exit, then inject a failed pipe state before collecting.
-            process::wait(token.0).expect("exited");
+            process::wait(process::lookup, token.0).expect("exited");
             {
                 let shared = process::lookup(token.0).unwrap();
                 let mut state = shared.lock();

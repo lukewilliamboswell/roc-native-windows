@@ -1,4 +1,4 @@
-#!/usr/bin/env roc
+#!/usr/bin/env roc-stable
 app [main!] {
 	cli: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
 	roc: "0.1.0",
@@ -369,7 +369,7 @@ select_version = |names, directory, requested| {
 
 required_markers = ["{platform-url}", "{cli-url}", "{roc-version}"]
 
-optional_markers = ["{launcher-url}", "{checksums-url}", "{roc-release-url}", "{roc-build-version}"]
+optional_markers = ["{examples-url}", "{checksums-url}", "{roc-release-url}", "{roc-build-version}"]
 
 metadata_markers = ["{roc-version}", "{roc-release-url}", "{roc-build-version}"]
 
@@ -543,7 +543,7 @@ resolve = |source, version, assets, base_url, compiler, build_compiler| {
 		name = match marker {
 			"{platform-url}" => unique_bundle(assets, "roc-native-windows-${bundle_version}-")?
 			"{cli-url}" => unique_bundle(assets, "windows-${bundle_version}-")?
-			"{launcher-url}" => "windows-${version}.roc"
+			"{examples-url}" => "roc-windows-examples-${version}.zip"
 			"{checksums-url}" => "SHA256SUMS"
 			_ => return Err("Unknown release binding: ${marker}")
 		}
@@ -668,6 +668,7 @@ cli_fixture = "windows-0_0_1-${Str.repeat("C", 43)}.tar.zst"
 base_fixture = "https://example.test/releases/download/0.0.1"
 
 # Binds exact staged assets.
+expect resolve("${note_source}{examples-url}", "0.0.1", [platform_fixture, cli_fixture], base_fixture, "Roc compiler version 0.1.0", Err(SameCompiler)) == Err("Missing staged release asset: roc-windows-examples-0.0.1.zip")
 expect {
 	rendered = resolve(note_source, "0.0.1", [platform_fixture, cli_fixture], base_fixture, "Roc compiler version nightly-2026-11-26-890d6c8", Err(SameCompiler)) ?? ""
 	rendered.contains("${base_fixture}/${platform_fixture}") and rendered.contains("${base_fixture}/${cli_fixture}") and rendered.contains("Built with nightly-2026-11-26-890d6c8.")
@@ -683,13 +684,13 @@ prepared_fixture =
 	\\
 	\\```powershell
 	\\# Keep this {#example}
-	\\roc $tool -- init reading-list
+	\\roc run windows init my-player
 	\\```
 	\\
 
 expect {
 	body = github_body(prepared_fixture, "0.0.1") ?? ""
-	body.starts_with("## Getting started\n") and body.contains("# Keep this {#example}") and body.contains("roc $tool -- init reading-list")
+	body.starts_with("## Getting started\n") and body.contains("# Keep this {#example}") and body.contains("roc run windows init my-player")
 }
 expect github_body(prepared_fixture, "0.0.2") == Err("Prepared release notes have an unexpected title")
 expect github_body("${prepared_fixture}```\n", "0.0.1").is_err()
@@ -701,11 +702,13 @@ expect {
 	cli = "windows-0_4_0-${Str.repeat("C", 43)}.tar.zst"
 	base = "https://example.test/releases/download/0.4.0"
 	source = read_notes(authored, "n", "0.4.0") ?? ""
-	rendered = resolve(source, "0.4.0", [platform_name, cli], base, "0.1.0", Ok("Roc compiler version nightly-2026-11-26-890d6c8")) ?? ""
-	rendered.contains("Tested with Roc `0.1.0`") and
-		rendered.contains("https://github.com/roc-lang/roc/releases/tag/0.1.0[Download Roc 0.1.0]") and
-			rendered.contains("built with Roc `nightly-2026-11-26-890d6c8`") and
-				resolve(source, "0.4.0", [platform_name, cli], base, "unexpected version output", Err(SameCompiler)) == Err("Unexpected roc version output: 'unexpected version output'")
+	rendered = resolve(source, "0.4.0", [platform_name, cli, "roc-windows-examples-0.4.0.zip"], base, "0.1.0", Ok("Roc compiler version nightly-2026-11-26-890d6c8")) ?? ""
+	rendered.contains("roc install windows '${base}/${cli}'") and
+		rendered.contains("${base}/roc-windows-examples-0.4.0.zip") and
+			rendered.contains("Tested with Roc `0.1.0`") and
+				rendered.contains("https://github.com/roc-lang/roc/releases/tag/0.1.0[Download Roc 0.1.0]") and
+					rendered.contains("built with Roc `nightly-2026-11-26-890d6c8`") and
+						resolve(source, "0.4.0", [platform_name, cli, "roc-windows-examples-0.4.0.zip"], base, "unexpected version output", Err(SameCompiler)) == Err("Unexpected roc version output: 'unexpected version output'")
 }
 expect roc_release_url("nightly-2026-11-26-890d6c8") == "https://github.com/roc-lang/nightlies/releases/tag/nightly-2026-11-26-890d6c8"
 expect parse_args(["--version", "0.1.0", "--directory=notes"]).map_ok(|options| (options.version, options.directory)) == Ok(("0.1.0", "notes"))

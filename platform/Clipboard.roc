@@ -7,16 +7,13 @@ import RasterInternal
 import ServiceWire
 import Ui
 
-## App-authored clipboard writes and opt-in clipboard watching and reading.
-## Windows denies writes without `Grants.clipboard` and active user-gesture
-## authority, and denies watch/read requests without `Grants.clipboard_read`.
+## Copy text and images or respond to changes on the Windows clipboard.
 ##
-## **When to use:** Write text or images to the Windows clipboard, or build
-## opt-in clipboard history and paste tools that react to clipboard changes.
-## **Where to start:** Add `Grants.clipboard` for writes (`Ui.copy_button`,
-## `Clipboard.copy_canvas`, `Clipboard.copy_png_bytes`) and/or
-## `Grants.clipboard_read` to subscribe with `Clipboard.watch_changes` and read
-## via `Clipboard.read_text` and `Clipboard.read_image`.
+## **When to use:** Add a copy action, paste an image or keep clipboard history.
+## **Where to start:** Add `Grants.clipboard` for writes from a user action
+## such as `Ui.copy_button`. To watch changes or read the clipboard, add
+## `Grants.clipboard_read` and use `Clipboard.watch_changes`,
+## `Clipboard.read_text` or `Clipboard.read_image`.
 Clipboard := [].{
 
 	## Failure returned by `Clipboard.copy_canvas` and `Clipboard.copy_png_bytes`.
@@ -53,7 +50,7 @@ Clipboard := [].{
 	)
 
 	## Render the referenced canvas off-screen and write both `CF_DIBV5` and
-	## `"PNG"` formats to the Windows clipboard (service kind `64`, mode `0`).
+	## `"PNG"` formats to the Windows clipboard.
 	## Requires `Grants.clipboard` and active user-gesture authority.
 	copy_canvas : Canvas.ExportPngProps -> Engine.Ask({}, ImageCopyError)
 	copy_canvas = |props| {
@@ -80,7 +77,7 @@ Clipboard := [].{
 	}
 
 	## Decode PNG bytes and write both `CF_DIBV5` and `"PNG"` formats to the
-	## Windows clipboard (service kind `64`, mode `1`). Requires `Grants.clipboard`
+	## Windows clipboard. Requires `Grants.clipboard`
 	## and active user-gesture authority.
 	copy_png_bytes : List(U8) -> Engine.Ask({}, ImageCopyError)
 	copy_png_bytes = |png_bytes| EngineHost.service_ask(

@@ -35,11 +35,14 @@ GrantHost := [].{
 	## when its grant is invalid, and 254 outside the startup pass
 	## (`docs/allocations.adoc`). The host names the entry when it stops
 	## startup.
+	audio! : () => U8
 	clipboard! : () => U8
 	clipboard_read! : () => U8
 	cmd! : () => U8
 	direct3d! : () => U8
 	files! : () => U8
+	hid! : List(U8) => U8
+	serial! : List(U8) => U8
 
 	## Takes the granted origins: a 32-bit count, then each origin as
 	## `ServiceWire.put_str` writes it.
@@ -49,9 +52,11 @@ GrantHost := [].{
 	## Takes the granted AppUserModelID: `ServiceWire.put_str([], app_id)`.
 	notifications! : List(U8) => U8
 	print! : () => U8
+	pty! : () => U8
 
 	## Takes the granted application identity: `ServiceWire.put_str([], app_id)`.
 	single_instance! : List(U8) => U8
+	sqlite! : () => U8
 	taskbar! : () => U8
 
 	## Takes the granted endpoints: a 32-bit count, then each endpoint as a
@@ -59,6 +64,8 @@ GrantHost := [].{
 	## and the port as a 32-bit number; 2 `AnyHostOn`, then the port; 3
 	## `AnyEndpoint`).
 	tcp! : List(U8) => U8
+	telemetry! : () => U8
 	tray! : () => U8
+	video! : () => U8
 	workers! : () => U8
 }

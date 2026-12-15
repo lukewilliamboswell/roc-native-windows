@@ -6,9 +6,9 @@ param(
     # drives the real input desktop with SendInput and foreground changes,
     # so it only runs when asked for.
     [ValidateSet("Headless", "Full")] [string] $Mode = "Headless",
-    [ValidateSet("counter", "starter", "todos", "files", "http", "workers", "appearance", "progress", "fluent", "graphics", "virtual-grid")] [string[]] $Example,
-    [string] $Starter,
-    [switch] $FreshStarter,
+    [ValidateSet("counter", "media-player", "todos", "files", "http", "workers", "progress", "fluent", "graphics", "business-dashboard", "virtual-grid")] [string[]] $Example,
+    [string] $Player,
+    [switch] $FreshPlayer,
     [string] $BuiltApps,
     # Each probe runs with the app's animations forced on and forced off
     # (ROC_HOST_ANIMATIONS), so results never depend on this machine's
@@ -116,87 +116,7 @@ public static class RocDesktopSession {
 }
 '@
 
-Add-Type -TypeDefinition @'
-using System;
-using System.ComponentModel;
-using System.Diagnostics;
-using System.Runtime.InteropServices;
-
-// A desktop of this window station that is never the input desktop: the
-// user's keyboard and mouse can't reach windows on it and they never show
-// on screen. Headless probes start the app and the UIA client on it.
-public sealed class RocPrivateDesktop : IDisposable {
-    private const uint DesktopAllAccess = 0x01FF | 0x000F0000;
-    private const int StartfUseStdHandles = 0x00000100;
-    private const uint HandleFlagInherit = 0x00000001;
-    private IntPtr handle;
-    public readonly string Name;
-
-    public RocPrivateDesktop() {
-        Name = "roc-native-windows-probe-" + Guid.NewGuid().ToString("N");
-        handle = CreateDesktopW(Name, IntPtr.Zero, IntPtr.Zero, 0, DesktopAllAccess, IntPtr.Zero);
-        if (handle == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateDesktop");
-    }
-
-    // Start a process on this desktop. It inherits the environment and this
-    // console's standard handles, so its output reaches the same log.
-    public System.Diagnostics.Process Start(string commandLine, string directory) {
-        var info = new StartupInfo();
-        info.cb = Marshal.SizeOf(typeof(StartupInfo));
-        info.lpDesktop = Name;
-        info.dwFlags = StartfUseStdHandles;
-        info.hStdInput = Inheritable(GetStdHandle(-10));
-        info.hStdOutput = Inheritable(GetStdHandle(-11));
-        info.hStdError = Inheritable(GetStdHandle(-12));
-        ProcessInformation process;
-        if (!CreateProcessW(null, commandLine, IntPtr.Zero, IntPtr.Zero, true, 0, IntPtr.Zero, directory, ref info, out process))
-            throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateProcess " + commandLine);
-        CloseHandle(process.hThread);
-        try {
-            // Open the Process (and its handle) while ours still pins the
-            // process, so its exit code stays readable.
-            var started = System.Diagnostics.Process.GetProcessById(process.dwProcessId);
-            var pinned = started.Handle;
-            return started;
-        } finally {
-            CloseHandle(process.hProcess);
-        }
-    }
-
-    private static IntPtr Inheritable(IntPtr std) {
-        if (std != IntPtr.Zero && std != new IntPtr(-1)) SetHandleInformation(std, HandleFlagInherit, HandleFlagInherit);
-        return std;
-    }
-
-    public void Dispose() {
-        if (handle != IntPtr.Zero) { CloseDesktop(handle); handle = IntPtr.Zero; }
-    }
-
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct StartupInfo {
-        public int cb; public string lpReserved; public string lpDesktop; public string lpTitle;
-        public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
-        public short wShowWindow, cbReserved2; public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct ProcessInformation { public IntPtr hProcess, hThread; public int dwProcessId, dwThreadId; }
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern IntPtr CreateDesktopW(string name, IntPtr device, IntPtr mode, uint flags, uint access, IntPtr attributes);
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool CloseDesktop(IntPtr desktop);
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern bool CreateProcessW(string application, string commandLine, IntPtr processAttributes, IntPtr threadAttributes,
-        bool inheritHandles, uint flags, IntPtr environment, string directory, ref StartupInfo startup, out ProcessInformation information);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool CloseHandle(IntPtr handle);
-    [DllImport("kernel32.dll")]
-    private static extern IntPtr GetStdHandle(int which);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool SetHandleInformation(IntPtr handle, uint mask, uint flags);
-}
-'@
+Add-Type -Path (Join-Path $PSScriptRoot "PrivateDesktop.cs")
 
 function Test-InteractiveDesktopUnlocked {
     if (-not [Environment]::UserInteractive) { return $false }
@@ -273,11 +193,11 @@ if (-not $Target) {
     $Target = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64" -or $env:PROCESSOR_ARCHITEW6432 -eq "ARM64") { "arm64mingw" } else { "x64mingw" }
 }
 if (-not $Example) {
-    $Example = @("counter", "starter", "todos", "files", "http", "workers", "appearance", "progress", "fluent", "graphics", "virtual-grid")
+    $Example = @("counter", "media-player", "todos", "files", "http", "workers", "progress", "fluent", "graphics", "business-dashboard", "virtual-grid")
 }
 $repo = (Resolve-Path (Join-Path $PSScriptRoot "../..")).Path
 if ($BuiltApps) {
-    if ($Starter) { throw "-Starter and -BuiltApps cannot be combined." }
+    if ($Player) { throw "-Player and -BuiltApps cannot be combined." }
     $BuiltApps = (Resolve-Path -LiteralPath $BuiltApps).Path
 }
 $env:ROC_WINDOWS_ROC = $Roc
@@ -295,7 +215,11 @@ function Invoke-ExampleProbe($name, $directory, $tool, $label, $builtDirectory) 
     Push-Location -LiteralPath $directory
     try {
         if (-not $builtDirectory) {
-            & $Roc $tool -- build --target $Target --profile $BuildProfile
+            if ($tool) {
+                & $Roc $tool -- build --target $Target --profile $BuildProfile
+            } else {
+                & $Roc run windows build --target $Target --profile $BuildProfile
+            }
             if ($LASTEXITCODE -ne 0) { throw "Could not build $label for $Target." }
             $builtDirectory = "build/$Target"
         }
@@ -369,9 +293,9 @@ $privateDesktop = if ($effectiveMode -eq "Headless") { [RocPrivateDesktop]::new(
 $failures = @()
 foreach ($name in $Example) {
     try {
-        if ($Starter -and $name -eq "starter") {
-            $directory = (Resolve-Path $Starter).Path
-            Invoke-ExampleProbe $name $directory (Join-Path $directory "windows.roc") "supplied starter"
+        if ($Player -and $name -eq "media-player") {
+            $directory = (Resolve-Path $Player).Path
+            Invoke-ExampleProbe $name $directory $null "supplied media player"
         } else {
             $directory = if ($name -eq "progress") {
                 Join-Path $PSScriptRoot "progress"
@@ -399,25 +323,25 @@ foreach ($name in $Example) {
     }
 }
 
-if ($FreshStarter) {
+if ($FreshPlayer) {
     $scratch = Join-Path $repo "build/accessibility-$([Guid]::NewGuid().ToString('N'))"
-    $directory = Join-Path $scratch "reading-list"
+    $directory = Join-Path $scratch "media-player"
     try {
         if ($BuiltApps) {
-            $directory = Join-Path $BuiltApps "fresh-starter"
-            Invoke-ExampleProbe "starter" $directory $null "fresh starter" $directory
+            $directory = Join-Path $BuiltApps "fresh-player"
+            Invoke-ExampleProbe "media-player" $directory $null "fresh media player" $directory
         } else {
             Push-Location $repo
             try {
                 & $Roc $launcher -- init --platform platform/main.roc $directory
-                if ($LASTEXITCODE -ne 0) { throw "Could not initialize the fresh Reading List project." }
+                if ($LASTEXITCODE -ne 0) { throw "Could not initialize the fresh Aurora project." }
             } finally {
                 Pop-Location
             }
-            Invoke-ExampleProbe "starter" $directory (Join-Path $directory "windows.roc") "fresh starter"
+            Invoke-ExampleProbe "media-player" $directory $launcher "fresh media player"
         }
     } catch {
-        $failures += "fresh starter ($Target, $effectiveMode): $_"
+        $failures += "fresh media player ($Target, $effectiveMode): $_"
     } finally {
         if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
     }

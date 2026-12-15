@@ -1,0 +1,62 @@
+[#visualization-cost]
+= What visualization adds to a Windows executable
+
+To estimate the cost of a chart, diagram or report, build Counter with
+and without that feature. Keep the compiler, host, target and optimization
+profile the same. A menu that can export to several formats keeps every
+writer it calls in the executable, even if the user never opens the menu.
+
+[#viz-cost-reproduce]
+== Measure executable size
+
+Stage `platform/targets/<target>/libhost.a` for each target you want to
+check. From the repository root, with Python 3 and Roc on `PATH`, run
+the audit for one configuration.
+
+[source,shell]
+----
+python scripts/check-viz-dce.py --target x64mingw --profile size
+----
+
+Omit both options to check x64 and ARM64 with the size and speed
+profiles. The audit builds through `cli/windows.roc` and reads the
+Windows executables directly, so you can cross-compile.
+
+Open `build/viz-dce.json` and choose one target and profile under `results`.
+In `builds`, compare `delta_bytes` for entries with the same run suffix.
+For example, `chart-2` and `sheet-2` both report the change from `base-2`.
+
+[cols="1,3",options="header"]
+|===
+| Question | Builds to compare
+| Do unused helpers add code? | Compare `base` with `pinned` for package declarations and `unused` for helpers the app never calls.
+| How much does one view add? | Compare `bar` or `tree` with `base`.
+| What does an Excel drawing add? | Subtract the `sheet` delta from `chart`, `diagram` or `preview` to isolate the drawing.
+| What does a complete review add? | Compare `report` with `base`. The report includes a graph, SVG, a snapshot and Excel, Word and PDF writers.
+|===
+
+[#viz-cost-controls]
+== Investigate a failed comparison
+
+The audit builds each control twice and checks that its code is reproducible.
+Both `pinned` and `unused` must match Counter's image and code sizes.
+Changing the package declarations alone can change function addresses.
+To isolate the effect of the unused helpers, the audit compares the PE
+`.text` hashes of `pinned` and `unused`, which declare the same packages.
+If they differ, inspect the static imports and retained strings. Check the build that uses the feature
+before changing an expected marker. A missing marker there can mean the
+compiler or a library changed the string.
+
+[#viz-cost-compile]
+== Measure compiler time
+
+Add `--timings` to compare direct compiler runs with and without unused
+helpers. Cold runs use `--no-cache`. Warm runs reuse the compilation cache.
+Both keep downloaded packages on disk and exclude CLI resource packaging.
+
+[#viz-cost-growth]
+== Measure runtime costs
+
+* For planning work, xref:contributing.adoc#visualization-growth[check growth across input sizes]. The result applies to the tested shapes. Dense clusters of labels, for example, can require more overlap checks.
+* For interaction latency, xref:contributing.adoc#benchmark-the-host[benchmark the host] with the same native gestures in both builds.
+* For export memory, xref:contributing.adoc#snapshot-memory[compare iteration with collection]. When the writer accepts an iterator, pass `snapshot.table().rows` directly to avoid keeping a second copy.

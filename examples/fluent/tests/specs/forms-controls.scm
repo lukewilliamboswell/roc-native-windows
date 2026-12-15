@@ -24,6 +24,13 @@
 
     ; Text & Pickers: Forms.field, Check validation, masked inputs, choice controls, and DateRangePicker
     (select (list-box "Categories") "text-pickers")
+    (fill (search-box "Quick command") "find")
+    (press-escape (search-box "Quick command"))
+    (expect-text (search-box "Quick command") "")
+    (expect-visible (text "Press Enter to run a command."))
+    (fill (search-box "Quick command") "open")
+    (press-enter (search-box "Quick command"))
+    (expect-visible (text "Submitted command: open"))
     (expect-visible (text "Forms Field & Masked Input"))
     (expect-visible (text "Searchable Choice, Tags & Date Range"))
     (expect-visible (text "Masked raw: phone=5552345678 · sku=FL2040"))

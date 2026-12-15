@@ -4,6 +4,7 @@
     (wait 600)
     (ctrl-wheel (test-id "series-chart") 500 500 2)
     (wait 500)
+    (await-work)
     (drag (test-id "series-chart") 600 500 400 500 10)
     (expect-visible (text "Samples 3587 to 11631"))
     (wait 700)

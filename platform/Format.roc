@@ -1,15 +1,13 @@
+import Csv
 import System
 
-## Synchronous, pure, locale-aware formatting for numbers, currencies, compact SI
-## quantities, percentages, deltas, byte counts, durations, UTC civil dates, and
-## RFC 4180 CSV/TSV export.
+## Format values and export delimited text in Roc.
 ##
-## **When to use:** Formatting KPI values, chart axes, tooltips, timestamps, and
-## data-table CSV/TSV exports synchronously without async host round-trips.
-## **Where to start:** Pass a built-in preset like `Format.en_us` or a live
-## `System.LocaleInfo` from `System.locale_info` into `Format.number`,
-## `Format.compact`, `Format.currency`, `Format.delta`, `Format.date_iso`, or
-## `Format.csv_table`.
+## **When to use:** Format chart labels, timestamps or currency amounts
+## while building a view, or turn a table into CSV or TSV.
+## **Where to start:** Choose a preset such as `Format.en_us` or request
+## the Windows user's settings with `System.locale_info`. Pass the locale
+## in the options for `Format.number` or `Format.currency`.
 Format := [].{
 
 	## Windows user locale formatting conventions returned by `System.locale_info`.
@@ -719,23 +717,13 @@ Format := [].{
 	## `\t`, or `\r` are prefixed with `'` and quoted to block spreadsheet
 	## formula injection.
 	csv_field : Str, CsvProps -> Str
-	csv_field = |raw, props| {
-		delim = resolve_csv_delimiter(props.delimiter)
-		guarded = props.excel_formula_guard and starts_with_formula_trigger(raw)
-		value = if (guarded) "'${raw}" else raw
-		needs_quote =
-			guarded
-				or (!delim.is_empty() and value.contains(delim))
-				or value.contains("\"")
-				or value.contains("\n")
-				or value.contains("\r")
-		if needs_quote {
-			escaped = value.replace_each("\"", "\"\"")
-			"\"${escaped}\""
-		} else {
-			value
-		}
-	}
+	csv_field = |raw, props| Csv.field(
+		raw,
+		{
+			delimiter: resolve_csv_delimiter(props.delimiter),
+			guard: if (props.excel_formula_guard) Guard else Literal,
+		},
+	)
 
 	## Serialize a list of cell strings into one RFC 4180 CSV row.
 	csv_row : List(Str), CsvProps -> Str
@@ -844,7 +832,14 @@ format_abs_decimal = |abs_val, min_d, max_d, mode| {
 	scale_u = pow10_u64(max_d)
 	scale_f = scale_u.to_f64()
 	scaled = abs_val * scale_f
-	if scaled < 9_000_000_000_000_000.0 {
+	if scaled >= 9_000_000_000_000_000.0 and abs_val < 9_000_000_000_000_000.0 {
+		# Scaling the whole number can erase the fraction. Round the fraction
+		# separately and carry a full unit into the integral part.
+		whole = floor_non_neg_u64(abs_val)
+		fraction = round_non_neg_u64((abs_val - whole.to_f64()) * scale_f, mode)
+		digits = pad_left_zeros((fraction % scale_u).to_str(), max_d.to_u64())
+		((whole + fraction // scale_u).to_str(), trim_trailing_zeros(digits, min_d.to_u64()), Bool.False)
+	} else if scaled < 9_000_000_000_000_000.0 {
 		rounded = round_non_neg_u64(scaled, mode)
 		if rounded == 0 {
 			zeros = repeat_char('0', min_d.to_u64())
@@ -1149,12 +1144,6 @@ resolve_csv_delimiter = |d| match d {
 	CustomDelimiter(s) => s
 }
 
-starts_with_formula_trigger : Str -> Bool
-starts_with_formula_trigger = |s| match s.to_utf8().first() {
-	Ok(b) => b == '=' or b == '+' or b == '-' or b == '@' or b == '\t' or b == '\r'
-	Err(_) => Bool.False
-}
-
 # ---------------------------------------------------------------------------
 # Expect tests
 
@@ -1287,3 +1276,12 @@ expect {
 		and Format.csv_table(["Name", "Value"], [["Alpha", "10"], ["Beta, Jr", "20"]], { line_ending: Lf }) == "Name,Value\nAlpha,10\n\"Beta, Jr\",20"
 		and Format.tsv_table(["K", "V"], [["x", "1"]]) == "K\tV\nx\t1"
 }
+
+## Number formatting keeps fractions across the whole-number scaling threshold.
+expect {
+	values = [8999.25, 9000.25, 12345.25, -12345.75]
+	values.map(|x| Format.number(x, { max_decimals: 12 })) == ["8,999.25", "9,000.25", "12,345.25", "-12,345.75"]
+}
+
+## Currency preserves all requested places on a five-digit amount.
+expect Format.currency(12345.75, { decimals: 12 }) == "$12,345.750000000000"

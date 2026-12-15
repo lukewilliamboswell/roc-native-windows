@@ -3,34 +3,60 @@
 [#verify-native-windows]
 == Run the examples on Windows
 
-Use this path to work on Win32 behaviour and test the app examples. To
-write your own app, start at xref:apps.adoc#get-started[Create and package a starter app].
+To build a new app, start with xref:apps.adoc#get-started[Create and package Aurora].
+To work on the platform, run the commands below from the repository root.
 
-Install the x64 Windows build of
-https://github.com/lukewilliamboswell/roc-blueprint/releases/tag/0.15.0[Blueprint 0.15.0]
-and put `blueprint.exe` on your PowerShell path. Blueprint fetches and
-verifies https://github.com/roc-lang/roc/releases/tag/0.1.0[Roc 0.1.0]
-for every task and puts it first on the task's path, so tasks never use
-another `roc` you have installed. Pull-request CI runs the same tasks, and
-release CI uses Roc 0.1.0 too, the release recommended for app
-development. Install Roc 0.1.0 yourself only to run apps by hand. Use a platform bundle
-built from this checkout. In a scratch directory, run `roc unbundle` on
-its raw `HASH.tar.zst` archive and copy the extracted `targets/` folder
-into `platform/` in your checkout.
+Install https://github.com/lukewilliamboswell/roc-blueprint/releases/tag/0.15.0[Blueprint 0.15.0]
+for Windows x64, Rustup and Zig 0.17.1. Put `blueprint.exe` and `zig.exe`
+on your PowerShell path. Run `rustup show` in the checkout to install the
+Rust toolchain, Clippy, rustfmt and both Windows targets selected by
+`rust-toolchain.toml`. Cargo also needs a linker for your local toolchain.
 
-Run the suite from the repository root on Windows x64.
+Blueprint fetches and verifies https://github.com/roc-lang/roc/releases/tag/0.1.0[Roc 0.1.0]
+for the build tasks. Install the same version separately if you want to
+run `roc` commands outside Blueprint.
+
+=== Launch one example
+
+Start with the Fluent example. The `example` task builds the selected
+target's host library and manifest, stages any missing runtime inputs,
+then builds and launches the app.
 
 [source,powershell]
 ----
+blueprint run example -- fluent
+----
+
+[cols="2,3",options="header"]
+|===
+| Command | When to use it
+| `blueprint run example -- fluent --dev` | Press Ctrl+R in the running app to rebuild after an edit.
+| `blueprint run example -- fluent --skip-host` | Reuse the host and link inputs after a Roc-only change.
+| `blueprint run example -- tcp --config dev` | Select a build variant under the app's `config/` directory.
+| `blueprint run example -- media-player --target arm64mingw` | Run the ARM64 app on Windows on Arm. The default target is `x64mingw`.
+|===
+
+=== Run the suite
+
+Build both hosts before the first native test and after changing the host.
+`bundle` writes the link inputs under `platform/targets/` and a platform
+archive under `dist/platform/`. If you already have a bundle from this
+checkout, you can skip that build. Run `roc unbundle` on its raw
+`HASH.tar.zst` archive in a scratch directory and copy the extracted
+`targets/` directory into `platform/`.
+
+[source,powershell]
+----
+blueprint run bundle
 blueprint run test-native -- --target x64mingw
 ----
 
-On Windows on Arm, run the x64 Blueprint and Roc binaries under Windows
-emulation and pass `--target arm64mingw` to test native ARM64 executables.
-The task runs Roc expects and the app's specs where present.
+The native task runs Roc `expect` tests and the apps' behaviour specs.
+To test native ARM64 executables on Windows on Arm, run the x64 Blueprint
+and Roc binaries under emulation and pass `--target arm64mingw`.
 
-To test ARM64 executables on a Windows on Arm machine without building
-there, stage them on any machine, as CI's Windows ARM64 jobs do:
+You can also stage the executables on another machine. For example, run
+these commands in PowerShell with the link inputs in place.
 
 [source,powershell]
 ----
@@ -38,112 +64,181 @@ blueprint run test-native -- --target arm64mingw --stage C:\arm64
 blueprint run test-accessibility -- --target arm64mingw --stage C:\arm64
 ----
 
-Copy the directory to the Arm machine and the checkout, then run
-`tests/run-staged-scenarios.ps1 -Directory C:\arm64\scenarios` and
-`tests/accessibility/run.ps1 -Target arm64mingw -FreshStarter -BuiltApps C:\arm64\accessibility`.
-
-For host changes on Windows, install Rustup and Zig 0.17.1. Run
-`blueprint run build` to rebuild the local link inputs and cross-build the
-examples with the Roc dev backend.
-
-Run `blueprint run check` before opening or updating a pull request. It
-checks formatting, runs Clippy with warnings denied and the Cargo tests
-with your native Rust toolchain, and checks every app and its expects with
-Roc warnings treated as errors. It also checks the newest release notes
-and resolves every source component a release records, with its license
-notices, so it reads crates.io and GitHub. It builds no hosts or app
-executables, so it finishes in a few minutes. Install the linker for your
-toolchain if Cargo needs it.
-Run `blueprint run bundle` from a checkout with spaces in its path as part
-of the first native contributor verification.
-
-To build and launch one example from the repository root (rebuilding only the
-selected target's host library and Windows manifest instead of every example),
-run the `example` task:
+Copy `C:\arm64` to the Arm machine. From a matching checkout there, run
+the staged scenarios and accessibility probes.
 
 [source,powershell]
 ----
-blueprint run example -- fluent
-blueprint run example -- fluent --dev
-blueprint run example -- fluent --skip-host
-blueprint run example -- tcp --config dev
-blueprint run example -- starter --target arm64mingw
+tests/run-staged-scenarios.ps1 -Directory C:\arm64\scenarios
+tests/accessibility/run.ps1 -Target arm64mingw -FreshPlayer -BuiltApps C:\arm64\accessibility
 ----
 
-Pass `--dev` to start an interactive `windows.roc dev` session with Ctrl+R live
-reload, `--skip-host` to reuse the already-built `libhost.a` and manifest,
-`--config` to select a build variant under `config/`, and `--target` to choose
-`x64mingw` (default) or `arm64mingw`.
+=== Check a pull request
 
-When verifying a release, use the same staged bundle on each architecture
-and bootstrap a fresh project with an empty Roc package cache. Use an
-interactive Windows desktop for capture. Check focus, DPI, Narrator,
-file dialogs, networking and workers. Install, start, upgrade and uninstall
-the MSI on a clean machine. Cross-builds and Wine compatibility checks
-provide separate evidence from native Windows runs. Hosted CI builds both
-hosts and the platform bundle once on Linux. Every later job builds and
-tests the apps against that bundle, served on loopback, so they all use
-the hosts a release would ship. CI runs the source checks on macOS,
-cross-builds every app with the Roc dev backend on Linux, and checks the
-Win32 behavior scenarios on Windows x64. It also runs the host's unit
-tests on a hosted Windows ARM64 runner with `ROC_WINDOWS_ARM64_PREEMPT=1`,
-so the clock-preemption tests run on real ARM64 (see
-xref:architecture.adoc#clock-preemption[Stopping a job that never
-yields]). ARM64 clock preemption stays off by default until that job has
-passed; turning it on is a one-line change to
-`ARM64_CLOCK_PREEMPTION_DEFAULT` in `host/src/effects/preempt.rs`, in its
-own commit. Run the interactive desktop
-checks below for Narrator, input focus, and display settings.
-The workflow's manual options run the external UI Automation probe and
-native ARM64 scenarios. The macOS runner stages ARM64 apps and scenario
-plans so the ARM64 runners can execute them directly. The `standalone`
-option stages a local release preview on macOS and verifies a Reading List
-project generated from that preview on Windows x64 with a fresh Roc cache.
+Run `blueprint run check` before opening or updating a pull request.
+It checks formatting, generated bindings and docs, runs Clippy and Cargo
+tests, validates specs and runs Roc tests, including the roc-star campaigns
+on supported hosts. App checks treat Roc warnings as errors. The task
+checks the newest versioned release notes and reads crates.io and GitHub
+to verify the source components and license notices for a release.
+
+Use `blueprint run build` to cross-build the examples for both targets
+and check which native features the optimized x64 executables link.
+For the first native contributor check, also run `blueprint run bundle`
+in a checkout whose path contains spaces.
+
+CI runs the source checks on macOS and Windows x64. Linux builds both hosts
+into one bundle. The cross-build on Linux and the native app tests on
+Windows x64 use that same bundle over loopback. Windows x64 also compares
+incremental updates with fresh mounts, verifies all five report formats
+and runs the headless UI Automation probe. On Windows ARM64, CI runs host
+unit tests with `ROC_WINDOWS_ARM64_PREEMPT=1`. Apps use cooperative
+scheduling by default on ARM64. See
+xref:architecture.adoc#clock-preemption[Stopping a job that never yields].
+
+The CI workflow has three manual options.
+
+`accessibility`:: Run the interactive UI Automation probe on Windows x64.
+`windows_arm`:: Stage ARM64 scenarios on macOS and run them on Windows on Arm. Select `accessibility` too for the ARM64 probe.
+`standalone`:: Stage a release preview on macOS and verify a generated Aurora project on Windows x64 with a fresh Roc cache.
+
+=== Verify a release
+
+Use the same staged bundle on both architectures. Bootstrap a new project
+with an empty Roc package cache. On an interactive desktop, check focus,
+DPI, Narrator, file dialogs, networking and workers. Install, start, upgrade
+and uninstall the MSI on a clean machine. Record cross-builds, Wine checks
+and native Windows runs separately.
 
 Run xref:accessibility.adoc#verify-uia[the accessibility probe and desktop
 walkthroughs] before recording accessibility verification for a release.
 
+=== Review the example windows
+
+Run `blueprint run test-native-verify -- --target x64mingw` on Windows after
+building the hosts. The runner compares selected window state with a
+fresh mount after each step and prints the artifact directories under each app's
+`build/specs/`. Use the PNGs to check layout and labels. The console,
+system measurements, peripherals and media clock use fixtures. Video
+screenshots show the simulated frame. The shader scenario renders the
+compiled shader at a specific time.
+
+For checks that need a speaker, a peripheral, a live console or a particular
+GPU, follow the walkthrough in the corresponding example's README.
+
+=== Check pure app logic with roc-star
+
+Keep pure decisions in an app's `logic/` package. Import it in both
+`src/main.roc` and `tests/star/correctness.roc`. The latter uses
+https://github.com/lukewilliamboswell/roc-star[roc-star]. For example,
+Aurora checks tone synthesis, queue navigation and seeking.
+
+Run `blueprint run test-star` to check all the pure Roc targets separately.
+The full `blueprint run check` task includes the same checks.
+On Windows x64, Linux x64 and Apple Silicon macOS, roc-star 0.10.0
+runs the seeded campaigns natively. Docker is unnecessary. Each of the
+seven example apps and three visualization families runs 10,000 generated
+inputs with seed 1. Other hosts run only type checks and `expect` tests.
+
+To repeat one campaign on Windows after `blueprint run test-star`, open
+PowerShell in the checkout and run the executable in its own directory.
+Keep the report and any failing input under `build/`.
+
+[source,powershell]
+----
+Push-Location build/star/media-player
+./campaign.exe run --seed=1 --runs=10000 --agent
+Pop-Location
+----
+
+On Linux or macOS, build and run the same target from the checkout.
+
+[source,shell]
+----
+mkdir -p build/star/media-player
+roc build --fuzz examples/media-player/tests/star/correctness.roc --output=build/star/media-player/campaign
+cd build/star/media-player
+./campaign run --seed=1 --runs=10000 --agent
+----
+
+When adding a target, register its example in `star_examples` in
+`scripts/build.roc`. Give the generator examples that reach important
+boundary cases. A passing campaign only covers the inputs it exercised.
+
+[#visualization-growth]
+=== Check visualization correctness and growth
+
+The three targets under `tests/star` exercise the chart, plot and diagram planners.
+`platform/test.roc` exposes the source modules to the test runner.
+The planners also import Windows UI modules.
+`blueprint run prepare-star` stages the source under `build/star/platform`
+and substitutes four host modules that fail if a planner calls a Windows effect.
+Both commands below prepare their own copy.
+
+[source,shell]
+----
+blueprint run test-star
+blueprint run bench-viz
+----
+
+Run benchmarks on Windows x64, Linux x64 or Apple Silicon macOS.
+To check one family, run `blueprint run bench-viz -- diagrams` or substitute
+`charts` or `plots`. The runner prepares each input outside the timed
+function and disables allocation tracking.
+
+Read `build/star/viz-<family>/results/bench.json`. A workload passes its
+growth check when `max_growth.judged` is true and `max_growth.over` is false.
+Noise can leave the result undecided even when the command succeeds.
+CI requires a verdict for each limit and uploads the JSON report.
+
+To reproduce the instrumented run on Linux, install Valgrind and run
+`ROC_WINDOWS_CACHEGRIND=1 blueprint run bench-viz`. Cachegrind adds
+tracing overhead. Use the default local command for native timings.
+
+For a new chart, add a generated case with an independent calculation or
+geometric invariant and a workload with `max_growth: Linear`.
+Measure the full planner on growing inputs. Treat an unexpected error
+or an empty plan as a failure so the benchmark cannot time a shortcut.
+If a check fails, inspect how the work changes as each input grows.
+
 [#local-downstream-checkout]
 === Develop a downstream app against a local checkout
 
-When developing or testing a downstream application against a local sibling
-`roc-native-windows` checkout or git worktree, avoid rewriting relative
-platform paths in `src/main.roc` or duplicating `scripts/build.roc`'s Zig
-link-library staging in downstream scripts. Instead, stage the platform once
-in your `roc-native-windows` checkout and point the app launcher at it with
-`ROC_WINDOWS_PLATFORM_SOURCE` and `ROC_WINDOWS_PLATFORM_BUNDLE`:
+Use a local bundle to test a platform change in another app. The
+xref:apps.adoc#get-started[installed CLI]
+passes the replacement to Roc with `--replace-dep` for `build`, `dev`,
+`test` and `package`. The app keeps its usual platform declaration, even
+when you run it from a worktree at a different directory depth.
 
-. In the `roc-native-windows` checkout, build the platform bundle (which
-  compiles the host static library and generates the MinGW link inputs):
+. Build the bundle in the `roc-native-windows` checkout and note the
+  archive name under `dist/platform/`.
 +
 [source,powershell]
 ----
 blueprint run bundle
 ----
-. Serve `dist/platform` locally over loopback (or copy the generated
-  `targets/` folder into `platform/` if targeting a local checkout directly):
+. Serve the archive over loopback. Leave this terminal open.
 +
 [source,powershell]
 ----
 blueprint run serve -- dist/platform
 ----
-. From the downstream app directory (including a git worktree at a different
-  directory depth), set `ROC_WINDOWS_PLATFORM_SOURCE` to the exact platform
-  path or URL declared in the app's `src/main.roc` and
-  `ROC_WINDOWS_PLATFORM_BUNDLE` to the loopback bundle URL (or local
-  `platform/main.roc` path), then run the normal launcher commands:
+. In a second PowerShell terminal, open the app directory. Set
+  `ROC_WINDOWS_PLATFORM_SOURCE` to the platform path or URL the app uses.
+  In this example the app imports a sibling checkout. Resolve its source
+  file to an absolute path and use the archive name from the first step.
 +
 [source,powershell]
 ----
-$env:ROC_WINDOWS_PLATFORM_SOURCE = "../roc-native-windows/platform/main.roc"
-$env:ROC_WINDOWS_PLATFORM_BUNDLE = "http://127.0.0.1:8000/<HASH>.tar.zst"
-roc windows.roc -- test --profile size --observe
-roc windows.roc -- build --profile size --target x64mingw
+$env:ROC_WINDOWS_PLATFORM_SOURCE = (Resolve-Path ../roc-native-windows/platform/main.roc).Path
+$archive = Read-Host "Archive filename from dist/platform (including .tar.zst)"
+$env:ROC_WINDOWS_PLATFORM_BUNDLE = "http://127.0.0.1:8000/$archive"
+roc run windows test --profile size --observe
+roc run windows build --profile size --target x64mingw
 ----
 
-The launcher forwards both variables to Roc as `--replace-dep`, so `build`,
-`dev`, `test`, and `package` all share the staged host without modifying app
-source files or maintaining separate linker scripts in CI.
+To use the app's original dependency again, close the second terminal or
+clear both variables in that session.
 
 [#windows-handoff]
 == Windows handoff checks
@@ -156,26 +251,28 @@ Windows on Arm.
 [source,powershell]
 ----
 blueprint run test-native -- --target x64mingw
-blueprint run test-accessibility -- -FreshStarter
+blueprint run test-accessibility -- -FreshPlayer
 ----
 
 The accessibility probes run on a private desktop by default, so they
-don't take your keyboard or mouse; `-Mode Full` does (see
+don't take your keyboard or mouse. `-Mode Full` uses the active desktop (see
 xref:accessibility.adoc#probe-modes[probe tiers]). Native scenarios
 drive their windows directly and ignore real input.
 
-Run the keyboard probes in `tests/native-keyboard/` and repeat the
-Reading List accessibility check on a project created by the standalone
-release launcher. In `windows.roc dev`, press Ctrl+R after a valid edit
+Run `blueprint run test-accessibility -- -Mode Full` for interactive
+keyboard checks. The C probes in `tests/native-keyboard/` target older
+builds with child windows. Repeat the Aurora accessibility check on a
+project created by the installed CLI. In `roc run windows dev`, press
+Ctrl+R after a valid edit
 and then after a syntax error. Verify that a valid edit starts a fresh
 app instance and a failed build reopens the last successful executable.
 Record cross-build, Wine, and native Windows results separately.
 
-TODO: Native ARM64 verification needs a contributor with a Windows on Arm
-machine. Until then, hosted CI runs the ARM64 scenarios, ARM64
-accessibility, and standalone jobs only on manual dispatch, and a release
-only installs and launches the ARM64 MSI. If you can help, run the commands
-above with `--target arm64mingw` and report the results with the OS build.
+For the ARM64 desktop checks, use `--target arm64mingw` with `test-native`
+and `-Target arm64mingw` with `test-accessibility`. The release workflow
+checks the ARM64 installer. Run the native scenarios and accessibility
+checks separately through the manual CI options or on a Windows on Arm
+machine.
 
 Track the remaining accessibility work in
 https://github.com/lukewilliamboswell/roc-native-windows/issues/1[Native control accessibility]
@@ -183,22 +280,22 @@ and https://github.com/lukewilliamboswell/roc-native-windows/issues/2[Windows de
 
 [cols="1,2,3",options="header"]
 |===
-|Development tasks |Implemented in the examples or host |Windows verification remaining
+|Area |Implemented in the examples or host |Windows verification remaining
 
-|01–09, 11–15
+|Controls
 |List and grid, native choices, edit, button, static labels, tabs, tree,
 toolbar, and progress and status bars.
 |Verify keyboard and IME interaction, native names, long labels and
 read-only text, overflow, and focus at high DPI. Check task-specific
 behavior against the existing specs and UI Automation probe.
 
-|10, 21–22
+|Dates and windows
 |Localized date and time edits, date chooser, independent windows, and
 owned Notes dialog.
 |Verify two locales, a 24-hour time format, Narrator, Escape during IME,
 opener focus, and window activation across monitors.
 
-|16–18
+|Shell integration
 |App and command icons, HTTP taskbar progress, Start shortcut,
 and Explorer drop handling.
 |Install two apps with the same display name. Check Explorer and Start
@@ -206,43 +303,42 @@ icons, ordinary upgrade and rollback after a failed upgrade, and
 uninstall. Check taskbar progress across an Explorer restart and drag
 a real file from Explorer into Files.
 
-|19–20
+|Clipboard and files
 |Clipboard text, file and folder pickers, and scoped file results.
 |Check copy into a second app, native picker cancellation, Unicode
-names, and Save As on Windows. Task 36 covers the authority checks.
+names, and Save As on Windows. Check file permissions separately below.
 
-|23–27
+|Graphics and input
 |Packaged and rendered rasters, Direct3D shader views, custom input,
 and native styling.
 |Compare hardware and WARP output and test device loss. Check real mouse
 capture, zoom and mixed DPI, contrast themes, and recording on desktop.
 
-|28–32
+|Accessibility
 |Control and grid semantics, keyboard focus, an external UI Automation
 probe, accessible graphics and slider, and polite status feedback.
-|Establish the desktop baseline for all seven examples. Inspect civil
+|Establish the desktop baseline for the examples under test. Inspect civil
 field label and validation relationships, the focused grid EDIT and
 its native text interface, decorative graphic visibility, and
 announcements during completion and cancellation. Check Narrator,
 Text size, contrast themes, and mixed-DPI focus.
-The previous hosted x64 probe failed in Workers with
-`Expecting object to be local`. Use the updated probe's operation and
-exception details to trace the failure if it recurs.
+If Workers reports `Expecting object to be local`, inspect the failing
+operation and exception details in the probe log.
 
-|33–34
-|Private packaged fonts and app-owned themes. Standalone init carries
-the Reading List theme, its Crimson Text title font and its assets.
+|Fonts and themes
+|Private packaged fonts and app-owned themes. HTTP bundles IBM Plex Mono.
+Standalone `init` includes Aurora's player assets and theme.
 |Verify the selected faces, glyph fallback, Text size and DPI across
 multiple windows. Check a generated app and an installed app with
 clean OS font settings.
 
-|35
+|Time and randomness
 |Wall and monotonic clocks, time-zone and regional facts, and secure
 randomness with deterministic spec fixtures.
 |Check OS time-zone transitions, locale overrides, and CNG on both
 Windows architectures.
 
-|36
+|Permissions
 |Retained file and directory handles at picker confirmation, exclusive
 Save As creation, rooted assets and settings, native Copy, dedicated
 scenario executables, and an exact HTTP origin allowlist.
@@ -258,144 +354,68 @@ and provenance alongside the installer and bootstrap checks.
 [#work-budgets]
 == Budget native work
 
-The host counts the native work it does, so tests and specs can check
-cost as well as behaviour. `host/src/work.rs` holds per-thread counters,
-one per `Op`, and `host/src/native.rs` wraps each costly Win32 call.
-The wrappers count moves, invalidation and redraws, window text,
-`EnableWindow` (`enable-window`, for controls and single radios), the
-`SendMessageW` calls that repaint (`native::send_repaint`,
-`native::set_font`), GDI brushes, fonts and deletions, DWM attributes,
-theme changes, window properties, the scrollbar and text measurement.
-The host's window procedures count `WM_PAINT`, `WM_ERASEBKGND` and
-`WM_NCPAINT`. `sync_node`, `style_node`, `layout` and `arrange` count
-their visits. Counting stays on in release builds because specs run the
-app's release host. Each count is one thread-local add. Only tests and
-spec runs turn on tracing, which records each call's window and the
-shadow state that marks redundant writes.
+Use a work budget to catch a change that still draws the right pixels but
+does too much work. For example, moving a row within a scene should never
+move a child window. Measure the work of a single step with
+xref:spec-runner.adoc#expect-work[`expect-work`] or a host test.
 
-`host/clippy.toml` forbids the raw calls everywhere except `native.rs`,
-so `blueprint run check` fails on a new direct call. To cover another
-call, add a wrapper to `native.rs`, add a line to the `ops!` list in
-`work.rs` if it needs a new counter, and add the raw function to
-`disallowed-methods`. Every `Op` name works in `(expect-work ...)`
-without a CLI change. Send a repaint-causing message through
-`native::send_repaint`. Plain queries keep using `SendMessageW`.
+`host/src/work.rs` keeps one thread-local counter per `Op`. The counters
+stay on in release builds so specs can check the same host that ships with
+an app. Tracing also records the window each call touched and lets tests
+detect redundant writes. Only tests and spec runs turn it on.
 
-The collection controls send every message through `native::send`,
-which counts it as the `Op` the caller names. Each control's own `send`
-helper picks the counter from the message:
+`host/src/native.rs` wraps counted Win32 calls. When adding a wrapper, put
+the raw function in `disallowed-methods` in `host/clippy.toml` so Clippy
+flags calls outside the wrapper. Add a name to the `ops!` list in
+`work.rs` if you need another counter. Each name works in `expect-work`
+without a CLI change.
 
-[cols="1,3",options="header"]
-|===
-|Counter |Counts
+=== Test a native window
 
-|`collection-scan`
-|Nodes a list view, data grid, tree view, option list or tab strip visits
-or compares to find which of its items a change to its child lists
-replaced. A change that only edits items scans nothing.
-
-|`list-read`
-|Headings and cells a report projection reads from the wire tree.
-
-|`list-insert`, `list-delete`, `list-set-text`
-|`LVM_INSERTITEMW`, `LVM_DELETEITEM` or `LVM_DELETEALLITEMS`, and
-`LVM_SETITEMTEXTW` sent to a list view or data grid.
-
-|`list-message`
-|Any other list view or header message, such as a query, a state or
-column width change, a sort arrow (`HDM_GETITEMW` and `HDM_SETITEMW` on
-the header), or a scroll.
-
-|`choice-read`
-|Options a combo box, list box, radio group or tab strip reads. A label
-or `enabled` change reads only that option or radio.
-
-|`choice-insert`, `choice-delete`, `choice-set`
-|Option and tab inserts, deletes and clears, and `TCM_SETITEMW` relabels.
-
-|`choice-message`
-|Any other option list or tab strip message, such as a selection query.
-
-|`set-redraw`
-|`WM_SETREDRAW` sent to turn painting off and on again: for a window
-whose sync destroys many controls, and for a list view, data grid or
-option list taking a bulk change of more than eight rows, cells or
-options.
-
-|`tree-read`
-|Tree nodes a tree view reads from the wire tree.
-
-|`tree-query`, `tree-edit`
-|`TVM_GET*` queries, and every other tree view message: inserts, deletes,
-renames, expansion and selection.
-
-|`uia-snapshot`
-|Cells copied into a new version of a data grid's UI Automation table.
-
-|`uia-lookup`
-|Row lookups, hit-test probes and announcement cell comparisons in the
-data grid's UI Automation provider.
-
-|`uia-event`
-|UI Automation events the data grid raises.
-
-|`invalidate-rect`
-|Partial invalidations through `native::invalidate_rect`. While tracing,
-tests read the rectangles back with `native::take_invalidated`.
-|===
-
-Moves and hides leave erasing and painting to `WM_PAINT`. Arrange
-moves with `SWP_DEFERERASE`, and `native::hide` hides with
-`SWP_HIDEWINDOW | SWP_DEFERERASE` in one deferred batch per parent, each
-counted as a `set-window-pos` (translated by `apply_window_pos_batch` to
-`DeferWindowPos(..., SWP_NOREDRAW)` plus a single `redraw_parts` per
-parent). Without the flag each call sent `WM_SYNCPAINT`, which erased the
-uncovered parent (`erase`) and painted frames (`nc-paint`) inside the
-sync. Destroying a shown window erases its parent the same way, so a sync
-that destroys controls of a shown window hides them first with
-`native::hide` (`view::sync::Surface::hide_doomed`). Top-level windows
-never receive `WM_SETREDRAW`: turning redraw off on a top-level HWND
-clears `WS_VISIBLE`, which drops its taskbar button and flashes its frame
-on resume. The `test_host::bulk` tests check that a shown window erases
-and paints nothing inside such syncs while keeping `WS_VISIBLE` intact.
-The ignored `bulk_syncs_paint_like_a_fresh_repaint` also checks that the
-screen then matches a fresh repaint. It needs an unobscured window, so
-run it with `--include-ignored` on an interactive desktop.
-
-Budget tests live in `host/src/test_host.rs`. `TestHost::mount` builds
-a tree with `wire_builder::Commands` and mounts it in a hidden native
-window. `apply` runs one batch and its incremental sync
-(`SurfaceRegistry::sync_changed`) the way `App::apply` does and returns
-its `Work`. `TestHost::reference` mounts a host that syncs every batch
-with the full reference walk instead, to measure what a change cost
-before incremental sync. Assert the work with `work.at_most(&[(Op::SetWindowPos, 0)])`,
-or check which windows the batch touched with `touched(Op::Invalidate)`.
-Set `ROC_HOST_TEST_REPORT=1` to print each batch's work. This test-only
-variable was called `ROC_HOST_WORK_REPORT`.
+`TestHost::mount` builds a wire tree with `wire_builder::Commands` and
+mounts it in a hidden window. `apply` runs one batch of edits and returns
+the work of that update. `resync` runs a batch with no edits.
+Here is part of `unchanged_resync_writes_nothing` in
+`host/src/test_host/reconcile.rs`. The second sync should leave window
+positions and text alone.
 
 [source,rust]
 ----
 let mut host = TestHost::mount(LIGHT, |c| column(c, 30));
 host.resync();
-let work = host.apply(|c| {
-    c.attr(14, "checked", Some("true"));
-});
-work.at_most(&[(Op::RepaintMessage, 1), (Op::SetWindowPos, 0)]);
+let work = host.resync();
+work.at_most(&[(Op::SetWindowPos, 0), (Op::SetText, 0)]);
 ----
 
-A passing budget test is a tight budget. An `#[ignore]`d budget test is an
-open audit finding. Its reason names the finding, such as
-`#[ignore = "reconcile-1: ..."]`, and its comment records the work measured
-today. A fix removes the `#[ignore]`, and the test then guards it. Run the
-open findings with
-`cargo test --manifest-path host/Cargo.toml -- --ignored test_host`.
+To inspect the counters for each batch, run these tests on Windows.
 
-Some counters measure host work beyond Win32 calls:
+[source,powershell]
+----
+$env:ROC_HOST_TEST_REPORT = "1"
+cargo test --manifest-path host/Cargo.toml test_host::reconcile -- --nocapture
+----
+
+=== Choose a counter
+
+For window operations, `set-window-pos` counts moves and resizes,
+`invalidate` and `redraw` count requests to repaint, and `paint`, `erase`
+and `nc-paint` count the messages that reach a window procedure.
+A scene draws its controls on one surface. To budget a large list, measure
+the scene and the work that feeds it. A zero count for a Win32 list-view
+message says nothing about how many rows the scene rendered.
 
 [cols="1,3",options="header"]
 |===
 |Counter |Counts
 
+|`tree-scan`, `tree-shift` |wire-tree child lookups and reference scans, and siblings shifted during edits
+|`plan-visit`, `bridge-visit` |nodes the window planner or the raster and buffer bridges inspect
+|`redraw-material` |frame redraws requested when switching the window backdrop material
+|`virtual-window-shift` |changes to the range of rows a virtual list displays
+|`sticky-resolve`, `dnd-hit-test` |sticky position calculations and drag-and-drop hit tests
+|`a11y-virtual-nodes` |virtual nodes the host exposes to accessibility clients
+|`pick` |canvas picking work
+|`exposed-strip-px` |pixels in strips that scrolling exposes
 |`surface-sync` |native syncs after one or more turns, incremental or full
 |`pump-tick` |pump polls; an idle app makes none
 |`font-verify` |full-file checks of a packaged font against the selected face
@@ -413,23 +433,17 @@ Some counters measure host work beyond Win32 calls:
 |`layer-cache-hit`, `layer-cache-miss` |frames that composited a canvas's cached world layers, and frames that had to rasterize them again; each canvas counts at most once a frame
 |===
 
-Native tests that need an app use `window::turn_tests`. They build an
-`App` whose script answers each turn in place of Roc, so they can queue
-effect answers and measure one pump tick.
-
-Live apps execute Roc UI turns off the window thread via `window/turn_executor.rs`
-(`EngineThread`), while specs and unit tests use `TurnExecutor::Inline`.
-Roc worker jobs run separately from `effects/pool.rs` through
-`effects/worker_coordinator.rs`, combining the per-job arena allocator
-(`effects/arena.rs`), the memory/admission/eviction/slice scheduler
-(`effects/scheduler.rs`), and the dedicated Windows fiber worker pool and
-preemption ticker (`effects/preempt.rs`).
+`window::turn_tests` uses a scripted `App` to queue effect results and
+measure one pump tick. In live apps `EngineThread` runs UI turns off the
+window thread. Specs use `TurnExecutor::Inline`. The worker coordinator
+(`host/src/effects/worker_coordinator.rs`) schedules Roc jobs separately,
+with per-job arenas and a pool of Windows fibers.
 
 In a spec, `(expect-work ...)` asserts the previous step's work. See
 xref:spec-runner.adoc#expect-work[Assert native work]. Choose budgets
 that hold now and would fail on the regression they guard. Check that
 by reverting the fix locally. When `ROC_HOST_OBSERVE` is set, as
-`roc windows.roc -- test --observe` does, a scenario run records each
+`roc run windows test --observe` does, a scenario run records each
 `expect-work` step's work in the observatory's `spec_steps` table, since
 the CLI keeps a passing spec's output to itself. A row names the step
 and holds its counters, span times, GDI and USER handle counts before
@@ -439,21 +453,17 @@ xref:observatory.adoc#observatory[Record and read performance]. Set
 `ROC_WINDOWS_FULL_SYNC=1` as well to measure the same steps with the full
 reference walk.
 
-Sync work is bounded by the change, not the window, so a budget can
-name visits. `sync-visit` and `style-visit` count the nodes a sync
-visited and restyled, and `layout-visit` the nodes layout measured or
-placed. An unchanged batch visits nothing. A one-leaf change visits one
-node, and lays the window out only when the leaf's size can change.
-`one_leaf_change_does_constant_work` checks that with `assert_scales` at
-100, 200 and 400 controls. Only a new palette restyles every control.
+To test how a cost grows, measure the same edit at several input sizes.
+The wire-tree tests in `host/src/oracle/scaling.rs` count child lookups
+and shifts when a batch reverses rows. See
+xref:#host-oracles[Check the host against oracles] for the thresholds.
 
 [#time-the-host]
 === Time the host's phases
 
-`work.rs` also times the host's phases with `QueryPerformanceCounter`.
-Hold a guard for the phase, `let _span = work::span(Span::Sync);`, and
-its elapsed ticks and one entry are added to a per-thread total when it
-drops. The spans are:
+Use `let _span = work::span(Span::Sync);` to time a phase with
+`QueryPerformanceCounter`. When the guard drops, `work.rs` adds the
+elapsed ticks and one call to the thread's totals.
 
 [cols="1,3",options="header"]
 |===
@@ -462,24 +472,19 @@ drops. The spans are:
 |`turn` |the Roc engine's mount and each event, in `App::start` and `App::deliver`
 |`apply` |`App::apply`, which reads the turn's commands and, unless the turn is coalesced, syncs
 |`sync` |`App::flush`, one native sync of one or more turns
-|`layout` |`Layout::place_root_in`, `place_changes_in` and `measure_root_in` in `layout.rs`
-|`arrange` |`Surface::place` in `view/layout_bridge.rs`, which lays a window out and moves its controls
-|`window-pos` |`native::set_window_pos` and `native::apply_window_pos_batch`: the `SetWindowPos` and `DeferWindowPos` calls that move, show and hide controls, mostly inside `arrange`
-|`hide` |`native::hide`, which hides controls that layout no longer places or that a sync is about to destroy
-|`prune` |`Surface::prune` and `prune_removed` in `view/sync.rs`, which drop removed nodes' views and destroy their windows
-|`column-width` |a list view or data grid's `layout_columns` after arrange moved it
+|`d3d11-init` |Device and compositor setup
+|`font-load` |Loading fonts for a scene
+|`shader-bake` |Preparing shaders during scene sync
+|`scene-raster`, `scene-upload` |Rendering the scene and copying its pixels
+|`window-pos` |Moving or resizing a window through `native::set_window_pos`
 |`paint` |dispatching a `WM_PAINT`, in the message loop and the spec runner
 |`pump` |`App::poll`, one pump tick
 |===
 
-Spans nest and each total is inclusive: `pump` holds the tick's turns,
-applies and syncs, `sync` holds layout and arrange, and `arrange` holds
-its layout. A span that re-enters itself is timed once. Like the
-counters, the totals are thread-local, allocate nothing and stay on in
-release builds. `QueryPerformanceCounter` reads the invariant TSC in user
-mode, so a span is two reads and a few adds: `spans_cost_little`
-measures about 30 ns a span in a release test build, against a step's
-handful of spans and the microseconds each Win32 call costs.
+Span times include nested calls, so adding a pump tick to the turns it
+contains counts those turns twice. A span that re-enters itself counts
+once. The totals are thread-local and allocate nothing. To measure the
+overhead on your machine, run `spans_cost_little` in a release test build.
 
 When the observatory is recording, each span also streams its start,
 duration and thread to the capture's `spans` table at the `standard`
@@ -493,8 +498,8 @@ them. See xref:observatory.adoc#observatory[Record and read performance].
 
 The budget sentry watches every native sync of a running app and logs
 any whose work is out of proportion to its change. It is on in dev
-builds (`windows.roc dev`, whose executable carries the development
-marker). A shipped app never runs it, and spec runs leave it off
+builds (`roc run windows dev`, whose executable carries the development
+marker). Shipped apps and specs leave it off by default
 because specs assert their own budgets. Set `ROC_HOST_BUDGET_SENTRY=0`
 to silence it, or `=1` to turn it on for any build. Off, it costs one
 branch per sync. On, it reads the work and span deltas the sync already
@@ -502,122 +507,73 @@ measures for the observatory.
 
 When the observatory is recording, it judges every sync, in any build,
 and writes each finding to the capture's `findings` table next to the
-sync's row in `syncs`. `syncs.sql` lists them. The stderr lines below
-still appear in dev builds.
+sync's row in `syncs`. `syncs.sql` lists them. Dev builds also log findings to standard error.
 
 It uses the sync's change set from `Tree::take_changes`, the nodes
 created or changed and the parents whose children changed, and names a
 sync when one of these holds:
 
-* A counter of native or tree work exceeds 16 per changed node and 256
-  in all (`work::sentry::PER_NODE` and `FLOOR`). Polls, system queries,
-  paints, Roc turns and command bytes are not judged.
-* `RedrawWindow` with `RDW_ALLCHILDREN` (`redraw-all` or `redraw-bulk`)
-  ran on a sync that changed no window's `appearance` and opened or
-  closed no window.
-* The sync took longer than a 60 Hz frame, 16 ms.
+* A counter exceeds the greater of 256 and 16 times the number of changed
+  nodes. See `work::sentry::judged` for the counters this limit covers.
+* The host redraws a window and all its children (`redraw-all` or
+  `redraw-bulk`) without changing a window's appearance or opening or
+  closing a window. Switching backdrop materials accounts for one
+  `redraw-all` per switch. The sentry still flags extra redraws.
+* The host handles `WM_PAINT` during a sync without changing a window's
+  appearance or opening or closing a window. A material switch alone
+  doesn't exempt a synchronous paint.
+* The sync takes more than 16 ms.
 
-The mount is never judged. The log goes to standard error, at most one
-line a second. The next line says how many it held back. A line names
-the turns and command bytes since the last sync, the findings, up to six
-changed nodes by tag and child-index path, the time in the sync and in
-its layout, arrange and paint, and the sync's work:
+The sentry skips the initial mount and logs at most once per second.
+The next line reports how many messages it held back. Each line includes
+the work counters, timing and paths of up to six changed nodes.
 
-----
-roc-native-windows: budget: a sync after 1 turn (10 command bytes) changed 1 node and took 42.3 ms: set-window-pos=420 (420 per changed node), plan-visit=842 (842 per changed node), sync took 42.3 ms (frame budget 16 ms); changed: ui-vstack [0, 0, 0]; timing: turns 0.0 ms, sync 42.3 ms (layout 0.0 ms, arrange 0.0 ms, paint 0.0 ms); work: set-window-pos=420 sync-visit=1 layout-visit=2 arrange=1 surface-sync=1 plan-visit=842
-----
-
-That line comes from `budget_sentry_names_a_disproportionate_turn_only`
-in `window.rs`, which moves one text to the front of a 420-row column.
-The test also checks that a one-text change logs nothing. A line is a
-lead, not a failure. Reproduce the turn in a spec or a `test_host`
-budget test, and fix the host or record the budget there.
+Reproduce a finding with a spec or a `test_host` budget test.
+`budget_sentry_names_a_disproportionate_turn_only` in
+`host/src/window/mod.rs` checks two cases. Editing a label and moving
+the last row to the front should both stay within the per-node budget
+and avoid a whole-window redraw. A busy debug build may still exceed
+the time limit.
 
 [#property-tests]
-== Check layout against its reference model
+== Check layout and rendering
 
-`host/src/layout.rs` lays out a window without one. `Source` describes
-each node (a stack, panel, tabs, drop target or leaf control) and
-`Measure` answers text and control metrics, so tests run the real layout
-with a fixed-pitch fake measurer on any OS. `view.rs` implements both
-over the wire tree, the mounted controls and an HDC. Layout memoises each
-node's measurement for the whole arrange, and `TextCache` keeps text
-measurements across arranges, keyed by node, text, font and width. After
-an incremental sync, `layout::Memo` keeps node measurements and placements
-across arranges too, less those of the changed nodes and their ancestors,
-and `Layout::place_changes` lists only the placements that changed, each
-with the placement before it in tab order.
+Run the scene tests on any host. `Scene::layout` in
+`host/crates/host-scene/src/scene.rs` computes positions and sizes.
+The tests build scenes directly, so they need no Windows desktop.
 
-`host/src/layout/reference.rs` keeps the original naive algorithm as the
-specification. The property test in `host/src/layout/tests.rs` builds
-random trees of rows, columns, panels, tabs, drop targets, texts and
-controls, with random captions, labels, padding, spacing, `stack-below`
-widths, maximum widths and DPIs. It checks that:
-
-* the optimised layout produces exactly the reference's `Placement`
-  vector and size, and measuring alone gives the same size;
-* a cached measurer gives the same result, and measures nothing when warm;
-* row and column children are spaced by exactly the stack's spacing;
-* every child sits inside its container's content box, which fits the
-  container's maximum width;
-* a row narrower than its `stack-below` width stacks as a column.
-
-The containment check skips trees where some container is given less
-width than its padding, or a grid less than its padding, its gaps and a
-pixel per track. Padding and gaps are fixed, as in XAML and CSS, so such
-a container overflows its parent, and the overflow counts in the content
-size the window scrolls by; the test reports how many trees it checked.
-
-Run it, and the linear-scaling tests next to it, with
-`cargo test --manifest-path host/Cargo.toml layout`. The in-tree
-generator in `host/src/oracle/rng.rs` is SplitMix64 seeded from
-`ROC_HOST_SEED` (decimal or `0x` hex) or a fixed default, so every run
-checks the same 2,000 trees. Set `ROC_HOST_ITERS` to check more, and
-`ROC_HOST_TEST_REPORT=1` with `-- --nocapture` to print the coverage:
-
-[source,powershell]
+[source,sh]
 ----
-$env:ROC_HOST_SEED = "0x1234"; $env:ROC_HOST_ITERS = "200000"
-cargo test --manifest-path host/Cargo.toml --release layout::tests -- --nocapture
+cargo test --manifest-path host/Cargo.toml -p host-scene --test scene_tests
+cargo test --manifest-path host/Cargo.toml -p host-scene --test virtual_scroll_model --test sticky_layout_model
+cargo test --manifest-path host/Cargo.toml -p host-scene --test damage_render_tests --test layer_cache_tests
 ----
 
-A failure shrinks the tree with `ddmin` (`host/src/oracle/shrink.rs`) and
-prints the run's seed, the failing case's own seed, the width and DPI and
-the shrunk tree. Set `ROC_HOST_SEED` to the printed run seed to replay it.
-To keep a failure as a regression test, copy the shrunk specs into a
-`#[test]` next to `nested_rows_layout_is_linear`.
+[cols="2,4",options="header"]
+|===
+| Test file under `host/crates/host-scene/tests/` | What to check
+| `scene_tests.rs` | Row and column placement, wrapping, `stack-below`, grid tracks, gaps and reflow as the window narrows.
+| `virtual_scroll_model.rs` | Scroll bounds, sub-row alignment in a ten-million-row list, and when scrolling asks the app for a new range of rows.
+| `sticky_layout_model.rs` | Sticky headers stay within their limits and a click hits the item painted on top.
+| `damage_render_tests.rs` | After each generated edit, the retained frame must match a full render pixel for pixel. The test samples scales of 100%, 125%, 150% and 200%.
+| `layer_cache_tests.rs` | A chart's cached world layers must match an uncached render. Pan, zoom and hover tests also check when the cache should survive.
+|===
 
-Scrolling keeps the layout and moves every child with one
-`ScrollWindowEx`. A sync that shortens the content clamps the scroll
-position the same way when fewer controls changed their place in the
-content than kept it, and then moves only the changed ones;
-`clamped_scroll_moves_only_the_changed_controls` in
-`host/src/test_host/bulk.rs` bounds that work. A control whose top lies beyond the 16-bit range
-`SetWindowPos` accepts is parked at the clamp, and a scroll that brings it
-within reach moves it to its place;
-`content_taller_than_the_native_limit_stays_in_place` checks that at about
-100,000 pixels. `scrolled_pixels_match_a_full_repaint` in
-`host/src/test_host.rs` compares the scrolled screen pixels with a full
-repaint. It needs a visible, unobscured window on an interactive
-desktop, so it is ignored by default; run it with
-`cargo test scrolled_pixels_match_a_full_repaint -- --ignored`.
-
-A change to layout must keep the reference model unchanged and pass the
-property test. A deliberate change to layout behaviour changes the
-reference in the same commit, and the example specs and recordings show
-the change.
+When an edit leaves pixels behind, first check whether the damage covers
+the old and new bounds. `text_overflowing_its_box_repaints_its_old_and_new_glyphs`
+in `damage_render_tests.rs` shows how to reproduce that case and compare
+the result with a full render. Keep the smallest failing scene as a
+regression test. If you deliberately change the layout, update the example
+specs and recordings that show the change.
 
 [#host-oracles]
 == Check the host against oracles
 
-The host's pure code is checked against simpler references, so a fix or
-an optimisation cannot quietly change behaviour. The oracles live in
-`host/src/oracle/` and run with `cargo test`. Most share the generator and
-shrinker described in
-xref:#property-tests[Check layout against its reference model]. Properties
-over nested values use the dev-only `proptest` crate, which shrinks inside
-a value as well as across a list (see Proptest properties below). Nothing
-in `oracle/` links into the shipped host.
+The tests under `host/src/oracle/` compare the host with simpler
+implementations. Run them with `cargo test --manifest-path host/Cargo.toml oracle`.
+They use a seeded generator (`oracle/rng.rs`) and shrink failing sequences
+with `ddmin` (`oracle/shrink.rs`). For nested values, `proptest` can shrink
+individual fields. These test helpers stay out of the shipped host.
 
 The wire tree model::
 `oracle/model.rs` holds `ModelTree`, a naive reference for `wire::Tree`.
@@ -664,47 +620,16 @@ to what it already is records nothing. `Tree::revision` and
 The host takes the changes once per sync, so coalesced turns sync with
 their union.
 +
-`Surface::sync_changed` groups the changes by the list view, data grid,
-tree view or option list that reads them and hands each its share as a
-`list_view::Delta`. The collection reads again only the rows, cells,
-nodes or options the delta names. When one of its child lists changed,
-it compares its mounted items with the new ones from both ends and reads
-only the range between, then plans that range with the same minimal
-reorder plans as a full read. A data grid patches its UI Automation table
-with only the cells whose value, feedback or editability changed, and
-announces only those. The full walk, `Surface::sync`, gives a collection
-no delta, so it reads everything, which is what the incremental path must
-match.
-
-Incremental sync::
-`Surface::sync_changed` syncs only what `Tree::changes` names, and
-`Surface::sync` is the full walk it must match (see
-xref:architecture.adoc#incremental-sync[Incremental sync]).
-`host/src/sync_differential.rs` checks them against each other. It
-mounts the same random UI in two hidden windows, one synced
-incrementally and one with the full walk, and applies random batches of
-edits to both: inserted subtrees of stacks, panels, tab pages, texts,
-buttons, checkboxes, switches, sliders, fields, progress bars, option
-lists and list views; removals and moves; attributes that change
-content, size, enabled state and colour; texts; and appearance changes.
-After every batch the two windows' `NativeSnapshot`s and the placements
-of their last arrange must be equal. A batch that fails must fail in
-both, which ends the case as it would end the app. A failure shrinks
-with ddmin and prints its seed and case. `ROC_HOST_ITERS` sets the
-number of batches (default 300). `ROC_WINDOWS_FULL_SYNC=1` makes a real
-app use the full walk, to tell an incremental sync bug from an app bug.
+`SurfaceRegistry::sync_guarded` uses the change set to skip unaffected
+windows. The surface passes edits to `SceneHost::sync_wire_changes`.
+When the host creates a scene or its root changes, it calls
+`sync_wire_tree` to read the whole scene. See
+xref:architecture.adoc#incremental-sync[Incremental sync].
 +
-When you change what a control reads during sync, keep the two in step:
-anything `Nodes::item` or `flex` reads is part of a node's layout
-fingerprint, and state that changes outside a sync must drop that
-node's fingerprint, as `refresh_grid` and the civil field commit do.
-`resumed_memo_matches_a_fresh_layout` in `host/src/layout/tests.rs`
-checks that a layout memo kept across arranges, with the changed node
-and its ancestors invalidated, places exactly as a fresh layout, and that
-its changes, applied in order to the controls the last layout left, give
-the fresh layout's order and places. The differential test also mounts
-content up to about 120,000 pixels tall and scrolls it, past the 16-bit
-child window coordinates.
+Use `ROC_WINDOWS_FULL_SYNC=1` to run the full walk after every batch.
+If an app behaves differently, check how `host/src/view/sync.rs` updates
+the scene and its registries for the edited nodes. Run the fresh-mount
+check below to compare the window state after each spec step.
 
 Fuzz smoke::
 `oracle/smoke.rs` feeds real, generated and mutated command streams
@@ -738,8 +663,8 @@ Every random test prints `ROC_HOST_SEED=0x...` and the case number when it
 fails. Replay a failure with that seed, for example
 `ROC_HOST_SEED=0x1234 cargo test --manifest-path host/Cargo.toml tree_matches`, with the printed seed in place of `0x1234`.
 `ROC_HOST_ITERS` sets the number of cases. The defaults are 300 model and
-plan cases and 2,000 fuzz inputs. Before a change to `wire.rs`, `windows.rs`
-or the sync in `view.rs`, run once with `ROC_HOST_ITERS=20000`. Set
+plan cases and 2,000 fuzz inputs. Before a change to `wire.rs`, `surfaces.rs`
+or the sync in `view/sync.rs`, run once with `ROC_HOST_ITERS=20000`. Set
 `ROC_HOST_TEST_REPORT=1` to print the scaling points and the generators'
 statistics.
 
@@ -775,17 +700,9 @@ from the state they change, mutation fuzzing and scaling checks.
 
 === Verify specs against a fresh mount
 
-With `ROC_WINDOWS_SPEC_VERIFY=fresh`, the spec runner checks every step
-against a fresh mount. After each step and its pump, it mounts the app's
-current tree fresh in hidden twin windows. The twins get the same client
-size and the same decoded images. The runner then compares a
-`NativeSnapshot` of each synced window with its twin
-(`host/src/native_snapshot.rs`). Per view, the snapshot holds the class,
-text, rect in the parent's client area, visibility, enabled state, button
-check state, slider position and the colours the view was styled with. Per parent, it holds the z-order of the
-mounted children. Views are keyed by tree key. The verify work is left out
-of `expect-work` counts, and the twin leaves the synced window's text
-measurement cache intact, so a step after it measures what it would have.
+On Windows, run `blueprint run test-native-verify` to check the whole
+suite. CI runs this task after the native scenarios. To check a single
+example, open PowerShell in its directory and run the launcher.
 
 [source,powershell]
 ----
@@ -793,23 +710,17 @@ $env:ROC_WINDOWS_SPEC_VERIFY = "fresh"
 roc ../../cli/windows.roc -- test --target x64mingw
 ----
 
-`blueprint run test-native-verify` (`scripts/build.roc -- test-native-verify`)
-runs every example's specs this way, and CI runs it after the native
-scenarios.
+After each step and its message pump, `verify_fresh` in
+`host/src/window/spec_run.rs` mounts the current tree in hidden windows.
+It copies decoded images, matches client sizes and checks that the same
+windows exist. The runner excludes that work from `expect-work` and
+restores the original font epoch.
 
-A mismatch fails the step and lists every difference, with both windows'
-client size and scroll state. It is a real bug unless it comes from state
-the tree does not hold. The snapshot leaves that state out:
-
-* The vertical scroll offset is added back to top-level rects.
-* Hidden controls have no rect.
-* An edit's text counts only while the tree controls it (`value`), it
-  does not have focus, and it is not a civil date or time field holding
-  the user's draft.
-* Selection, dropdown, expansion and focus state are not recorded.
-
-If a difference is state like this, add it to that list in
-`native_snapshot.rs`. Otherwise fix the incremental path.
+`Surface::verify_matches` in `host/src/view/mod.rs` compares the presence
+of a scene host, status text, taskbar progress, default buttons, overlay
+keys and drop targets. A mismatch fails the step and names the window
+and differing values. Use the UI Automation probe for focus, control assertions for selection,
+and xref:#property-tests[the scene tests] for layout and pixel comparisons.
 
 [#benchmark-the-host]
 == Benchmark the host
@@ -827,7 +738,7 @@ blueprint run bench -- --only list --sizes 1000,2000,4000
 ----
 
 The quick default runs every scenario at three small sizes, three times
-each, and then samples the examples. It takes under two minutes. `--large`
+each, and then samples the examples. `--large`
 runs once at sizes up to 100,000 list rows and takes much longer.
 `--repeat N` sets the repeats, `--no-examples` skips the examples and
 `--examples-only` skips the sweep.
@@ -908,58 +819,57 @@ or oracle campaigns such as `ROC_HOST_ITERS=20000` are local too.
 `plans/`, so the harness can sample demos. Demos run without their `wait`
 steps.
 
+=== Compare native chart interactions
+
+On Windows, stage the x64 host in each checkout. From each checkout's
+`bench/app` directory, build the app and its scenario plans.
+
+[source,powershell]
+----
+roc ../../cli/windows.roc -- test --stage-native --skip-expects --profile speed --target x64mingw
+----
+
+From the candidate repository root, pass the other checkout's path.
+Omit `--only chart-selection` to compare all chart scenarios.
+
+[source,powershell]
+----
+roc scripts/bench.roc -- --charts ../chart-base --only chart-selection --repeat 21
+----
+
+Compare the median and p95 for the same gesture in `build/bench/charts.md`.
+Use `build/bench/charts.csv` to inspect individual trials, allocations
+and work preparing buffers and geometry. Restage after changing the app,
+host or scenarios.
+
+[#snapshot-memory]
+=== Measure report snapshot memory
+
+From the repository root on Windows x64, run the same number of cells
+through a tall table and a wide one.
+
+[source,powershell]
+----
+New-Item -Path build -ItemType Directory -Force | Out-Null
+roc build --opt=speed --specialize=no bench/report-snapshots.roc --output=build/report-snapshots.exe
+./bench/report-snapshots.ps1 | Export-Csv -Path build/report-snapshots.csv -NoTypeInformation
+----
+
+Compare `PrivateBytes` at `frozen`, `iterated` and `collected` within each trial.
+The difference between the last two phases estimates the cost of keeping
+a second copy of the projected rows. The probe excludes document encoding.
+
 [#crawl-benchmark]
 === Waiting-job crawl benchmark
 
-`blueprint run bench -- --io` runs the host's ignored `crawl_benchmark`
-test (`host/src/effects/crawl_bench.rs`) locally to measure how thousands
-of waiting worker jobs scale on the real worker pool (fibers, arenas,
-scheduler, and memory gate). It never runs in CI. For each N, a harness
-thread playing the UI thread polls completions on a 16 ms heartbeat while
-ramping N waiters (each allocates 300 KiB, frees it, then waits until one
-shared deadline), running `cores - 1` spinning CPU jobs beside them,
-waking all N at once (the herd), measuring 200 single 1–5 ms wakes both
-idle and busy, and finally cancelling a second batch of N waiters.
+On Windows, run `blueprint run bench -- --io --wait sleep` to measure
+parked jobs. Substitute `block` to hold a worker thread per wait or
+`socket` to wait on loopback connections. Use `--sizes 100,1000` to set
+the number of simultaneous waiters and `--hold` for the wait in milliseconds.
 
-Reference release measurements on a 16-logical-core Windows 11 x64
-machine (15 worker threads, 23 admission slots):
-
-*Before (blocking waits, `CRAWL_WAIT=block`):* 15 waiters fill every
-worker thread; beyond the 23 slots and 256-request queue, requests (and
-CPU spinners) are refused, CPU-job throughput drops to 0%, and each
-blocked waiter holds ~323 KiB (4,721 of 5,000 refused).
-
-*After (parked waits on the reactor, `CRAWL_WAIT=sleep`):*
-
-[cols="1,1,1,1,1,2,2,2",options="header"]
-|===
-| N | Refused | KiB / waiter | Idle CPU (% core) | CPU throughput (wait / herd) | Herd resumed (time) | Wake p50 / p99 (herd) | Cancel-all (UI / all ended)
-| 100 | 0 | 36.5 | 0.00 | 95% / <1 beat | 100 | 10.1 / 10.5 ms | 0.1 / 16 ms
-| 300 | 0 | 38.9 | 0.00 | 97% / 115% | 300 (32 ms) | 8.9 / 10.8 ms | 0.3 / 16 ms
-| 1,000 | 0 | 40.0 | 0.00 | 100% / 97% | 1,000 (17 ms) | 12.3 / 15.3 ms | 0.8 / 16 ms
-| 3,000 | 0 | 39.9 | 1.55 | 99% / 94% | 3,000 (32 ms) | 20.2 / 31.0 ms | 2.5 / 64 ms
-| 5,000 | 0 | 40.0 | 0.00 | 115% / 122% | 5,000 (31 ms) | 22.9 / 33.5 ms | 3.2 / 64 ms
-| 10,000 | 0 | 39.9 | 0.00 | 100% / 77% | 10,000 (32 ms) | 20.6 / 37.9 ms | 5.9 / 128 ms
-|===
-
-Threads stay constant at 15 workers plus the reactor, timer, and reaper
-threads, and private bytes stay flat at ~40 KiB per waiter (well under
-the 128 KiB target). The single-wake reactor timer
-(`CreateWaitableTimerExW` with `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`,
-without calling `timeBeginPeriod`) brought single-wake p99 down from the
-15.6 ms system-tick floor (~15.2 ms p99) to sub-millisecond typical
-latency:
-
-[cols="1,2,2",options="header"]
-|===
-| N | Single wake idle p50 / p99 / max | Single wake busy p50 / p99 / max
-| 100 | 0.51 / 0.78 / 1.00 ms | 0.45 / 1.24 / 15.6 ms
-| 300 | 0.51 / 0.69 / 1.04 ms | 0.47 / 8.85 / 22.1 ms
-| 1,000 | 0.53 / 4.83 / 9.94 ms | 0.50 / 9.93 / 30.7 ms
-| 3,000 | 0.42 / 0.62 / 0.71 ms | 0.49 / 0.65 / 0.96 ms
-| 5,000 | 0.50 / 0.68 / 0.92 ms | 0.45 / 0.63 / 0.66 ms
-| 10,000 | 0.32 / 0.66 / 0.81 ms | 0.50 / 4.59 / 7.45 ms
-|===
+At each size, compare refused jobs, memory per waiter and CPU throughput.
+Check wake latency for one job and for jobs that resume together.
+Cancellation reports how long the UI waits and how long all jobs take to stop.
 
 [#windows-diagnostics]
 == Diagnose a local Windows build
@@ -1097,7 +1007,7 @@ your range in `docs/allocations.adoc`.
   edit it by hand). The `extern "C"` functions stay in the host crate.
   Then extend `check_linked_features!` in `scripts/build.roc` so it
   shows that an app without the feature does not link it.
-  TCP: `platform/TcpHost.roc`, `roc_tcp_*`; the starter, HTTP and files
+  TCP: `platform/TcpHost.roc`, `roc_tcp_*`. The HTTP and Files
   examples import neither `secur32` nor `crypt32`, and `examples/tcp`
   imports both.
   Cmd: `platform/CmdHost.roc`, `roc_cmd_*`; those examples contain no
@@ -1191,12 +1101,11 @@ roc ../../scripts/serve.roc -- tests/fixtures --port 48393
 [#build-the-platform]
 == Cross-build the platform from source
 
-For the maintainer build on Apple Silicon macOS, install Blueprint 0.15.0,
-Roc as `roc`, Zig 0.17.1, and Rustup.
-`Blueprint.roc` names the tooling compiler and `Blueprint.lock` carries
-the fetched digests. `rust-toolchain.toml` selects the Rust version and
-Windows targets. Pull-request CI, platform/script builds, and release CI all
-use https://github.com/roc-lang/roc/releases/tag/0.1.0[Roc 0.1.0].
+On Apple Silicon macOS, install Blueprint 0.15.0, Zig 0.17.1 and Rustup.
+`Blueprint.roc` pins https://github.com/roc-lang/roc/releases/tag/0.1.0[Roc 0.1.0]
+for the build tasks and `Blueprint.lock` records the download digests.
+Install Roc 0.1.0 as `roc` to run the launcher and release scripts directly.
+`rust-toolchain.toml` selects the Rust version and Windows targets.
 
 [source,sh]
 ----
@@ -1204,17 +1113,34 @@ blueprint run check
 blueprint run build
 blueprint run bundle
 blueprint run docs
+blueprint run docs-api
 ----
 
-`check` runs Rust format, lint, and portable tests, checks generated ABI
-bindings using the vendored `host/glue/RustGlue.roc`, runs Roc expects and
-spec validation, and cross-builds the examples. `build` writes the example executables under
-`examples/<name>/build/<target>/`. `bundle` writes the Windows platform
-bundle to `dist/platform/`. `docs` renders the manual website, Markdown,
-and PDF under `.docs-out/` on macOS or Linux using the locked `roc-docs`
-utility from roc-automation. The Documentation workflow builds the same
-manual for pull requests and publishes the main branch to
+[cols="1,4",options="header"]
+|===
+| Task | Result
+| `check` | Runs Rust formatting, lint and tests. Checks generated ABI bindings against `host/glue/RustGlue.roc`, runs Roc tests and validates spec syntax.
+| `build` | Cross-builds examples under `examples/<name>/build/<target>/`. Checks optional imports in optimized x64 apps.
+| `bundle` | Stages the Windows platform archive with both hosts in `dist/platform/`.
+| `docs` | Builds the website, Markdown and PDF under `.docs-out/` with the locked `roc-docs` renderer. This task also runs on Windows x64.
+| `docs-api` | Adds the API reference to `.docs-out/site/api/`. Run it after `docs` so guide links in the API search results open the matching manual.
+|===
+
+The Documentation workflow builds the manual and API reference for pull requests and
+publishes the main branch to
 https://lukewilliamboswell.github.io/roc-native-windows/[GitHub Pages].
+
+Run `roc scripts/build.roc -- check-docs` to check the API reference and
+selected examples locally. This also runs as part of `blueprint run check`.
+It checks generated links to API entries and flags missing descriptions,
+except for derived equality, hash and codec methods.
+
+To cover another example, add a `# snippet` line in
+`scripts/docs-examples.roc.in`. Follow it with the source path and text
+unique to one Roc block in that file. The checker inserts the block at
+that indentation, then type-checks the assembled app. Supply any missing
+state or callbacks in the template. The checker leaves the generated app
+in `build/docs-hygiene/examples.roc` if the type check fails.
 
 The platform examples depend on the local platform through relative
 paths. Keep compiler pins in `scripts/`, keep generated ABI changes
@@ -1236,38 +1162,33 @@ roc ../../cli/windows.roc -- package --target x64mingw
 [#host-crates]
 === Host crates
 
-`host/` is a Cargo workspace. The host crate, `roc-native-windows`, is
-the root package, so `cargo build --manifest-path host/Cargo.toml` still
-writes `libroc_native_windows.a`. Pure cores live under `host/crates/`,
-each named with a `host-` prefix: `host-policy`, `host-scheduler`,
-`host-reactor`, `host-handles`, `host-net`, `host-cmd` and `host-spec-io`.
-The gates run `cargo fmt --all` and `cargo clippy` and `cargo test` with
-`--workspace`.
+`host/` is a Cargo workspace with `roc-native-windows` as the root
+package. The Windows GNU build produces `libroc_native_windows.a`.
+See xref:architecture.adoc#host-structure[Host structure] for the
+responsibilities of each crate under `host/crates/`.
 
-Follow these rules when you add host code to a crate:
+* Keep the pure crates portable. Pass time as a number, keep global
+  state and threads in the host and put operating system calls behind
+  a small trait the host implements. `blueprint run check` rejects
+  direct and transitive dependencies on `windows` and `windows-sys`
+  in the normal dependency tree. To inspect one crate, run
+  `cargo tree --manifest-path host/Cargo.toml -p host-scene --edges normal`.
+  Add new crates to `pure_crates` in `scripts/build.roc`.
+* Exported `roc_*` functions and feature registrations stay in the host.
+  After splitting out a crate, run `blueprint run build` to check which
+  optional features reach the optimized executables.
+* Return typed results and events to the host. Keep the adapters to
+  `observe`, `abi` and `wire` in the host crate.
+* Move code in a separate commit with the same behaviour and tests.
+* In a model, name the crate and use the names of its public transitions.
+  Exercise those transitions in a property test that checks each invariant.
 
-* A crate under `host/crates/` has no `windows-sys` in its manifest, starts
-no thread, reads no clock and owns no global. Time arrives as a number,
-and the operating system sits behind a small trait that the host crate
-implements. Check it with `cargo tree -p <crate>`.
-* Exported `roc_*` functions and feature registrations stay in the host
-crate and call into the others. After a crate split, run `blueprint run
-build`, whose linked-feature assertion checks what an app without a
-feature still links.
-* A crate does not import the host's `observe`, `abi` or `wire` modules.
-It returns typed results, and the host crate adapts them.
-* Move code into a crate in a commit of its own, with no behaviour change
-and the existing tests unaltered. Change it in later commits.
-* A model of a crate names that crate, and its actions share names with
-the crate's public transitions. A property test in the crate drives it
-with those names and asserts the model's invariants by name.
-
-`proptest` and `loom` are pinned once under `[workspace.dependencies]`;
-a crate refers to them with `workspace = true`. `loom` checks lock-free
+The workspace pins `proptest` and `loom` under `[workspace.dependencies]`.
+A crate inherits the versions with `workspace = true`. `loom` checks lock-free
 protocols in `host-handles` and `host-reactor`. It runs only with
 `--cfg loom`, in a target directory of its own, because ordinary threaded
 and property tests do not run under it. `loom`'s own dependencies reach
-`windows-sys` on Windows; they are test-only and never part of a build.
+`windows-sys` on Windows. These dependencies run only in tests.
 
 [source,sh]
 ----
@@ -1311,12 +1232,12 @@ when preparing the next release.
 Copy the https://github.com/lukewilliamboswell/roc-native-windows/blob/main/docs/releases/template.adoc[release notes template]
 to `docs/releases/<version>.adoc`. Replace the title's version, write a
 short summary for app authors, and remove the template comments. Keep
-`{roc-version}`, `{platform-url}` and `{cli-url}` for the workflow to fill
+`{roc-version}`, `{platform-url}`, `{cli-url}` and `{examples-url}` for the workflow to fill
 from the tested compiler and staged assets. Use HTTPS links and keep the
 release notes self-contained for GitHub.
 
 The Release Windows platform workflow stages the public assets and a loopback
-preview, then uses the preview to bootstrap Reading List and test MSI
+preview, then uses the preview to bootstrap Aurora and test MSI
 installation, upgrade, launch, and removal on Windows x64 and ARM64. Run it
 on `main` with `publish` enabled to attest the staged files, verify the GitHub
 draft assets, and publish. The final job bootstraps from the public URLs.
@@ -1326,8 +1247,8 @@ A manual run uses the version supplied to the workflow.
 A platform release does not build the MSI packagers. It links to the
 packager release pinned in `packaging/msi-release.sha256`, which lists the
 SHA-256 of each of the six `roc-windows-msi-<version>-<system>` files. The
-staged `windows.roc` embeds their `msi-<version>` download URLs and
-checksums, and `windows.roc -- package` downloads the one for the build
+staged CLI embeds their `msi-<version>` download URLs and
+checksums, and `roc run windows package` downloads the one for the build
 machine and checks it. Releases that pin the same packager share its files.
 
 To move the platform to a new packager release, replace the pin with the
@@ -1338,6 +1259,14 @@ packager lines from that release's `SHA256SUMS`.
 gh release download msi-0.1.0 --pattern SHA256SUMS --output - \
   | grep -E '  roc-windows-msi-[^ ]+$' | grep -v '\.spdx\.json$' > packaging/msi-release.sha256
 ----
+
+Install Python 3 as `python` on Windows or `python3` on macOS and Linux.
+Stage the example changes in Git before testing a release.
+`scripts/release.roc` runs `scripts/release-examples.py` to build
+`roc-windows-examples-VERSION.zip` from the Git index. The script rewrites
+each app's platform URL to point to the staged platform. The ZIP includes
+the apps, assets and native scenarios described in
+xref:apps.adoc#examples[Choose an example].
 
 Download the pinned packagers and check them. Build the platform bundle
 and pass its generated path, the release version, the public asset base
@@ -1354,9 +1283,10 @@ blueprint run release -- --packagers dist/msi 0.1.1 dist/platform/HASH.tar.zst "
 
 The output directory must be new. Every attachment includes the version.
 The CLI and platform bundle use underscores in the version so Roc can
-read URLs containing a dotted release tag. The standalone launcher and
-the two license files use the dotted version. The scaffold writes the
-fetched launcher as `windows.roc`.
+read URLs containing a dotted release tag. The examples ZIP, project
+downloads and two license files use the dotted version. The release CLI verifies
+the selected project's download, `media-player-VERSION.bin` for Aurora or
+`counter-VERSION.bin` for `--simple`. Both projects use the installed tool.
 
 The release workflow then adds the license notices, an SPDX document for
 each file and `SHA256SUMS` to the staged directory. To do the same locally, run these from the repository root with Rust and
@@ -1390,11 +1320,29 @@ to check the first-user path.
 
 [source,sh]
 ----
-roc "http://127.0.0.1:8000/$TOOL_BUNDLE" -- init /tmp/windows-release-preview
-cd /tmp/windows-release-preview
-roc windows.roc -- test --check
-roc windows.roc -- package --target x64mingw
-roc windows.roc -- package --target arm64mingw
+(
+  set -e
+  preview=$(mktemp -d)
+  export ROC_INSTALL_DIR="$preview/tools"
+  export ROC_CACHE_DIR="$preview/cache"
+  roc install windows "http://127.0.0.1:8000/$TOOL_BUNDLE"
+  roc run windows init "$preview/player"
+  cd "$preview/player"
+  roc run windows test --check
+  roc run windows package --target x64mingw
+  roc run windows package --target arm64mingw
+)
+----
+
+On Windows x64, stop the preview server and use PowerShell 7 to run the
+standalone check. It starts its own loopback server on port 8000,
+installs the CLI in a temporary directory and builds and tests Aurora
+and Counter. It checks the platform pin and source in each archived
+example, then runs the Aurora accessibility probes on a private desktop.
+
+[source,powershell]
+----
+pwsh -NoProfile -File tests/accessibility/standalone.ps1 -ReleaseDirectory dist/release-preview
 ----
 
 Before a public release, verify the exact bytes to be published, include
@@ -1407,34 +1355,29 @@ for release evidence.
 [#roc-error-handling]
 == Structure Roc errors as tag unions
 
-Return structured error tag unions (`Try(value, MyError)`) from Roc
-functions instead of `Try(value, Str)`. Tag unions let callers match
-failure cases exhaustively, attach typed payloads, and test specific
-conditions without matching prose.
-
-* Define a focused tag union for each decoder, validator, or task boundary
-  (for example `DecodeError`, `PeStripError`, or `CheckError`).
-* Propagate matching errors with `?` and wrap child errors with context
-  using `? |err| Context(err)`.
-* Supply fallback defaults with `??` when the error case needs no
-  distinction.
-* Format structured errors to `Str` only at the final display, CLI,
-  `crash`, or foreign-platform boundary (such as an `EngineHost` callback
-  or the compiler's `platform glue` entry point, commenting why the
-  boundary requires `Str`).
+Use a tag for each failure the caller can act on. For example, when
+both colors use the same parser, the caller still needs to know which
+field to highlight. With `import pf.SystemFacts`, wrap each parse error
+as it leaves the function.
 
 [source,roc]
 ----
-DecodeError : [
-	WrongFieldCount(U64),
-	InvalidAccent(RgbaError),
-	InvalidUiFont(UnescapeError),
+PaletteError : [
+	InvalidAccent(SystemFacts.RgbaError),
+	InvalidBackground(SystemFacts.RgbaError),
 ]
 
-decode : Str -> Try(SystemFacts, DecodeError)
-decode = |wire| {
-	accent = parse_rgba(accent_part) ? |err| InvalidAccent(err)
-	ui_font = unescape_field(font_part) ? |err| InvalidUiFont(err)
-	...
+Palette(a) : { accent : a, background : a }
+
+parse_palette : Palette(Str) -> Try(Palette(SystemFacts.Rgba), PaletteError)
+parse_palette = |fields| {
+	accent = SystemFacts.parse_rgba(fields.accent) ? |err| InvalidAccent(err)
+	background = SystemFacts.parse_rgba(fields.background) ? |err| InvalidBackground(err)
+	Ok({ accent, background })
 }
 ----
+
+Use `?` on its own when the caller already accepts the error. Use
+`??` only where the fallback is a valid result. A malformed color
+should reach the field that needs correction. Format the error as text
+when displaying it or passing it to an interface that requires a string.

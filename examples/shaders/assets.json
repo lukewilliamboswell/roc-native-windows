@@ -1,0 +1,6 @@
+{
+  "field": "shaders/field.cso",
+  "torus": "shaders/torus.cso",
+  "ripple": "shaders/ripple.cso",
+  "mesh": "shaders/mesh.cso"
+}

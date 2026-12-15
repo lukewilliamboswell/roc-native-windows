@@ -1,10 +1,13 @@
-(test "navigate all seven Fluent 2 Gallery categories and exercise interactive controls"
+(test "Navigate all eight Fluent 2 Gallery categories and exercise interactive controls"
   (setup (window-size 1120 740))
   (steps
     ; Initial status bar and Tokens & Themes page
     (expect-status "Category: Tokens & Themes" "Theme: Windows 11 Default" "Mode: System" "Backdrop: Mica")
     (expect-visible (text "Typography Ramp"))
     (expect-visible (text "Surface & Elevation Swatches"))
+    (select (list-box "Categories") "appearance")
+    (expect-disabled (slider "Accent hue") true)
+    (select (list-box "Categories") "tokens")
 
     ; Switch Mode, Theme, and Backdrop live
     (select (combo-box "Mode") "dark")

@@ -2208,7 +2208,7 @@ impl SceneTokens {
         let preset = match style.trim() {
             "badge" => TextStylePreset {
                 font_family: &self.small_font,
-                font_size: 11.0,
+                font_size: m.text_caption_size,
                 font_weight: 400,
                 line_height: None,
             },
@@ -2216,6 +2216,12 @@ impl SceneTokens {
                 font_family: &self.small_font,
                 font_size: m.text_caption_size,
                 font_weight: 400,
+                line_height: Some(m.text_caption_lh),
+            },
+            "caption-strong" => TextStylePreset {
+                font_family: &self.small_font,
+                font_size: m.text_caption_size,
+                font_weight: 600,
                 line_height: Some(m.text_caption_lh),
             },
             "body" => TextStylePreset {
@@ -2871,7 +2877,7 @@ mod tests {
             segoe.resolve_text_style("badge"),
             Some(TextStylePreset {
                 font_family: "Segoe UI Variable Small",
-                font_size: 11.0,
+                font_size: 12.0,
                 font_weight: 400,
                 line_height: None,
             })
@@ -2883,6 +2889,33 @@ mod tests {
                 font_size: 12.0,
                 font_weight: 400,
                 line_height: Some(16.0),
+            })
+        );
+        assert_eq!(
+            segoe.resolve_text_style("caption-strong"),
+            Some(TextStylePreset {
+                font_family: "Segoe UI Variable Small",
+                font_size: 12.0,
+                font_weight: 600,
+                line_height: Some(16.0),
+            })
+        );
+        assert_eq!(
+            segoe.resolve_text_style_for(Density::Compact, "caption-strong"),
+            Some(TextStylePreset {
+                font_family: "Segoe UI Variable Small",
+                font_size: 11.0,
+                font_weight: 600,
+                line_height: Some(14.0),
+            })
+        );
+        assert_eq!(
+            segoe.resolve_text_style_for(Density::Compact, "badge"),
+            Some(TextStylePreset {
+                font_family: "Segoe UI Variable Small",
+                font_size: 11.0,
+                font_weight: 400,
+                line_height: None,
             })
         );
         assert_eq!(

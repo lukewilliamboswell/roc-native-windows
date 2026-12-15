@@ -1,0 +1,137 @@
+app [grants, main] { pf: platform "../../platform/main.roc" }
+
+import pf.Advanced
+import pf.Engine
+import pf.Format
+import pf.Forms
+import pf.Grants
+import pf.Notifications
+import pf.System
+import pf.SystemFacts
+import pf.Tcp
+import pf.Ui
+import pf.Worker
+
+# snippet platform/Engine.roc AppStore :=
+# snippet platform/Engine.roc count_badge :
+# snippet platform/Engine.roc initial_tasks :
+
+profile_preview : Engine.Elem(Engine.StoreRoot(_))
+profile_preview = Ui.vstack({}, [
+	count_badge(profile.count),
+	# snippet platform/Engine.roc Ui.text_field(profile.name
+	,
+	# snippet platform/Engine.roc Clear name
+	,
+	# snippet platform/Engine.roc Engine.does
+])
+
+task_preview : Engine.Elem(Engine.StoreRoot(_))
+task_preview = Ui.vstack({}, [
+	# snippet platform/Engine.roc Rename task
+	,
+	# snippet platform/Engine.roc Engine.table_view(
+	,
+	# snippet platform/Engine.roc Engine.table_view_counted(
+	,
+	# snippet platform/Engine.roc Engine.remount_on(
+])
+
+group_store = {
+	# snippet platform/Engine.roc contact =
+	Engine.store(AddressBook, schema)
+}
+pair_store = Engine.store(
+	Titles,
+	# snippet platform/Engine.roc title: Engine.cell("")
+)
+source_store = Engine.store(
+	Source,
+	# snippet platform/Engine.roc .map(|source|
+)
+
+empty_steps : Engine.OrderedTable(U64, Str)
+empty_steps = Engine.OrderedTable.empty({})
+empty_selection : Engine.Table(U64, {})
+empty_selection = Engine.Table.empty({})
+step_store = Engine.store(
+	Workflow,
+	{
+		steps: Engine.ordered_table(empty_steps),
+		selected_id: Engine.cell(1.U64),
+		selected_keys: Engine.table(empty_selection),
+	}.Engine.Cells,
+)
+step_preview : Engine.Elem(Engine.StoreRoot(_))
+step_preview = {
+	steps = step_store.cells().steps
+	selected_id = step_store.cells().selected_id.signal()
+	selected_keys = step_store.cells().selected_keys
+	# snippet platform/Engine.roc picked =
+	move = {
+		# snippet platform/Engine.roc Move to top
+	}
+	Ui.vstack({}, [
+		move,
+		Engine.ordered_view(steps, { window: Engine.const(Engine.every_row) }, |_key, step|
+			Ui.vstack({}, [Ui.text(step.signal()), Ui.text(picked.select().map(|yes| if (yes) "Selected" else ""))])),
+	])
+}
+
+# snippet docs/guide-forms-and-formatting.adoc TaskEntry :
+# snippet docs/contributing.adoc PaletteError :
+
+# snippet docs/ui.adoc page_title : Ui.TextProps
+# snippet docs/guide-desktop-integration.adoc encode_placement :
+
+ApiExample := [].{
+	# snippet platform/Worker.roc ticks :
+}
+
+ManualExample := [].{
+	# snippet docs/apps.adoc TickError :
+}
+
+bind_request : List(U8)
+bind_request = []
+describe : List(U8) -> Str
+describe = |bytes| Str.inspect(bytes)
+
+# snippet docs/apps.adoc LookupError :
+
+initial_notice : [NoDueNotice, NotifyDue({ id : U64, title : Str })]
+initial_notice = NoDueNotice
+initial_status : [Idle, Sent, SendFailed(Notifications.SendError)]
+initial_status = Idle
+
+demo_store = Engine.store(
+	Demo,
+	{
+		locale: Engine.cell(Format.en_us),
+		due_notice: Engine.cell(initial_notice),
+		notice_status: Engine.cell(initial_status),
+		saved_placement: Engine.cell(""),
+		hidden: Engine.cell(Bool.False),
+	}.Engine.Cells,
+)
+cells = demo_store.cells()
+
+preview : Engine.Elem(Engine.StoreRoot(_))
+preview = {
+	# snippet docs/guide-forms-and-formatting.adoc locale_watch =
+}
+
+view : Engine.Boot -> Engine.Elem(Engine.StoreRoot(_))
+view = |boot| {
+	mark_done = |_id| []
+	snooze_for_15_minutes = |_id| []
+	content = Ui.vstack({}, [
+		heading,
+		preview,
+		# snippet docs/guide-desktop-integration.adoc cells.due_notice.signal()
+	])
+	# snippet docs/guide-desktop-integration.adoc placement_watch =
+}
+
+main : Engine.Program(_)
+main = Engine.program_store({ storage_keys: ["window-placement"] }, |_| demo_store, view).with_workers([ManualExample.ticks.registration(), who.registration()])

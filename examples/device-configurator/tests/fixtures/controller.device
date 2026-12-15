@@ -1,0 +1,5 @@
+hid controller 1209 0001 FF00 0001
+get 01010203
+set 01000102
+write 0052
+read 0053

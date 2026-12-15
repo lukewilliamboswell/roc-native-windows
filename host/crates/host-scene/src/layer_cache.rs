@@ -16,8 +16,11 @@
 //! - **During a pan** (a live gesture moving by a pure translation) the
 //!   pixels are shifted by the whole-pixel offset and only the newly
 //!   exposed edge strips are rasterized.
-//! - **During a zoom** (a live scale change within the bucket) the cached
-//!   pixels are composited scaled, as long as they still cover the canvas.
+//! - **During a zoom** (a live scale change within a bounded live ratio) the
+//!   cached pixels are composited scaled for both zooming in and zooming out,
+//!   backed in exposed margins by the coarsest same-surface snapshot when
+//!   available. At rest the cache always re-rasterizes crisp at the exact
+//!   mapping.
 //!
 //! Anything else is a miss: the layers are re-rasterized at the current
 //! mapping. [`LayerCacheStats`] counts hits and misses for the shell's
@@ -35,6 +38,11 @@ use crate::types::NodeId;
 
 /// Largest cached raster side in device pixels.
 pub const LAYER_CACHE_MAX_PX: u16 = 4096;
+
+/// Bounds on the live scale ratio (`live_scale / cached_scale`) for
+/// [`CacheComposite::Scaled`] reuse before a mid-gesture crisp refresh runs.
+pub const LIVE_ZOOM_MIN_RATIO: f64 = 0.25;
+pub const LIVE_ZOOM_MAX_RATIO: f64 = 4.0;
 
 /// What a cached raster was made from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -109,24 +117,58 @@ pub(crate) struct CachePlan {
     pub canvas_to_device: Affine,
     /// The live canvas mapping.
     pub transform: CanvasTransform,
+    /// The unzoomed rest canvas mapping (`Viewport::REST`), used to lazily
+    /// populate a coarse zoom-out backdrop if `content_rev` changed while zoomed in.
+    pub rest_transform: CanvasTransform,
     /// The canvas content box in layout space.
     pub content: Rect,
     /// Shared clip rect across all world layers in layout space, if every
     /// world layer clips to the same inner plot area (e.g. a chart `plot_rect`).
     pub clip_rect: Option<Rect>,
-    /// Whether `Panned` pixel-shift reuse is safe (disabled when a canvas
-    /// mixes clipped and unclipped world layers).
-    pub allow_pan_shift: bool,
+    /// A transformed raster can preserve only one shared world-layer clip.
+    pub allow_transform_reuse: bool,
 }
 
-/// The cached pixels placed for this frame.
+/// One cached pixmap layer placed for this frame.
 #[derive(Clone)]
-pub(crate) struct Composite {
+pub(crate) struct CompositeLayer {
     pub image: Image,
     /// Pixmap pixels to device pixels.
     pub transform: Affine,
     /// The pixmap's extent in its own pixels.
     pub rect: Rect,
+}
+
+/// Coarser-scale backdrop painted in exposed margins around `primary` during a
+/// live zoom-out, using non-overlapping strips to avoid double-blending
+/// translucent layers.
+#[derive(Clone)]
+pub(crate) struct CompositeBackdrop {
+    pub image: Image,
+    /// Pixmap pixels to device pixels.
+    pub transform: Affine,
+    /// Exposed margin rects in backdrop pixmap pixel coordinates.
+    pub rects: Vec<Rect>,
+}
+
+/// The cached pixels placed for this frame.
+#[derive(Clone)]
+pub(crate) struct Composite {
+    pub base: Option<CompositeBackdrop>,
+    pub primary: CompositeLayer,
+    /// Optional layout-space clip rect so scaled composites never bleed
+    /// outside the shared world layer clip (e.g. a chart plot area).
+    pub clip_rect: Option<Rect>,
+}
+
+struct CachedSnapshot {
+    pixmap: Arc<Pixmap>,
+    origin: (i32, i32),
+    width_px: u16,
+    height_px: u16,
+    canvas_to_device: Affine,
+    transform: CanvasTransform,
+    scale_area: f64,
 }
 
 struct CacheEntry {
@@ -137,10 +179,72 @@ struct CacheEntry {
     /// Mapping the pixels were rasterized at.
     canvas_to_device: Affine,
     transform: CanvasTransform,
+    /// `|scale_x * scale_y|` at the time `pixmap` was rasterized.
+    scale_area: f64,
+    /// Coarsest-scale snapshot retained for the same surface (content, size,
+    /// DPI, origin) so live zoom-out can fill exposed margins smoothly.
+    base: Option<CachedSnapshot>,
     decision: LayerCacheDecision,
     composite: Composite,
     /// Frame of the last decision.
     frame: u64,
+}
+
+fn same_surface(
+    a: LayerCacheKey,
+    a_origin: (i32, i32),
+    b: LayerCacheKey,
+    b_origin: (i32, i32),
+) -> bool {
+    a.content_rev == b.content_rev
+        && a.width_px == b.width_px
+        && a.height_px == b.height_px
+        && a.dpi_bits == b.dpi_bits
+        && a_origin == b_origin
+}
+
+fn exposed_backdrop_rects(
+    region_dev: Rect,
+    primary_dev: Rect,
+    base_transform: Affine,
+    base_bounds: Rect,
+) -> Vec<Rect> {
+    if base_transform.determinant().abs() <= 1e-12 {
+        return Vec::new();
+    }
+    let overlap = primary_dev.intersect(region_dev);
+    let mut strips = Vec::with_capacity(4);
+    if overlap.width() <= 1e-6 || overlap.height() <= 1e-6 {
+        strips.push(region_dev);
+    } else {
+        // Top, bottom, left, right strips outside `overlap`.
+        strips.push(Rect::new(
+            region_dev.x0,
+            region_dev.y0,
+            region_dev.x1,
+            overlap.y0,
+        ));
+        strips.push(Rect::new(
+            region_dev.x0,
+            overlap.y1,
+            region_dev.x1,
+            region_dev.y1,
+        ));
+        strips.push(Rect::new(region_dev.x0, overlap.y0, overlap.x0, overlap.y1));
+        strips.push(Rect::new(overlap.x1, overlap.y0, region_dev.x1, overlap.y1));
+    }
+    let inv = base_transform.inverse();
+    let mut out = Vec::with_capacity(strips.len());
+    for strip in strips {
+        if strip.width() <= 1e-6 || strip.height() <= 1e-6 {
+            continue;
+        }
+        let in_base = inv.transform_rect_bbox(strip).intersect(base_bounds);
+        if in_base.width() > 1e-6 && in_base.height() > 1e-6 {
+            out.push(in_base);
+        }
+    }
+    out
 }
 
 /// Paint a canvas's world layers into `ctx` at `transform` with layout
@@ -257,23 +361,25 @@ impl LayerCaches {
         };
         let cached = self.entries.get(&canvas).map(|e| e.key);
         let mut entry = self.entries.remove(&canvas);
-        let usable = entry
+        let surface_matches = entry
             .as_ref()
-            .is_some_and(|e| e.key == key && e.origin == (ox, oy));
+            .is_some_and(|e| same_surface(e.key, e.origin, key, (ox, oy)));
         let mut composite_kind = None;
-        if usable && let Some(e) = entry.as_mut() {
-            composite_kind = self.reuse(e, plan, raster);
+        if surface_matches && let Some(e) = entry.as_mut() {
+            composite_kind = self.reuse(e, key, plan, raster);
         }
         let hit = composite_kind.is_some();
         let mut e = match entry {
             Some(e) if hit => e,
             old => self.rasterize(old, key, (ox, oy, w, h), plan, raster),
         };
+        let live_xform = plan.canvas_to_device * plan.transform.world_to_dip;
         let composite_transform = match composite_kind {
             Some(CacheComposite::Scaled) => {
-                let live = plan.canvas_to_device * plan.transform.world_to_dip;
-                let cached = e.canvas_to_device * e.transform.world_to_dip;
-                live * cached.inverse() * Affine::translate((f64::from(ox), f64::from(oy)))
+                let cached_xform = e.canvas_to_device * e.transform.world_to_dip;
+                live_xform
+                    * cached_xform.inverse()
+                    * Affine::translate((f64::from(ox), f64::from(oy)))
             }
             _ => Affine::translate((f64::from(ox), f64::from(oy))),
         };
@@ -282,16 +388,83 @@ impl LayerCaches {
         } else {
             ImageQuality::Low
         };
+        let primary_rect = Rect::new(0.0, 0.0, f64::from(w), f64::from(h));
+        let base_layer = if composite_kind == Some(CacheComposite::Scaled) {
+            let region_dev = Rect::new(
+                f64::from(ox),
+                f64::from(oy),
+                f64::from(ox) + f64::from(w),
+                f64::from(oy) + f64::from(h),
+            );
+            let primary_dev = composite_transform.transform_rect_bbox(primary_rect);
+            let exposes_margin = primary_dev.x0 > region_dev.x0 + 1e-6
+                || primary_dev.y0 > region_dev.y0 + 1e-6
+                || primary_dev.x1 < region_dev.x1 - 1e-6
+                || primary_dev.y1 < region_dev.y1 - 1e-6;
+            // If a live zoom-out exposes margins and no coarser snapshot was
+            // retained (e.g. content changed while zoomed in, such as LOD
+            // labels appearing), lazily rasterize the rest-scale overview once
+            // so surrounding world content appears seamlessly with zero blank edges.
+            if exposes_margin && e.base.is_none() && e.scale_area > 1.0 + 1e-6 {
+                let mut base_pixmap = Pixmap::new(w, h);
+                self.encode(&plan.rest_transform, plan.canvas_to_device, raster);
+                self.render_into(&mut base_pixmap, ox, oy);
+                e.base = Some(CachedSnapshot {
+                    pixmap: Arc::new(base_pixmap),
+                    origin: (ox, oy),
+                    width_px: w,
+                    height_px: h,
+                    canvas_to_device: plan.canvas_to_device,
+                    transform: plan.rest_transform,
+                    scale_area: 1.0,
+                });
+            }
+            if exposes_margin && let Some(ref base) = e.base {
+                let base_cached = base.canvas_to_device * base.transform.world_to_dip;
+                let base_transform = live_xform
+                    * base_cached.inverse()
+                    * Affine::translate((f64::from(base.origin.0), f64::from(base.origin.1)));
+                let base_bounds = Rect::new(
+                    0.0,
+                    0.0,
+                    f64::from(base.width_px),
+                    f64::from(base.height_px),
+                );
+                let rects =
+                    exposed_backdrop_rects(region_dev, primary_dev, base_transform, base_bounds);
+                (!rects.is_empty()).then(|| CompositeBackdrop {
+                    image: Image {
+                        image: ImageSource::Pixmap(Arc::clone(&base.pixmap)),
+                        sampler: ImageSampler {
+                            quality: ImageQuality::Medium,
+                            ..ImageSampler::default()
+                        },
+                    },
+                    transform: base_transform,
+                    rects,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         e.composite = Composite {
-            image: Image {
-                image: ImageSource::Pixmap(Arc::clone(&e.pixmap)),
-                sampler: ImageSampler {
-                    quality,
-                    ..ImageSampler::default()
+            base: base_layer,
+            primary: CompositeLayer {
+                image: Image {
+                    image: ImageSource::Pixmap(Arc::clone(&e.pixmap)),
+                    sampler: ImageSampler {
+                        quality,
+                        ..ImageSampler::default()
+                    },
                 },
+                transform: composite_transform,
+                rect: primary_rect,
             },
-            transform: composite_transform,
-            rect: Rect::new(0.0, 0.0, f64::from(w), f64::from(h)),
+            clip_rect: (composite_kind == Some(CacheComposite::Scaled))
+                .then_some(plan.clip_rect)
+                .flatten(),
         };
         e.decision = LayerCacheDecision {
             hit,
@@ -313,20 +486,23 @@ impl LayerCaches {
         Some(composite)
     }
 
-    /// Try to reuse a cache whose key matches: exactly at rest, shifted
-    /// during a pan, scaled during a zoom. `None` asks for a re-raster.
+    /// Try to reuse a cache whose surface matches: exactly at rest, shifted
+    /// during a pan, or scaled during a live zoom within the bounded live ratio.
+    /// `None` asks for a re-raster.
     fn reuse(
         &mut self,
         e: &mut CacheEntry,
+        key: LayerCacheKey,
         plan: &CachePlan,
         raster: &mut RasterFn<'_>,
     ) -> Option<CacheComposite> {
-        if e.canvas_to_device == plan.canvas_to_device
+        if e.key == key
+            && e.canvas_to_device == plan.canvas_to_device
             && e.transform.world_to_dip == plan.transform.world_to_dip
         {
             return Some(CacheComposite::Exact);
         }
-        if !plan.live {
+        if !plan.live || !plan.allow_transform_reuse {
             return None;
         }
         let live = plan.canvas_to_device * plan.transform.world_to_dip;
@@ -334,10 +510,7 @@ impl LayerCaches {
         let delta = live * cached.inverse();
         let [a, b, c, d, tx, ty] = delta.as_coeffs();
         let near = |v: f64, to: f64| (v - to).abs() <= 1e-9;
-        if near(a, 1.0) && near(b, 0.0) && near(c, 0.0) && near(d, 1.0) {
-            if !plan.allow_pan_shift {
-                return None;
-            }
+        if e.key == key && near(a, 1.0) && near(b, 0.0) && near(c, 0.0) && near(d, 1.0) {
             let (dx, dy) = (tx.round(), ty.round());
             let (w, h) = (f64::from(e.key.width_px), f64::from(e.key.height_px));
             if dx.abs() >= w || dy.abs() >= h {
@@ -348,20 +521,21 @@ impl LayerCaches {
             }
             return Some(CacheComposite::Panned);
         }
-        // A zoom: scale the pixels while they still cover the raster area.
-        let area = Rect::new(
-            0.0,
-            0.0,
-            f64::from(e.key.width_px),
-            f64::from(e.key.height_px),
-        );
-        let origin = Affine::translate((f64::from(e.origin.0), f64::from(e.origin.1)));
-        let placed = (origin.inverse() * delta * origin).transform_rect_bbox(area);
-        let covers = placed.x0 <= 1e-6
-            && placed.y0 <= 1e-6
-            && placed.x1 >= area.x1 - 1e-6
-            && placed.y1 >= area.y1 - 1e-6;
-        covers.then_some(CacheComposite::Scaled)
+        // Live zoom (in or out): scale the cached pixels while the relative
+        // zoom stays within `[LIVE_ZOOM_MIN_RATIO, LIVE_ZOOM_MAX_RATIO]` so
+        // rapid wheel/pinch motion stays smooth and refreshes before blurring.
+        if !near(b, 0.0) || !near(c, 0.0) {
+            return None;
+        }
+        let rx = a.abs();
+        let ry = d.abs();
+        let in_ratio = rx.is_finite()
+            && ry.is_finite()
+            && (LIVE_ZOOM_MIN_RATIO..=LIVE_ZOOM_MAX_RATIO).contains(&rx)
+            && (LIVE_ZOOM_MIN_RATIO..=LIVE_ZOOM_MAX_RATIO).contains(&ry);
+        let in_buckets = e.key.scale_x_bucket.abs_diff(key.scale_x_bucket) <= 2
+            && e.key.scale_y_bucket.abs_diff(key.scale_y_bucket) <= 2;
+        (in_ratio && in_buckets).then_some(CacheComposite::Scaled)
     }
 
     /// Rasterize the whole region at the current mapping.
@@ -373,10 +547,43 @@ impl LayerCaches {
         plan: &CachePlan,
         raster: &mut RasterFn<'_>,
     ) -> CacheEntry {
+        let new_scale_area = (plan.scale_x * plan.scale_y).abs();
+        let mut base = None;
+        let mut reuse_pixmap = None;
+        if let Some(old_entry) = old {
+            let CacheEntry {
+                key: old_key,
+                pixmap: old_pixmap,
+                origin: old_origin,
+                canvas_to_device: old_c2d,
+                transform: old_transform,
+                scale_area: old_area,
+                base: old_base,
+                ..
+            } = old_entry;
+            if same_surface(old_key, old_origin, key, (ox, oy)) {
+                let old_as_base = CachedSnapshot {
+                    pixmap: Arc::clone(&old_pixmap),
+                    origin: old_origin,
+                    width_px: old_key.width_px,
+                    height_px: old_key.height_px,
+                    canvas_to_device: old_c2d,
+                    transform: old_transform,
+                    scale_area: old_area,
+                };
+                let coarsest = match old_base {
+                    Some(b) if b.scale_area <= old_as_base.scale_area => b,
+                    _ => old_as_base,
+                };
+                if coarsest.scale_area < new_scale_area * (1.0 - 1e-6) {
+                    base = Some(coarsest);
+                }
+            }
+            reuse_pixmap = Some(old_pixmap);
+        }
         // Reuse the old pixels' allocation once nothing else shares them
         // (its stored composite is dropped with the rest of the entry).
-        let mut pixmap = old
-            .map(|CacheEntry { pixmap, .. }| pixmap)
+        let mut pixmap = reuse_pixmap
             .and_then(|p| Arc::try_unwrap(p).ok())
             .filter(|p| p.width() == w && p.height() == h)
             .unwrap_or_else(|| Pixmap::new(w, h));
@@ -386,17 +593,23 @@ impl LayerCaches {
         CacheEntry {
             key,
             composite: Composite {
-                image: Image {
-                    image: ImageSource::Pixmap(Arc::clone(&pixmap)),
-                    sampler: ImageSampler::default(),
+                base: None,
+                primary: CompositeLayer {
+                    image: Image {
+                        image: ImageSource::Pixmap(Arc::clone(&pixmap)),
+                        sampler: ImageSampler::default(),
+                    },
+                    transform: Affine::IDENTITY,
+                    rect: Rect::ZERO,
                 },
-                transform: Affine::IDENTITY,
-                rect: Rect::ZERO,
+                clip_rect: None,
             },
             pixmap,
             origin: (ox, oy),
             canvas_to_device: plan.canvas_to_device,
             transform: plan.transform,
+            scale_area: new_scale_area,
+            base,
             decision: LayerCacheDecision {
                 hit: false,
                 composite: None,

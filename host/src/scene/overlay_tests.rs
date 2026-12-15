@@ -2366,7 +2366,7 @@ fn bridge_live_uia_focus_bookmark_controller_for_and_lifecycle_events() {
     }
 
     type OverlayCmdFn = Box<dyn FnOnce(&SceneHandle, &mut OverlayBridge, &mut WireTree) + Send>;
-    type OverlayCmd = (OverlayCmdFn, mpsc::Sender<()>);
+    type OverlayCmd = (OverlayCmdFn, mpsc::Sender<std::thread::Result<()>>);
     type OwnerTestState = (
         SceneHandle,
         OverlayBridge,
@@ -2443,13 +2443,16 @@ fn bridge_live_uia_focus_bookmark_controller_for_and_lifecycle_events() {
             });
             for (cmd, done) in cmds {
                 let mut entry = TEST_OWNER_STATE.with(|slot| slot.borrow_mut().take());
-                if let Some((ref handle, ref mut bridge, ref mut tree, _)) = entry {
+                // Assertions cannot unwind through a Win32 window procedure.
+                // Restore the owner before propagating failures to the test.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let (handle, bridge, tree, _) = entry.as_mut().expect("live test owner");
                     cmd(handle, bridge, tree);
-                }
+                }));
                 TEST_OWNER_STATE.with(|slot| {
                     *slot.borrow_mut() = entry;
                 });
-                let _ = done.send(());
+                let _ = done.send(result);
             }
             return 0;
         }
@@ -2627,8 +2630,12 @@ fn bridge_live_uia_focus_bookmark_controller_for_and_lifecycle_events() {
         }
         // SAFETY: Post command message to live owner window.
         unsafe { PostMessageW(owner, WM_RUN_OVERLAY_CMD, 0, 0) };
-        rx.recv_timeout(Duration::from_secs(5))
-            .expect("timed out waiting for UI command");
+        if let Err(payload) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("timed out waiting for UI command")
+        {
+            std::panic::resume_unwind(payload);
+        }
     };
 
     let lifecycle_events: Arc<Mutex<Vec<UIA_EVENT_ID>>> = Arc::new(Mutex::new(Vec::new()));

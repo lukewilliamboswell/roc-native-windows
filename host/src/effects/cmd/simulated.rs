@@ -71,7 +71,7 @@ fn sim_failure(failure: SimFailure) -> Failure {
 
 /// The checks the shell makes without the machine, in the real launch's
 /// order, and the arguments as a fixture names them.
-fn check(request: &Request) -> Result<(SimProgram, Vec<SimArg>), Failure> {
+pub(super) fn check(request: &Request) -> Result<(SimProgram, Vec<SimArg>), Failure> {
     let program = match &request.program {
         Program::Named(name) => {
             launch::check_named_program(name)?;

@@ -30,20 +30,22 @@ reconcile = Worker.task({
 	run!: |counts| Ok(Stock.reconcile(counts)),
 })
 
+ExportSnapshot : { order : List(Str), counts : List(Stock.Count) }
+
 ## Write the submitted counts to an RFC 4180 CSV file via `Ui.export_grid_csv`
 ## (backed by `Format.csv_table`). Each builder operation answers only the
 ## refusals it can meet, and `?` gathers them into `Files.BuildError`.
-export_counts : Worker.Task(List(Stock.Count), Engine.File, Files.BuildError)
+export_counts : Worker.Task(ExportSnapshot, Engine.File, Files.BuildError)
 export_counts = Worker.task({
 	name: "roc-native-windows.example/workers/export",
-	run!: |counts| {
+	run!: |{ counts, order }| {
 		csv = Files.build!({ name: "stock-counts.csv", mime: Mime("text/csv") })?
 		columns = [
 			{ key: "expected", heading: "expected" },
 			{ key: "counted", heading: "counted" },
 		]
 		rows = counts.map(|count| [count.expected.to_str(), count.counted.to_str()])
-		body = "${Ui.export_grid_csv(Ui.GridController.init({}), columns, rows, { line_ending: CrLf })}\r\n"
+		body = "${Ui.export_grid_csv(Ui.GridController.init({ columns: order }), columns, rows, { line_ending: CrLf })}\r\n"
 		csv.append!(body.to_utf8())?
 		csv.finish!()
 	},
@@ -82,6 +84,9 @@ Query : {
 }
 
 Job : { serial : U64, running : Bool, counts : List(Stock.Count) }
+
+empty_export : ExportSnapshot
+empty_export = { counts: [], order: [] }
 
 initial_job : Job
 initial_job = { serial: 0, running: Bool.False, counts: [] }
@@ -126,7 +131,7 @@ store = Engine.store(
 		quick_adjust: Engine.cell(initial_adjust),
 		second_page: Engine.cell(Bool.False),
 		job: Engine.cell(initial_job),
-		export: Engine.cell(initial_job),
+		export: Engine.cell({ serial: 0.U64, running: Bool.False, snapshot: empty_export }),
 		variance: Engine.cell(NoSnapshot),
 		status: Engine.cell("Edit a count, then reconcile a snapshot."),
 		announce: Engine.cell(initial_announce),
@@ -269,9 +274,10 @@ view : () -> Elem(Engine.StoreRoot(_))
 view = || {
 	design = StockStyle.{}
 	analytics_mode = cells.analytics_mode.signal()
-	active_sort = { mode: analytics_mode, std: cells.grid.signal(), analytics: cells.analytics_grid.signal() }.Signal.map(
-		|{ mode, std, analytics }| if (mode) analytics.sort_spec() else std.sort_spec(),
+	active_grid = { mode: analytics_mode, std: cells.grid.signal(), analytics: cells.analytics_grid.signal() }.Signal.map(
+		|{ mode, std, analytics }| if (mode) analytics else std,
 	)
+	active_sort = active_grid.map(|grid| grid.sort_spec())
 	query = {
 		reverse: cells.reverse.signal(),
 		mismatches: cells.mismatches.signal(),
@@ -326,7 +332,7 @@ view = || {
 			}),
 			Engine.element(
 				"prim-box",
-				[Engine.test_id("stock-report-target"), Engine.attr("layout-dir", "column"), Engine.attr("layout-w", "100%"), Engine.attr("layout-gap", "10")],
+				[Print.target("stock-report-target"), Engine.attr("layout-dir", "column"), Engine.attr("layout-w", "100%"), Engine.attr("layout-gap", "10")],
 				[
 					Ui.panel(
 						design.grid_panel,
@@ -430,11 +436,11 @@ view = || {
 												icon: Engine.const(IconGlyph(Download)),
 												tooltip: "Export the current counts to stock-counts.csv",
 												on_press: Engine.handle_by(
-													cells.counts.signal(),
-													|table, _| {
+													{ table: cells.counts.signal(), grid: active_grid }.Signal,
+													|{ table, grid }, _| {
 														snapshot = table.fold([], |counts, _, item| counts.append(Stock.count(item)))
 														[
-															cells.export.update(|before| { serial: before.serial + 1, running: Bool.True, counts: snapshot }),
+															cells.export.update(|before| { serial: before.serial + 1, running: Bool.True, snapshot: { counts: snapshot, order: grid.column_order() } }),
 															cells.status.set("Exporting submitted counts…"),
 														]
 													},
@@ -516,7 +522,7 @@ view = || {
 			),
 			Engine.watch_latest(
 				export_job,
-				|run| if (run.running) [export_counts.ask(run.counts)] else [],
+				|run| if (run.running) [export_counts.ask(run.snapshot)] else [],
 				Engine.react(
 					|_, result| {
 						finish = cells.export.update(|run| { ..run, running: Bool.False })
@@ -598,6 +604,7 @@ view = || {
 
 standard_stock_grid = |query, window, paste_context|
 	Ui.data_grid({
+		id: "stock",
 		label: "Stock counts",
 		controller: cells.grid,
 		resizable_columns: Bool.True,
@@ -725,6 +732,7 @@ analytics_stock_grid = |query| {
 				[Engine.test_id("analytics-stock-grid"), Engine.attr("layout-dir", "column"), Engine.attr("layout-w", "100%")],
 				[
 					Ui.data_grid({
+						id: "analytics",
 						label: "Stock counts",
 						controller: cells.analytics_grid,
 						resizable_columns: Bool.True,
@@ -985,13 +993,23 @@ variance_meter = |design, variance| Engine.when(
 channel : U8 -> F32
 channel = |value| value.to_f32() / 255.F32
 
+## The worker exports numeric columns in the order shown when the user clicked Export.
 expect {
 	cols = [{ key: "expected", heading: "expected" }, { key: "counted", heading: "counted" }]
 	rows = [["4", "4"], ["8", "8"], ["3", "3"], ["12", "12"]]
 	csv = "${Ui.export_grid_csv(Ui.GridController.init({}), cols, rows, { line_ending: CrLf })}\r\n"
-	csv.count_utf8_bytes() == 40
+	moved = Ui.GridController.init({ columns: ["counted", "item", "expected"] })
+	csv.count_utf8_bytes() == 40 and Ui.export_grid_csv(moved, cols, [["4", "3"]], { line_ending: CrLf }) == "counted,expected\r\n3,4"
 }
+
+## Equal expected and counted amounts match.
 expect Stock.status_label(Stock.new("Paper", 4)) == "Matched"
+
+## A count below the expected amount is short.
 expect Stock.status_label({ ..Stock.new("Paper", 4), counted: 2 }) == "Short"
+
+## A count above the expected amount is surplus.
 expect Stock.status_label({ ..Stock.new("Paper", 4), counted: 7 }) == "Surplus"
+
+## The inventory screen mounts with both worker tasks registered.
 expect Engine.mounts(main) > 0

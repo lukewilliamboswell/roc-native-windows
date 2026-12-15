@@ -42,8 +42,10 @@ Bench := [].{
 		Chart100kScatter,
 		Chart100kLineZoomX,
 		ChartCrosshairSweep,
+		ChartCrosshairStep,
 		ChartBrushDrag,
 		ChartThemeFlip,
+		ChartSelection,
 		ChartExportPng2x,
 		MapChoroplethPan,
 		MapZoomScaleBar,
@@ -95,8 +97,10 @@ Bench := [].{
 		("chart-100k-scatter", Chart100kScatter),
 		("chart-100k-line-zoom-x", Chart100kLineZoomX),
 		("chart-crosshair-sweep", ChartCrosshairSweep),
+		("chart-crosshair-step", ChartCrosshairStep),
 		("chart-brush-drag", ChartBrushDrag),
 		("chart-theme-flip", ChartThemeFlip),
+		("chart-selection", ChartSelection),
 		("chart-export-png-2x", ChartExportPng2x),
 		("map-3300-choropleth-pan", MapChoroplethPan),
 		("map-zoom-scale-bar", MapZoomScaleBar),
@@ -128,8 +132,10 @@ Bench := [].{
 		| Chart100kScatter
 		| Chart100kLineZoomX
 		| ChartCrosshairSweep
+		| ChartCrosshairStep
 		| ChartBrushDrag
 		| ChartThemeFlip
+		| ChartSelection
 		| ChartExportPng2x
 		| MapChoroplethPan
 		| MapZoomScaleBar

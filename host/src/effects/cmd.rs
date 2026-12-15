@@ -21,6 +21,7 @@
 
 mod launch;
 mod process;
+mod pty;
 mod simulated;
 
 use super::handles;
@@ -98,19 +99,19 @@ pub(crate) fn simulate_for_test(
     crate::spec::io::stand_in_for_test(io);
 }
 
-/// Whether the app registered `Grants.cmd`.
-fn granted() -> bool {
-    #[cfg(test)]
-    if TEST_GRANT.get() {
-        return true;
-    }
-    crate::grants::sealed().is_some_and(|grants| grants.has(Feature::Cmd))
-}
+// Only registering Grants.cmd links the Windows launcher. A call without
+// the grant must still be able to return NotGranted without pulling it in.
+type Launcher = fn(
+    Request,
+    Consumer,
+    Option<std::sync::Arc<std::sync::Mutex<crate::spec::io::RunLog>>>,
+) -> Result<std::sync::Arc<process::Shared>, launch::Refused>;
+static LAUNCH: std::sync::OnceLock<Launcher> = std::sync::OnceLock::new();
 
 /// The proof the grant check passed, which the spec's process simulator
 /// asks for (`host_spec_io::process::CmdAdmitted`). Only [`admit`] makes
 /// one.
-pub(crate) struct Admitted(());
+pub(crate) struct Admitted(Launcher);
 
 impl host_spec_io::process::CmdAdmitted for Admitted {}
 
@@ -216,10 +217,14 @@ fn cap_limit_from_sentinel(token: u64) -> u32 {
 /// they passed is what a simulated launch needs.
 fn admit() -> Result<Admitted, u8> {
     crate::context::check(Effect::Wait).map_err(|_| WRONG_CONTEXT)?;
-    if !granted() {
+    #[cfg(test)]
+    if TEST_GRANT.get() {
+        return Ok(Admitted(launch::launch));
+    }
+    if !crate::grants::sealed().is_some_and(|grants| grants.has(Feature::Cmd)) {
         return Err(NOT_GRANTED);
     }
-    Ok(Admitted(()))
+    LAUNCH.get().copied().map(Admitted).ok_or(NOT_GRANTED)
 }
 
 /// Whether this process runs a spec that simulates `Cmd`.
@@ -234,7 +239,7 @@ fn start(admitted: &Admitted, request: Request, consumer: Consumer) -> Result<Ch
         // `record-fixtures`: a program the spec names runs for real, and
         // what it does is written as its fixture.
         if let Some(log) = simulated::recorder_for(&request)? {
-            return launch::launch(request, consumer, Some(log.clone()))
+            return (admitted.0)(request, consumer, Some(log.clone()))
                 .map(Child::Real)
                 .map_err(|refused| {
                     let start = match (refused.code, refused.detail) {
@@ -252,7 +257,7 @@ fn start(admitted: &Admitted, request: Request, consumer: Consumer) -> Result<Ch
         }
         return simulated::launch(admitted, &request, consumer);
     }
-    Ok(Child::Real(launch::launch(request, consumer, None)?))
+    Ok(Child::Real((admitted.0)(request, consumer, None)?))
 }
 
 /// The checks for a call on a process the job already holds: only the
@@ -296,10 +301,17 @@ fn done() -> Answer {
 /// make room (H7). Returns the cap that refused when genuinely full. Call with
 /// no owned host values on the fiber stack (Rule R2).
 fn mint_or_wait() -> Result<Token, u32> {
+    mint_slot(&process::TABLE, process::Process::empty)
+}
+
+fn mint_slot<T: host_handles::slot::Destroy + Send + 'static>(
+    table: &host_handles::table::KindTable<T>,
+    empty: fn() -> T,
+) -> Result<Token, u32> {
     loop {
         let attempt = with_job_run(|run| {
             run.publish();
-            match process::TABLE.mint(run.owner(), process::Process::empty()) {
+            match table.mint(run.owner(), empty()) {
                 Ok(token) => {
                     run.minted(token);
                     Ok(token)
@@ -311,9 +323,7 @@ fn mint_or_wait() -> Result<Token, u32> {
             Ok(token) => return Ok(token),
             Err((false, limit, _)) => return Err(limit),
             Err((true, limit, owner)) => {
-                if waits::wait_for_slot(process::KIND, || !process::TABLE.has_room(owner, 1))
-                    .is_err()
-                {
+                if waits::wait_for_slot(table.spec().kind, || !table.has_room(owner, 1)).is_err() {
                     return Err(limit);
                 }
             }
@@ -321,12 +331,13 @@ fn mint_or_wait() -> Result<Token, u32> {
     }
 }
 
-/// The registration: `Grants.cmd`, with no grant. It makes the
+/// Registering `Grants.cmd` installs the launcher and makes the
 /// process kind's table, so the reaper knows the kind before any process
 /// crosses the wire.
 #[unsafe(no_mangle)]
 extern "C" fn roc_windows_register_cmd() -> u8 {
     crate::grants::register(Feature::Cmd, || {
+        LAUNCH.get_or_init(|| launch::launch);
         std::sync::LazyLock::force(&process::TABLE);
     })
 }
@@ -343,16 +354,20 @@ extern "C" fn roc_cmd_mint() -> RocBox {
         } else {
             None
         };
-        preempt::gate_reserve(reserve_bytes_for_handles(1));
-        match minted {
-            Some(Ok(token)) => return handles::slot_box(token),
-            Some(Err(limit)) => try_box_worker_handle(cap_sentinel(limit)),
-            None => try_box_worker_handle(0),
-        }
-        .unwrap_or_else(|| {
-            preempt::set_pending_fate(StopCause::OutOfMemory);
-            null_mut()
-        })
+        slot_box(minted)
+    })
+}
+
+fn slot_box(minted: Option<Result<Token, u32>>) -> RocBox {
+    preempt::gate_reserve(reserve_bytes_for_handles(1));
+    match minted {
+        Some(Ok(token)) => return handles::slot_box(token),
+        Some(Err(limit)) => try_box_worker_handle(cap_sentinel(limit)),
+        None => try_box_worker_handle(0),
+    }
+    .unwrap_or_else(|| {
+        preempt::set_pending_fate(StopCause::OutOfMemory);
+        null_mut()
     })
 }
 
@@ -491,21 +506,23 @@ fn read(token: u64, stream: u64, max: u64) -> Result<Answer, Failure> {
             }
             simulated::Read::End => Answer::Small(Small::of(&[1])),
         }),
-        ChildKind::Real => Ok(match process::read(token, stream, max, reserve)? {
-            process::Read::Bytes(bytes) => {
-                let mut out = Vec::with_capacity(1 + bytes.len());
-                out.push(0);
-                out.extend(bytes);
-                Answer::Reserved(out)
-            }
-            process::Read::End => Answer::Small(Small::of(&[1])),
-            process::Read::Failed(error) => {
-                return Err(Failure {
-                    code: UNAVAILABLE,
-                    detail: Detail::U32(error),
-                });
-            }
-        }),
+        ChildKind::Real => Ok(
+            match process::read(process::lookup, token, stream, max, reserve)? {
+                process::Read::Bytes(bytes) => {
+                    let mut out = Vec::with_capacity(1 + bytes.len());
+                    out.push(0);
+                    out.extend(bytes);
+                    Answer::Reserved(out)
+                }
+                process::Read::End => Answer::Small(Small::of(&[1])),
+                process::Read::Failed(error) => {
+                    return Err(Failure {
+                        code: UNAVAILABLE,
+                        detail: Detail::U32(error),
+                    });
+                }
+            },
+        ),
     }
 }
 
@@ -526,7 +543,7 @@ fn write(token: u64, copy: Vec<u8>) -> Result<Answer, Failure> {
     preempt::mark_active_run();
     match process::child_kind(token)? {
         ChildKind::Simulated => simulated::write(token, copy)?,
-        ChildKind::Real => process::write(token, copy)?,
+        ChildKind::Real => process::write(process::lookup, token, copy)?,
     }
     Ok(done())
 }
@@ -571,7 +588,7 @@ fn wait(token: u64) -> Result<u32, Failure> {
     preempt::mark_active_run();
     match process::child_kind(token)? {
         ChildKind::Simulated => simulated::wait(token),
-        ChildKind::Real => process::wait(token).map_err(Failure::from),
+        ChildKind::Real => process::wait(process::lookup, token).map_err(Failure::from),
     }
 }
 

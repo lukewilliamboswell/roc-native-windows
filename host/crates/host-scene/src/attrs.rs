@@ -84,6 +84,13 @@ pub struct LayoutProps {
     pub row_gap: Option<f32>,
     /// Explicit horizontal gap between columns (`layout-col-gap`); falls back to `gap`.
     pub col_gap: Option<f32>,
+    /// Synchronize intrinsic content-fitting grid columns across descendant grid
+    /// rows inside this container (`layout-grid-sync="true"`).
+    pub grid_sync: bool,
+    /// Treat this scroll container as a viewport-fitting root scroll
+    /// (`layout-viewport-fit="true"`), constraining filling subtrees to its
+    /// viewport height while allowing non-filling content to overflow and scroll.
+    pub viewport_fit: bool,
 }
 
 impl Default for LayoutProps {
@@ -118,6 +125,8 @@ impl Default for LayoutProps {
             sticky: StickyEdges::default(),
             row_gap: None,
             col_gap: None,
+            grid_sync: false,
+            viewport_fit: false,
         }
     }
 }
@@ -228,6 +237,32 @@ impl LayoutProps {
             style.grid_template_rows = self.grid_row_tracks.clone();
             if style.align_items == AlignItems::default() {
                 style.align_items = AlignItems::STRETCH;
+            }
+        } else if self.dir == LayoutDir::Stack {
+            // A `Stack` with a definite width/height must give its single cell
+            // track a bounded `minmax(0, 1fr)` size; an implicit `auto` grid
+            // track treats child `100%` dimensions as indefinite and lets tall
+            // children blow past the stack's bounds.
+            let w_tag = self.width.into_raw().tag();
+            if w_tag == taffy::CompactLength::LENGTH_TAG
+                || w_tag == taffy::CompactLength::PERCENT_TAG
+            {
+                style.grid_template_columns = vec![minmax(length(0.0), fr(1.0))];
+            }
+            let h_tag = self.height.into_raw().tag();
+            if h_tag == taffy::CompactLength::LENGTH_TAG
+                || h_tag == taffy::CompactLength::PERCENT_TAG
+            {
+                style.grid_template_rows = vec![minmax(length(0.0), fr(1.0))];
+            }
+            // In a single-cell `minmax(0, 1fr)` CSS Grid stack, `justify_content`
+            // has no leftover track space to distribute; horizontal alignment of
+            // fixed-size children (e.g., centered dots inside a circular thumb)
+            // is governed by `justify_items`.
+            if self.justify == JustifyContent::CENTER {
+                style.justify_items = AlignItems::CENTER;
+            } else if self.justify == JustifyContent::END {
+                style.justify_items = AlignItems::END;
             }
         }
 
@@ -1089,6 +1124,15 @@ fn parse_max_track_fn(token: &str) -> Option<MaxTrackSizingFunction> {
     if s.eq_ignore_ascii_case("max-content") {
         return Some(max_content());
     }
+    if let Some(inner) = s
+        .strip_prefix("fit-content(")
+        .and_then(|r| r.strip_suffix(')'))
+    {
+        let inner = inner.trim();
+        let px = inner.strip_suffix("px").unwrap_or(inner);
+        let v = parse_f32(px)?;
+        return (v >= 0.0).then(|| MaxTrackSizingFunction::fit_content_px(v));
+    }
     if let Some(fr_str) = s.strip_suffix("fr") {
         let v = parse_f32(fr_str)?;
         return (v >= 0.0).then(|| fr(v));
@@ -1119,6 +1163,15 @@ fn parse_simple_track(token: &str) -> Option<TrackSizingFunction> {
     }
     if s.eq_ignore_ascii_case("max-content") {
         return Some(minmax(max_content(), max_content()));
+    }
+    if let Some(inner) = s
+        .strip_prefix("fit-content(")
+        .and_then(|r| r.strip_suffix(')'))
+    {
+        let inner = inner.trim();
+        let px = inner.strip_suffix("px").unwrap_or(inner);
+        let v = parse_f32(px)?;
+        return (v >= 0.0).then(|| minmax(auto(), MaxTrackSizingFunction::fit_content_px(v)));
     }
     if let Some(fr_str) = s.strip_suffix("fr") {
         let v = parse_f32(fr_str)?;

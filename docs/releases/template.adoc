@@ -5,20 +5,20 @@
 
 == Roc compiler
 
-Tested with Roc `{roc-version}` — pin this versioned Roc release when building apps.
-Use `roc version` to check your installation.
-{roc-release-url}[Download Roc {roc-version}].
+Tested with Roc `{roc-version}`. Pin this version when building apps.
+{roc-release-url}[Download Roc {roc-version}] and run `roc version` to check
+your installation.
 
-The platform bundle and release tooling were built with Roc `{roc-build-version}`,
-and the examples, Reading List starter, and installers were verified with Roc `{roc-version}`.
+The platform bundle and release tools were built with Roc `{roc-build-version}`.
+We verified the examples, generated Aurora project and installers with Roc `{roc-version}`.
 
 == Use this release
 
-The Reading List starter uses this header in `src/main.roc`.
+The generated Aurora media player uses this header in `src/main.roc`.
 
 [source,roc]
 ----
-app [main, grants] {
+app [grants, main] {
     logic: "../logic/main.roc",
     pf: platform "{platform-url}",
 }
@@ -30,15 +30,30 @@ With the tested compiler available as `roc`, run this in PowerShell on Windows x
 
 [source,powershell]
 ----
-$tool = '{cli-url}'
-roc $tool -- init reading-list
-Set-Location reading-list
-roc windows.roc -- package --target x64mingw
-roc windows.roc -- dev --target x64mingw
+roc install windows '{cli-url}'
+roc run windows init my-player
+Set-Location my-player
+roc run windows test
+roc run windows package --target x64mingw
+roc run windows dev --target x64mingw
 ----
 
+`init` downloads and verifies Aurora's source, tests and media assets.
+For a smaller Counter project, use `roc run windows init --simple my-counter`.
 Packaging downloads the matching MSI packager and writes
-`dist/reading-list-x64mingw.msi`. Use `--target arm64mingw` for Windows ARM64.
+`dist/my-player-x64mingw.msi`. Use `--target arm64mingw` for Windows ARM64.
+
+{examples-url}[Download all the examples] and extract the ZIP. In any
+`examples/<name>` directory, run `roc run windows dev` on Windows. The apps
+already point to this release's platform.
+
+== Upgrading
+
+If `windows` already names another version, use `roc install windows_next '{cli-url}'`
+and run `roc run windows_next` in place of `roc run windows`. Installations
+are specific to your Roc compiler version. To upgrade an existing project,
+replace its platform URL with the one above and run its tests. Keep the
+previous CLI and platform URL until you have checked the migration.
 
 // Include migration steps, additional prerequisites, bundle choices or
 // evidence links when readers need them to use or evaluate this release.

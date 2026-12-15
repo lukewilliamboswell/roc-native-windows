@@ -33,6 +33,26 @@ GalleryData := [].{
 		theme : Str,
 		backdrop : Str,
 		density : Str,
+		accent_caption : Bool,
+		custom_palette : Bool,
+		custom_accent : Bool,
+		hue : I32,
+		border : Str,
+		corners : Str,
+	}
+
+	default_appearance : AppearanceChoice
+	default_appearance = {
+		mode: "system",
+		theme: "default",
+		backdrop: "mica",
+		density: "standard",
+		accent_caption: Bool.False,
+		custom_palette: Bool.True,
+		custom_accent: Bool.False,
+		hue: 210,
+		border: "system",
+		corners: "rounded",
 	}
 
 	CatalogRow : {
@@ -133,6 +153,66 @@ GalleryData := [].{
 			light: { window: rgb(242, 244, 247), surface: rgb(250, 251, 252), text: rgb(26, 32, 38) },
 			dark: { window: rgb(27, 32, 38), surface: rgb(37, 44, 52), text: rgb(236, 240, 244) },
 		},
+		{
+			key: "fluent",
+			accent_hex: "System",
+			hue_turn: 0.57,
+			label: "Windows accent",
+			summary: "Windows 11 greys with your system accent.",
+			accent: SystemAccent,
+			light: { window: rgb(243, 243, 243), surface: rgb(251, 251, 251), text: rgb(27, 27, 27) },
+			dark: { window: rgb(32, 32, 32), surface: rgb(43, 43, 43), text: rgb(255, 255, 255) },
+		},
+		{
+			key: "library",
+			accent_hex: "#7A1F2B",
+			hue_turn: 0.98,
+			label: "Library",
+			summary: "Warm paper, ink and an oxblood accent.",
+			accent: CustomAccent(rgb(122, 31, 43)),
+			light: { window: rgb(251, 246, 236), surface: rgb(243, 234, 217), text: rgb(43, 33, 24) },
+			dark: { window: rgb(34, 29, 25), surface: rgb(46, 39, 33), text: rgb(237, 227, 207) },
+		},
+		{
+			key: "planner",
+			accent_hex: "#3F51B5",
+			hue_turn: 0.64,
+			label: "Planner",
+			summary: "Cool blue-grey with an indigo accent.",
+			accent: CustomAccent(rgb(63, 81, 181)),
+			light: { window: rgb(244, 246, 251), surface: rgb(232, 236, 245), text: rgb(30, 36, 51) },
+			dark: { window: rgb(26, 29, 41), surface: rgb(36, 40, 56), text: rgb(227, 231, 242) },
+		},
+		{
+			key: "terminal",
+			accent_hex: "#26D0E0",
+			hue_turn: 0.51,
+			label: "Terminal",
+			summary: "Near-black panes and a cyan prompt.",
+			accent: CustomAccent(rgb(38, 208, 224)),
+			light: { window: rgb(243, 241, 234), surface: rgb(232, 229, 219), text: rgb(30, 35, 38) },
+			dark: { window: rgb(12, 15, 18), surface: rgb(21, 26, 31), text: rgb(214, 226, 231) },
+		},
+		{
+			key: "ledger",
+			accent_hex: "#D68A12",
+			hue_turn: 0.1,
+			label: "Ledger",
+			summary: "Slate surfaces with an amber accent.",
+			accent: CustomAccent(rgb(214, 138, 18)),
+			light: { window: rgb(243, 245, 248), surface: rgb(230, 234, 240), text: rgb(24, 32, 43) },
+			dark: { window: rgb(19, 24, 31), surface: rgb(29, 36, 46), text: rgb(226, 232, 240) },
+		},
+		{
+			key: "darkroom",
+			accent_hex: "#E67E2C",
+			hue_turn: 0.07,
+			label: "Darkroom",
+			summary: "Graphite and a safelight orange.",
+			accent: CustomAccent(rgb(230, 126, 44)),
+			light: { window: rgb(242, 241, 239), surface: rgb(230, 228, 225), text: rgb(31, 30, 29) },
+			dark: { window: rgb(24, 24, 26), surface: rgb(35, 35, 38), text: rgb(232, 229, 224) },
+		},
 	]
 
 	default_theme : Theme
@@ -150,7 +230,7 @@ GalleryData := [].{
 	find_theme : Str -> Theme
 	find_theme = |key| themes.find_first(|theme| theme.key == key) ?? default_theme
 
-	## The 7 WinUI 3 Gallery categories.
+	## Category order is shared by the search list and the compact rail.
 	categories : List(Category)
 	categories = [
 		{
@@ -160,6 +240,14 @@ GalleryData := [].{
 			badge: "Design",
 			keywords: "tokens themes typography display title heading body caption monospace tabular surfaces elevation elevated inset accent tint border radius swatch palette light dark colors density scope advanced custom",
 			icon: Home,
+		},
+		{
+			key: "appearance",
+			label: "Appearance",
+			subtitle: "Try a palette, change the title bar and set limits on window size.",
+			badge: "Window",
+			keywords: "accent hue theme palette border corners resize sizing maximize compact density motion animation preview progress ring",
+			icon: Settings,
 		},
 		{
 			key: "basic-input",
@@ -297,9 +385,60 @@ GalleryData := [].{
 		Wide => "Wide"
 	}
 
+	BoundsPreset : [GalleryPreset, UnboundedPreset, Min640x480Preset, CompactRangePreset]
+
+	min_bounds_for : BoundsPreset -> Ui.WindowBounds
+	min_bounds_for = |preset| match preset {
+		GalleryPreset => Constrained({ width: Dip(480), height: Dip(480) })
+		UnboundedPreset => Unbounded
+		Min640x480Preset => Constrained({ width: Dip(640), height: Dip(480) })
+		CompactRangePreset => Constrained({ width: Dip(480), height: Dip(360) })
+	}
+
+	max_bounds_for : BoundsPreset -> Ui.WindowBounds
+	max_bounds_for = |preset| match preset {
+		GalleryPreset => Unbounded
+		UnboundedPreset => Unbounded
+		Min640x480Preset => Unbounded
+		CompactRangePreset => Constrained({ width: Dip(800), height: Dip(600) })
+	}
+
+	## Sweep a fixed saturation and brightness through six hue sectors.
+	hue_accent : I32 -> Ui.Rgb
+	hue_accent = |degrees| {
+		hue = ((degrees % 360) + 360) % 360
+		high = 200
+		low = 56
+		step = (high - low) * (hue % 60) // 60
+		rise = low + step
+		fall = high - step
+		channels = match hue // 60 {
+			0 => [high, rise, low]
+			1 => [fall, high, low]
+			2 => [low, high, rise]
+			3 => [low, fall, high]
+			4 => [rise, low, high]
+			_ => [high, low, fall]
+		}
+		channel = |index| (channels.get(index) ?? low).to_u8_wrap()
+		{ red: channel(0), green: channel(1), blue: channel(2) }
+	}
+
+	## Keep the inspector, token samples and window on the same accent.
+	resolved_theme : AppearanceChoice -> Theme
+	resolved_theme = |choice| {
+		theme = find_theme(choice.theme)
+		if (!choice.custom_accent) return theme
+		color = hue_accent(choice.hue)
+		digits = "0123456789ABCDEF".to_utf8()
+		pair = |byte| [digits.get((byte // 16).to_u64()) ?? '0', digits.get((byte % 16).to_u64()) ?? '0']
+		hex = Str.from_utf8_lossy(pair(color.red).concat(pair(color.green)).concat(pair(color.blue)))
+		{ ..theme, accent: CustomAccent(color), accent_hex: "#${hex}", hue_turn: choice.hue.to_f32() / 360.F32, summary: "Custom hue at ${choice.hue.to_str()}°." }
+	}
+
 	appearance_for : AppearanceChoice -> Ui.AppearanceProps
 	appearance_for = |choice| {
-		theme = find_theme(choice.theme)
+		theme = resolved_theme(choice)
 		{
 			scheme: match choice.mode {
 				"light" => Light
@@ -307,9 +446,20 @@ GalleryData := [].{
 				_ => FollowSystem
 			},
 			accent: theme.accent,
-			palette: CustomPalette({ light: theme.light, dark: theme.dark }),
-			caption: SystemCaption,
-			corners: Rounded,
+			palette: if (choice.custom_palette) CustomPalette({ light: theme.light, dark: theme.dark }) else SystemPalette,
+			caption: if (choice.accent_caption) AccentCaption else SystemCaption,
+			border: match choice.border {
+				"accent" => AccentBorder
+				"custom" => CustomBorder(hue_accent(choice.hue))
+				"none" => NoBorder
+				_ => SystemBorder
+			},
+			corners: match choice.corners {
+				"rounded" => Rounded
+				"small" => SmallRounded
+				"square" => Square
+				_ => SystemCorners
+			},
 			density: density_for(choice.density),
 			backdrop: match choice.backdrop {
 				"mica" => Mica
@@ -330,28 +480,38 @@ GalleryData := [].{
 
 	## Command Palette actions across categories, themes, modes, density, and shell drawers.
 	palette_commands : List(Dashboard.PaletteCommand)
-	palette_commands = [
-		{ key: "cat:tokens", title: "Go to Tokens & Themes", group: "Categories", subtitle: "Typography, density scopes, and custom controls", icon: IconGlyph(Home), keywords: "tokens themes palette" },
-		{ key: "cat:basic-input", title: "Go to Basic Input", group: "Categories", subtitle: "Buttons, sliders, NumberBox, and 3-step Wizard", icon: IconGlyph(Edit), keywords: "input forms wizard numberbox" },
-		{ key: "cat:text-pickers", title: "Go to Text & Pickers", group: "Categories", subtitle: "Validated fields, masks, AutoSuggest, TagPicker, DateRange", icon: IconGlyph(Calendar), keywords: "text pickers forms range tag" },
-		{ key: "cat:collections", title: "Go to Collections & Data", group: "Categories", subtitle: "DataGrid pinning, TreeGrid, ListView, drag-reorder", icon: IconGlyph(Folder), keywords: "grid table tree drag drop" },
-		{ key: "cat:layout", title: "Go to Layout & Navigation", group: "Categories", subtitle: "KPI cards, gauges, Document tabs, pagination", icon: IconGlyph(Filter), keywords: "layout kpi gauge tabs pagination" },
-		{ key: "cat:status-overlays", title: "Go to Status & Overlays", group: "Categories", subtitle: "InfoBar, Skeleton, EmptyState, TeachingTip, Toasts, Dialog", icon: IconGlyph(Info), keywords: "status overlays toast dialog skeleton" },
-		{ key: "cat:graphics", title: "Go to Graphics & Surfaces", group: "Categories", subtitle: "@viz.* canvas, Format readouts, sparklines, Charts", icon: IconGlyph(Star), keywords: "graphics charts canvas sparkline" },
-		{ key: "theme:default", title: "Theme: Windows 11 Default", group: "Themes", subtitle: "#0078D4 Communication Blue", icon: IconGlyph(Star), keywords: "default blue" },
-		{ key: "theme:iris", title: "Theme: Iris", group: "Themes", subtitle: "#635BFF Electric Indigo", icon: IconGlyph(Star), keywords: "iris purple indigo" },
-		{ key: "theme:forest", title: "Theme: Forest", group: "Themes", subtitle: "#107C10 Botanical Green", icon: IconGlyph(Star), keywords: "forest green" },
-		{ key: "theme:amber", title: "Theme: Amber", group: "Themes", subtitle: "#CA5010 Warm Terracotta", icon: IconGlyph(Star), keywords: "amber orange" },
-		{ key: "theme:rose", title: "Theme: Rose", group: "Themes", subtitle: "#C239B3 Orchid Rose", icon: IconGlyph(Star), keywords: "rose pink" },
-		{ key: "theme:slate", title: "Theme: Slate", group: "Themes", subtitle: "#4C5A67 Steel Slate", icon: IconGlyph(Star), keywords: "slate grey monochrome" },
-		{ key: "mode:light", title: "Switch to Light Mode", group: "Appearance", shortcut: "Alt+L", icon: IconGlyph(Eye), keywords: "light scheme" },
-		{ key: "mode:dark", title: "Switch to Dark Mode", group: "Appearance", shortcut: "Alt+D", icon: IconGlyph(Eye), keywords: "dark scheme" },
-		{ key: "density:compact", title: "Density: Compact", group: "Density", subtitle: "28 DIP high-density controls", icon: IconGlyph(Filter), keywords: "compact dense" },
-		{ key: "density:standard", title: "Density: Standard", group: "Density", subtitle: "32 DIP desktop default", icon: IconGlyph(Filter), keywords: "standard normal" },
-		{ key: "density:comfortable", title: "Density: Comfortable", group: "Density", subtitle: "40 DIP touch-friendly spacing", icon: IconGlyph(Filter), keywords: "comfortable spacious" },
-		{ key: "action:inspector", title: "Toggle Theme Inspector Drawer", group: "Shell", shortcut: "Ctrl+I", icon: IconGlyph(Settings), keywords: "drawer inspector properties" },
-		{ key: "action:dialog", title: "Open ContentDialog", group: "Overlays", icon: IconGlyph(Info), keywords: "dialog modal preset" },
-	]
+	palette_commands = {
+		commands : List(Dashboard.PaletteCommand)
+		commands = [
+			{ key: "cat:tokens", title: "Go to Tokens & Themes", group: "Categories", subtitle: "Typography, density scopes, and custom controls", icon: IconGlyph(Home), keywords: "tokens themes palette" },
+			{ key: "cat:appearance", title: "Go to Appearance", group: "Categories", subtitle: "Palette, title bar and window size", icon: IconGlyph(Settings), keywords: "accent hue border corners controls motion" },
+			{ key: "cat:basic-input", title: "Go to Basic Input", group: "Categories", subtitle: "Buttons, sliders, NumberBox, and 3-step Wizard", icon: IconGlyph(Edit), keywords: "input forms wizard numberbox" },
+			{ key: "cat:text-pickers", title: "Go to Text & Pickers", group: "Categories", subtitle: "Validated fields, masks, AutoSuggest, TagPicker, DateRange", icon: IconGlyph(Calendar), keywords: "text pickers forms range tag" },
+			{ key: "cat:collections", title: "Go to Collections & Data", group: "Categories", subtitle: "DataGrid pinning, TreeGrid, ListView, drag-reorder", icon: IconGlyph(Folder), keywords: "grid table tree drag drop" },
+			{ key: "cat:layout", title: "Go to Layout & Navigation", group: "Categories", subtitle: "KPI cards, gauges, Document tabs, pagination", icon: IconGlyph(Filter), keywords: "layout kpi gauge tabs pagination" },
+			{ key: "cat:status-overlays", title: "Go to Status & Overlays", group: "Categories", subtitle: "InfoBar, Skeleton, EmptyState, TeachingTip, Toasts, Dialog", icon: IconGlyph(Info), keywords: "status overlays toast dialog skeleton" },
+			{ key: "cat:graphics", title: "Go to Graphics & Surfaces", group: "Categories", subtitle: "@viz.* canvas, Format readouts, sparklines, Charts", icon: IconGlyph(Star), keywords: "graphics charts canvas sparkline" },
+			{ key: "mode:light", title: "Switch to Light Mode", group: "Appearance", shortcut: "Alt+L", icon: IconGlyph(Eye), keywords: "light scheme" },
+			{ key: "mode:dark", title: "Switch to Dark Mode", group: "Appearance", shortcut: "Alt+D", icon: IconGlyph(Eye), keywords: "dark scheme" },
+			{ key: "density:compact", title: "Density: Compact", group: "Density", subtitle: "28 DIP high-density controls", icon: IconGlyph(Filter), keywords: "compact dense" },
+			{ key: "density:standard", title: "Density: Standard", group: "Density", subtitle: "32 DIP desktop default", icon: IconGlyph(Filter), keywords: "standard normal" },
+			{ key: "density:comfortable", title: "Density: Comfortable", group: "Density", subtitle: "40 DIP touch-friendly spacing", icon: IconGlyph(Filter), keywords: "comfortable spacious" },
+			{ key: "action:inspector", title: "Toggle Theme Inspector Drawer", group: "Shell", shortcut: "Ctrl+I", icon: IconGlyph(Settings), keywords: "drawer inspector properties" },
+			{ key: "action:dialog", title: "Open ContentDialog", group: "Overlays", icon: IconGlyph(Info), keywords: "dialog modal preset" },
+		]
+		theme_commands : List(Dashboard.PaletteCommand)
+		theme_commands = themes.map(
+			|theme| {
+				key: "theme:${theme.key}",
+				title: "Theme: ${theme.label}",
+				group: "Themes",
+				subtitle: theme.accent_hex,
+				icon: IconGlyph(Star),
+				keywords: theme.summary,
+			},
+		)
+		commands.concat(theme_commands)
+	}
 
 	## Aggregate checkbox state from three independent flags.
 	aggregate_state : Bool, Bool, Bool -> Ui.CheckState
@@ -817,24 +977,24 @@ insert_sort_catalog = |rows, col, descending| {
 
 # --- Pure unit expects ---
 
-expect GalleryData.themes.len() == 6
-expect GalleryData.themes.map(|t| t.key) == ["default", "iris", "forest", "amber", "rose", "slate"]
+expect GalleryData.themes.len() == 12
+expect GalleryData.themes.map(|t| t.key) == ["default", "iris", "forest", "amber", "rose", "slate", "fluent", "library", "planner", "terminal", "ledger", "darkroom"]
 expect GalleryData.find_theme("iris").accent_hex == "#635BFF"
 expect GalleryData.find_theme("unknown").key == "default"
 
-expect GalleryData.categories.len() == 7
-expect GalleryData.categories.map(|c| c.key) == ["tokens", "basic-input", "text-pickers", "collections", "layout", "status-overlays", "graphics"]
+expect GalleryData.categories.len() == 8
+expect GalleryData.categories.map(|c| c.key) == ["tokens", "appearance", "basic-input", "text-pickers", "collections", "layout", "status-overlays", "graphics"]
 expect GalleryData.find_category("graphics").label == "Graphics & Surfaces"
 expect GalleryData.find_category("missing").key == "tokens"
 
-expect GalleryData.filter_categories("").len() == 7
+expect GalleryData.filter_categories("").len() == 8
 expect GalleryData.filter_categories("  DIALOG ").map(|c| c.key) == ["status-overlays"]
 expect GalleryData.filter_categories("histogram").map(|c| c.key) == ["basic-input"]
 expect GalleryData.filter_categories("gradient").map(|c| c.key) == ["graphics"]
 expect GalleryData.filter_categories("no-such-control").is_empty()
 
 expect {
-	chosen = GalleryData.appearance_for({ mode: "dark", theme: "forest", backdrop: "acrylic", density: "compact" })
+	chosen = GalleryData.appearance_for({ ..GalleryData.default_appearance, mode: "dark", theme: "forest", backdrop: "acrylic", density: "compact" })
 	scheme_ok = chosen.scheme == Dark
 	corners_ok = chosen.corners == Rounded
 	density_ok = chosen.density == Compact
@@ -884,7 +1044,7 @@ expect GalleryData.format_zoom(2.5) == "2.50x"
 expect GalleryData.format_demo_readouts("en-US").compact_val == "1.5M"
 expect GalleryData.format_demo_readouts("en-US").currency_val == "$84,250.75"
 expect GalleryData.format_demo_readouts("de-DE").currency_val == "84.250,75 €"
-expect GalleryData.palette_commands.len() == 20
+expect GalleryData.palette_commands.len() == 27
 
 ## CSV export formats DataGrid rows with header and RFC 4180 quoting.
 expect {
@@ -892,4 +1052,46 @@ expect {
 		{ id: 1, component: "Button, Primary", group: "Input", score: 95, coverage: "98%", coverage_pct: 98, feedback: Clear },
 	])
 	csv == "Component,Category,Score,Coverage,Health\n\"Button, Primary\",Input,95,98%,Excellent\n"
+}
+
+## The hue wheel wraps in both directions and drives all accent readouts.
+expect {
+	base = GalleryData.default_appearance
+	theme = GalleryData.resolved_theme({ ..base, custom_accent: Bool.True, hue: 120 })
+	channels = |color| [color.red, color.green, color.blue]
+	theme.accent_hex == "#38C838" and channels(GalleryData.hue_accent(-120)) == channels(GalleryData.hue_accent(240))
+}
+
+## Title, border and palette switches are independent of the chosen theme.
+expect {
+	props = GalleryData.appearance_for({
+		..GalleryData.default_appearance,
+		theme: "ledger",
+		custom_palette: Bool.False,
+		accent_caption: Bool.True,
+		border: "custom",
+		hue: 0,
+		corners: "small",
+	})
+	match (props.accent, props.palette, props.caption, props.border, props.corners) {
+		(CustomAccent({ red: 214, green: 138, blue: 18 }), SystemPalette, AccentCaption, CustomBorder({ red: 200, green: 56, blue: 56 }), SmallRounded) => Bool.True
+		_ => Bool.False
+	}
+}
+
+## Compact limits constrain a restored window in both directions.
+expect {
+	match (GalleryData.min_bounds_for(CompactRangePreset), GalleryData.max_bounds_for(CompactRangePreset)) {
+		(Constrained({ width: Dip(480), height: Dip(360) }), Constrained({ width: Dip(800), height: Dip(600) })) => Bool.True
+		_ => Bool.False
+	}
+}
+
+## Ambient Glow uses the custom hue when the accent override is on.
+expect {
+	props = GalleryData.appearance_for({ ..GalleryData.default_appearance, custom_accent: Bool.True, hue: 90, backdrop: "glow" })
+	match props.backdrop {
+		ShaderBackdrop(shader) => shader.parameters.map(|p| p.value) == [0.25, 1.0]
+		_ => Bool.False
+	}
 }

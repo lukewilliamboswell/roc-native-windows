@@ -140,7 +140,10 @@ pub(crate) struct State {
     writing: Writing,
     /// The direct child's exit code, once it exited.
     pub(crate) exit: Option<u32>,
+    // A split terminal can have an output reader and an input writer parked at once.
     waiter: Option<Waiter>,
+    writer: Option<Waiter>,
+    on_exit: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// What the kernel, the reactor and the job share for one child.
@@ -171,6 +174,14 @@ impl Shared {
         launched: Launched,
         record: Option<Arc<Mutex<RunLog>>>,
     ) -> Result<Arc<Self>, u32> {
+        Self::start_with_exit(launched, record, None)
+    }
+
+    pub(super) fn start_with_exit(
+        launched: Launched,
+        record: Option<Arc<Mutex<RunLog>>>,
+        on_exit: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<Arc<Self>, u32> {
         let shared = Arc::new(Shared {
             process: launched.process,
             job: launched.job,
@@ -184,6 +195,8 @@ impl Shared {
                 writing: Writing::Idle,
                 exit: None,
                 waiter: None,
+                writer: None,
+                on_exit,
             }),
         });
         shared.watch_exit()?;
@@ -275,7 +288,7 @@ impl Shared {
     /// The destructor: end the tree, close the child's input, and cut short
     /// the reads in flight. Their completions still arrive and release
     /// their references; nothing waits for them.
-    fn terminate(&self) {
+    pub(super) fn terminate(&self) {
         self.kill();
         let stdin = self.lock().stdin.take();
         drop(stdin);
@@ -418,6 +431,9 @@ impl IoTarget for Shared {
                 if let Some(code) = state.exit {
                     self.log(|log| log.exited(code));
                 }
+                if let Some(on_exit) = state.on_exit.take() {
+                    on_exit();
+                }
                 let wait: PTP_WAIT = self.exit_wait.swap(0, Ordering::AcqRel);
                 if wait != 0 {
                     // SAFETY: Frees the wait once its callback (which posted
@@ -429,9 +445,9 @@ impl IoTarget for Shared {
         }
         drop(op);
         self.pump(&mut state);
-        let waiter = state.waiter.take();
+        let waiters = [state.waiter.take(), state.writer.take()];
         drop(state);
-        if let Some(waiter) = waiter {
+        for waiter in waiters.into_iter().flatten() {
             waiter.fire(WakeCause::Ready);
         }
     }
@@ -486,11 +502,18 @@ pub(crate) fn lookup_child(token: u64) -> Result<Child, u8> {
     .ok_or(CLOSED)
 }
 
+pub(super) type Lookup = fn(u64) -> Result<Arc<Shared>, u8>;
+
 /// Park the running job until `ready` holds for the process `token`
 /// names. A completion that changes the process's state wakes it, and it
 /// checks again. The check runs under the state lock; nothing owned lives
 /// on the fiber across the park, since a stop frees the fiber unwound.
-pub(crate) fn wait_until(token: u64, ready: impl Fn(&State) -> bool) -> Result<(), u8> {
+fn wait_until(
+    lookup: Lookup,
+    token: u64,
+    writing: bool,
+    ready: impl Fn(&State) -> bool,
+) -> Result<(), u8> {
     loop {
         {
             let shared = lookup(token)?;
@@ -509,7 +532,11 @@ pub(crate) fn wait_until(token: u64, ready: impl Fn(&State) -> bool) -> Result<(
                 if ready(&state) {
                     Some(waiter)
                 } else {
-                    state.waiter = Some(waiter);
+                    if writing {
+                        state.writer = Some(waiter);
+                    } else {
+                        state.waiter = Some(waiter);
+                    }
                     None
                 }
             }
@@ -535,13 +562,14 @@ pub(crate) enum Read {
 /// nothing is buffered and the child may still write. `reserve` is called
 /// with the answer's size before anything is taken (Rule R3).
 pub(crate) fn read(
+    lookup: Lookup,
     token: u64,
     stream: Stream,
     max: usize,
     reserve: impl Fn(usize),
 ) -> Result<Read, u8> {
     let max = max.max(1);
-    wait_until(token, |state| state.pipes.readable(stream))?;
+    wait_until(lookup, token, false, |state| state.pipes.readable(stream))?;
     let n = lookup(token)?.lock().pipes.buffered(stream).min(max);
     reserve(n);
     let shared = lookup(token)?;
@@ -560,9 +588,11 @@ pub(crate) fn read(
 }
 
 /// Write all of `bytes` to the child's input, waiting until it took them.
-pub(crate) fn write(token: u64, bytes: Vec<u8>) -> Result<(), u8> {
+pub(crate) fn write(lookup: Lookup, token: u64, bytes: Vec<u8>) -> Result<(), u8> {
     lookup(token)?.start_write(bytes)?;
-    wait_until(token, |state| matches!(state.writing, Writing::Done(_)))?;
+    wait_until(lookup, token, true, |state| {
+        matches!(state.writing, Writing::Done(_))
+    })?;
     let shared = lookup(token)?;
     let mut state = shared.lock();
     match std::mem::replace(&mut state.writing, Writing::Idle) {
@@ -574,8 +604,8 @@ pub(crate) fn write(token: u64, bytes: Vec<u8>) -> Result<(), u8> {
 
 /// Wait for the direct child to exit and answer its exit code. Its
 /// descendants may still run.
-pub(crate) fn wait(token: u64) -> Result<u32, u8> {
-    wait_until(token, |state| state.exit.is_some())?;
+pub(crate) fn wait(lookup: Lookup, token: u64) -> Result<u32, u8> {
+    wait_until(lookup, token, false, |state| state.exit.is_some())?;
     Ok(lookup(token)?.lock().exit.expect("the child exited"))
 }
 
@@ -595,7 +625,7 @@ pub(crate) enum Collected {
 /// Wait for the child to exit and both streams to end, then take
 /// everything. `reserve` is called with the answer's size first.
 pub(crate) fn collect(token: u64, reserve: impl Fn(usize)) -> Result<Collected, u8> {
-    wait_until(token, |state| {
+    wait_until(lookup, token, false, |state| {
         state.pipes.overflowed() || (state.pipes.all_settled() && state.exit.is_some())
     })?;
     let size = {

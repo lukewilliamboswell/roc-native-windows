@@ -1,128 +1,77 @@
-= Advanced authoring seam
+[#custom-controls]
+= Build custom controls
 
 [#advanced-seam]
-== When to reach for `Advanced`
+== When to use `Advanced`
 
-Most Windows desktop apps should stay in `Ui` (and `Canvas` for 2D vector
-graphics). `Ui` gives you complete Fluent 2 controls with keyboard
-navigation, focus management, motion, and UI Automation wired up out of
-the box.
+Use `Ui` for standard controls and `Canvas` for vector graphics. If your
+control needs its own layout, input handling or accessible role, import
+`pf.Advanced`. For example, a node editor can draw connections on a canvas
+and give each node a keyboard action and a name for screen readers.
 
-Import `pf.Advanced` (and `pf.Canvas` for `Canvas.Geometry` in vector
-scenes) when `Ui` does not cover what you are building, such as custom
-interactive controls, domain-specific viewers, node-graph editors, custom
-charts, custom worker wire codecs, or pure-Roc UI component packages that
-use native DirectComposition rendering without waiting on a new host
-release.
+[cols="2,4",options="header"]
+|===
+| Module | Use it to
+| `Advanced.Primitives` | Build a control with `box`, `interactive_box`, `text`, `text_literal`, `scroll`, `shape`, `image` or `text_edit`. Compose a `canvas` using `layer`, `layer_spec`, `lift_layer` and `mount_layer`.
+| `Advanced.Tokens` | Choose semantic colors, text styles and transitions that respond to the Windows theme.
+| `Advanced.Overlay` | Show a menu, flyout, tooltip or modal dialog.
+| `Advanced.Layout` | Read `Scroll`, `Size` and `Seen` events from `Engine.on_scroll`, `Engine.on_size` and `Engine.on_seen`.
+| `Advanced.Wire` | Write a worker codec using `Sendable`, `Format`, `Enc` and `State`.
+|===
 
-`Advanced` is organized into five sub-namespaces:
-
-`Advanced.Primitives`::
-Zero-waste scene primitives (`box`, `interactive_box`, `text`,
-`text_literal`, `scroll`, `shape`, `image`, `text_edit`, `canvas`,
-`layer`, `layer_spec`, `lift_layer`, `mount_layer`, `empty`,
-`edges_all`, `edges_xy`, `viewport_rest`, `announce_attr`).
-`Advanced.Tokens`::
-Host-resolved Fluent 2 semantic `@token` unions (`Token`, `TextStyle`,
-`TextTone`, `TransitionProp`, `Ease`, `Transition`, `Rgba`, `rgb`,
-`rgba`, `DataVizPalette`, `data_viz_palette`, `data_viz_hues`,
-`data_viz_hue`).
-`Advanced.Overlay`::
-Borderless DirectComposition overlay presenters (`menu_surface`,
-`flyout`, `tooltip`, `dialog`, `Placement`, `MenuItem`,
-`TooltipVisibility`).
-`Advanced.Layout`::
-Geometry observation payloads (`Scroll`, `Size`, `Seen`) emitted by
-`Engine.on_scroll`, `Engine.on_size`, and `Engine.on_seen`.
-`Advanced.Wire`::
-Custom worker wire-codec protocol (`Sendable`, `Format`, `Enc`,
-`State`, `Items`, `Fields`, `Entries`, `Error`, `Scope`, `Attachment`,
-`Field`, `FieldKind`, `Bytes`).
-
-Ergonomics in `Advanced` are intentionally lower-level than `Ui`: you
-specify layout boxes, borders, padding, input handlers, and UI
-Automation metadata explicitly. In return, `Advanced` keeps every
-platform guardrail intact:
-
-Zero-waste static builders by default::
-`Advanced.Primitives.box`, `interactive_box`, `text`, `text_literal`,
-`scroll`, `shape`, `image`, and `text_edit` omit host defaults and
-allocate zero signal holes unless a field actually carries a `Signal`.
-No stringly-typed tokens or `extra_attrs`::
-Every semantic color, typography preset, text tone, and transition
-property is a closed Roc tag union checked at compile time.
-Unskippable accessibility::
-Every interactive or graphical primitive requires an explicit
-`a11y : Advanced.Primitives.InteractiveA11y` value.
+A primitive takes explicit layout, paint and input settings. Use
+`edges_all` or `edges_xy` for padding, and `empty` for an empty branch.
+Static builders omit default properties and only subscribe to fields
+that carry a `Signal`.
 
 [#host-driven-tokens]
-== Host-driven theming with `Advanced.Tokens`
+== Follow the Windows theme with `Advanced.Tokens`
 
-`Advanced` intentionally does not expose raw `SystemFacts`. Subscribing
-widgets to system theme snapshots in Roc forces signal recomputations
-whenever Windows changes between Light, Dark, custom accent colors, or
-Windows High Contrast themes.
+Use `Token(ControlDefault)` for a control's fill and `Tone(Primary)` for
+its label. The host resolves semantic colors when the user changes the
+accent, switches between light and dark mode or turns on a contrast theme.
+Your control can follow those changes without a Roc subscription.
 
-Instead, paint with closed semantic unions that the Rust host resolves
-directly from `SceneTokens` on every appearance change with *zero Roc
-turns*:
+[cols="2,4",options="header"]
+|===
+| Setting | How it affects the control
+| `Advanced.Primitives.PaintBrush` | Fill a box with `Transparent`, `Color(Rgba)`, `Gradient(Gradient)` or a semantic `Token`, such as `CardDefault` or `AccentDefault`. Use `rgb` or `rgba` for fixed sRGB colors.
+| `Advanced.Primitives.StatePaint` | Override fill, border or foreground for each state. Disabled takes priority over pressed, then hover, focus and rest. Set `state_inherit: InheritParent` on child labels and shapes so they change with the parent.
+| `Advanced.Tokens.TextStyle` | Choose a preset such as `Caption`, `Body`, `BodyStrong`, `Title` or `Monospace`. The host selects the DirectWrite font.
+| `Advanced.Tokens.TextTone` | Choose a foreground for the text's role, such as `Primary`, `Secondary`, `Critical` or `OnAccent`.
+| `Advanced.Tokens.Transition` | Set the property, duration in milliseconds and easing curve. `TransitionProp` supports `Fill`, `BorderColor`, `Color`, `Opacity`, `Scale`, `Radius`, `BorderWidth`, `Transform` and `Viewport`.
+|===
 
-* `Advanced.Tokens.Token` covers every semantic `@token` in the host token
-  table (`CardDefault`, `ControlDefault`, `ControlSecondary`,
-  `ControlTertiary`, `ControlDisabled`, `AccentDefault`,
-  `StrokeCardDefault`, `StrokeControlDefault`, `StrokeFocusOuter`,
-  `TextPrimary`, `TextSecondary`, and all control, field, badge,
-  infobar, slider, progress, toggle, checkbox, tab, menu, tooltip, and
-  dialog slots).
-* `Advanced.Primitives.PaintBrush` lets box fills be `Transparent`, `Color(Rgba)`,
-  `Token(Token)`, or `Gradient(Gradient)`.
-* `Advanced.Primitives.StatePaint` attaches `hover_fill`, `pressed_fill`,
-  `disabled_fill`, `focus_fill`, border, and foreground overrides
-  evaluated natively on the host without a Roc turn on pointer hover or
-  press. Set `state_inherit: InheritParent` on child labels or shapes so
-  they react together with their parent interactive container.
-* `Advanced.Tokens.TextStyle` (`Badge`, `Caption`, `Body`, `BodyStrong`,
-  `BodyLarge`, `Heading`, `Subtitle`, `Title`, `TitleLarge`, `Display`,
-  `Monospace`) and `Advanced.Tokens.TextTone` (`Primary`, `Secondary`,
-  `Tertiary`, `Disabled`, `Accent`, `Critical`, `Success`, `Warning`,
-  `OnAccent`) resolve optical DirectWrite font families and readable
-  foregrounds automatically.
-* `Advanced.Tokens.Transition` uses closed `TransitionProp` values (`Fill`,
-  `BorderColor`, `Color`, `Opacity`, `Scale`, `Radius`, `BorderWidth`,
-  `Transform`, `Viewport`) for smooth host-driven property animations.
-* `Advanced.Tokens.data_viz_palette(Light | Dark)` exposes the eight
-  Okabe-Ito color-blind-safe categorical hues (`data_viz_hue`,
-  `data_viz_hues`) and five-step sequential and diverging ramps for
-  custom data visualizations.
+For chart series, choose `Advanced.Tokens.data_viz_palette(Light)` or
+`Advanced.Tokens.data_viz_palette(Dark)`. Each palette has eight
+Okabe-Ito categorical hues and five-step sequential and diverging ramps.
+`data_viz_hues` returns all eight hues. `data_viz_hue(palette, index)`
+cycles back to the first hue at index eight.
 
 [#required-a11y]
-== Unskippable accessibility on interactive primitives
+== Name interactive controls and graphics
 
-Interactive and graphical primitives (`Advanced.Primitives.interactive_box`,
-`Advanced.Primitives.text_edit`, `Advanced.Primitives.shape`, `Advanced.Primitives.image`,
-and `Advanced.Primitives.canvas`) require an
-`a11y : Advanced.Primitives.InteractiveA11y` field with no default:
+`Advanced.Primitives.interactive_box`, `text_edit`, `shape`, `image` and
+`canvas` require an `a11y` field. Its type, `InteractiveA11y`, has two
+options.
 
-* `Described(Advanced.Primitives.A11y)` supplies an explicit UI Automation role,
-  accessible name, description, and live or value state (for example
-  `Described({ role: Role(Button), name: "Toggle grid", checked: Checked(Checked) })`).
-* `Decorative` explicitly marks purely ornamental visuals so they are
-  hidden from assistive technology (`a11y-hidden="true"`).
+`Described(a11y)`::
+Give the control a UI Automation role and an accessible name. Include
+actions and state, such as whether a toggle is checked, when they apply.
+`Decorative`::
+Hide an ornament such as the colored dot in the button below from
+assistive technology.
 
-Non-interactive layout containers (`Advanced.Primitives.box`,
-`Advanced.Primitives.scroll`) and text nodes (`Advanced.Primitives.text`,
-`Advanced.Primitives.text_literal`) keep `a11y` optional because screen
-readers traverse text content directly. Custom controls that emit
-imperative screen-reader notifications attach
-`Advanced.Primitives.announce_attr`.
+The `a11y` field is optional for `box`, `scroll`, `text` and `text_literal`.
+For repeated notices, attach `Advanced.Primitives.announce_attr` as
+described in xref:accessibility.adoc#live-announcements[Live regions and announcements].
 
 [#custom-widget-example]
-== Example: a custom interactive widget
+== Build a rounded action button
 
-The snippet below builds a reusable Fluent-tokenized action pill with
-host-driven hover and press states, fill transitions, keyboard focus,
-and explicit UI Automation metadata. Hover, press, and Light/Dark/High
-Contrast switches run entirely on the host with zero Roc turns:
+This button accepts a label signal, an accessible name and a click
+handler. The host changes its fill on hover and press, and draws a focus
+border for keyboard users. The `Fill` transition takes 83 milliseconds.
 
 [source,roc]
 ----
@@ -194,10 +143,10 @@ action_pill = |props| Advanced.Primitives.interactive_box(
 ----
 
 [#overlays-and-geometry]
-== Host-tokenized overlays and `Canvas.Geometry` composition
+== Add an overlay or a vector layer
 
-`Advanced.Overlay` exposes the host-tokenized Fluent 2 overlay presenters
-with zero `SystemFacts` subscriptions:
+Use `Advanced.Overlay` to attach a popup to a control or open a dialog.
+These presenters follow the window's theme.
 
 `Advanced.Overlay.flyout`::
 Light-dismiss popup surface anchored to a control.
@@ -209,13 +158,15 @@ Fluent `MenuFlyout` presenter with keyboard navigation, submenus, and
 `Advanced.Overlay.dialog`::
 Modal `ContentDialog` surface with optional subtitle and footer.
 
-For custom vector canvases, pair `Canvas.Geometry` directly with
-`Advanced.Primitives.canvas` and `Advanced.Primitives.layer`.
-`Canvas.Geometry` builds validated immutable RGEO v1 buffers from typed
-paths (`Canvas.Geometry.build`), SVG path strings (`Canvas.Geometry.from_svg`),
-circular arcs (`Canvas.Geometry.arc`), or offline-compiled bytes
-(`Canvas.Geometry.from_bytes`), along with `Canvas.Geometry.WorldRect`,
-`Canvas.Geometry.unit_circle`, and `Canvas.Geometry.unit_square`:
+To draw a vector layer, import `pf.Canvas` alongside `pf.Advanced`.
+`Canvas.Geometry` validates typed paths (`build`), SVG paths (`from_svg`),
+arcs (`arc`) and precompiled RGEO v1 bytes (`from_bytes`). For common
+shapes, use `unit_circle` or `unit_square`.
+
+The triangle below occupies part of a 100 by 100 world rectangle.
+The canvas fits the available width and stays 200 device-independent
+pixels tall. The card follows the window theme, while the triangle uses
+the first hue of the light palette.
 
 [source,roc]
 ----

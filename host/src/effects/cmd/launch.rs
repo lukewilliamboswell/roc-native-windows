@@ -91,7 +91,7 @@ static LAUNCH: Mutex<()> = Mutex::new(());
 /// The app's job object: every child is in it, and closing it (when the
 /// app's process ends, however it ends) ends them all. Never closed
 /// before then.
-static APP_JOB: LazyLock<Result<OwnedHandle, u32>> = LazyLock::new(kill_on_close_job);
+pub(super) static APP_JOB: LazyLock<Result<OwnedHandle, u32>> = LazyLock::new(kill_on_close_job);
 
 /// The app's `PATH` as it started, for `Cmd.new` with a bare name.
 static STARTUP_PATH: LazyLock<Vec<PathBuf>> = LazyLock::new(|| {
@@ -107,7 +107,7 @@ static STARTUP_ENV: LazyLock<Vec<(Vec<u16>, Vec<u16>)>> = LazyLock::new(|| {
         .collect()
 });
 
-fn last_error() -> u32 {
+pub(super) fn last_error() -> u32 {
     // SAFETY: Reads this thread's last error.
     unsafe { GetLastError() }
 }
@@ -117,7 +117,7 @@ fn wide(text: &OsStr) -> Vec<u16> {
 }
 
 /// A job object that ends its processes when its last handle closes.
-fn kill_on_close_job() -> Result<OwnedHandle, u32> {
+pub(super) fn kill_on_close_job() -> Result<OwnedHandle, u32> {
     // SAFETY: An unnamed job object with default security.
     let job = unsafe { CreateJobObjectW(null(), null()) };
     if job.is_null() {
@@ -310,7 +310,15 @@ pub(crate) fn launch(
     })
 }
 
-fn start(request: Request, consumer: Consumer) -> Result<Launched, Refused> {
+pub(super) struct Prepared {
+    pub(super) application: Vec<u16>,
+    pub(super) command_line: Vec<u16>,
+    pub(super) environment: Option<Vec<u16>>,
+    pub(super) cwd: Option<Vec<u16>>,
+}
+
+/// Both pipe and console launches resolve the executable and quote the command line here.
+pub(super) fn prepare(request: &Request) -> Result<Prepared, Refused> {
     let program = resolve_program(&request.program)?;
     let program = program.to_str().ok_or(NOT_FOUND)?.to_owned();
     let args = resolve_args(&request.args)?;
@@ -331,6 +339,21 @@ fn start(request: Request, consumer: Consumer) -> Result<Launched, Refused> {
     validate_cwd(request.cwd.as_deref())?;
     let cwd = request.cwd.as_deref().map(|dir| wide(OsStr::new(dir)));
     let application = wide(OsStr::new(&program));
+    Ok(Prepared {
+        application,
+        command_line,
+        environment,
+        cwd,
+    })
+}
+
+fn start(request: Request, consumer: Consumer) -> Result<Launched, Refused> {
+    let Prepared {
+        application,
+        mut command_line,
+        environment,
+        cwd,
+    } = prepare(&request)?;
     let stderr = request.stderr;
     drop(request);
 
@@ -477,7 +500,7 @@ fn start(request: Request, consumer: Consumer) -> Result<Launched, Refused> {
     })
 }
 
-fn unavailable(error: u32) -> Refused {
+pub(super) fn unavailable(error: u32) -> Refused {
     Refused {
         code: UNAVAILABLE,
         detail: Some(error),
@@ -644,9 +667,9 @@ const PIPE_NAME_ATTEMPTS: usize = 8;
 
 /// One pipe between the host and a child: our end overlapped, the
 /// child's synchronous.
-struct Pipe {
-    ours: OwnedHandle,
-    child: OwnedHandle,
+pub(super) struct Pipe {
+    pub(super) ours: OwnedHandle,
+    pub(super) child: OwnedHandle,
 }
 
 fn random_pipe_name() -> Result<String, u32> {
@@ -663,12 +686,12 @@ fn random_pipe_name() -> Result<String, u32> {
 
 impl Pipe {
     /// The child writes, we read.
-    fn inbound() -> Result<Self, u32> {
+    pub(super) fn inbound() -> Result<Self, u32> {
         Self::new(PIPE_ACCESS_INBOUND, GENERIC_WRITE)
     }
 
     /// We write, the child reads.
-    fn outbound() -> Result<Self, u32> {
+    pub(super) fn outbound() -> Result<Self, u32> {
         Self::new(PIPE_ACCESS_OUTBOUND, GENERIC_READ)
     }
 
@@ -726,12 +749,12 @@ impl Pipe {
 }
 
 /// A `PROC_THREAD_ATTRIBUTE_LIST`, in memory we own.
-struct Attributes {
+pub(super) struct Attributes {
     memory: Vec<usize>,
 }
 
 impl Attributes {
-    fn new(count: u32) -> Result<Self, u32> {
+    pub(super) fn new(count: u32) -> Result<Self, u32> {
         let mut size = 0usize;
         // SAFETY: Asking for the size only.
         unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &mut size) };
@@ -746,13 +769,13 @@ impl Attributes {
         Ok(Attributes { memory })
     }
 
-    fn as_ptr(&mut self) -> *mut core::ffi::c_void {
+    pub(super) fn as_ptr(&mut self) -> *mut core::ffi::c_void {
         self.memory.as_mut_ptr().cast()
     }
 
     /// Set `attribute` to the handles in `values`, which must outlive the
     /// list's use by `CreateProcessW`.
-    fn set(&mut self, attribute: u32, values: &[HANDLE]) -> Result<(), u32> {
+    pub(super) fn set(&mut self, attribute: u32, values: &[HANDLE]) -> Result<(), u32> {
         // SAFETY: `values` outlives the list's use; the size is in bytes.
         let ok = unsafe {
             UpdateProcThreadAttribute(

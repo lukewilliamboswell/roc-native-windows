@@ -7,15 +7,13 @@ import Primitive
 import SystemFacts
 import Ui
 
-## Data-agnostic thematic geographic map widget with WCAG 2.2 / CVD-verified
-## palettes, declarative spatial layers, HUD chrome, and companion table twin.
+## Display projected geographic data and pair it with an accessible table.
 ##
-## **When to use:** Rendering interactive choropleths, proportional symbols,
-## origin-destination flow corridors, categorical coverage layers, or
-## world-anchored raster underlays paired with an accessible data table.
-## **Where to start:** Pass projected `Canvas.GeometrySource` layers and
-## viewport state to `GeoMap.map`, verify custom color ramps with
-## `GeoMap.audit_palette`, and pair a `SplitTableTwin` for `F6` / `Enter`-to-zoom.
+## **When to use:** Shade regions by value, size symbols by quantity or
+## show flows between locations.
+## **Where to start:** Pass layers and viewport state to `GeoMap.map`.
+## Check custom colors with `GeoMap.audit_palette`. With `SplitTableTwin`,
+## users can press F6 to switch views and Enter to zoom to a row's feature.
 GeoMap := [].{
 
 	# --- Core Entry Point & Top-Level Props ---
@@ -114,7 +112,7 @@ GeoMap := [].{
 		motion : Canvas.ViewportMotion ?? Animate({ duration_ms: 200, ease: EaseOut }),
 		layers : List(MapLayer(ctx)),
 		selection_gestures : SelectionGestures(ctx) ?? ClickOnly,
-		on_mark : [NoHandler, Handle(HandlerOf(ctx, Try(Canvas.MarkEvent, Canvas.MarkDecodeError)))] ?? NoHandler,
+		on_mark : [NoHandler, Handle(HandlerOf(ctx, Try(Canvas.MarkEvent, Canvas.MarkDecodeError))), Activate(HandlerOf(ctx, Try(Canvas.MarkEvent, Canvas.MarkDecodeError)))] ?? NoHandler,
 		selection_count : Signal(ctx, U64) ?? Engine.const(0),
 		on_clear_selection : [NoHandler, Handle(HandlerOf(ctx, {}))] ?? NoHandler,
 		high_contrast : Signal(ctx, Bool) ?? Engine.const(Bool.False),
@@ -1142,7 +1140,7 @@ exp_neg_f64 = |u| {
 	var $sum = 1.0.F64
 	var $n = 1.U8
 	while $n <= 14 {
-		$term = -$term * r / $n.to_f64()
+		$term = -($term * r) / $n.to_f64()
 		$sum = $sum + $term
 		$n = $n + 1
 	}

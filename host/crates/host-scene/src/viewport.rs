@@ -30,6 +30,17 @@ pub const KEY_PAN_DIP: f64 = 64.0;
 /// Zoom per wheel notch: `exp(notches * WHEEL_ZOOM_PER_NOTCH)`.
 pub const WHEEL_ZOOM_PER_NOTCH: f64 = 0.2;
 
+/// Exponential smoothing time constant for wheel zoom animations (ms).
+pub const WHEEL_ZOOM_TAU_MS: f64 = 45.0;
+
+/// Quiet window after the last wheel tick before a converged wheel zoom
+/// settles and emits `end` (coalesces rapid wheel and smooth-scroll bursts).
+pub const WHEEL_SETTLE_QUIET_MS: u64 = 80;
+
+/// Immediate first-frame step slice on wheel input so visual motion begins
+/// without waiting for the first animation timer tick.
+const WHEEL_ZOOM_INITIAL_DT_MS: f64 = 16.0;
+
 /// Previews remembered for echo detection while the host owns the preview.
 const EMITTED_CAP: usize = 64;
 
@@ -556,9 +567,18 @@ pub struct ViewportFrame {
 }
 
 impl ViewportFrame {
+    /// Whether the canvas has a non-empty content box and an invertible rest
+    /// transform (i.e. layout has placed it at a non-zero size).
+    #[must_use]
+    pub fn has_layout(&self) -> bool {
+        self.content.width() > 0.0 && self.content.height() > 0.0 && {
+            let det = self.rest_to_dip.determinant();
+            det.abs() > 1e-24 && det.is_finite()
+        }
+    }
+
     fn dip_to_rest(&self) -> Affine {
-        let det = self.rest_to_dip.determinant();
-        if det.abs() > 1e-24 && det.is_finite() {
+        if self.has_layout() {
             self.rest_to_dip.inverse()
         } else {
             Affine::IDENTITY
@@ -567,13 +587,22 @@ impl ViewportFrame {
 
     /// A DIP displacement in rest-view units.
     fn rest_delta(&self, delta: Vec2) -> Vec2 {
+        if !self.has_layout() {
+            return Vec2::ZERO;
+        }
         let [a, b, c, d, _, _] = self.dip_to_rest().as_coeffs();
         Vec2::new(a * delta.x + c * delta.y, b * delta.x + d * delta.y)
     }
 
-    /// The content box in rest-view units.
+    /// The content box in rest-view units. Falls back to `self.world` before
+    /// the first layout pass (empty content box or singular `rest_to_dip`) so
+    /// world-origin offsets never shift clamping or convergence checks.
     fn visible_rest(&self) -> Rect {
-        self.dip_to_rest().transform_rect_bbox(self.content)
+        if self.has_layout() {
+            self.rest_to_dip.inverse().transform_rect_bbox(self.content)
+        } else {
+            self.world
+        }
     }
 }
 
@@ -592,6 +621,12 @@ pub enum GestureState {
         velocity: Vec2,
         start_ms: u64,
     },
+    /// Smooth host-driven wheel zoom coalescing rapid ticks toward `target`.
+    WheelZooming {
+        target: Viewport,
+        last_step_ms: u64,
+        last_input_ms: u64,
+    },
     /// `end` / `cancel` reported; `syncs` wire syncs passed without a commit.
     Settling { syncs: u8 },
     /// Animating to `to` (a `viewport` transition or reconciliation).
@@ -608,7 +643,10 @@ impl GestureState {
     /// Whether the host owns a moving preview.
     #[must_use]
     pub const fn is_live(&self) -> bool {
-        matches!(self, Self::Active { .. } | Self::Coasting { .. })
+        matches!(
+            self,
+            Self::Active { .. } | Self::Coasting { .. } | Self::WheelZooming { .. }
+        )
     }
 
     /// Whether the preview is in motion: a live gesture or an animation.
@@ -617,7 +655,10 @@ impl GestureState {
     pub const fn is_moving(&self) -> bool {
         matches!(
             self,
-            Self::Active { .. } | Self::Coasting { .. } | Self::Animating { .. }
+            Self::Active { .. }
+                | Self::Coasting { .. }
+                | Self::WheelZooming { .. }
+                | Self::Animating { .. }
         )
     }
 }
@@ -681,7 +722,7 @@ pub fn clamp_viewport(v: Viewport, policy: &Interaction, frame: &ViewportFrame) 
         scale_y,
         ..v
     };
-    if policy.clamp {
+    if policy.clamp && frame.has_layout() {
         let visible = frame.visible_rest();
         let w = frame.world;
         let clamp_axis = |t: f64, v0: f64, v1: f64, w0: f64, w1: f64, scale: f64| {
@@ -753,6 +794,47 @@ pub fn interpolate(from: Viewport, to: Viewport, t: f64) -> Viewport {
     }
 }
 
+/// Interpolate `from -> to` at progress `t` while keeping a zoom anchor fixed:
+/// scale moves exponentially in log space and each axis's translation tracks
+/// `(s(t) - s0) / (s1 - s0)` so `(r - t(t)) / s(t)` stays invariant.
+#[must_use]
+fn interpolate_anchored(from: Viewport, to: Viewport, t: f64) -> Viewport {
+    let lerp = |a: f64, b: f64| a + (b - a) * t;
+    let axis = |t0: f64, t1: f64, s0: f64, s1: f64| {
+        let s = lerp(s0.ln(), s1.ln()).exp();
+        let ds = s1 - s0;
+        let u = if ds.abs() > 1e-12 { (s - s0) / ds } else { t };
+        (t0 + (t1 - t0) * u, s)
+    };
+    let (tx, scale_x) = axis(from.tx, to.tx, from.scale_x, to.scale_x);
+    let (ty, scale_y) = axis(from.ty, to.ty, from.scale_y, to.scale_y);
+    Viewport {
+        tx,
+        ty,
+        scale_x,
+        scale_y,
+    }
+}
+
+/// Whether `cur` is visually indistinguishable from `target` during wheel zoom
+/// smoothing (within 0.4% scale and 0.5 DIPs at the visible canvas center,
+/// invariant to world-coordinate origin offsets such as projected map meters).
+fn wheel_zoom_converged(cur: Viewport, target: Viewport, frame: &ViewportFrame) -> bool {
+    let sx_close = (cur.scale_x / target.scale_x).ln().abs() < 4e-3;
+    let sy_close = (cur.scale_y / target.scale_y).ln().abs() < 4e-3;
+    if !sx_close || !sy_close {
+        return false;
+    }
+    let c = frame.visible_rest().center();
+    let wx = (c.x - target.tx) / target.scale_x;
+    let wy = (c.y - target.ty) / target.scale_y;
+    let err_x = (wx * cur.scale_x + cur.tx) - c.x;
+    let err_y = (wy * cur.scale_y + cur.ty) - c.y;
+    let [a, b, cr, d, _, _] = frame.rest_to_dip.as_coeffs();
+    let dip = Vec2::new(a * err_x + cr * err_y, b * err_x + d * err_y);
+    dip.hypot() < 0.5
+}
+
 fn mask_pan(delta: Vec2, axis: AxisLock) -> Vec2 {
     match axis {
         AxisLock::Both => delta,
@@ -774,13 +856,15 @@ impl ViewportState {
         &self.emitted
     }
 
-    /// Whether `step` must run again (coast, animation or a pending update).
+    /// Whether `step` must run again (coast, wheel zoom, animation or a pending update).
     #[must_use]
     pub fn needs_step(&self) -> bool {
         self.pending_update.is_some()
             || matches!(
                 self.gesture,
-                GestureState::Coasting { .. } | GestureState::Animating { .. }
+                GestureState::Coasting { .. }
+                    | GestureState::WheelZooming { .. }
+                    | GestureState::Animating { .. }
             )
     }
 
@@ -824,7 +908,17 @@ impl ViewportState {
 
     /// Re-clamp after the policy or the frame changed.
     pub fn reclamp(&mut self, policy: &Interaction, frame: &ViewportFrame) {
-        self.preview = clamp_viewport(self.preview, policy, frame);
+        let current = match &mut self.gesture {
+            GestureState::Idle => self.committed,
+            GestureState::WheelZooming { target, .. } => {
+                // The next frame (or an immediate reduced-motion settlement)
+                // must aim at a reachable viewport.
+                *target = clamp_viewport(*target, policy, frame);
+                self.preview
+            }
+            _ => self.preview,
+        };
+        self.preview = clamp_viewport(current, policy, frame);
     }
 
     /// Apply one gesture at `now_ms`. Returns whether the preview moved.
@@ -937,14 +1031,21 @@ impl ViewportState {
                     return false;
                 }
                 let (fx, fy) = split_zoom(factor, policy);
-                self.discrete(
-                    |v| apply_step(v, frame, anchor, Vec2::ZERO, fx, fy),
-                    source,
-                    policy,
-                    frame,
-                    now_ms,
-                    out,
-                );
+                if source == GestureSource::Wheel
+                    && !motion.reduced
+                    && !matches!(self.gesture, GestureState::Active { .. })
+                {
+                    self.wheel_zoom(anchor, fx, fy, policy, frame, now_ms, out);
+                } else {
+                    self.discrete(
+                        |v| apply_step(v, frame, anchor, Vec2::ZERO, fx, fy),
+                        source,
+                        policy,
+                        frame,
+                        now_ms,
+                        out,
+                    );
+                }
             }
             ViewportGesture::DiscretePan { delta, source } => {
                 if !policy.pan {
@@ -968,6 +1069,90 @@ impl ViewportState {
             }
         }
         !same_viewport(before, self.preview)
+    }
+
+    /// Smooth, coalesced wheel zoom: accumulates rapid ticks into a live
+    /// exponential zoom toward `target` and settles once converged and quiet.
+    #[allow(clippy::too_many_arguments)]
+    fn wheel_zoom(
+        &mut self,
+        anchor: Point,
+        fx: f64,
+        fy: f64,
+        policy: &Interaction,
+        frame: &ViewportFrame,
+        now_ms: u64,
+        out: &mut Vec<ViewportChange>,
+    ) {
+        let new_target = if let GestureState::WheelZooming { target, .. } = self.gesture {
+            let from_target = clamp_viewport(
+                apply_step(target, frame, anchor, Vec2::ZERO, fx, fy),
+                policy,
+                frame,
+            );
+            // Accumulate onto `target` when it moves in the requested zoom
+            // direction (preserving exact +N/-N symmetry for short reversals),
+            // and pivot from `preview` when reversing against a large backlog.
+            let axis_ok = |zooms: bool, f: f64, cand: f64, cur: f64| {
+                !zooms
+                    || (f > 1.0 && cand > cur)
+                    || (f < 1.0 && cand < cur)
+                    || (f - 1.0).abs() <= 1e-12
+            };
+            if axis_ok(
+                policy.zooms_x(),
+                fx,
+                from_target.scale_x,
+                self.preview.scale_x,
+            ) && axis_ok(
+                policy.zooms_y(),
+                fy,
+                from_target.scale_y,
+                self.preview.scale_y,
+            ) {
+                from_target
+            } else {
+                clamp_viewport(
+                    apply_step(self.preview, frame, anchor, Vec2::ZERO, fx, fy),
+                    policy,
+                    frame,
+                )
+            }
+        } else {
+            let cand = clamp_viewport(
+                apply_step(self.preview, frame, anchor, Vec2::ZERO, fx, fy),
+                policy,
+                frame,
+            );
+            if same_viewport(self.preview, cand) {
+                return;
+            }
+            if !self.gesture.is_live() {
+                self.report(ViewportPhase::Begin, GestureSource::Wheel, false, out);
+            }
+            cand
+        };
+
+        let alpha = 1.0 - (-WHEEL_ZOOM_INITIAL_DT_MS / WHEEL_ZOOM_TAU_MS).exp();
+        let next = clamp_viewport(
+            interpolate_anchored(self.preview, new_target, alpha),
+            policy,
+            frame,
+        );
+        self.preview = if wheel_zoom_converged(next, new_target, frame) {
+            new_target
+        } else {
+            next
+        };
+        self.remember(self.preview);
+        self.velocity = Vec2::ZERO;
+        self.last_ms = Some(now_ms);
+        self.pending_update = None;
+        self.gesture = GestureState::WheelZooming {
+            target: new_target,
+            last_step_ms: now_ms,
+            last_input_ms: now_ms,
+        };
     }
 
     /// A one-step gesture: `begin`, move, `end`.
@@ -1051,6 +1236,52 @@ impl ViewportState {
                     }
                 }
             }
+            GestureState::WheelZooming {
+                target,
+                last_step_ms,
+                last_input_ms,
+            } => {
+                let target = clamp_viewport(target, policy, frame);
+                if motion.reduced {
+                    self.preview = target;
+                    self.velocity = Vec2::ZERO;
+                    self.gesture = GestureState::Settling { syncs: 0 };
+                    self.report(ViewportPhase::End, GestureSource::Wheel, false, out);
+                } else {
+                    let dt = now_ms.saturating_sub(last_step_ms) as f64;
+                    if dt > 0.0 && !same_viewport(self.preview, target) {
+                        let alpha = 1.0 - (-dt / WHEEL_ZOOM_TAU_MS).exp();
+                        let next = clamp_viewport(
+                            interpolate_anchored(self.preview, target, alpha),
+                            policy,
+                            frame,
+                        );
+                        self.preview = if wheel_zoom_converged(next, target, frame) {
+                            target
+                        } else {
+                            next
+                        };
+                    }
+                    let converged = same_viewport(self.preview, target)
+                        || wheel_zoom_converged(self.preview, target, frame);
+                    let quiet = now_ms.saturating_sub(last_input_ms) >= WHEEL_SETTLE_QUIET_MS;
+                    if converged && quiet {
+                        self.preview = target;
+                        self.velocity = Vec2::ZERO;
+                        self.gesture = GestureState::Settling { syncs: 0 };
+                        self.report(ViewportPhase::End, GestureSource::Wheel, false, out);
+                    } else {
+                        self.gesture = GestureState::WheelZooming {
+                            target,
+                            last_step_ms: now_ms,
+                            last_input_ms,
+                        };
+                        if !same_viewport(before, self.preview) {
+                            self.report(ViewportPhase::Update, GestureSource::Wheel, false, out);
+                        }
+                    }
+                }
+            }
             GestureState::Animating {
                 from,
                 to,
@@ -1076,12 +1307,24 @@ impl ViewportState {
         !same_viewport(before, self.preview)
     }
 
-    /// Turning reduced motion on ends a coast at once.
+    /// Turning reduced motion on ends a coast or wheel zoom at once.
     pub fn set_reduced_motion(&mut self, on: bool, out: &mut Vec<ViewportChange>) {
-        if on && let GestureState::Coasting { source, .. } = self.gesture {
-            self.velocity = Vec2::ZERO;
-            self.gesture = GestureState::Settling { syncs: 0 };
-            self.report(ViewportPhase::End, source, true, out);
+        if !on {
+            return;
+        }
+        match self.gesture {
+            GestureState::Coasting { source, .. } => {
+                self.velocity = Vec2::ZERO;
+                self.gesture = GestureState::Settling { syncs: 0 };
+                self.report(ViewportPhase::End, source, true, out);
+            }
+            GestureState::WheelZooming { target, .. } => {
+                self.preview = target;
+                self.velocity = Vec2::ZERO;
+                self.gesture = GestureState::Settling { syncs: 0 };
+                self.report(ViewportPhase::End, GestureSource::Wheel, false, out);
+            }
+            _ => {}
         }
     }
 
@@ -1140,6 +1383,16 @@ impl ViewportState {
                     self.velocity = Vec2::ZERO;
                     self.gesture = GestureState::Settling { syncs: 0 };
                     self.report(ViewportPhase::End, source, true, out);
+                    reported_target = true;
+                    self.go_idle();
+                }
+            }
+            GestureState::WheelZooming { .. } => {
+                if !echo {
+                    self.preview = target;
+                    self.velocity = Vec2::ZERO;
+                    self.gesture = GestureState::Settling { syncs: 0 };
+                    self.report(ViewportPhase::End, GestureSource::Wheel, false, out);
                     reported_target = true;
                     self.go_idle();
                 }

@@ -2,6 +2,7 @@ import engine.EngineHost
 import AdvancedPrimitives
 import Engine exposing [Attr, Elem, HandlerOf, Signal]
 import FluentControls
+import FluentLayout
 import FluentTokens
 import Primitive
 import SystemFacts
@@ -27,20 +28,33 @@ FluentCollections := [].{
 	## Presentation style for text cells (plain, tinted pill, or 6-step heat tint).
 	CellPresentation : [Plain, Pill, Heat1, Heat2, Heat3, Heat4, Heat5, Heat6]
 
-	## How a report column chooses its width: `Auto` is the WinUI TableView
-	## default of 120 DIP, `Fixed` is in DIPs, and `Fill` / `Weighted` share
-	## the space left after fixed columns by weight (`Fill` weighs 1).
-	ColumnWidth : [Auto, Fixed(U32), Fill, Weighted(U32)]
+	## How a report column chooses its width: `Auto` shares space with a
+	## minimum of 80 DIP, `FitContent` measures the heading and mounted cells
+	## (synchronized across header and rows, optionally capped by `max_width`),
+	## `Fixed` is in DIPs, and `Fill` / `Weighted` share the space left after
+	## fixed and content-fitting columns by weight (`Fill` weighs 1).
+	ColumnWidth : [Auto, FitContent, Fixed(U32), Fill, Weighted(U32)]
 
-	## A report column. Widths and `min_width` are in DIPs; a column never
-	## shrinks below `min_width` (default 20 DIP).
+	## Font choice for table cells (`Default` body UI font, system `Monospace`, or
+	## a packaged `.ttf`/`.otf` face from the app's assets directory).
+	CellFont : [Default, Monospace, PackagedFont(FluentLayout.PackagedFontProps)]
+
+	## Per-column font override (`Inherit` uses the table's `cell_font`).
+	ColumnFont : [Inherit, Default, Monospace, PackagedFont(FluentLayout.PackagedFontProps)]
+
+	## A report column. Widths, `min_width` (default 20 DIP), and optional
+	## `max_width` (`0` = uncapped, used with `FitContent`) are in DIPs.
+	## Set `font` to override the table's `cell_font` for this column while
+	## keeping column headers in the standard UI font.
 	Column := {
 		key : Str,
 		heading : Str,
 		width : ColumnWidth ?? Auto,
 		min_width : U32 ?? 20,
+		max_width : U32 ?? 0,
 		align : [Start, Center, End] ?? Start,
 		numerals : [Proportional, Tabular] ?? Proportional,
+		font : ColumnFont ?? Inherit,
 	}
 
 	## A width the user chose by dragging a column's resize gripper.
@@ -66,6 +80,7 @@ FluentCollections := [].{
 		text : Str,
 		tone : SemanticTone ?? Primary,
 		presentation : CellPresentation ?? Plain,
+		tooltip : Str ?? "",
 	}.{
 		is_eq : _
 	}
@@ -230,6 +245,7 @@ FluentCollections := [].{
 		visible_rows : U32 ?? 8,
 		height : ControlHeight ?? AutoRows,
 		density : Density ?? Standard,
+		cell_font : CellFont ?? Default,
 		extra_attrs : List(Attr(ctx)) ?? [],
 	}
 
@@ -260,6 +276,7 @@ FluentCollections := [].{
 		visible_rows : U32 ?? 8,
 		height : ControlHeight ?? AutoRows,
 		density : Density ?? Standard,
+		cell_font : CellFont ?? Default,
 		extra_attrs : List(Attr(ctx)) ?? [],
 	}
 
@@ -526,7 +543,7 @@ FluentCollections := [].{
 												),
 											]
 										}
-										r_cells = build_list_row_cells(props.columns, item_sig, r_selected, is_table)
+										r_cells = build_list_row_cells(props.columns, props.cell_font, item_sig, r_selected, is_table)
 										Engine.element(
 											"prim-box",
 											[
@@ -540,8 +557,6 @@ FluentCollections := [].{
 												Engine.attr_s("fill", r_selected.map(|on| if (on) "@grid.row.selected" else "@grid.row.bg")),
 												Engine.attr("hover-fill", "@grid.row.hover"),
 												Engine.attr("cursor", "pointer"),
-												Engine.attr("border-color", "@grid.line"),
-												Engine.attr("border-width", "0,0,1,0"),
 												Engine.attr("a11y-role", if (is_table) "row" else "list-item"),
 												Engine.attr_s("a11y-name", r_name),
 												Engine.attr_s("a11y-selected", r_selected.map(bool_word)),
@@ -657,6 +672,7 @@ FluentCollections := [].{
 						extra_attrs: [
 							Engine.attr("spec-kind", "collection-viewport"),
 							Engine.attr("focusable", "true"),
+							Engine.attr("layout-grid-sync", "true"),
 						].concat(vp_key_attrs),
 					},
 					header_elems.append(rows_elem),
@@ -667,6 +683,7 @@ FluentCollections := [].{
 		var $root_attrs = Primitive.static_layout_attrs(root_layout)
 		$root_attrs = $root_attrs.concat([
 			Engine.attr("spec-kind", "list-view"),
+			Engine.attr("density", collection_density_word(props.density)),
 			Engine.attr_s("spec-label", props.label),
 			Engine.attr_s("spec-selected", spec_selected_sig),
 			Engine.attr_s("spec-sort", props.sort.map(FluentCollections.sort_word)),
@@ -971,6 +988,7 @@ FluentCollections := [].{
 		root_attrs = Primitive.static_layout_attrs(root_layout)
 			.concat([
 				Engine.attr("spec-kind", "tree-view"),
+				Engine.attr("density", collection_density_word(props.density)),
 				Engine.attr_s("spec-label", props.label),
 				Engine.attr_s("spec-selected", spec_selected_sig),
 				Engine.attr_s("spec-expanded-keys", spec_expanded_keys_sig),
@@ -1076,7 +1094,7 @@ FluentCollections := [].{
 								Engine.on("double-click", act.lift().lift_row().from_payload_by(r_key, |rk, _| rk)),
 							]
 						}
-						r_cells = build_tree_grid_cells(props.columns, entry_sig, r_selected, r_toggle_click)
+						r_cells = build_tree_grid_cells(props.columns, props.cell_font, entry_sig, r_selected, r_toggle_click)
 
 						Engine.element(
 							"prim-box",
@@ -1104,8 +1122,6 @@ FluentCollections := [].{
 								Engine.attr_s("fill", r_selected.map(|on| if (on) "@grid.row.selected" else "@grid.row.bg")),
 								Engine.attr("hover-fill", "@grid.row.hover"),
 								Engine.attr("cursor", "pointer"),
-								Engine.attr("border-color", "@grid.line"),
-								Engine.attr("border-width", "0,0,1,0"),
 								Engine.attr("a11y-role", "row"),
 								Engine.attr_s("a11y-name", r_name),
 								Engine.attr_s("a11y-level", entry_sig.map(|e| (e.row.depth + 1).to_str())),
@@ -1187,6 +1203,7 @@ FluentCollections := [].{
 						extra_attrs: [
 							Engine.attr("spec-kind", "collection-viewport"),
 							Engine.attr("focusable", "true"),
+							Engine.attr("layout-grid-sync", "true"),
 							Engine.on("key-down", key_select_h),
 						].concat(act_attrs),
 					},
@@ -1198,6 +1215,7 @@ FluentCollections := [].{
 		root_attrs = Primitive.static_layout_attrs(root_layout)
 			.concat([
 				Engine.attr("spec-kind", "tree-grid"),
+				Engine.attr("density", collection_density_word(props.density)),
 				Engine.attr_s("spec-label", props.label),
 				Engine.attr_s("spec-selected", spec_selected_sig),
 				Engine.attr_s("spec-sort", props.sort.map(FluentCollections.sort_word)),
@@ -1576,6 +1594,7 @@ column_min_width_dip = |col, floor_dip| {
 	match col.width {
 		Fixed(dip) => dip.to_f32().max(min_w)
 		Auto => min_w.max(80.0)
+		FitContent => min_w
 		Fill => min_w
 		Weighted(_) => min_w
 	}
@@ -1606,6 +1625,12 @@ encode_column_tracks_with = |columns, is_tree_grid| {
 		track = match col.width {
 			Fixed(dip) => Px(dip.to_f32().max(min_w))
 			Auto => MinMax(MinPx(min_w.max(80.0)), MaxFr(1.0))
+			FitContent =>
+				if col.max_width > 0 {
+					MinMax(MinPx(min_w), FitContentPx(col.max_width.to_f32().max(min_w)))
+				} else {
+					MinMax(MinPx(min_w), MaxContent)
+				}
 			Fill => MinMax(MinPx(min_w), MaxFr(1.0))
 			Weighted(w) => MinMax(MinPx(min_w), MaxFr(w.max(1).to_f32()))
 		}
@@ -1652,6 +1677,7 @@ build_column_header_bar = |columns, tracks, total_min_w, sort_l, on_sort, enable
 			},
 		)
 		glyph_sig = sort_l.map(|s| FluentCollections.header_sort_glyph(col_key, s))
+		is_start_align = col.align == Start
 		header_cell = Engine.element(
 			"prim-box",
 			[
@@ -1659,8 +1685,8 @@ build_column_header_bar = |columns, tracks, total_min_w, sort_l, on_sort, enable
 				Engine.attr("spec-col-key", col_key),
 				Engine.attr("layout-dir", "row"),
 				Engine.attr("layout-align", "center"),
-				Engine.attr("layout-pad", "0,8"),
-				Engine.attr("layout-gap", "4"),
+				Engine.attr("layout-justify", align_word(col.align)),
+				Engine.attr("layout-pad", if (col_idx == 0) "0,8" else "0,4"),
 				Engine.attr("layout-h", "100%"),
 				Engine.attr("layout-min-w", "0"),
 				Engine.attr("clip", "true"),
@@ -1679,20 +1705,33 @@ build_column_header_bar = |columns, tracks, total_min_w, sort_l, on_sort, enable
 						Engine.attr("text-align", align_word(col.align)),
 						Engine.attr("text-numerals", numerals_word(col.numerals)),
 						Engine.attr("text-wrap", "ellipsis"),
-						Engine.attr("layout-grow", "1"),
+						Engine.attr(if (is_start_align) "layout-grow" else "layout-shrink", "1"),
 						Engine.attr("layout-min-w", "0"),
 					],
 					[Engine.text(col.heading)],
 				),
-				Engine.element(
-					"prim-text",
-					[
-						Engine.attr("font-family", "Segoe Fluent Icons"),
-						Engine.attr("font-size", "10"),
-						Engine.attr("color", "@grid.header.text"),
-						Engine.attr("a11y-hidden", "true"),
-					],
-					[Engine.text_s(glyph_sig)],
+				Engine.when(
+					glyph_sig.map(|g| !g.is_empty()),
+					|| Engine.element(
+						"prim-box",
+						[
+							Engine.attr("layout-pad", "0,0,0,4"),
+							Engine.attr("layout-shrink", "0"),
+						],
+						[
+							Engine.element(
+								"prim-text",
+								[
+									Engine.attr("font-family", "Segoe Fluent Icons"),
+									Engine.attr("font-size", "10"),
+									Engine.attr("color", "@grid.header.text"),
+									Engine.attr("a11y-hidden", "true"),
+								],
+								[Engine.text_s(glyph_sig)],
+							),
+						],
+					),
+					|| Engine.element("prim-box", [Engine.attr("layout-w", "0"), Engine.attr("layout-h", "0")], []),
 				),
 			],
 		)
@@ -1738,8 +1777,8 @@ extract_list_row_keys = |items| {
 }
 
 build_list_row_cells :
-	List(FluentCollections.Column), Signal(ctx, FluentCollections.ListItem), Signal(ctx, Bool), Bool -> List(Elem(ctx))
-build_list_row_cells = |columns, item_sig, selected_sig, is_table| {
+	List(FluentCollections.Column), FluentCollections.CellFont, Signal(ctx, FluentCollections.ListItem), Signal(ctx, Bool), Bool -> List(Elem(ctx))
+build_list_row_cells = |columns, table_font, item_sig, selected_sig, is_table| {
 	col_list = if (columns.is_empty()) [FluentCollections.Column.{ key: "value", heading: "" }] else columns
 	var $cells = List.with_capacity(col_list.len())
 	var $idx = 0.U64
@@ -1774,7 +1813,7 @@ build_list_row_cells = |columns, item_sig, selected_sig, is_table| {
 			} else {
 				[]
 			}
-		cell_text_elem = render_styled_cell(cell_sig, col.align, col.numerals)
+		cell_text_elem = render_styled_cell(cell_sig, col.align, col.numerals, resolve_cell_font(col.font, table_font))
 		a11y_attrs =
 			if is_table {
 				[
@@ -1791,11 +1830,17 @@ build_list_row_cells = |columns, item_sig, selected_sig, is_table| {
 				[
 					Engine.attr("layout-dir", "row"),
 					Engine.attr("layout-align", "center"),
-					Engine.attr("layout-pad", if (c_idx == 0) "0,8,0,4" else "0,8"),
+					Engine.attr("layout-pad", if (c_idx == 0) "0,8,0,4" else "0,4"),
 					Engine.attr("layout-gap", "6"),
+					Engine.attr("layout-w", "100%"),
 					Engine.attr("layout-h", "100%"),
 					Engine.attr("layout-min-w", "0"),
 					Engine.attr("clip", "true"),
+					Engine.attr_s("fill", cell_sig.map(|c| cell_bg_fill_token(c.presentation))),
+					Engine.attr("border-color", "@grid.line"),
+					Engine.attr_s("border-width", cell_sig.map(|c| if (is_heat_presentation(c.presentation)) "0" else "0,0,1,0")),
+					Engine.attr_presence("tooltip", cell_sig.map(|c| non_empty_presence(c.tooltip))),
+					Engine.attr_presence("a11y-description", cell_sig.map(|c| non_empty_presence(c.tooltip))),
 				].concat(a11y_attrs),
 				leading_elems.append(cell_text_elem),
 			),
@@ -1806,8 +1851,8 @@ build_list_row_cells = |columns, item_sig, selected_sig, is_table| {
 }
 
 build_tree_grid_cells :
-	List(FluentCollections.Column), Signal(ctx, FlatTreeGridRow), Signal(ctx, Bool), HandlerOf(ctx, Engine.Click) -> List(Elem(ctx))
-build_tree_grid_cells = |columns, entry_sig, selected_sig, toggle_click| {
+	List(FluentCollections.Column), FluentCollections.CellFont, Signal(ctx, FlatTreeGridRow), Signal(ctx, Bool), HandlerOf(ctx, Engine.Click) -> List(Elem(ctx))
+build_tree_grid_cells = |columns, table_font, entry_sig, selected_sig, toggle_click| {
 	col_list = if (columns.is_empty()) [FluentCollections.Column.{ key: "name", heading: "" }] else columns
 	var $cells = List.with_capacity(col_list.len())
 	var $idx = 0.U64
@@ -1885,16 +1930,22 @@ build_tree_grid_cells = |columns, entry_sig, selected_sig, toggle_click| {
 				[
 					Engine.attr("layout-dir", "row"),
 					Engine.attr("layout-align", "center"),
-					Engine.attr("layout-pad", if (c_idx == 0) "0,8,0,4" else "0,8"),
+					Engine.attr("layout-pad", if (c_idx == 0) "0,8,0,4" else "0,4"),
 					Engine.attr("layout-gap", "4"),
+					Engine.attr("layout-w", "100%"),
 					Engine.attr("layout-h", "100%"),
 					Engine.attr("layout-min-w", "0"),
 					Engine.attr("clip", "true"),
+					Engine.attr_s("fill", cell_sig.map(|c| cell_bg_fill_token(c.presentation))),
+					Engine.attr("border-color", "@grid.line"),
+					Engine.attr_s("border-width", cell_sig.map(|c| if (is_heat_presentation(c.presentation)) "0" else "0,0,1,0")),
+					Engine.attr_presence("tooltip", cell_sig.map(|c| non_empty_presence(c.tooltip))),
+					Engine.attr_presence("a11y-description", cell_sig.map(|c| non_empty_presence(c.tooltip))),
 					Engine.attr("a11y-role", "cell"),
 					Engine.attr("a11y-col-index", c_idx.to_str()),
 					Engine.attr_s("a11y-value-text", cell_sig.map(|c| c.text)),
 				],
-				leading.append(render_styled_cell(cell_sig, col.align, col.numerals)),
+				leading.append(render_styled_cell(cell_sig, col.align, col.numerals, resolve_cell_font(col.font, table_font))),
 			),
 		)
 		$idx = $idx + 1
@@ -1933,8 +1984,47 @@ render_optional_icon = |icon_sig|
 		|| Engine.element("prim-box", [Engine.attr("layout-w", "0"), Engine.attr("layout-h", "0")], []),
 	)
 
-render_styled_cell : Signal(ctx, FluentCollections.ListCell), [Start, Center, End], [Proportional, Tabular] -> Elem(ctx)
-render_styled_cell = |cell_sig, align, numerals| {
+resolve_cell_font : FluentCollections.ColumnFont, FluentCollections.CellFont -> FluentCollections.CellFont
+resolve_cell_font = |col_font, table_font| match col_font {
+	Inherit => table_font
+	Default => Default
+	Monospace => Monospace
+	PackagedFont(pf) => PackagedFont(pf)
+}
+
+collection_density_word : FluentCollections.Density -> Str
+collection_density_word = |density| match density {
+	Compact => "compact"
+	Standard => "standard"
+	Comfortable => "comfortable"
+}
+
+cell_font_attrs : FluentCollections.CellFont -> List(Attr(ctx))
+cell_font_attrs = |font| match font {
+	Default => [Engine.attr("text-style", "body")]
+	Monospace => [Engine.attr("text-style", "monospace")]
+	PackagedFont(pf) => {
+		var $attrs = [Engine.attr("text-style", "body")]
+		if !pf.asset.is_empty() {
+			$attrs = $attrs.append(Engine.attr("font-asset", pf.asset))
+		}
+		if !pf.family.is_empty() {
+			$attrs = $attrs.append(Engine.attr("font-family", pf.family))
+		}
+		if pf.size_scale_pct != 100 {
+			$attrs = $attrs.append(Engine.attr("font-size-scale", FluentLayout.format_size_scale_pct(pf.size_scale_pct)))
+		}
+		match pf.face {
+			Regular => $attrs
+			Bold => $attrs.append(Engine.attr("font-weight", "700"))
+			Italic => $attrs.append(Engine.attr("text-italic", "true"))
+			BoldItalic => $attrs.append(Engine.attr("font-weight", "700")).append(Engine.attr("text-italic", "true"))
+		}
+	}
+}
+
+render_styled_cell : Signal(ctx, FluentCollections.ListCell), [Start, Center, End], [Proportional, Tabular], FluentCollections.CellFont -> Elem(ctx)
+render_styled_cell = |cell_sig, align, numerals, font| {
 	justify = match align {
 		Start => "start"
 		Center => "center"
@@ -1953,22 +2043,21 @@ render_styled_cell = |cell_sig, align, numerals| {
 			Engine.element(
 				"prim-box",
 				[
-					Engine.attr_s("fill", cell_sig.map(|c| presentation_fill_token(c.tone, c.presentation))),
-					Engine.attr_s("layout-pad", cell_sig.map(|c| if (c.presentation == Plain) "0" else "2,8")),
-					Engine.attr_s("radius", cell_sig.map(|c| if (c.presentation == Plain) "0" else "10")),
+					Engine.attr_s("fill", cell_sig.map(|c| pill_fill_token(c.tone, c.presentation))),
+					Engine.attr_s("layout-pad", cell_sig.map(|c| if (c.presentation == Pill) "2,8" else "0")),
+					Engine.attr_s("radius", cell_sig.map(|c| if (c.presentation == Pill) "10" else "0")),
 					Engine.attr("layout-min-w", "0"),
 				],
 				[
 					Engine.element(
 						"prim-text",
-						[
-							Engine.attr("text-style", "body"),
+						cell_font_attrs(font).concat([
 							Engine.attr_s("color", cell_sig.map(|c| tone_token(c.tone))),
 							Engine.attr("text-align", align_word(align)),
 							Engine.attr("text-numerals", numerals_word(numerals)),
 							Engine.attr("text-wrap", "ellipsis"),
 							Engine.attr("layout-min-w", "0"),
-						],
+						]),
 						[Engine.text_s(cell_sig.map(|c| c.text))],
 					),
 				],
@@ -1987,9 +2076,25 @@ tone_token = |tone| match tone {
 	Critical => "@text.critical"
 }
 
-presentation_fill_token : FluentCollections.SemanticTone, FluentCollections.CellPresentation -> Str
-presentation_fill_token = |tone, pres| match pres {
-	Plain => "#00000000"
+is_heat_presentation : FluentCollections.CellPresentation -> Bool
+is_heat_presentation = |pres| match pres {
+	Heat1 | Heat2 | Heat3 | Heat4 | Heat5 | Heat6 => Bool.True
+	Plain | Pill => Bool.False
+}
+
+cell_bg_fill_token : FluentCollections.CellPresentation -> Str
+cell_bg_fill_token = |pres| match pres {
+	Heat1 => "#0078D414"
+	Heat2 => "#0078D426"
+	Heat3 => "#0078D43D"
+	Heat4 => "#0078D459"
+	Heat5 => "#0078D475"
+	Heat6 => "#0078D494"
+	Plain | Pill => "#00000000"
+}
+
+pill_fill_token : FluentCollections.SemanticTone, FluentCollections.CellPresentation -> Str
+pill_fill_token = |tone, pres| match pres {
 	Pill =>
 		match tone {
 			Positive => "@badge.success.fill"
@@ -1997,12 +2102,7 @@ presentation_fill_token = |tone, pres| match pres {
 			Critical => "@badge.critical.fill"
 			Accent | Primary | Secondary => "@subtle.secondary"
 		}
-	Heat1 => "#0078D414"
-	Heat2 => "#0078D426"
-	Heat3 => "#0078D43D"
-	Heat4 => "#0078D459"
-	Heat5 => "#0078D475"
-	Heat6 => "#0078D494"
+	Plain | Heat1 | Heat2 | Heat3 | Heat4 | Heat5 | Heat6 => "#00000000"
 }
 
 FlatTreeRow : { row : FluentCollections.VisibleTreeRow, label : Str, icon : Str }
@@ -2196,6 +2296,7 @@ column_plan = |column, overrides| {
 			match column.width {
 				Fixed(dip) => Sized(dip.to_u64().max(min))
 				Auto => Sized(default_column_width.max(min))
+				FitContent => Sized(default_column_width.max(min))
 				Fill => Grow({ weight: 1, min })
 				Weighted(weight) => Grow({ weight: weight.to_u64().max(1), min })
 			}
@@ -2205,6 +2306,7 @@ column_plan = |column, overrides| {
 column_width_word : FluentCollections.ColumnWidth -> Str
 column_width_word = |width| match width {
 	Auto => "auto"
+	FitContent => "fit-content"
 	Fixed(dip) => dip.to_str()
 	Fill => "fill"
 	Weighted(weight) => "fill:${weight.max(1).to_str()}"
@@ -2507,4 +2609,143 @@ expect {
 		and tg_text.contains("clip")
 		and !tg_text.contains("overflow")
 		and tg_text.contains("278")
+}
+
+## Heatmap cells (`Heat1..Heat6`) fill the outer cell box edge-to-edge with zero bottom hairline and no pill padding/radius, while `Pill` keeps its rounded badge styling.
+expect {
+	heat_only_wire = collections_mount_wire_bytes(
+		|| Engine.state(
+			NoSelection,
+			|sel| FluentCollections.list_view(
+				{
+					label: Engine.const("Heatmap"),
+					columns: [
+						{ key: "slice", heading: "Slice", width: Weighted(2), min_width: 120 },
+						{ key: "wb", heading: "1", width: Weighted(1), min_width: 50, align: End, numerals: Tabular },
+					],
+					selection: SingleSelect({ selected: sel.signal(), on_select: sel.set_value(|_, next| next) }),
+				},
+				Engine.const([
+					ListRow({
+						key: "r0",
+						cells: [
+							{ text: "SYD -> SYD", tone: Primary, presentation: Plain },
+							{ text: "$1.44k", tone: Primary, presentation: Heat4, tooltip: "SYD -> SYD · 3 kg: $1,432.10" },
+						],
+					}),
+				]),
+			),
+		),
+	)
+	heat_wire_text = Str.from_utf8_lossy(heat_only_wire)
+
+	is_heat_presentation(Heat1)
+		and is_heat_presentation(Heat6)
+		and !is_heat_presentation(Plain)
+		and !is_heat_presentation(Pill)
+		and cell_bg_fill_token(Heat4) == "#0078D459"
+		and cell_bg_fill_token(Pill) == "#00000000"
+		and pill_fill_token(Accent, Pill) == "@subtle.secondary"
+		and pill_fill_token(Primary, Heat4) == "#00000000"
+		and heat_wire_text.contains("#0078D459")
+		and heat_wire_text.contains("SYD -> SYD · 3 kg: $1,432.10")
+		and !heat_wire_text.contains("2,8")
+}
+
+## FitContent columns encode synchronized `max-content` / `fit-content(max)` tracks
+## and `list_view` / `tree_grid` emit `layout-grid-sync="true"` on their scroll viewport.
+expect {
+	cols : List(FluentCollections.Column)
+	cols = [
+		{ key: "file", heading: "File", width: Fill, min_width: 120 },
+		{ key: "kind", heading: "Template", width: FitContent, min_width: 48 },
+		{ key: "note", heading: "Note", width: FitContent, min_width: 40, max_width: 220 },
+	]
+	tracks = encode_column_tracks(cols)
+	lv_wire = collections_mount_wire_bytes(
+		|| Engine.state(
+			NoSelection,
+			|sel| FluentCollections.list_view(
+				{
+					label: Engine.const("Files"),
+					columns: cols,
+					selection: SingleSelect({ selected: sel.signal(), on_select: sel.set_value(|_, next| next) }),
+				},
+				Engine.const([
+					ListRow({
+						key: "r0",
+						cells: [
+							{ text: "orders.csv" },
+							{ text: "Manifest", tone: Positive, presentation: Pill },
+							{ text: "OK" },
+						],
+					}),
+				]),
+			),
+		),
+	)
+	lv_text = Str.from_utf8_lossy(lv_wire)
+	tracks == "minmax(120px,1fr) minmax(48px,max-content) minmax(40px,fit-content(220px))"
+		and column_width_word(FitContent) == "fit-content"
+		and lv_text.contains("layout-grid-sync")
+}
+
+## Table-level `cell_font` applies uniformly across columns (including packaged fonts), while per-column `font` can override it and headers stay `"caption-strong"`.
+expect {
+	default_wire = collections_mount_wire_bytes(
+		|| Engine.state(
+			NoSelection,
+			|sel| FluentCollections.list_view(
+				{
+					label: Engine.const("Default font"),
+					columns: [{ key: "amt", heading: "Amount", width: FitContent, align: End, numerals: Tabular }],
+					selection: SingleSelect({ selected: sel.signal(), on_select: sel.set_value(|_, next| next) }),
+				},
+				Engine.const([ListRow({ key: "r0", cells: [{ text: "$12.50" }] })]),
+			),
+		),
+	)
+	mono_wire = collections_mount_wire_bytes(
+		|| Engine.state(
+			NoSelection,
+			|sel| FluentCollections.list_view(
+				{
+					label: Engine.const("Monospace font"),
+					columns: [{ key: "amt", heading: "Amount", width: FitContent, align: End, numerals: Tabular, font: Monospace }],
+					selection: SingleSelect({ selected: sel.signal(), on_select: sel.set_value(|_, next| next) }),
+				},
+				Engine.const([ListRow({ key: "r0", cells: [{ text: "$12.50" }] })]),
+			),
+		),
+	)
+	pkg_wire = collections_mount_wire_bytes(
+		|| Engine.state(
+			NoSelection,
+			|sel| FluentCollections.list_view(
+				{
+					label: Engine.const("Packaged table font"),
+					cell_font: PackagedFont({ asset: "fonts/FiraCode-Regular.ttf", family: "Fira Code" }),
+					columns: [
+						{ key: "name", heading: "Name", width: Fill },
+						{ key: "amt", heading: "Amount", width: FitContent, align: End, numerals: Tabular },
+					],
+					selection: SingleSelect({ selected: sel.signal(), on_select: sel.set_value(|_, next| next) }),
+				},
+				Engine.const([ListRow({ key: "r0", cells: [{ text: "Alpha" }, { text: "12.50" }] })]),
+			),
+		),
+	)
+	default_text = Str.from_utf8_lossy(default_wire)
+	mono_text = Str.from_utf8_lossy(mono_wire)
+	pkg_text = Str.from_utf8_lossy(pkg_wire)
+
+	resolve_cell_font(Inherit, Monospace) == Monospace
+		and resolve_cell_font(Default, Monospace) == Default
+		and !default_text.contains("monospace")
+		and default_text.contains("caption-strong")
+		and mono_text.contains("monospace")
+		and mono_text.contains("caption-strong")
+		and pkg_text.contains("fonts/FiraCode-Regular.ttf")
+		and pkg_text.contains("Fira Code")
+		and pkg_text.contains("caption-strong")
 }

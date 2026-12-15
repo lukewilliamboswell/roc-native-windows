@@ -380,12 +380,14 @@ fn pan_hits_the_cache_and_rest_rerasterizes_crisp() {
 }
 
 #[test]
-fn zoom_scales_the_cache_within_a_bucket_and_misses_across() {
+fn zoom_scales_the_cache_across_live_motion_and_refreshes_past_bound() {
     let mut scene = chart(&Chart::default());
     let mut r = SceneRenderer::new(160, 120);
     r.render_damage_bgra(&mut scene, 160, 120);
     scene.clear_damage();
 
+    // Live zoom-in within the 4x live ratio envelope reuses Scaled even across
+    // a 2x bucket boundary (1.0 -> 1.3 -> 2.21).
     zoom(&mut scene, ViewportPhase::Begin, 1.0);
     zoom(&mut scene, ViewportPhase::Update, 1.3);
     let d = r.render_damage_bgra(&mut scene, 160, 120);
@@ -396,11 +398,12 @@ fn zoom_scales_the_cache_within_a_bucket_and_misses_across() {
     );
     scene.clear_damage();
 
-    // 1.3 * 1.7 = 2.21: the next 2x bucket.
+    // 1.3 * 1.7 = 2.21: crosses the 2x bucket, still within 4x of cached 1.0x.
     zoom(&mut scene, ViewportPhase::Update, 1.7);
     let d = r.render_damage_bgra(&mut scene, 160, 120);
-    assert_eq!((d.layer_cache_hits, d.layer_cache_misses), (0, 1));
+    assert_eq!((d.layer_cache_hits, d.layer_cache_misses), (1, 0));
     let decision = r.layer_cache_decision(CANVAS).expect("cached");
+    assert_eq!(decision.composite, Some(CacheComposite::Scaled));
     assert_eq!(
         (
             decision.current.scale_x_bucket,
@@ -416,10 +419,179 @@ fn zoom_scales_the_cache_within_a_bucket_and_misses_across() {
     );
     scene.clear_damage();
 
-    // Zooming out within the bucket would expose uncached edges: miss.
-    zoom(&mut scene, ViewportPhase::Update, 0.95);
+    // Exceeding the 4x live ratio bound (2.21 * 2.0 = 4.42 > 4.0) refreshes once.
+    zoom(&mut scene, ViewportPhase::Update, 2.0);
     let d = r.render_damage_bgra(&mut scene, 160, 120);
     assert_eq!((d.layer_cache_hits, d.layer_cache_misses), (0, 1));
+    scene.clear_damage();
+
+    // Zooming OUT while live hits Scaled (no per-frame re-raster stall) and
+    // fills exposed margins from the retained 1.0x base snapshot.
+    zoom(&mut scene, ViewportPhase::Update, 0.5);
+    let d = r.render_damage_bgra(&mut scene, 160, 120);
+    assert_eq!((d.layer_cache_hits, d.layer_cache_misses), (1, 0));
+    assert_eq!(
+        r.layer_cache_decision(CANVAS).expect("cached").composite,
+        Some(CacheComposite::Scaled)
+    );
+    scene.clear_damage();
+
+    // Settling at rest re-rasterizes crisp and matches uncached rendering.
+    zoom(&mut scene, ViewportPhase::End, 1.0);
+    let d = r.render_damage_bgra(&mut scene, 160, 120);
+    assert_eq!((d.layer_cache_hits, d.layer_cache_misses), (0, 1));
+    let (w, _, bgra) = r.bgra_frame().expect("retained");
+    let mut plain = chart(&Chart {
+        cache: false,
+        ..Chart::default()
+    });
+    let v = scene.node(CANVAS).expect("canvas").live_viewport();
+    plain.set_attr(
+        CANVAS,
+        "canvas-viewport",
+        &format!("{},{},{},{}", v.tx, v.ty, v.scale_x, v.scale_y),
+    );
+    assert_eq!(
+        bgra,
+        plain.render_bgra_premul(w as u16, 120).pixels.as_slice()
+    );
+}
+
+#[test]
+fn mixed_clips_stay_fixed_during_live_zoom_out() {
+    let mut scene = Scene::new();
+    scene.create_node(CANVAS, NodeKind::Canvas);
+    set_all(
+        &mut scene,
+        CANVAS,
+        &[
+            ("layout-w", "160"),
+            ("layout-h", "120"),
+            ("canvas-world", "0,0,160,120"),
+            ("canvas-interaction", "pan;zoom:1..8"),
+            ("canvas-cache", "auto"),
+        ],
+    );
+    for (layer, clip, fill) in [
+        (BARS, "30,20,100,80", "#FF0000FF"),
+        (LINE, "10,10,12,12", "#00FF00FF"),
+    ] {
+        scene.create_node(layer, NodeKind::Layer);
+        set_all(
+            &mut scene,
+            layer,
+            &[
+                ("layer-kind", "rects"),
+                ("layer-x", "0"),
+                ("layer-y", "0"),
+                ("layer-w", "160"),
+                ("layer-h", "120"),
+                ("layer-fill", fill),
+                ("layer-clip", clip),
+            ],
+        );
+    }
+    scene.set_children(CANVAS, &[BARS, LINE]);
+    scene.set_root(Some(CANVAS));
+    scene.layout(160.0, 120.0, 1.0);
+    let mut r = SceneRenderer::new(160, 120);
+    scene.set_attr(CANVAS, "canvas-viewport", "-80,-60,2,2");
+    r.render_damage_bgra(&mut scene, 160, 120);
+    scene.clear_damage();
+
+    zoom(&mut scene, ViewportPhase::Begin, 1.0);
+    zoom(&mut scene, ViewportPhase::Update, 0.5);
+    let d = r.render_damage_bgra(&mut scene, 160, 120);
+    assert_eq!((d.layer_cache_hits, d.layer_cache_misses), (0, 1));
+    let (_, _, pixels) = r.bgra_frame().unwrap();
+    // A scaled composite leaves holes between the scaled red clip and the backdrop.
+    for x in [45, 115] {
+        assert_eq!(rgba_at(pixels, 160, x, 60), [0, 0, 255, 255]);
+    }
+    assert_eq!(rgba_at(pixels, 160, 15, 15), [0, 255, 0, 255]);
+    assert_eq!(rgba_at(pixels, 160, 15, 60)[3], 0);
+    scene.clear_damage();
+    zoom(&mut scene, ViewportPhase::End, 1.0);
+    let d = r.render_damage_bgra(&mut scene, 160, 120);
+    assert_eq!(d.layer_cache_hits, 1, "an exact hit at rest is safe");
+}
+
+#[test]
+fn zoom_out_backdrop_fills_exposed_margins_with_coarser_world_content() {
+    // Opaque green world background so exposed margins during live zoom-out
+    // from a settled 4x raster show the retained 1x green backdrop instead of
+    // transparent/canvas-white margins.
+    let mut scene = Scene::new();
+    scene.create_node(CANVAS, NodeKind::Canvas);
+    set_all(
+        &mut scene,
+        CANVAS,
+        &[
+            ("layout-w", "160"),
+            ("layout-h", "120"),
+            ("fill", "#FFFFFFFF"),
+            ("canvas-world", "0,0,10,10"),
+            ("canvas-fit", "fill"),
+            ("canvas-interaction", "pan;zoom:1..8"),
+            ("canvas-cache", "auto"),
+        ],
+    );
+    scene.create_node(BARS, NodeKind::Layer);
+    set_all(
+        &mut scene,
+        BARS,
+        &[
+            ("layer-kind", "rects"),
+            ("layer-x", "0"),
+            ("layer-y", "0"),
+            ("layer-w", "10"),
+            ("layer-h", "10"),
+            ("layer-fill", "#00AA44FF"),
+        ],
+    );
+    scene.set_children(CANVAS, &[BARS]);
+    scene.set_root(Some(CANVAS));
+    scene.layout(160.0, 120.0, 1.0);
+
+    let mut r = SceneRenderer::new(160, 120);
+    // Initial settled paint at 1x populates the base snapshot.
+    r.render_damage_bgra(&mut scene, 160, 120);
+    scene.clear_damage();
+
+    // Settle at 4x centered (rest-view world is 0..10, so center (5, 5) maps to
+    // 5*4 - 15 = 5, showing world 3.75..6.25).
+    scene.set_attr(CANVAS, "canvas-viewport", "-15,-15,4,4");
+    r.render_damage_bgra(&mut scene, 160, 120);
+    scene.clear_damage();
+
+    // Live zoom-out from 4x to 2x shrinks the 4x raster to the central 80x60
+    // rect (40..120, 30..90); outer corner pixel (8, 8) must still be green
+    // from the retained 1x base snapshot, not white canvas background.
+    zoom(&mut scene, ViewportPhase::Begin, 1.0);
+    zoom(&mut scene, ViewportPhase::Update, 0.5);
+    let d = r.render_damage_bgra(&mut scene, 160, 120);
+    assert_eq!((d.layer_cache_hits, d.layer_cache_misses), (1, 0));
+    let (w, _, bgra) = r.bgra_frame().expect("retained");
+    // BGRA for #00AA44FF is [0x44, 0xAA, 0x00, 0xFF].
+    assert_eq!(rgba_at(bgra, w as usize, 8, 8), [0x44, 0xAA, 0x00, 0xFF]);
+
+    // If content changes while zoomed in (e.g. LOD layers appear at 4x),
+    // settling at 4x discards the stale 1x base; the next live zoom-out must
+    // lazily populate a fresh 1x rest backdrop with the NEW color (#2266DDFF)
+    // so exposed margins never flash blank or stale pixels.
+    zoom(&mut scene, ViewportPhase::End, 1.0);
+    scene.set_attr(CANVAS, "canvas-viewport", "-15,-15,4,4");
+    scene.set_attr(BARS, "layer-fill", "#2266DDFF");
+    r.render_damage_bgra(&mut scene, 160, 120);
+    scene.clear_damage();
+
+    zoom(&mut scene, ViewportPhase::Begin, 1.0);
+    zoom(&mut scene, ViewportPhase::Update, 0.5);
+    let d = r.render_damage_bgra(&mut scene, 160, 120);
+    assert_eq!((d.layer_cache_hits, d.layer_cache_misses), (1, 0));
+    let (w, _, bgra) = r.bgra_frame().expect("retained");
+    // BGRA for #2266DDFF is [0xDD, 0x66, 0x22, 0xFF].
+    assert_eq!(rgba_at(bgra, w as usize, 8, 8), [0xDD, 0x66, 0x22, 0xFF]);
 }
 
 #[test]

@@ -47,8 +47,47 @@ type ErrmsgFn = unsafe extern "system" fn(Raw) -> *const c_char;
 type BusyTimeoutFn = unsafe extern "system" fn(Raw, c_int) -> c_int;
 type LastInsertRowidFn = unsafe extern "system" fn(Raw) -> i64;
 
-/// The SQLite entry points the observatory uses.
+type Authorizer = unsafe extern "system" fn(
+    Raw,
+    c_int,
+    *const c_char,
+    *const c_char,
+    *const c_char,
+    *const c_char,
+) -> c_int;
+type BindBlob64Fn = unsafe extern "system" fn(Raw, c_int, *const c_void, u64, isize) -> c_int;
+type BindParameterCountFn = unsafe extern "system" fn(Raw) -> c_int;
+type ColumnCountFn = unsafe extern "system" fn(Raw) -> c_int;
+type ColumnNameFn = unsafe extern "system" fn(Raw, c_int) -> *const c_char;
+type ColumnBlobFn = unsafe extern "system" fn(Raw, c_int) -> *const c_void;
+type ColumnDoubleFn = unsafe extern "system" fn(Raw, c_int) -> f64;
+type ChangesFn = unsafe extern "system" fn(Raw) -> c_int;
+type TotalChangesFn = unsafe extern "system" fn(Raw) -> c_int;
+type GetAutocommitFn = unsafe extern "system" fn(Raw) -> c_int;
+type InterruptFn = unsafe extern "system" fn(Raw);
+type StmtReadonlyFn = unsafe extern "system" fn(Raw) -> c_int;
+type SetAuthorizerFn = unsafe extern "system" fn(Raw, Option<Authorizer>, Raw) -> c_int;
+type ProgressHandlerFn =
+    unsafe extern "system" fn(Raw, c_int, unsafe extern "system" fn(Raw) -> c_int, Raw);
+type LimitFn = unsafe extern "system" fn(Raw, c_int, c_int) -> c_int;
+
+/// Shared by the recorder and opt-in worker databases.
 struct Api {
+    bind_blob64: BindBlob64Fn,
+    bind_parameter_count: BindParameterCountFn,
+    column_count: ColumnCountFn,
+    column_name: ColumnNameFn,
+    column_blob: ColumnBlobFn,
+    column_double: ColumnDoubleFn,
+    changes: ChangesFn,
+    total_changes: TotalChangesFn,
+    get_autocommit: GetAutocommitFn,
+    interrupt: InterruptFn,
+    stmt_readonly: StmtReadonlyFn,
+    set_authorizer: SetAuthorizerFn,
+    progress_handler: ProgressHandlerFn,
+    limit: LimitFn,
+
     open_v2: OpenV2Fn,
     close_v2: CloseV2Fn,
     exec: ExecFn,
@@ -111,6 +150,21 @@ fn load() -> Result<Api, String> {
         }};
     }
     Ok(Api {
+        bind_blob64: bind!("sqlite3_bind_blob64" as BindBlob64Fn),
+        bind_parameter_count: bind!("sqlite3_bind_parameter_count" as BindParameterCountFn),
+        column_count: bind!("sqlite3_column_count" as ColumnCountFn),
+        column_name: bind!("sqlite3_column_name" as ColumnNameFn),
+        column_blob: bind!("sqlite3_column_blob" as ColumnBlobFn),
+        column_double: bind!("sqlite3_column_double" as ColumnDoubleFn),
+        changes: bind!("sqlite3_changes" as ChangesFn),
+        total_changes: bind!("sqlite3_total_changes" as TotalChangesFn),
+        get_autocommit: bind!("sqlite3_get_autocommit" as GetAutocommitFn),
+        interrupt: bind!("sqlite3_interrupt" as InterruptFn),
+        stmt_readonly: bind!("sqlite3_stmt_readonly" as StmtReadonlyFn),
+        set_authorizer: bind!("sqlite3_set_authorizer" as SetAuthorizerFn),
+        progress_handler: bind!("sqlite3_progress_handler" as ProgressHandlerFn),
+        limit: bind!("sqlite3_limit" as LimitFn),
+
         open_v2: bind!("sqlite3_open_v2" as OpenV2Fn),
         close_v2: bind!("sqlite3_close_v2" as CloseV2Fn),
         exec: bind!("sqlite3_exec" as ExecFn),
@@ -189,27 +243,31 @@ impl Db {
     }
 
     pub(crate) fn prepare(&self, sql: &str) -> Result<Stmt, String> {
+        self.prepare_one(sql).map(|(statement, _)| statement)
+    }
+
+    fn prepare_one<'a>(&self, sql: &'a str) -> Result<(Stmt, &'a str), String> {
+        let mut tail = std::ptr::null();
         let len = c_int::try_from(sql.len()).map_err(|_| "SQL too long".to_string())?;
         let mut raw = std::ptr::null_mut();
         // SAFETY: The SQL pointer and length describe a live string, and
         // raw is a live out pointer.
         let code = unsafe {
-            (self.api.prepare_v2)(
-                self.raw,
-                sql.as_ptr().cast(),
-                len,
-                &mut raw,
-                std::ptr::null_mut(),
-            )
+            (self.api.prepare_v2)(self.raw, sql.as_ptr().cast(), len, &mut raw, &mut tail)
         };
         if code != OK || raw.is_null() {
             return Err(format!("prepare {}: {}", first_line(sql), self.error()));
         }
-        Ok(Stmt {
-            raw,
-            db: self.raw,
-            api: self.api,
-        })
+        // SAFETY: prepare_v2 returns a pointer into the supplied SQL.
+        let used = unsafe { tail.cast::<u8>().offset_from(sql.as_ptr()) } as usize;
+        Ok((
+            Stmt {
+                raw,
+                db: self.raw,
+                api: self.api,
+            },
+            &sql[used..],
+        ))
     }
 
     pub(crate) fn busy_timeout(&self, ms: i32) {
@@ -389,6 +447,9 @@ impl Drop for Stmt {
         unsafe { (self.api.finalize)(self.raw) };
     }
 }
+
+mod worker;
+pub(crate) use worker::{Connection, Value};
 
 fn first_line(sql: &str) -> &str {
     sql.trim_start().lines().next().unwrap_or("")

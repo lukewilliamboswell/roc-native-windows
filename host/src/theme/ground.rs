@@ -6,7 +6,7 @@ use crate::raster::Pixels;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ptr::null_mut;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use windows_sys::Win32::Foundation::{COLORREF, HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Dwm::{
     DWMSBT_AUTO, DWMWA_SYSTEMBACKDROP_TYPE, DwmExtendFrameIntoClientArea,
@@ -40,10 +40,13 @@ struct Image {
     bits: *const u32,
     width: i32,
     height: i32,
+    /// Only translucent shaders need their original pixels to blend again
+    /// when the palette behind them changes without a new shader bake.
+    translucent: Option<Arc<Pixels>>,
 }
 
 impl Image {
-    fn new(pixels: &Pixels, behind: COLORREF) -> Option<Self> {
+    fn new(pixels: Arc<Pixels>, behind: COLORREF) -> Option<Self> {
         let (width, height) = (pixels.width as i32, pixels.height as i32);
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -72,6 +75,7 @@ impl Image {
             }
             let target = std::slice::from_raw_parts_mut(bits.cast::<u8>(), pixels.bgra.len());
             let [red, green, blue, _] = behind.to_le_bytes();
+            let mut translucent = false;
             for (out, pixel) in target
                 .as_chunks_mut::<4>()
                 .0
@@ -79,6 +83,7 @@ impl Image {
                 .zip(pixels.bgra.as_chunks::<4>().0)
             {
                 let open = 255 - u32::from(pixel[3]);
+                translucent |= open != 0;
                 let under = |channel: u8, own: u8| {
                     (u32::from(own) + (u32::from(channel) * open + 127) / 255).min(255) as u8
                 };
@@ -97,6 +102,7 @@ impl Image {
                 bits: bits.cast::<u32>().cast_const(),
                 width,
                 height,
+                translucent: translucent.then_some(pixels),
             })
         }
     }
@@ -177,8 +183,10 @@ pub(crate) fn apply(window: HWND, ground: Option<(Material, COLORREF)>) -> bool 
                 key,
                 image: None,
             });
-            if entry.material != material || entry.key != key {
+            if entry.material != material {
                 entry.image = None;
+            } else if let Some(source) = entry.image.as_ref().and_then(|i| i.translucent.as_ref()) {
+                entry.image = Image::new(Arc::clone(source), key);
             }
             entry.material = material;
             entry.key = key;
@@ -187,14 +195,24 @@ pub(crate) fn apply(window: HWND, ground: Option<(Material, COLORREF)>) -> bool 
             grounds.remove(&(window as usize));
         }
     });
+    // The scene will present the new palette. Resetting an unchanged DWM
+    // material or erasing the frame here exposes a blank surface in between.
+    if previous.map(|(material, _)| material) == ground.map(|(material, _)| material) {
+        return true;
+    }
     let was_system = previous.is_some_and(|(material, _)| material.system());
     if let Some(kind) = ground.and_then(|(material, _)| material.dwm_type()) {
         crate::native::dwm_set_dword(window, DWMWA_SYSTEMBACKDROP_TYPE as u32, kind);
-        extend_frame(window, -1);
+        if !was_system {
+            extend_frame(window, -1);
+        }
     } else if was_system {
         crate::native::dwm_set_dword(window, DWMWA_SYSTEMBACKDROP_TYPE as u32, DWMSBT_AUTO as u32);
         extend_frame(window, 0);
     }
+    // This one frame redraw belongs to the material switch. Neither
+    // palette changes nor shader parameter updates need this allowance.
+    crate::work::count(crate::work::Op::RedrawMaterial);
     crate::native::redraw(
         window,
         RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
@@ -219,7 +237,7 @@ pub(crate) fn forget(window: HWND) {
 }
 
 /// Store a newly baked window shader backdrop, or clear it when baking failed.
-pub(crate) fn set_image(window: HWND, pixels: Option<&Pixels>) {
+pub(crate) fn set_image(window: HWND, pixels: Option<Arc<Pixels>>) {
     let changed = GROUNDS.with_borrow_mut(|grounds| {
         let Some(ground) = grounds.get_mut(&(window as usize)) else {
             return false;
@@ -405,6 +423,48 @@ mod tests {
     }
 
     #[test]
+    fn palette_change_keeps_the_dwm_material_and_avoids_frame_erase() {
+        use crate::work::{Op, measure};
+        crate::window::register_test_class();
+        let window = crate::window::create_window("palette-switch").unwrap();
+        for material in [Material::Mica, Material::MicaAlt, Material::Acrylic] {
+            let (_, switch) = measure(|| apply(window.0, Some((material, 0x00F3_F3F3))));
+            assert_eq!(switch.get(Op::DwmSet), 1);
+            let palette = Some((material, 0x00FB_F3F4));
+            let (changed, work) = measure(|| apply(window.0, palette));
+            assert!(changed);
+            assert_eq!(current(window.0), palette);
+            assert!(!apply(window.0, palette));
+            work.at_most(&[(Op::DwmSet, 0), (Op::Redraw, 0)]);
+        }
+        let (_, exit) = measure(|| apply(window.0, None));
+        assert_eq!(exit.get(Op::DwmSet), 1);
+    }
+
+    #[test]
+    fn translucent_shader_blends_against_the_new_palette_without_a_rebake() {
+        crate::window::register_test_class();
+        let window = crate::window::create_window("shader-palette").unwrap();
+        let pixels = Arc::new(Pixels {
+            width: 1,
+            height: 1,
+            bgra: vec![10, 20, 30, 128],
+        });
+        apply(window.0, Some((Material::Shader, 0)));
+        set_image(window.0, Some(pixels));
+        for (key, expected) in [(0x00FF_FFFF, [137, 147, 157, 255]), (0, [10, 20, 30, 255])] {
+            assert!(apply(window.0, Some((Material::Shader, key))));
+            assert_eq!(
+                child_backdrop(window.0, 1, 1),
+                Some(ChildBackdrop::Baked(vec![u32::from_le_bytes(expected)]))
+            );
+        }
+        apply(window.0, Some((Material::Mica, 0)));
+        assert!(!baked(window.0));
+        forget(window.0);
+    }
+
+    #[test]
     fn child_backdrop_resolves_baked_shader_and_solid_fallback() {
         crate::window::register_test_class();
         let window = crate::window::create_window("window-backdrop").unwrap();
@@ -426,7 +486,10 @@ mod tests {
             height: 16,
             bgra: [0x20u8, 0x60, 0xD0, 0xFF].repeat(16 * 16),
         };
-        set_image(window.0, Some(&baked));
+        let opaque = Arc::new(baked);
+        set_image(window.0, Some(Arc::clone(&opaque)));
+        assert_eq!(Arc::strong_count(&opaque), 1);
+        assert!(apply(window.0, Some((Material::Shader, 0x0020_2020))));
 
         let expected_px = u32::from_le_bytes([0x20, 0x60, 0xD0, 0xFF]);
         assert_eq!(

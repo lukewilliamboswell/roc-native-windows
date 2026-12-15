@@ -1,3 +1,4 @@
+import FixedPoint
 import Engine exposing [Elem, HandlerOf, Signal]
 import FluentControls
 import FluentOverlays
@@ -11,148 +12,8 @@ import System
 ## arithmetic expression evaluation (`+`, `-`, `*`, `/`, parens).
 FormsNumber := [].{
 
-	## Rounding strategy for exact `Decimal` rescaling, multiplication, and division.
-	RoundingMode : [HalfEven, HalfUp, Truncate]
-
-	## Exact fixed-point decimal stored as `unscaled * 10^(-scale)` with `scale` in `0..=18`.
-	Decimal := { unscaled : I128, scale : U8 }.{
-
-		## Construct a `Decimal` from an `I64` integer scaled to `scale` decimal places (`0..=18`).
-		from_i64 : I64, U8 -> Decimal
-		from_i64 = |n, scale| {
-			s = scale.min(18)
-			Decimal.{ unscaled: n.to_i128() * pow10_i128(s), scale: s }
-		}
-
-		## Construct a `Decimal` from raw `unscaled` mantissa and `scale` (`0..=18`).
-		from_parts : { unscaled : I128, scale : U8 } -> Try(Decimal, [ScaleOutOfRange])
-		from_parts = |{ unscaled, scale }|
-			if scale > 18 {
-				Err(ScaleOutOfRange)
-			} else {
-				Ok(Decimal.{ unscaled, scale })
-			}
-
-		## Rescale a `Decimal` to `target_scale` (`0..=18`) with checked overflow and rounding.
-		rescale : Decimal, U8, RoundingMode -> Try(Decimal, [Overflow, ScaleOutOfRange])
-		rescale = |d, target_scale, mode| {
-			if target_scale > 18 {
-				return Err(ScaleOutOfRange)
-			}
-			if target_scale == d.scale {
-				return Ok(d)
-			}
-			if target_scale > d.scale {
-				factor = pow10_i128(target_scale - d.scale)
-				scaled = checked_mul_i128(d.unscaled, factor) ? |_| Overflow
-				Ok(Decimal.{ unscaled: scaled, scale: target_scale })
-			} else {
-				divisor = pow10_i128(d.scale - target_scale)
-				rounded = div_round_i128(d.unscaled, divisor, mode)
-				Ok(Decimal.{ unscaled: rounded, scale: target_scale })
-			}
-		}
-
-		## Exact checked addition, aligning to `max(a.scale, b.scale)`.
-		add : Decimal, Decimal -> Try(Decimal, [Overflow])
-		add = |a, b| {
-			target = a.scale.max(b.scale)
-			(ua, ub) = align_pair(a, b, target)?
-			sum = checked_add_i128(ua, ub)?
-			Ok(Decimal.{ unscaled: sum, scale: target })
-		}
-
-		## Exact checked subtraction, aligning to `max(a.scale, b.scale)`.
-		sub : Decimal, Decimal -> Try(Decimal, [Overflow])
-		sub = |a, b| {
-			target = a.scale.max(b.scale)
-			(ua, ub) = align_pair(a, b, target)?
-			diff = checked_sub_i128(ua, ub)?
-			Ok(Decimal.{ unscaled: diff, scale: target })
-		}
-
-		## Exact checked multiplication, rounding to `max(a.scale, b.scale)` if combined scale exceeds 18.
-		mul : Decimal, Decimal, RoundingMode -> Try(Decimal, [Overflow])
-		mul = |a, b, mode| {
-			prod = checked_mul_i128(a.unscaled, b.unscaled)?
-			combined_u16 = a.scale.to_u16() + b.scale.to_u16()
-			if combined_u16 <= 18 {
-				Ok(Decimal.{ unscaled: prod, scale: combined_u16.to_u8_wrap() })
-			} else {
-				drop = (combined_u16 - 18).to_u8_wrap()
-				divisor = pow10_i128(drop)
-				Ok(Decimal.{ unscaled: div_round_i128(prod, divisor, mode), scale: 18 })
-			}
-		}
-
-		## Exact checked division producing `target_scale` decimal places (`0..=18`).
-		div : Decimal, Decimal, U8, RoundingMode -> Try(Decimal, [DivisionByZero, Overflow, ScaleOutOfRange])
-		div = |a, b, target_scale, mode| {
-			if target_scale > 18 {
-				return Err(ScaleOutOfRange)
-			}
-			if b.unscaled == 0 {
-				return Err(DivisionByZero)
-			}
-			# Result mantissa = a.unscaled * 10^(target_scale + b.scale - a.scale) / b.unscaled
-			shift = target_scale.to_i32() + b.scale.to_i32() - a.scale.to_i32()
-			if shift >= 0 {
-				if shift > 36 {
-					return Err(Overflow)
-				}
-				num = scale_up_i128(a.unscaled, shift.to_u8_wrap()) ? |_| Overflow
-				Ok(Decimal.{ unscaled: div_round_i128(num, b.unscaled, mode), scale: target_scale })
-			} else {
-				den_shift = (0 - shift).to_u8_wrap()
-				if den_shift > 36 {
-					return Ok(Decimal.{ unscaled: 0, scale: target_scale })
-				}
-				den = scale_up_i128(b.unscaled, den_shift) ? |_| Overflow
-				Ok(Decimal.{ unscaled: div_round_i128(a.unscaled, den, mode), scale: target_scale })
-			}
-		}
-
-		## Numerical comparison aligning scales safely.
-		compare : Decimal, Decimal -> [Lt, Eq, Gt]
-		compare = |a, b| {
-			target = a.scale.max(b.scale)
-			match align_pair(a, b, target) {
-				Ok((ua, ub)) =>
-					if ua < ub {
-						Lt
-					} else if ua > ub {
-						Gt
-					} else {
-						Eq
-					}
-				Err(_) => {
-					fa = a.to_f64()
-					fb = b.to_f64()
-					if fa < fb {
-						Lt
-					} else if fa > fb {
-						Gt
-					} else {
-						Eq
-					}
-				}
-			}
-		}
-
-		## Canonical ASCII decimal string (e.g. `"-1234.50"`).
-		to_canonical_str : Decimal -> Str
-		to_canonical_str = |d| format_canonical_decimal(d.unscaled, d.scale)
-
-		## Approximate conversion to `F64` for UIA `RangeValue` attributes.
-		to_f64 : Decimal -> F64
-		to_f64 = |d| {
-			# Convert via canonical string or safe division to preserve full F64 precision.
-			F64.from_str(d.to_canonical_str()) ?? 0.0
-		}
-
-		is_eq : Decimal, Decimal -> Bool
-		is_eq = |a, b| a.unscaled == b.unscaled and a.scale == b.scale
-	}
+	RoundingMode : FixedPoint.RoundingMode
+	Decimal : FixedPoint.Decimal
 
 	## Static numeric domain of a `NumberBox`.
 	NumberKind : [
@@ -323,8 +184,7 @@ FormsNumber := [].{
 	format_number = |value, fmt, locale| {
 		(neg, int_digits, frac_digits) = match fmt {
 			Percent(UnitFraction) => {
-				scaled = multiply_for_percent(value)
-				number_parts(scaled)
+				percent_parts(value)
 			}
 			_ => number_parts(value)
 		}
@@ -366,42 +226,7 @@ FormsNumber := [].{
 
 	## Parse a single locale-formatted decimal literal (no arithmetic operators).
 	parse_decimal_str : Str, LocaleNumberSpec -> Try(Decimal, NumberParseError)
-	parse_decimal_str = |raw, locale| {
-		trimmed = raw.trim()
-		if trimmed.is_empty() {
-			return Err(Empty)
-		}
-		(is_neg, body) = strip_sign(trimmed, locale.minus_sign)
-		cleaned = strip_grouping(body, locale.group_sep)
-		if cleaned.is_empty() {
-			return Err(SyntaxError)
-		}
-		parts = if locale.decimal_sep.is_empty() {
-			[cleaned]
-		} else {
-			cleaned.split_on(locale.decimal_sep)
-		}
-		(int_part, frac_part) = match parts {
-			[i] => (i, "")
-			[i, f] => (i, f)
-			_ => return Err(SyntaxError)
-		}
-		if (int_part.is_empty() and frac_part.is_empty()) or !all_ascii_digits(int_part) or !all_ascii_digits(frac_part) {
-			return Err(SyntaxError)
-		}
-		frac_len = frac_part.count_utf8_bytes()
-		if frac_len > 18 {
-			return Err(Overflow)
-		}
-		combined = "${int_part}${frac_part}"
-		mag = parse_positive_i128(combined)?
-		unscaled = if is_neg {
-			if (mag == 0) 0 else checked_neg_i128(mag)?
-		} else {
-			mag
-		}
-		Ok(Decimal.{ unscaled, scale: frac_len.to_u8_wrap() })
-	}
+	parse_decimal_str = |raw, locale| parse_literal(raw, locale, 0)
 
 	## Bounded recursive-descent arithmetic expression evaluator (`+`, `-`, `*`, `/`, parens).
 	## Enforces max token count (`128`) and max recursion depth (`32`) with exact `Decimal` math.
@@ -425,30 +250,22 @@ FormsNumber := [].{
 		if trimmed.is_empty() {
 			return Err(Empty)
 		}
-		(accounting_neg, stripped_raw) = strip_format_affixes(trimmed, fmt, locale)
+		stripped_raw = strip_format_affixes(trimmed, fmt, locale)?
 		if stripped_raw.is_empty() {
 			return Err(Empty)
 		}
-		parsed_dec = if accepts_expression {
-			FormsNumber.eval_expression_decimal(stripped_raw, locale)?
-		} else {
-			FormsNumber.parse_decimal_str(stripped_raw, locale)?
+		shift : U8
+		shift = match fmt {
+			Percent(UnitFraction) => 2
+			_ => 0
 		}
-		signed_dec = if accounting_neg {
-			neg_u = checked_neg_i128(parsed_dec.unscaled)?
-			Decimal.{ unscaled: neg_u, scale: parsed_dec.scale }
-		} else {
-			parsed_dec
-		}
-		adjusted = match fmt {
-			Percent(UnitFraction) => {
-				target_s = (signed_dec.scale.to_u16() + 2).min(18).to_u8_wrap()
-				signed_dec.div(Decimal.from_i64(100, 0), target_s, HalfEven) ? |e| match e {
-					DivisionByZero => DivisionByZero
-					Overflow | ScaleOutOfRange => Overflow
-				}
+		adjusted = match parse_literal(stripped_raw, locale, shift) {
+			Ok(value) => value
+			Err(SyntaxError) if accepts_expression => {
+				value = FormsNumber.eval_expression_decimal(stripped_raw, locale)?
+				shift_decimal(value, shift)?
 			}
-			_ => signed_dec
+			Err(e) => return Err(e)
 		}
 		convert_decimal_to_kind(adjusted, kind)
 	}
@@ -1027,173 +844,17 @@ FormsNumber := [].{
 
 # --- Private Decimal & Expression Implementation ---
 
-i128_max : I128
-i128_max = 170141183460469231731687303715884105727
-
-i128_min : I128
-i128_min = -170141183460469231731687303715884105728
-
 i64_max_128 : I128
 i64_max_128 = 9223372036854775807
 
 i64_min_128 : I128
 i64_min_128 = -9223372036854775808
 
-pow10_i128 : U8 -> I128
-pow10_i128 = |exp| {
-	var $acc = 1.I128
-	var $i = 0.U8
-	while $i < exp {
-		$acc = $acc * 10
-		$i = $i + 1
-	}
-	$acc
-}
+i128_min : I128
+i128_min = -170141183460469231731687303715884105728
 
 checked_neg_i128 : I128 -> Try(I128, [Overflow])
 checked_neg_i128 = |x| if (x == i128_min) Err(Overflow) else Ok(0 - x)
-
-checked_add_i128 : I128, I128 -> Try(I128, [Overflow])
-checked_add_i128 = |a, b|
-	if b > 0 and a > i128_max - b {
-		Err(Overflow)
-	} else if b < 0 and a < i128_min - b {
-		Err(Overflow)
-	} else {
-		Ok(a + b)
-	}
-
-checked_sub_i128 : I128, I128 -> Try(I128, [Overflow])
-checked_sub_i128 = |a, b|
-	if b < 0 and a > i128_max + b {
-		Err(Overflow)
-	} else if b > 0 and a < i128_min + b {
-		Err(Overflow)
-	} else {
-		Ok(a - b)
-	}
-
-checked_mul_i128 : I128, I128 -> Try(I128, [Overflow])
-checked_mul_i128 = |a, b| {
-	if a == 0 or b == 0 {
-		return Ok(0)
-	}
-	if (a == -1 and b == i128_min) or (b == -1 and a == i128_min) {
-		return Err(Overflow)
-	}
-	if a == i128_min or b == i128_min {
-		if (a == 1) return Ok(b)
-		if (b == 1) return Ok(a)
-		return Err(Overflow)
-	}
-	abs_a = if (a < 0) 0 - a else a
-	abs_b = if (b < 0) 0 - b else b
-	if abs_a > i128_max // abs_b {
-		Err(Overflow)
-	} else {
-		Ok(a * b)
-	}
-}
-
-scale_up_i128 : I128, U8 -> Try(I128, [Overflow])
-scale_up_i128 = |x, digits| {
-	var $val = x
-	var $i = 0.U8
-	while $i < digits {
-		$val = checked_mul_i128($val, 10)?
-		$i = $i + 1
-	}
-	Ok($val)
-}
-
-div_round_i128 : I128, I128, FormsNumber.RoundingMode -> I128
-div_round_i128 = |num, den, mode| {
-	q = num // den
-	r = num % den
-	if r == 0 or mode == Truncate {
-		return q
-	}
-	neg_res = (num < 0) != (den < 0)
-	abs_r = if (r < 0) 0 - r else r
-	abs_d = if (den < 0) 0 - den else den
-	# Compare 2 * abs_r vs abs_d without overflow: abs_r >= abs_d - abs_r
-	cmp = if abs_r > abs_d - abs_r {
-		Gt
-	} else if abs_r < abs_d - abs_r {
-		Lt
-	} else {
-		Eq
-	}
-	bump = match (mode, cmp) {
-		(_, Gt) => Bool.True
-		(_, Lt) => Bool.False
-		(HalfUp, Eq) => Bool.True
-		(HalfEven, Eq) => q % 2 != 0
-		(Truncate, Eq) => Bool.False
-	}
-	if !bump {
-		q
-	} else if neg_res {
-		q - 1
-	} else {
-		q + 1
-	}
-}
-
-align_pair : FormsNumber.Decimal, FormsNumber.Decimal, U8 -> Try((I128, I128), [Overflow])
-align_pair = |a, b, target| {
-	ua = if (target > a.scale) scale_up_i128(a.unscaled, target - a.scale)? else a.unscaled
-	ub = if (target > b.scale) scale_up_i128(b.unscaled, target - b.scale)? else b.unscaled
-	Ok((ua, ub))
-}
-
-format_canonical_decimal : I128, U8 -> Str
-format_canonical_decimal = |unscaled, scale| {
-	neg = unscaled < 0
-	digits = abs_i128_digits(unscaled)
-	sign = if (neg) "-" else ""
-	if scale == 0 {
-		"${sign}${digits}"
-	} else {
-		s_u64 = scale.to_u64()
-		len = digits.count_utf8_bytes()
-		if len <= s_u64 {
-			zeros = Str.repeat("0", s_u64 - len)
-			"${sign}0.${zeros}${digits}"
-		} else {
-			split_at = len - s_u64
-			bytes = digits.to_utf8()
-			int_str = Str.from_utf8(bytes.sublist({ start: 0, len: split_at })) ?? "0"
-			frac_str = Str.from_utf8(bytes.sublist({ start: split_at, len: s_u64 })) ?? ""
-			"${sign}${int_str}.${frac_str}"
-		}
-	}
-}
-
-abs_i128_digits : I128 -> Str
-abs_i128_digits = |n| {
-	if n == 0 {
-		return "0"
-	}
-	# Handle i128_min safely by peeling last digit before negating.
-	if n == i128_min {
-		return "170141183460469231731687303715884105728"
-	}
-	var $v = if (n < 0) 0 - n else n
-	var $rev = List.with_capacity(40)
-	while $v > 0 {
-		d = ($v % 10).to_u8_wrap()
-		$rev = $rev.append('0' + d)
-		$v = $v // 10
-	}
-	var $out = List.with_capacity($rev.len())
-	var $idx = $rev.len()
-	while $idx > 0 {
-		$idx = $idx - 1
-		$out = $out.append($rev.get($idx) ?? '0')
-	}
-	Str.from_utf8($out) ?? "0"
-}
 
 parse_windows_grouping : Str -> List(U8)
 parse_windows_grouping = |raw| {
@@ -1214,31 +875,38 @@ parse_windows_grouping = |raw| {
 	$sizes
 }
 
-multiply_for_percent : FormsNumber.NumberValue -> FormsNumber.NumberValue
-multiply_for_percent = |val| match val {
-	IntVal(i) => IntVal(i * 100)
-	FloatVal(f) => FloatVal(f * 100.0)
-	DecVal(d) =>
-		if d.scale >= 2 {
-			DecVal(FormsNumber.Decimal.{ unscaled: d.unscaled, scale: d.scale - 2 })
-		} else {
-			factor = pow10_i128(2 - d.scale)
-			DecVal(FormsNumber.Decimal.{ unscaled: d.unscaled * factor, scale: 0 })
-		}
+# Shift the decimal point in the display text so even the I128 limits fit.
+percent_parts : FormsNumber.NumberValue -> (Bool, Str, Str)
+percent_parts = |value| {
+	match value {
+		FloatVal(f) => return number_parts(FloatVal(f * 100.0))
+		_ => {}
+	}
+	(negative, whole, fraction) = number_parts(value)
+	digits = fraction.to_utf8()
+	shifted = Str.from_utf8(digits.concat(['0', '0']).take_first(2)) ?? crash "percent_parts: expected decimal digits"
+	tail = Str.from_utf8(digits.drop_first(2)) ?? crash "percent_parts: expected decimal digits"
+	prefix = if whole != "0" {
+		"${whole}${shifted}"
+	} else if shifted.starts_with("0") {
+		shifted.drop_prefix("0")
+	} else {
+		shifted
+	}
+	(negative, prefix, tail)
 }
 
 number_parts : FormsNumber.NumberValue -> (Bool, Str, Str)
 number_parts = |val| match val {
 	IntVal(i) =>
 		if i < 0 {
-			(Bool.True, abs_i128_digits(i.to_i128()), "")
+			(Bool.True, i.to_i128().abs().to_str(), "")
 		} else {
 			(Bool.False, i.to_str(), "")
 		}
 	DecVal(d) => {
 		neg = d.unscaled < 0
-		canon = format_canonical_decimal(if (neg) (if (d.unscaled == i128_min) d.unscaled else 0 - d.unscaled) else d.unscaled, d.scale)
-		clean = canon.drop_prefix("-")
+		clean = d.to_canonical_str().drop_prefix("-")
 		match clean.split_on(".") {
 			[i, f] => (neg, i, f)
 			_ => (neg, clean, "")
@@ -1357,21 +1025,60 @@ strip_grouping = |text, group_sep| {
 all_ascii_digits : Str -> Bool
 all_ascii_digits = |s| s.to_utf8().all(|b| b >= '0' and b <= '9')
 
-parse_positive_i128 : Str -> Try(I128, FormsNumber.NumberParseError)
-parse_positive_i128 = |digits| {
-	var $acc = 0.I128
-	for b in digits.to_utf8() {
-		if b < '0' or b > '9' {
-			return Err(SyntaxError)
-		}
-		d = (b - '0').to_i128()
-		mul10 = checked_mul_i128($acc, 10) ? |_| Overflow
-		$acc = checked_add_i128(mul10, d) ? |_| Overflow
+parse_literal : Str, FormsNumber.LocaleNumberSpec, U8 -> Try(FormsNumber.Decimal, FormsNumber.NumberParseError)
+parse_literal = |raw, locale, shift| {
+	trimmed = raw.trim()
+	if trimmed.is_empty() {
+		return Err(Empty)
 	}
-	Ok($acc)
+	(is_neg, body) = strip_sign(trimmed, locale.minus_sign)
+	cleaned = strip_grouping(body, locale.group_sep)
+	if cleaned.is_empty() {
+		return Err(SyntaxError)
+	}
+	parts = if locale.decimal_sep.is_empty() {
+		[cleaned]
+	} else {
+		cleaned.split_on(locale.decimal_sep)
+	}
+	(int_part, frac_part) = match parts {
+		[i] => (i, "")
+		[i, f] => (i, f)
+		_ => return Err(SyntaxError)
+	}
+	if (int_part.is_empty() and frac_part.is_empty()) or !all_ascii_digits(int_part) or !all_ascii_digits(frac_part) {
+		return Err(SyntaxError)
+	}
+	frac_len = frac_part.count_utf8_bytes()
+	if frac_len > 18 {
+		return Err(Overflow)
+	}
+	combined = "${int_part}${frac_part}"
+	# Displaying a percentage can append two zeros beyond the I128
+	# limit. Cancel them against the scale before reading the digits.
+	var $digits = combined
+	var $places = shift
+	while $places > 0 and $digits.count_utf8_bytes() > 1 and $digits.ends_with("0") {
+		$digits = $digits.drop_suffix("0")
+		$places = $places - 1
+	}
+	signed = if (is_neg) "-${$digits}" else $digits
+	unscaled = I128.from_str(signed) ? |_| Overflow
+	shift_decimal(FormsNumber.Decimal.{ unscaled, scale: frac_len.to_u8_wrap() }, $places)
 }
 
-strip_format_affixes : Str, FormsNumber.NumberFormat, FormsNumber.LocaleNumberSpec -> (Bool, Str)
+shift_decimal : FormsNumber.Decimal, U8 -> Try(FormsNumber.Decimal, [Overflow])
+shift_decimal = |value, places| {
+	limit = 18 - places
+	short = if value.scale > limit {
+		value.rescale(limit, HalfEven) ? |_| Overflow
+	} else {
+		value
+	}
+	Ok(FormsNumber.Decimal.{ unscaled: short.unscaled, scale: short.scale + places })
+}
+
+strip_format_affixes : Str, FormsNumber.NumberFormat, FormsNumber.LocaleNumberSpec -> Try(Str, [SyntaxError])
 strip_format_affixes = |trimmed, fmt, locale| {
 	var $neg = Bool.False
 	var $s = trimmed
@@ -1385,8 +1092,31 @@ strip_format_affixes = |trimmed, fmt, locale| {
 				LocaleCurrency => locale.currency_symbol
 				CustomSymbol(custom_s) => custom_s
 			}
+			# A sign can sit inside or outside the currency symbol.
+			minus = locale.minus_sign
+			trailing = [3, 6, 7, 10, 11, 13].contains(locale.currency_neg_pattern)
+			if !minus.is_empty() and $s.starts_with(minus) {
+				if $neg {
+					return Err(SyntaxError)
+				}
+				$neg = Bool.True
+				$s = $s.drop_prefix(minus).trim()
+			} else if trailing and !minus.is_empty() and $s.ends_with(minus) {
+				if $neg {
+					return Err(SyntaxError)
+				}
+				$neg = Bool.True
+				$s = $s.drop_suffix(minus).trim()
+			}
 			if !sym.is_empty() {
-				$s = $s.replace_each(sym, "").trim()
+				$s = if ($s.starts_with(sym)) $s.drop_prefix(sym).trim() else $s.drop_suffix(sym).trim()
+			}
+			if trailing and !minus.is_empty() and $s.ends_with(minus) {
+				if $neg {
+					return Err(SyntaxError)
+				}
+				$neg = Bool.True
+				$s = $s.drop_suffix(minus).trim()
 			}
 		}
 		Percent(_) => {
@@ -1406,7 +1136,14 @@ strip_format_affixes = |trimmed, fmt, locale| {
 		}
 		Plain | Grouped => {}
 	}
-	($neg, $s)
+	if $neg {
+		if $s.starts_with("-") or $s.starts_with("+") or (!locale.minus_sign.is_empty() and $s.starts_with(locale.minus_sign)) {
+			return Err(SyntaxError)
+		}
+		Ok("-${$s}")
+	} else {
+		Ok($s)
+	}
 }
 
 ExprToken : [Num(FormsNumber.Decimal), Plus, Minus, Star, Slash, LParen, RParen]
@@ -1610,7 +1347,9 @@ number_value_to_f64 = |val| match val {
 compare_number_values : FormsNumber.NumberValue, FormsNumber.NumberValue -> [Lt, Eq, Gt]
 compare_number_values = |a, b| match (a, b) {
 	(IntVal(x), IntVal(y)) => if (x < y) Lt else if (x > y) Gt else Eq
-	(DecVal(x), DecVal(y)) => FormsNumber.Decimal.compare(x, y)
+	(DecVal(x), DecVal(y)) => x.compare(y)
+	(IntVal(x), DecVal(y)) => FormsNumber.Decimal.from_i64(x, 0).compare(y)
+	(DecVal(x), IntVal(y)) => x.compare(FormsNumber.Decimal.from_i64(y, 0))
 	(FloatVal(x), FloatVal(y)) => if (x < y) Lt else if (x > y) Gt else Eq
 	_ => {
 		fa = number_value_to_f64(a)
@@ -1803,4 +1542,32 @@ expect {
 		),
 	)
 	bytes > 0
+}
+
+## Each Windows negative currency layout parses back to the original amount.
+expect {
+	patterns : List(U8)
+	patterns = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+	patterns.all(
+		|pattern| {
+			locale = FormsNumber.LocaleNumberSpec.{ currency_neg_pattern: pattern }
+			text = FormsNumber.format_number(IntVal(-12), Currency({}), locale)
+			FormsNumber.parse_number(text, Int, Currency({}), locale, Bool.False) == Ok(IntVal(-12))
+		},
+	)
+}
+
+## Currency symbols between digits and repeated negative signs are invalid.
+expect {
+	locale = FormsNumber.LocaleNumberSpec.en_us
+	["1$2", "(-$12)"].all(|text| FormsNumber.parse_number(text, Int, Currency({}), locale, Bool.False) == Err(SyntaxError))
+}
+
+## The minimum signed decimal can be read and displayed as a percentage.
+expect {
+	value = FormsNumber.parse_decimal_str(i128_min.to_str(), FormsNumber.LocaleNumberSpec.en_us)?
+	locale = FormsNumber.LocaleNumberSpec.en_us
+	text = FormsNumber.format_number(DecVal(value), Percent(UnitFraction), locale)
+	reparsed = FormsNumber.parse_number(text, Decimal({ scale: 0, rounding: HalfEven }), Percent(UnitFraction), locale, Bool.False)?
+	value.unscaled == i128_min and percent_parts(DecVal(value)) == (Bool.True, "17014118346046923173168730371588410572800", "") and reparsed == DecVal(value)
 }

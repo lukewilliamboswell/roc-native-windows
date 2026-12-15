@@ -890,7 +890,7 @@ mod native {
     type GetDpiForMonitorFn = unsafe extern "system" fn(HMONITOR, u32, *mut u32, *mut u32) -> i32;
 
     /// Query a monitor's effective DPI dynamically via `shcore.dll` (zero static
-    /// `shcore.dll` import on `starter.exe`), falling back to `fallback_dpi`.
+    /// `shcore.dll` import on `counter.exe`), falling back to `fallback_dpi`.
     fn monitor_effective_dpi(monitor: HMONITOR, fallback_dpi: u32) -> u32 {
         static GET_DPI: OnceLock<Option<GetDpiForMonitorFn>> = OnceLock::new();
         let func = *GET_DPI.get_or_init(|| {

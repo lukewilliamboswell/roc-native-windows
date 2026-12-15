@@ -11,22 +11,13 @@ import FormsNumber
 import FormsValidation
 import Primitive
 
-## Fluent 2 form layout, validation, numeric/masked/searchable inputs,
-## date-range and date-time pickers, undo/redo history, and multi-step wizards.
+## Group inputs, check values and track unsaved edits.
 ##
-## **When to use:** Any data-entry workflow beyond basic `Ui.text_field` and
-## `Ui.combo_box` inputs—horizontal or multi-column form grids, multi-field
-## validation with `Forms.Check` and dirty-leave guards, locale-aware `Decimal`
-## `number_box` controls, searchable combos and `tag_picker` chips,
-## `date_range_picker` and `date_time_picker`, `masked_text_field`, bounded
-## `UndoStack`, and `wizard` flows.
-##
-## **Where to start:** Wrap inputs in `Forms.field` and `Forms.section`, validate
-## your model with `Forms.Check` (`{ ... }.Forms.Check` with `Check.required`,
-## `Check.email`, `Check.range_i64`), track dirty and touched state with
-## `Forms.FormMeta` and `Forms.dirty_guard`, or drop in specialized controls like
-## `Forms.number_box`, `Forms.searchable_combo_box`, `Forms.tag_picker`,
-## `Forms.date_range_picker`, `Forms.masked_text_field`, and `Forms.wizard`.
+## **When to use:** You need fields that depend on each other, specialized
+## inputs such as `Forms.number_box`, or a form with several steps.
+## **Where to start:** Group fields with `Forms.field` and `Forms.section`.
+## Validate the model with `Forms.Check` and use `Forms.dirty_guard` to
+## warn before leaving a form with unsaved changes.
 Forms := [].{
 
 	# =========================================================================
@@ -755,18 +746,19 @@ Forms := [].{
 	## Props for `Forms.masked_text_field`.
 	MaskedTextFieldProps(ctx) : FormsMask.MaskedTextFieldProps(ctx)
 
-	## Fluent 2 pattern-masked text field with caret-preserving mid-string edits,
-	## literal-skipping `Backspace`, and formatted or unformatted paste.
+	## Edit masked text, skip literals with Backspace and paste raw or
+	## formatted values. Enter sends the current [MaskResult] to `on_submit`.
 	masked_text_field : Signal(ctx, Str), MaskedTextFieldProps(ctx) -> Elem(ctx)
 	masked_text_field = FormsMask.masked_text_field
 
 	## Compile a mask pattern string using `"_"` as the prompt character (`#` digit,
-	## `A` letter, `U` uppercase, `L` lowercase, `*` alphanumeric, `H` hex, `?` any,
+	## `A` letter, `U` uppercase, `L` lowercase, `*` alphanumeric, `H` hex, `?` printable ASCII,
 	## `\` literal escape).
 	compile_mask : Str -> Try(MaskPattern, MaskError)
 	compile_mask = FormsMask.compile_mask
 
-	## Compile a mask pattern string with a custom placeholder prompt character.
+	## Compile a mask with a custom prompt. Supply exactly one Unicode scalar
+	## or the result is `Err(InvalidPrompt)`.
 	compile_mask_with_prompt : Str, Str -> Try(MaskPattern, MaskError)
 	compile_mask_with_prompt = FormsMask.compile_mask_with_prompt
 

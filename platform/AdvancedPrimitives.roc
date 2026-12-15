@@ -43,7 +43,7 @@ AdvancedPrimitives := [].{
 	## Track sizing function valid inside `repeat(...)`.
 	GridTrackSimple : Primitive.GridTrackSimple
 
-	## One CSS Grid track sizing function (`layout-grid-tracks` / `layout-grid-row-tracks`).
+	## Size a grid row or column by length, content or a share of the available space.
 	GridTrack : Primitive.GridTrack
 
 	## Optional 1-based explicit grid line placement (`AutoPlace` or `Line(U16)`).
@@ -385,13 +385,12 @@ AdvancedPrimitives := [].{
 	## Focusability without an unconditional signal hole (`NotFocusable`, `Focusable`, `FocusableS`).
 	Focusable(ctx) : Primitive.StaticFocusable(ctx)
 
-	## Input attributes and event listeners for interactive primitives (0 signal holes by default).
+	## Configure focus, pointer and keyboard handling for a custom control.
 	Input(ctx) : Primitive.StaticInput(ctx)
 
 	# --- Zero-Waste Primitive Builders ---
 
-	## Zero-hole empty placeholder element with no layout footprint, suited to
-	## the false branch of `Engine.when`.
+	## Leave no space in the layout when a branch has nothing to show.
 	empty : () -> Elem(ctx)
 	empty = || Engine.text("")
 
@@ -404,9 +403,8 @@ AdvancedPrimitives := [].{
 		test_id : Str ?? "",
 	}
 
-	## Emit a non-interactive `prim-box` layout/paint container with zero signal
-	## holes. Use `interactive_box` when the box handles focus, clicks, pointer,
-	## or keyboard input.
+	## Group children under one layout and paint style. Use `interactive_box`
+	## if the container needs focus, pointer or keyboard input.
 	box : BoxProps, List(Elem(ctx)) -> Elem(ctx)
 	box = |props, children| Primitive.static_box(
 		{
@@ -419,10 +417,8 @@ AdvancedPrimitives := [].{
 		children,
 	)
 
-	## Props for `Advanced.Primitives.interactive_box` (interactive `prim-box`).
-	## Requires an explicit `a11y` declaration so custom interactive controls
-	## always expose screen-reader roles and names (or explicitly opt out via
-	## `Decorative`).
+	## Supply accessibility metadata in `a11y`. Add handlers in `input`
+	## and a `reference` if the app needs to move focus to this control.
 	InteractiveBoxProps(ctx) := {
 		a11y : InteractiveA11y,
 		layout : Layout ?? {},
@@ -432,8 +428,8 @@ AdvancedPrimitives := [].{
 		test_id : Str ?? "",
 	}
 
-	## Emit an interactive `prim-box` with zero signal holes by default and
-	## unskippable accessibility metadata.
+	## Group children in a control that handles input. Specify the control's
+	## accessible role and name or mark it `Decorative`.
 	interactive_box : InteractiveBoxProps(ctx), List(Elem(ctx)) -> Elem(ctx)
 	interactive_box = |props, children| Primitive.static_box(
 		{
@@ -447,7 +443,7 @@ AdvancedPrimitives := [].{
 		children,
 	)
 
-	## Props for `Advanced.Primitives.text` and `Advanced.Primitives.text_literal` (`prim-text`).
+	## Layout, typography and accessibility settings shared by `text` and `text_literal`.
 	TextProps := {
 		layout : Layout ?? {},
 		style : TextPaint ?? {},
@@ -455,8 +451,7 @@ AdvancedPrimitives := [].{
 		test_id : Str ?? "",
 	}
 
-	## Emit a `prim-text` element with static non-default attributes and a
-	## reactive text content signal.
+	## Show the current text and refresh it when the signal changes.
 	text : Signal(ctx, Str), TextProps -> Elem(ctx)
 	text = |content, props| Primitive.static_text(
 		content,
@@ -468,8 +463,7 @@ AdvancedPrimitives := [].{
 		},
 	)
 
-	## Emit a `prim-text` element with static non-default attributes and a
-	## literal text string (0 signal holes).
+	## Show a fixed string without subscribing to a signal.
 	text_literal : Str, TextProps -> Elem(ctx)
 	text_literal = |content, props| Primitive.static_text_literal(
 		content,
@@ -481,7 +475,7 @@ AdvancedPrimitives := [].{
 		},
 	)
 
-	## Props for `Advanced.Primitives.scroll` (`prim-scroll`).
+	## Set the scroll axis, layout, appearance and optional scroll handler.
 	ScrollProps(ctx) := {
 		axis : ScrollAxis ?? Y,
 		layout : Layout ?? {},
@@ -491,8 +485,8 @@ AdvancedPrimitives := [].{
 		test_id : Str ?? "",
 	}
 
-	## Emit a `prim-scroll` scrollable viewport with static non-default
-	## attributes (0 signal holes by default).
+	## Scroll the children vertically by default. Set `axis` for horizontal
+	## scrolling or scrolling in both directions.
 	scroll : ScrollProps(ctx), List(Elem(ctx)) -> Elem(ctx)
 	scroll = |props, children| Primitive.static_scroll(
 		{
@@ -506,8 +500,8 @@ AdvancedPrimitives := [].{
 		children,
 	)
 
-	## Props for `Advanced.Primitives.shape` (`prim-shape`).
-	## Requires an explicit `a11y` declaration (`Decorative` or `Described(A11y)`).
+	## Set the shape's geometry, appearance and input handlers. Choose
+	## `Decorative` or `Described(A11y)` for accessibility.
 	ShapeProps(ctx) := {
 		shape : ShapePaint,
 		a11y : InteractiveA11y,
@@ -516,8 +510,7 @@ AdvancedPrimitives := [].{
 		test_id : Str ?? "",
 	}
 
-	## Emit a `prim-shape` vector geometry element with static non-default
-	## attributes (0 signal holes by default).
+	## Draw a vector shape that can respond to input.
 	shape : ShapeProps(ctx) -> Elem(ctx)
 	shape = |props| Primitive.static_shape({
 		layout: props.layout,
@@ -527,8 +520,8 @@ AdvancedPrimitives := [].{
 		extra_attrs: box_extra_attrs(props.shape.state_inherit, props.test_id),
 	})
 
-	## Props for `Advanced.Primitives.image` (`prim-image`).
-	## Requires an explicit `a11y` declaration (`Decorative` or `Described(A11y)`).
+	## Choose an image source, fit and input handlers. Choose `Decorative`
+	## or `Described(A11y)` for accessibility.
 	ImageProps(ctx) := {
 		a11y : InteractiveA11y,
 		source : ImageSource(ctx) ?? Unbound,
@@ -540,8 +533,7 @@ AdvancedPrimitives := [].{
 		test_id : Str ?? "",
 	}
 
-	## Emit a `prim-image` retained bitmap element with static non-default
-	## attributes (0 signal holes by default).
+	## Show a bitmap. The default `Contain` fit preserves the image's aspect ratio.
 	image : ImageProps(ctx) -> Elem(ctx)
 	image = |props| Primitive.static_image({
 		fit: props.fit,
@@ -553,9 +545,8 @@ AdvancedPrimitives := [].{
 		extra_attrs: image_extra_attrs(props.source, props.paint.state_inherit, props.test_id),
 	})
 
-	## Props for `Advanced.Primitives.text_edit` (`prim-text-edit`).
-	## Requires an explicit `a11y` declaration so every input is named for
-	## assistive technology.
+	## Configure editing, selection and input handlers. Supply an accessible
+	## name for the field.
 	TextEditProps(ctx) := {
 		value : Signal(ctx, Str),
 		on_input : Handler(ctx),
@@ -578,9 +569,9 @@ AdvancedPrimitives := [].{
 		test_id : Str ?? "",
 	}
 
-	## Emit a `prim-text-edit` native text-editing surface with static
-	## non-default attributes (only `value` and optional `EnabledS`/`SelectionRangeS`
-	## allocate signal holes).
+	## Edit text in a native single-line field by default. Use `EnabledS`
+	## to enable or disable it from a signal and `SelectionRangeS` to
+	## update the selection.
 	text_edit : TextEditProps(ctx) -> Elem(ctx)
 	text_edit = |props| Primitive.static_text_edit({
 		value: props.value,
@@ -840,7 +831,7 @@ AdvancedPrimitives := [].{
 		layout : Layout ?? {},
 		paint : Paint ?? {},
 		input : Input(ctx) ?? {},
-		on_mark : [NoHandler, Handle(HandlerOf(ctx, Try(MarkEvent, MarkDecodeError)))] ?? NoHandler,
+		on_mark : [NoHandler, Handle(HandlerOf(ctx, Try(MarkEvent, MarkDecodeError))), Activate(HandlerOf(ctx, Try(MarkEvent, MarkDecodeError)))] ?? NoHandler,
 		on_viewport : [NoHandler, Handle(HandlerOf(ctx, Try(ViewportChange, ViewportDecodeError)))] ?? NoHandler,
 		on_brush : [NoHandler, Handle(HandlerOf(ctx, Try(BrushEvent, BrushDecodeError)))] ?? NoHandler,
 		on_lasso : [NoHandler, Handle(HandlerOf(ctx, Try(LassoEvent, LassoDecodeError)))] ?? NoHandler,
@@ -1005,9 +996,9 @@ AdvancedPrimitives := [].{
 		test_id : Str ?? "",
 	}
 
-	## Emit a virtualized `prim-scroll` viewport. Place any sticky top header,
-	## a direct `Engine.table_view_counted(..., "virtual-count", ...)` child,
-	## and any sticky bottom summary row inside `children`.
+	## Mount only the rows in the current window. With `FromCountedChild`,
+	## put `Engine.table_view_counted` directly inside this viewport and
+	## pass it `"virtual-count"`. Sticky headers and footers can be siblings.
 	virtual_scroll : VirtualScrollProps(ctx), List(Elem(ctx)) -> Elem(ctx)
 	virtual_scroll = |props, children| {
 		var $attrs = Primitive.static_layout_attrs(props.layout)
@@ -1039,26 +1030,28 @@ AdvancedPrimitives := [].{
 		Engine.element("prim-scroll", $attrs, children)
 	}
 
-	## Programmatic scroll command (ServiceCommand kind 122) targeting a
-	## `virtual_scroll` by its `target` name.
+	## Name the viewport and a zero-based row. Alignment defaults to `Nearest` and motion to `Instant`.
 	ScrollToIndexProps : Primitive.ScrollToIndexProps
 
+	## Bring a row into view in the virtual scroller named by `target`.
 	scroll_to_index : ScrollToIndexProps -> Engine.Command
 	scroll_to_index = Primitive.scroll_to_index_command
 
-	## Programmatic `f64` pixel scroll command (ServiceCommand kind 122).
+	## Set `x` or `y` to an offset in DIPs. Omitted axes keep their current position.
 	ScrollToOffsetProps : Primitive.ScrollToOffsetProps
 
+	## Move the named viewport to an absolute scroll position.
 	scroll_to_offset : ScrollToOffsetProps -> Engine.Command
 	scroll_to_offset = Primitive.scroll_to_offset_command
 
-	## Programmatic relative `f64` delta scroll command (ServiceCommand kind 122).
+	## Supply signed distances in DIPs. Each axis defaults to zero.
 	ScrollByDeltaProps : Primitive.ScrollByDeltaProps
 
+	## Move the named viewport relative to its current scroll position.
 	scroll_by_delta : ScrollByDeltaProps -> Engine.Command
 	scroll_by_delta = Primitive.scroll_by_delta_command
 
-	## Layout & placement properties for a CSS Grid container (`prim-box`).
+	## Set column and row sizes, gaps and sticky edges. Only `columns` is required.
 	GridContainerProps(ctx) := {
 		columns : Signal(ctx, List(GridTrack)),
 		rows : Signal(ctx, List(GridTrack)) ?? Engine.const([]),
@@ -1073,7 +1066,7 @@ AdvancedPrimitives := [].{
 		test_id : Str ?? "",
 	}
 
-	## Emit a CSS Grid container `prim-box` driven by `layout-grid-tracks`.
+	## Lay out children on a grid. Update the track signals to resize rows or columns.
 	grid_container : GridContainerProps(ctx), List(Elem(ctx)) -> Elem(ctx)
 	grid_container = |props, children| {
 		var $attrs = [
@@ -1119,7 +1112,7 @@ AdvancedPrimitives := [].{
 		test_id : Str ?? "",
 	}
 
-	## Emit a grid item `prim-box` with explicit line/span placement and optional sticky pinning.
+	## Place a child across grid rows and columns and optionally pin it to an edge.
 	grid_item : GridItemProps(ctx), List(Elem(ctx)) -> Elem(ctx)
 	grid_item = |props, children| {
 		var $attrs = []
@@ -1167,7 +1160,7 @@ AdvancedPrimitives := [].{
 		test_id : Str ?? "",
 	}
 
-	## Emit a sticky-pinned `prim-box` anchored inside its nearest enclosing `prim-scroll`.
+	## Pin a box to an edge of its nearest scrolling ancestor.
 	sticky_box : StickyBoxProps(ctx), List(Elem(ctx)) -> Elem(ctx)
 	sticky_box = |props, children| {
 		base_layout = props.layout

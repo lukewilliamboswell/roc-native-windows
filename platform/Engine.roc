@@ -33,28 +33,19 @@ Engine := [].{
 	## are built on top of it.
 	Root : SharedEngine.Root
 
-	## The context at the top of an app with a store (`program_store`): the
-	## instance moves its store, whose storage type is `st`, into each root
-	## call and takes it back from the answer. It is the context of
-	## the [Elem] that `program_store`'s view returns, written
-	## `Engine.StoreRoot(_)`. Other code rarely names it: a function that
-	## uses the store is generic over its context, with
-	## `where [ctx.store : () -> Reach(ctx, st)]`.
+	## Root context for the view you pass to `program_store`. Write its
+	## return type as `Engine.Elem(Engine.StoreRoot(_))`. Use [Reach] for a
+	## component that also works inside a row or local state.
 	StoreRoot(st) : SharedEngine.StoreRoot(st)
 
-	## How a context `ctx` reaches the app's store, whose type is `st`.
-	## Every context of an app built with `program_store` has one, answered by
-	## its `store` method ([StoreRoot], [In] and [Row] each have it), and it
-	## is the one thing a function that reads or writes cells asks of its
-	## context:
+	## Require access to a store of type `st`. This lets a component read
+	## the same cell at the root, inside local state or in a table row.
 	##
+	## ```roc
+	## count_badge : Engine.Cell(st, U64) -> Engine.Elem(ctx)
+	## 	where [ctx.store : () -> Engine.Reach(ctx, st)]
+	## count_badge = |count| Ui.text(count.signal().map(|n| n.to_str()))
 	## ```
-	## badge : {} -> Elem(ctx)
-	##     where [ctx.store : () -> Engine.Reach(ctx, _)]
-	## ```
-	##
-	## The store's type can be left to the compiler with `_`, as here, or
-	## named once in the module that builds the store.
 	Reach(ctx, st) : SharedEngine.Reach(ctx, st)
 
 	## The storage type of the store that `tag` names, whose cells'
@@ -62,79 +53,70 @@ Engine := [].{
 	## [Cell], a [Write] and a [Reach] of that store.
 	Stored(tag, st) : SharedEngine.Stored(tag, st)
 
-	## One cell of the app's store, whose type is `st`, holding an `a`.
-	## Get the cells from the [Store] (`cells`); each
-	## cell's place in the store comes from its place in the description.
-	##
-	## A cell is read in any context, at any depth, with no `lift`: `signal` needs
-	## only that the context reaches a store of type `st`, which every context of
-	## an app built with `program_store` does. It is written by a decision:
-	## `set` and `update` make the writes a `handle` or a `react` returns. A
-	## write to a cell refreshes the readers of that cell and no one else's.
+	## Read a value of type `a` from store `st` with `cell.signal()`.
+	## Return `cell.set(value)` or `cell.update(change)` from a handler or
+	## reaction to refresh the cell's readers. Get the handles from
+	## `store.cells()`. Nested contexts can use them without `lift`.
 	Cell(st, a) : SharedEngine.Cell(st, a)
 
-	## One write to the store, as a value: which cells, and how. Make one
-	## with `Cell.set`, `Cell.update` or a group's reset
-	## (`Cells.with_reset`), and return a list of them from the function
-	## given to `handle` or `react`. The list is the whole transition: the
-	## engine applies it in order and wakes the readers of exactly the cells
-	## it names. Each write's value comes from the one reading the decision
-	## was given, so the order of writes to different cells never matters.
+	## A handler or reaction returns a list of writes. The engine applies
+	## them in order and refreshes the readers of the affected cells.
 	##
-	## An `update` after another write of its cell sees that write's result,
-	## and a write after the reset of its group refines the reset ("start
-	## again, but with this"). Any other `set` or reset of a cell the same
-	## list already wrote would discard that write: it is a contract error
-	## that names the handler's or the reaction's site, the cell's position
-	## in the store and the two writes.
+	## An `update` sees the result of any earlier write to the same cell.
+	## After resetting a group, you can set individual cells in that group.
+	## Otherwise, a second `set` or reset that would discard an earlier
+	## write raises a contract error. It identifies the handler or reaction,
+	## the cell's position in the store and both writes.
 	Write(st) : SharedEngine.Write(st)
 
-	## `handle(decide)` is a handler that writes the cells `decide` names,
-	## given the event's payload (an input's text, a checkbox's Boolean checked
-	## state or a click's modifiers and link facts): one pure function decides
-	## a transition that spans cells.
+	## Use the event payload to decide which cells to write. With the
+	## [store] example, record the new name and count each edit.
 	##
-	## ```
-	## Engine.on_click(Engine.handle(|_| [cells.count.update(|n| n + 1), cells.last.set("bumped")]))
+	## ```roc
+	## Ui.text_field(profile.name.signal(), {
+	## 	label: "Name",
+	## 	on_input: Engine.handle(|name| [
+	## 		profile.name.set(name),
+	## 		profile.count.update(|n| n + 1),
+	## 	]),
+	## })
 	## ```
 	##
-	## Only the cells in the list are written, so a decision that returns
-	## `[]` wakes no one. It works at any depth with no `lift`, as cells do.
-	## To write local state in the same event, compose it with that state's
-	## handler (`Handler.also`).
+	## Returning `[]` leaves every cell unchanged. Use `Handler.also` to
+	## compose a store handler with a local state handler.
 	handle : (p -> List(Write(st))) -> HandlerOf(ctx, p)
 		where [ctx.store : () -> Reach(ctx, st)]
 	handle = SharedEngine.handle
 
-	## As `handle`, where `decide` also receives `v`, read once when
-	## the event fires and before any of this decision's own writes, so
-	## every write is computed from the same reading:
+	## Read a signal once when the event fires. The decision receives
+	## that value and the event payload. Here `profile` holds the handles
+	## from the [store] example.
 	##
-	## ```
-	## Engine.handle_by(here, |at, _| if (at.session.is_signed_in()) [cells.loc.set("/home")] else [])
+	## ```roc
+	## Ui.button("Clear name", {
+	## 	on_press: Engine.handle_by(profile.name.signal(), |name, _click|
+	## 		if (name.is_empty()) [] else [profile.name.set("")]),
+	## })
 	## ```
 	##
-	## To read several values, combine them into one with the record
-	## builder ([Signal]). Composed after another handler
-	## (`first.also(Engine.handle_by(v, ..))`), the reading is taken after
-	## `first` has written: `draft.update(|_| "").also(Engine.handle_by(draft.signal(), ..))`
-	## reads the emptied draft. Put the decision first to read what the
-	## event found.
+	## Combine signals with a record builder to read several values.
+	## In `first.also(second)`, the second handler sees the first handler's
+	## writes. Put the decision first if it needs the original value.
 	handle_by : Signal(ctx, b), (b, p -> List(Write(st))) -> HandlerOf(ctx, p)
 		where [ctx.store : () -> Reach(ctx, st)]
 	handle_by = SharedEngine.handle_by
 
-	## `does(writes)` is a handler that makes `writes`, whatever the
-	## event's payload: the handler of a button whose transition needs
-	## nothing from the event.
+	## Supply fixed writes when the handler needs neither the event payload
+	## nor a signal. Reset both cells from the [store] example.
 	##
-	## ```
-	## Ui.button(Engine.const("Reset"), { on_press: Engine.does([cells.form.reset, cells.note.set("Started again")]) })
+	## ```roc
+	## Ui.button("Reset", {
+	## 	on_press: Engine.does([profile.count.set(0), profile.name.set("")]),
+	## })
 	## ```
 	##
-	## The list is built where the handler is made, once, so it cannot
-	## depend on the payload or on a reading: a transition that does is a
-	## `handle` or a `handle_by`.
+	## The list is built once when you create the handler. Use [handle] or
+	## [handle_by] to decide what to write when the event fires.
 	does : List(Write(st)) -> HandlerOf(ctx, p)
 		where [ctx.store : () -> Reach(ctx, st)]
 	does = SharedEngine.does
@@ -154,33 +136,30 @@ Engine := [].{
 		where [ctx.store : () -> Reach(ctx, st)]
 	react_by = SharedEngine.react_by
 
-	## A description of cells: build one with `cell` and Roc's record
-	## builder, which calls `map2`, and nest one description in another:
+	## Describe a group of cells with a record builder. Groups can nest,
+	## so a feature can declare its own fields and the app can include them
+	## in a larger store.
 	##
-	## ```
-	## schema = { session: Engine.cell(Anonymous), page: Article.cells({}) }.Cells
+	## ```roc
+	## contact = { name: Engine.cell(""), email: Engine.cell("") }.Engine.Cells
+	## schema = { contact, notes: Engine.cell("") }.Engine.Cells
 	## ```
 	##
-	## Each cell's place in the store comes from its position in the
-	## description, so a feature module exports the description of its own
-	## cells and the app nests it as it is. `whole` is the storage of the
-	## store the cells end up in and `st` theirs within it; an annotation
-	## can leave `st` to the compiler:
-	## `cells : {} -> Engine.Cells(whole, _, Handles(whole))`.
+	## `whole` is the type of the entire store, `st` describes this group's
+	## storage and `h` describes its handles.
 	Cells(whole, st, h) : SharedEngine.Cells(whole, st, h)
 
-	## The description of one cell that starts at `init`, a field of the
-	## record a store's cells are described with:
+	## Set a cell's initial value. Combine two or more fields with the
+	## record builder.
 	##
-	## ```
-	## { count: Engine.cell(0), name: Engine.cell("") }.Engine.Cells
+	## ```roc
+	## { count: Engine.cell(0.U64), title: Engine.cell("") }.Engine.Cells
 	## ```
 	##
-	## The record builder combines two fields or more. A description of
-	## one cell is that cell, put in a record by `map`:
+	## For a single field, use `map` to name the handle.
 	##
-	## ```
-	## Engine.cell("").map(|source| { source: source })
+	## ```roc
+	## Engine.cell("").map(|source| { source })
 	## ```
 	cell : a -> Cells(whole, a, Cell(whole, a))
 	cell = SharedEngine.cell
@@ -190,46 +169,46 @@ Engine := [].{
 	## has no display order: its table views choose filtering and order.
 	Table(k, v) : SharedEngine.Table(k, v)
 
-	## The description of one cell holding a table, starting at `start`,
-	## for rows that are edited by key and drawn as a list:
+	## Store rows by key. This task list uses integer keys and text titles.
+	## The [table_view] and [table_view_counted] examples use its `tasks`
+	## handles. Import `pf.Advanced` for the virtual viewport.
 	##
-	## ```
-	## { todos: Engine.table(Engine.Table.empty({})), query: Engine.cell(Todo.all) }.Engine.Cells
-	## ```
-	##
-	## A table that starts with rows written in the program starts at a
-	## top-level constant built with `Table.from_list`, which the compiler
-	## checks for a repeated key; rows that arrive at run time are written
-	## in by a decision (`todos.set(table)`).
-	##
-	## Its cell is an ordinary [Cell]. A decision changes the table with
-	## the table's own operations, so every write records the rows it
-	## changed, and it stands in the decision's list beside its other
-	## writes:
-	##
-	## ```
-	## Engine.handle_by(key, |id, _| [todos.update(|table| table.update(id, Todo.toggle)), edits.update(|n| n + 1)])
+	## ```roc
+	## initial_tasks : Engine.Table(U64, Str)
+	## initial_tasks = Engine.Table.empty({}).put(1.U64, "Check invoice")
+	## task_store = Engine.store(
+	## 	TaskList,
+	## 	{
+	## 		titles: Engine.table(initial_tasks),
+	## 		search: Engine.cell(""),
+	## 		selected_id: Engine.cell(1.U64),
+	## 		viewport: Engine.cell(Advanced.Primitives.VirtualViewport.init({})),
+	## 	}.Engine.Cells,
+	## )
+	## tasks = task_store.cells()
 	## ```
 	##
-	## `table_view` draws a filtered, sorted window of the table from that
-	## changes, at the cost of the rows written, never of the table. A write
-	## that leaves another table in the cell than the one it held (a `set`
-	## of a new one from `Table.from_list`, a copy kept from earlier) is a
-	## whole rewrite: every view of the cell rebuilds.
+	## Use `Table.from_list` to load initial rows and handle duplicate keys.
+	## Update a row through the cell to preserve the other rows.
 	##
-	## Read one row or the count with the cell's `signal`
-	## (`todos.signal().map(|table| table.len())`). Such a reader is
-	## re-evaluated on every write of the table, and pruned if its result
-	## is equal; only a row of a `table_view` wakes for its own row alone.
+	## ```roc
+	## Ui.button("Rename task", {
+	## 	on_press: Engine.handle_by(tasks.selected_id.signal(), |id, _click|
+	## 		[tasks.titles.update(|titles| titles.update(id, |_title| "Review invoice"))]),
+	## })
+	## ```
+	##
+	## A [table_view] updates its filter and order for the changed rows.
+	## Replacing the table with `set` rebuilds every view, even if you
+	## restore a saved copy. A reader of `tasks.titles.signal()` runs on
+	## every write. A derived signal only refreshes its readers when its
+	## result changes.
 	table : Table(k, v) -> Cells(whole, Table(k, v), Cell(whole, Table(k, v)))
 		where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher]
 	table = SharedEngine.table
 
-	## A table-view plan: `keep` selects rows, and `sort` gives the ordered
-	## value (`s.order_relative_to`) they are placed by. Ties where two rows
-	## have equal sort values keep the order their keys entered the table, so
-	## the view's order is total by construction and equal sort values never
-	## poison.
+	## `keep` selects rows. `sort` supplies the value used to order them.
+	## Equal sort values preserve the order in which keys entered the table.
 	QueryPlan(k, v, s) : SharedEngine.QueryPlan(k, v, s)
 
 	## The part of a view that is drawn: `count` rows from position
@@ -237,11 +216,10 @@ Engine := [].{
 	## draws the rows there are.
 	Window : SharedEngine.Window
 
-	## The window that draws every row a view keeps, however many it comes
-	## to hold: `window: Engine.const(Engine.every_row)`. It is for a list
-	## that is short by nature (the cards of a column, the fields of a
-	## form). A row that enters, leaves or moves costs the rows drawn, so a
-	## long list wants a window of its own.
+	## Show every matching row with `window: Engine.const(Engine.every_row)`.
+	## Use this for a short list, such as the fields in a form. The cost
+	## of moving a row grows with the number of mounted rows. Limit the
+	## window for long lists.
 	every_row : Window
 	every_row = SharedEngine.every_row
 
@@ -251,79 +229,79 @@ Engine := [].{
 	## `window` is the part of that order to draw.
 	TableViewProps(ctx, q, k, v, s) : SharedEngine.TableViewProps(ctx, q, k, v, s)
 
-	## `table_view(table, props, template)` renders one row for each
-	## row of `table` in the window of a filtered, sorted view of it:
+	## Filter the titles in the [table] example by the current search text
+	## and show the matches in key order.
 	##
-	## ```
+	## ```roc
 	## Engine.table_view(
-	##     todos,
-	##     { query: query.signal(), plan: Todo.plan, window: window.signal() },
-	##     |key, todo| Todo.row(key, todo),
+	## 	tasks.titles,
+	## 	{
+	## 		query: tasks.search.signal(),
+	## 		plan: |search| { keep: |_id, title| title.contains(search), sort: |id, _title| id },
+	## 		window: Engine.const(Engine.every_row),
+	## 	},
+	## 	|_id, title| Ui.text(title.signal()),
 	## )
 	## ```
 	##
-	## The site keeps the view (the ordered keys of every row that passes
-	## the filter) up to date from the table's changes: a turn
-	## that wrote some rows costs those rows, a search and a move in the
-	## ordered keys each, whatever the size of the table. No list of rows
-	## is built, kept or compared. A row that left the window is removed,
-	## one that entered is created, one that moved is moved with its nodes
-	## and any state nested in it, and one whose row was written
-	## re-evaluates its own holes.
+	## The row template returns one element. It receives a key signal
+	## and the row's [State]. The key stays fixed while the row is mounted.
+	## Use `row.signal()` and `row.update(change)` to read and edit that row.
+	## Use `lift_row` to bring a signal from the enclosing context into it.
 	##
-	## `template` runs once per site and must return a single element. It
-	## is given the row's key, fixed for the drawn row's lifetime, and a
-	## [State] of the row in its context: `row.signal()` reads
-	## the row of that key from the table, and `row.update(f)` and its
-	## relatives write that row of that table (`Table.update`), so a row's
-	## handlers cannot name another table by mistake and a component drawn
-	## over a `State` draws a row unchanged. Other writes are decisions
-	## over the table's cell
-	## (`Engine.handle_by(key, |id, _| [todos.update(|table| table.remove(id))])`).
-	## Values from the enclosing context enter with `lift_row`.
+	## The view tracks ordered keys without copying the rows. A keyed write
+	## updates the affected rows. A new query or a replacement table
+	## rebuilds the index over the entire table. Changing the window only
+	## requires comparing the old and new windows.
 	##
-	## The site finds a row by the table's key itself, through the key's
-	## `is_eq` and `to_hash`. A row is drawn while it is in the window:
-	## state nested in it is kept when the row moves and dropped when it
-	## leaves the window. An event changes the rows drawn once, whatever
-	## it wrote of the table, the query and the window: a row drawn before
-	## the event and after it is the same row throughout, and the rows
-	## that enter are created from the first to the last, as at mount.
+	## The engine applies all changes from one event before updating the
+	## window. Rows that move within it keep their local state. Rows that
+	## leave lose it. New rows mount in display order.
 	##
-	## A change of `query` to an unequal value, or a whole rewrite of the
-	## table, rebuilds the view in the size of the table; a change of
-	## `window` costs the two windows. Reading a drawn row after a keyed
-	## removal in the same turn falls back to the earlier row recorded in the
-	## turn's changes; a whole rewrite leaves no earlier row and stays a
-	## contract error.
+	## If a handler removes a row by key and then reads it in the same turn,
+	## it sees the previous value. Reading a removed row after replacing
+	## the entire table raises a contract error.
 	table_view : Cell(st, Table(k, v)), TableViewProps(ctx, q, k, v, s), (Signal(ViewRow(ctx, k), k), State(ViewRow(ctx, k), v) -> Elem(ViewRow(ctx, k))) -> Elem(ctx)
 		where [ctx.store : () -> Reach(ctx, st), k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher, q.is_eq : q, q -> Bool, s.order_relative_to : s, s -> [Before, Same, After]]
 	table_view = SharedEngine.table_view
 
-	## `table_view_counted(table, props, name, template)` is a `table_view`
-	## that also sets the attribute `name` of its parent element to the
-	## number of rows its query keeps, in decimal:
+	## Show a window of rows and report the full filtered count to the
+	## parent. Here the viewport from the [table] example tracks scrolling.
+	## Each row has the same height in logical pixels.
 	##
+	## ```roc
+	## {
+	## 	window = tasks.viewport.signal().map(|viewport| viewport.window())
+	## 	row_height = 32.F32
+	## 	Advanced.Primitives.virtual_scroll(
+	## 		{
+	## 			row_height: Engine.const(row_height),
+	## 			window_start: window.map(|slice| slice.start),
+	## 			on_window: Engine.handle(|result| match result {
+	## 				Ok(event) => [tasks.viewport.update(|viewport| viewport.apply_event(event))]
+	## 				Err(_) => []
+	## 			}),
+	## 		},
+	## 		[
+	## 			Engine.table_view_counted(
+	## 				tasks.titles,
+	## 				{
+	## 					query: tasks.search.signal(),
+	## 					plan: |search| { keep: |_id, title| title.contains(search), sort: |id, _title| id },
+	## 					window,
+	## 				},
+	## 				"virtual-count",
+	## 				|_id, title| Advanced.Primitives.box({ layout: { h: Px(row_height) } }, [Ui.text(title.signal())]),
+	## 			),
+	## 		],
+	## 	)
+	## }
 	## ```
-	## Engine.element(
-	##     "ul",
-	##     [],
-	##     [Engine.table_view_counted(todos, { query, plan: Todo.plan, window }, "data-count", |key, todo| Todo.row(key, todo))],
-	## )
-	## ```
 	##
-	## Use it for a long list drawn through a small `window`, when the page
-	## must know how many rows there are in all, to size a scroller or to
-	## say "12 of 3,400". The attribute is set at mount and again in each
-	## turn that changes the number, which the view already holds, so
-	## counting costs nothing per row; a reader of the table that counted
-	## the rows itself would pass over the table on every write.
-	##
-	## The view must sit directly inside an element of your view, outside
-	## the rows of an `each` or another table view: a counted view with no
-	## such parent stops the app when it mounts, naming the site. The
-	## attribute belongs to the view: do not also set it on the element,
-	## or the two overwrite each other.
+	## The view writes the count on mount and whenever it changes. Place
+	## the view directly inside its parent, outside any `each` or table
+	## rows. A missing parent stops the app at mount. Give the count
+	## attribute a single writer.
 	table_view_counted : Cell(st, Table(k, v)), TableViewProps(ctx, q, k, v, s), AttrName, (Signal(ViewRow(ctx, k), k), State(ViewRow(ctx, k), v) -> Elem(ViewRow(ctx, k))) -> Elem(ctx)
 		where [ctx.store : () -> Reach(ctx, st), k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher, q.is_eq : q, q -> Bool, s.order_relative_to : s, s -> [Before, Same, After]]
 	table_view_counted = SharedEngine.table_view_counted
@@ -357,14 +335,19 @@ Engine := [].{
 	## through a `table_view`.
 	OrderedTable(k, v) : SharedEngine.OrderedTable(k, v)
 
-	## The description of one cell holding an ordered table, starting at
-	## `start`. A decision changes it with the table's own operations, in its
-	## cell's `update`, and a write that leaves another table in the cell (a
-	## `set` of a new one, a reset) is a whole rewrite:
+	## Keep rows in an order the user controls. Given an ordered table cell
+	## `steps` and a signal `selected_id` holding a step key, move that step
+	## to the front.
 	##
+	## ```roc
+	## Ui.button("Move to top", {
+	## 	on_press: Engine.handle_by(selected_id, |id, _click|
+	## 		[steps.update(|table| table.move(id, First))]),
+	## })
 	## ```
-	## Engine.handle_by(key, |id, _| [steps.update(|table| table.move(id, First))])
-	## ```
+	##
+	## Use `update` for individual moves. Setting or resetting the cell
+	## replaces the whole table.
 	ordered_table : OrderedTable(k, v) -> Cells(whole, OrderedTable(k, v), Cell(whole, OrderedTable(k, v)))
 		where [k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher]
 	ordered_table = SharedEngine.ordered_table
@@ -422,19 +405,21 @@ Engine := [].{
 	## `program_store`.
 	Store(st, h) : SharedEngine.Store(st, h)
 
-	## The store the cells `d` describe, named by `tag`: a value of
-	## a type declared for this store, usually the one tag of the module
-	## that builds it:
+	## Give each store its own tag and declare its cells together.
+	## Use `profile` in handlers and pass `AppStore.store` to `program_store`.
 	##
-	## ```
+	## ```roc
 	## AppStore := [Conduit].{
-	##     store = Engine.store(AppStore.Conduit, { session: Engine.cell(Anonymous), .. }.Engine.Cells)
+	## 	store = Engine.store(
+	## 		AppStore.Conduit,
+	## 		{ count: Engine.cell(0.U64), name: Engine.cell("") }.Engine.Cells,
+	## 	)
 	## }
+	## profile = AppStore.store.cells()
 	## ```
 	##
-	## The name is part of the type of every cell the store gives out,
-	## so a cell of another store is a type error wherever this one is
-	## reached, even when the two stores' cells have the same types.
+	## The tag distinguishes stores even if their cells have identical
+	## types. The compiler rejects a cell from another store.
 	store : tag, Cells(Stored(tag, st), st, h) -> Store(Stored(tag, st), h)
 	store = SharedEngine.store
 
@@ -484,7 +469,7 @@ Engine := [].{
 	## a payload of type `p`. An attach function chooses the payload kind, so
 	## text and received files use the same reducers, decisions and composition. Make one with the [State] methods for local state, or
 	## with `handle` for the store's cells, and attach it with `on`,
-	## `on_click` or an `Html` control. A handler runs once per event, in the
+	## `on_click` or a `Ui` control. A handler runs once per event, in the
 	## turn that delivers it.
 	HandlerOf(ctx, p) : SharedEngine.HandlerOf(ctx, p)
 
@@ -634,7 +619,7 @@ Engine := [].{
 	## ...) and reactions (`on_result`). A write marks the state changed and its
 	## readers refresh; equality pruning happens where the value is read (text,
 	## attributes, rows, `derive`), not at the state, so a reducer that returns an
-	## equal value still costs a refresh pass but emits no DOM commands. Reducers
+	## equal value still costs a refresh pass but emits no scene updates. Reducers
 	## receive the value uniquely owned, so list and record updates happen in place.
 	State(ctx, s) : SharedEngine.State(ctx, s)
 
@@ -662,22 +647,18 @@ Engine := [].{
 		where [k.is_eq : k, k -> Bool]
 	keyed_maybe = SharedEngine.keyed_maybe
 
-	## `keyed_table(cell, see)`: each row sees `see` of what the table in
-	## `cell` holds at the row's key, or `Err(Missing)`. A table of `{}`
-	## rows is a set of keys:
+	## Look up each row's key in another table. The lookup returns the
+	## stored row or `Err(Missing)`. For example, use a table of empty
+	## records as a set of selected keys.
 	##
-	## ```
-	## picked = Engine.keyed_table(cells.picked, |held| if (held.is_ok()) "picked" else "")
+	## ```roc
+	## picked = Engine.keyed_table(selected_keys, |held| held.is_ok())
 	## ```
 	##
-	## A table of richer rows holds view state that belongs to a key: a
-	## draft, whether a row is expanded, a request's progress. A turn that
-	## writes some keys of the table re-evaluates the drawn rows of those
-	## keys alone, however many rows are drawn and however many keys the
-	## table holds; a rewrite of the table, or a turn that writes as many
-	## keys as there are drawn rows, re-evaluates the drawn rows, whose
-	## holes then prune. A plain reader of the table cell, by contrast, is
-	## evaluated on every write of it.
+	## Read `picked.select()` inside the row template. A change to a key
+	## only refreshes mounted rows with that key. Replacing the table or
+	## changing as many keys as there are mounted rows refreshes all of
+	## them. A plain signal on the whole table runs on every write.
 	keyed_table : Cell(st, Table(k, a)), (Try(a, [Missing]) -> v) -> Selection(ctx, k, v)
 		where [ctx.store : () -> Reach(ctx, st), k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher]
 	keyed_table = SharedEngine.keyed_table
@@ -719,9 +700,9 @@ Engine := [].{
 	Rows(item) : SharedEngine.Rows(item)
 
 	## `each(rows, template)` renders one row per keyed item of `rows`.
-	## Rows are matched by key across updates: a surviving row is kept
-	## (and moved if needed) rather than rebuilt, a row whose item is unchanged does
-	## no work, and a changed item re-evaluates only that row's holes that read it.
+	## The engine matches rows by key. A row that moves keeps its state.
+	## Unchanged items need no work. When an item changes, only the parts
+	## of its row that read the item run again.
 	##
 	## `template` runs once per site against a [RowRef] and must return a single
 	## element. Keys are unique by construction (`Rows`). A row may name an element
@@ -746,23 +727,22 @@ Engine := [].{
 		where [k.is_eq : k, k -> Bool]
 	switch = SharedEngine.switch
 
-	## `remount_on(key, body)` builds `body()` and, whenever `key`
-	## changes to a value unequal to the one the body was built for,
-	## disposes it and builds it again from scratch, as `switch` does when
-	## its case changes: its nodes are removed, state inside starts again,
-	## timers and subscriptions inside are cancelled, and requests in flight
-	## inside are kept and delivered here, where their writes to the
-	## disposed state are skipped. Use it for state that belongs to one key,
-	## such as a draft for the open message:
+	## Rebuild a subtree when the key changes. For the [table] example,
+	## start a fresh draft each time the user selects another task.
 	##
-	## ```
-	## Engine.remount_on(open.signal(), || detail(open.signal()))
+	## ```roc
+	## Engine.remount_on(tasks.selected_id.signal(), ||
+	## 	Engine.state("", |draft|
+	## 		Ui.text_field(draft.signal(), {
+	## 			label: "Private note",
+	## 			on_input: draft.set_value(|_old, text| text),
+	## 		})))
 	## ```
 	##
-	## The body takes no argument: it reads the key, if it needs it, like
-	## any other value. An equal key costs one evaluation of the key; an
-	## unequal one, disposing and mounting the body. The site keeps the key
-	## to compare, so a key should be small, such as an id.
+	## A new key removes the old nodes, resets local state and cancels timers
+	## and subscriptions. Pending requests still finish. The engine skips
+	## writes to disposed state. Keep the key small because the engine saves
+	## it to compare with the next value.
 	remount_on : Signal(ctx, k), (() -> Elem(ctx)) -> Elem(ctx)
 		where [k.is_eq : k, k -> Bool]
 	remount_on = SharedEngine.remount_on
@@ -806,11 +786,11 @@ Engine := [].{
 	## registered is a contract error. Apps use the typed API, `Worker`,
 	## which builds it.
 	##
-	## `ReadBytes` and `ReadUtf8` read a file into the page (`File.read_bytes`,
-	## `File.read_utf8`) and deliver one `FileBytes`, `FileText` or
-	## `FileFailed`. `Sha256` digests a file and `ObjectUrl` makes a URL that
-	## shows it (`File.sha256`, `File.object_url`), delivering `Digest`,
-	## `FileUrl` or `FileFailed`. Like a timer these belong to their site.
+	## Use `file.read_bytes({})` or `file.read_utf8({})` for small files.
+	## Both default to an 8 MiB read limit. Use `file.sha256()` to compute
+	## a digest without loading the bytes into the UI. Windows returns
+	## `Err(Unavailable)` for `file.object_url()`. Disposing the requesting
+	## element cancels these operations.
 	## `Upload` is an HTTP request whose body is a file (`File.upload`): it is
 	## answered and kept as `Http` is.
 	##
@@ -841,26 +821,17 @@ Engine := [].{
 	## The result of an awaited request, consumed by typed service asks.
 	Result : SharedEngine.Result
 
-	## Why an operation on a file produced nothing. One closed type for every
-	## operation on a file, each of which says which arms it can produce:
+	## File operations report the reason a request failed.
 	##
-	## - `Unreadable`: the user's file changed or went away since it was given;
-	## - `TooLarge`: it is more than the operation accepts: a page read past
-	##   its `max_bytes` or the page's `maxFileBytes` mount option, a digest of
-	##   a range past `maxFileBytes`, or a URL for a 17th range of one file
-	##   (a builder's bound is `Files.BuildError`'s `TooLarge`, which says
-	##   how far it would go);
-	## - `InvalidUtf8`: text was asked for and the bytes are not UTF-8;
-	## - `Unavailable`: the host cannot perform the operation (for example,
-	##   hashing or reading when the underlying Windows API is unavailable);
-	## - `Refused`: the in-flight bound turned the request away, as the typed
-	##   asks report
-	##   it (a raw result is `Refused` itself);
-	## - `OutsideFile`: in a task's job, a `read!` of a range that does not
-	##   lie within the file (`File.slice` answers it too).
+	## - `Unreadable` means the host could no longer read the file.
+	## - `TooLarge` means the operation exceeded its limit. For UI reads,
+	##   `max_bytes` defaults to 8 MiB and the host also enforces a ceiling.
+	## - `InvalidUtf8` means a text read encountered invalid UTF-8.
+	## - `Unavailable` includes object URLs on Windows.
+	## - `Refused` means the app reached its in-flight request limit.
+	## - `OutsideFile` means a read or slice extends past the file.
 	##
-	## A task's job reads files with effects that answer it too, and a task
-	## that passes it on answers `Worker.Error`'s `Failed`.
+	## A worker that propagates a file error reports it as `Failed(error)`.
 	FileError : FileInternal.FileError
 
 	## Why a `Work` request produced no answer: the worker's instance faulted
@@ -1191,8 +1162,7 @@ Engine := [].{
 	text : Str -> Elem(ctx)
 	text = SharedEngine.text
 
-	## A text node whose content follows a value; the DOM is written only when
-	## the text changes.
+	## Follow a text signal and update the scene only when the text changes.
 	text_s : Signal(ctx, Str) -> Elem(ctx)
 	text_s = SharedEngine.text_s
 
@@ -1341,7 +1311,7 @@ Engine := [].{
 
 	## Name this element from a signal, including a row key. An empty name
 	## registers nothing; two live elements with one name are a contract error
-	## checked at the end of the turn. Changing a name emits no DOM command.
+	## checked at the end of the turn. Changing a name leaves the scene unchanged.
 	ref_s : Signal(ctx, Str) -> Attr(ctx)
 	ref_s = SharedEngine.ref_s
 
@@ -1355,11 +1325,9 @@ Engine := [].{
 	on_click_with : Policy, HandlerOf(ctx, Click) -> Attr(ctx)
 	on_click_with = SharedEngine.on_click_with
 
-	## Receive handles from `Change` on a file picker, `Drop` on a drop target,
-	## or `Paste`. `Drop` prevents the host's default handling for drop and
-	## dragover on that target. An occurrence with no files runs no handler. Build
-	## the handler with the same generic decisions and reducers as a text handler;
-	## see `Ui.file_button` and `Ui.drop_zone`.
+	## Receive files from a picker, a drop or a paste. An event without
+	## files skips the handler. For a picker or Explorer drop, declare
+	## `Grants.files` and use `Ui.file_button` or `Ui.file_drop_target`.
 	on_files : [Change, Drop, Paste], FilesHandler(ctx) -> Attr(ctx)
 	on_files = FileInternal.on_files
 
@@ -1386,8 +1354,8 @@ Engine := [].{
 	## constructors refuse query/fragment facts and spellings needing repair.
 	EntryPath : SharedEngine.EntryPath
 
-	## Declared mount identity and an optional fallback entry path. Defaults
-	## describe an HTML div and refuse unknown paths instead of selecting home.
+	## Choose a mount and an optional fallback entry path. By default
+	## the app rejects an unknown path.
 	EntryProps : SharedEngine.EntryProps
 
 	## An immutable finite route catalogue reused by build enumeration, initial

@@ -191,6 +191,15 @@ impl RocListWith<u8, false> {
 
     /// The caller owns one reference to a live Roc List(U8).
     pub(crate) unsafe fn release_bytes(self) {
+        unsafe { self.release_plain() };
+    }
+}
+
+impl<T> RocListWith<T, false> {
+    /// The caller owns one reference to a list of non-refcounted elements
+    /// whose alignment is at most one machine word (bytes or PCM samples).
+    pub(crate) unsafe fn release_plain(self) {
+        const { assert!(align_of::<T>() <= WORD) };
         let elements = if self.capacity_or_alloc_ptr & 1 == 0 {
             self.elements
         } else {
@@ -199,7 +208,7 @@ impl RocListWith<u8, false> {
         if elements.is_null() {
             return;
         }
-        // SAFETY: For a byte list the allocation starts at the refcount.
+        // SAFETY: For this plain list the allocation starts at the refcount.
         // Only its Roc instance owns references on this thread.
         unsafe {
             let count = elements.cast::<isize>().sub(1);

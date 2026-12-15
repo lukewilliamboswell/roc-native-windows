@@ -6,28 +6,27 @@ import Geometry
 import Layout as LayoutMod
 import Wire as WireMod
 
-## Low-level DirectComposition scene primitives, semantic tokens, overlays,
-## geometry observations, and handwritten worker codecs.
+## Build custom controls and define how workers exchange data.
 ##
-## **When to use:** Build reusable custom controls, overlays, layout observers,
-## or custom worker wire codecs that go beyond `Ui` and `Canvas`.
-## **Where to start:** Compose scene trees with `Advanced.Primitives.box` and
-## `Advanced.Tokens.Token`, or present popups with `Advanced.Overlay.flyout`.
+## **When to use:** You need to draw a control, track its size or position,
+## or describe how a custom type crosses a worker boundary.
+## **Where to start:** Compose a control with `Advanced.Primitives.box` and
+## theme tokens from `Advanced.Tokens`. Use `Advanced.Overlay.flyout` for a popup.
 Advanced := [].{
 
-	## Zero-waste DirectComposition scene primitives, canvas layers, and custom a11y attributes.
+	## Draw a control with scene primitives and canvas layers, and set its accessibility attributes.
 	Primitives : AdvancedPrimitives
 
-	## Host-resolved Fluent 2 semantic `@token` unions, colors, data-viz palettes, and transitions.
+	## Use theme tokens for colors, chart palettes and transitions.
 	Tokens : AdvancedTokens
 
-	## Borderless DirectComposition Fluent 2 overlay presenters (`menu_surface`, `flyout`, `tooltip`, `dialog`).
+	## Show a menu, flyout, tooltip or dialog over the window.
 	Overlay : AdvancedOverlay
 
-	## Geometry observation payloads (`Scroll`, `Size`, `Seen`) emitted by `Engine.on_scroll`, `Engine.on_size`, and `Engine.on_seen`.
+	## Read scroll, size and visibility changes from `Engine.on_scroll`, `Engine.on_size` and `Engine.on_seen`.
 	Layout : LayoutMod
 
-	## Custom worker wire-codec protocol (`Sendable`, `Format`, `Enc`, `State`, `Bytes`).
+	## Define a worker codec for a custom type or send a block of bytes with `Bytes`.
 	Wire : WireMod
 }
 

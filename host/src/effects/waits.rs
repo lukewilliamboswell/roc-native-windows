@@ -130,6 +130,17 @@ fn sim_waiters() -> std::sync::MutexGuard<'static, Vec<SimWaiter>> {
     SIM_WAITERS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Count a scripted terminal waiting for input as settled for `await-work`.
+/// Its control fires the same registration as soon as input arrives.
+pub(crate) fn waiting_for_input(waiter: &Waiter) {
+    let mut waiters = sim_waiters();
+    waiters.retain(SimWaiter::live);
+    waiters.push(SimWaiter {
+        deadline: None,
+        waiter: waiter.clone(),
+    });
+}
+
 /// Park the active worker job on the spec's virtual clock until it reaches
 /// `deadline` (`advance-time`), or, with `None`, until a stop. A wait on a
 /// simulation never reads Windows' clock, so a spec is deterministic. Call

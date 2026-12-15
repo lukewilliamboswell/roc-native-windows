@@ -12,4 +12,5 @@
     (stub-print ok 1 "2")
     (click (button "Print Pages"))
     (expect-text (test-id "print-result") "printed:1:1")
-    (expect-printed "Desktop Pages" 1 1)))
+    (expect-printed "Desktop Pages" 1 1)
+    (expect-print-pixel 2 550 750 "#0000FF")))

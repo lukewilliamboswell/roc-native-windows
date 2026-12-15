@@ -149,6 +149,22 @@ impl Simulated {
             .collect()
     }
 
+    /// Collect one pump turn's completions before delivering any of them.
+    /// Timers created by those deliveries belong to a later turn.
+    pub(crate) fn take_due_timers(&mut self) -> Vec<(u32, Vec<u8>)> {
+        let mut replies = Vec::new();
+        for entry in &mut self.effects {
+            if let Kind::Timer(delay) = entry.kind
+                && entry.status == Status::Pending
+                && self.mono - entry.time >= u64::from(delay)
+            {
+                entry.status = Status::Answered;
+                replies.push((entry.id, tick(self.now, false)));
+            }
+        }
+        replies
+    }
+
     pub(crate) fn tick_interval(&self, number: usize) -> Option<(u32, Vec<u8>)> {
         let entry = self.effects.get(number.checked_sub(1)?)?;
         (entry.status == Status::Pending && matches!(entry.kind, Kind::Interval(_)))
@@ -287,6 +303,29 @@ mod tests {
         assert!(sim.cancelled(2).unwrap());
         assert_eq!(sim.next_timeout(), Some(12));
         assert_eq!(sim.next_timeout(), None);
+    }
+
+    #[test]
+    fn timers_follow_their_own_monotonic_start_and_fire_once() {
+        let mut sim = Simulated::default();
+        sim.hold(1, Kind::Timer(4000));
+        sim.hold(2, Kind::Timer(4000));
+        sim.hold(3, Kind::Interval(4000));
+        sim.hold(4, Kind::Timer(4000));
+        sim.cancel(4);
+        sim.advance(3900).unwrap();
+        sim.set_wall_time(-30000);
+        assert!(sim.take_due_timers().is_empty());
+        sim.hold(5, Kind::Timer(4000));
+        sim.advance(100).unwrap();
+        assert_eq!(
+            sim.take_due_timers(),
+            [(1, tick(-29900, false)), (2, tick(-29900, false))]
+        );
+        assert!(sim.take_due_timers().is_empty());
+        sim.advance(3900).unwrap();
+        assert_eq!(sim.take_due_timers(), [(5, tick(-26000, false))]);
+        assert_eq!(sim.timers(4000, true), [3]);
     }
 
     #[test]

@@ -5,31 +5,27 @@ import FileInternal
 import HandleWire
 import ServiceWire
 
-## Subprocess execution and piped streaming from background worker tasks.
+## Run a program in a worker task and read its output.
 ##
-## **When to use:** Run external executables or packaged helper tools without
-## invoking a shell, capturing output or streaming stdout/stderr line by line.
-## **Where to start:** Add `Grants.cmd` and `Grants.workers` to `grants`, then
-## build commands with `Cmd.new` or `Cmd.asset` and run them via `output!` or
-## `spawn!`.
+## **When to use:** Capture a program's output or stream its standard output
+## and error line by line. For an interactive console, use `Pty`.
+## **Where to start:** Add `Grants.cmd` and `Grants.workers`. Use `Cmd.new`
+## for an installed program or `Cmd.asset` for a packaged helper. Add the
+## arguments and settings, then call `output!` to wait for completion or
+## `spawn!` to interact with the running process.
 ##
-## **What the grant means.** An app that lists `Grants.cmd` in its
-## `grants` configuration may run any program, with any arguments, as the
-## user running the app. The platform does not confine it, and so every
-## package the app depends on may run anything too. An app without the
-## grant cannot start a process: every call answers `NotGranted`, and the
-## executable does not contain the code that could.
+## `Grants.cmd` lets every dependency run any program with any arguments
+## as the current user. Without the grant, launch attempts return
+## `NotGranted`. The optimized executable omits the Windows process launcher
+## when the app declares neither `Grants.cmd` nor `Grants.pty`.
 ##
-## Build a command with `new` (a program on the machine) or `asset` (one
-## packaged with the app), add arguments and settings, then run it to the
-## end with `output!` or start it with `spawn!`. Both run only in a worker
-## task: a preparation and the page get `WrongContext`. A job that started
-## a program is never run again from the start (see `Worker`).
+## The platform quotes arguments and starts the program directly. It
+## rejects batch files (`.bat` and `.cmd`) because the command shell parses
+## arguments differently. If you need a batch file, invoke `cmd.exe`
+## explicitly and pass only trusted arguments.
 ##
-## Arguments reach the program exactly as given: the platform quotes them.
-## It never runs a shell, and it refuses to run a batch file (`.bat`,
-## `.cmd`) directly, since `cmd.exe` reads its arguments by other rules: run
-## `cmd.exe` yourself, with arguments you trust, if you need one.
+## Calls from a preparation or the UI return `WrongContext`. Once a job
+## starts a program, the host never restarts that job.
 Cmd := [].{
 
 	## Why a program did not start or did not finish.

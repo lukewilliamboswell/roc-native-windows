@@ -558,9 +558,9 @@ fn stale_hover_press_repicks_test() {
 }
 
 // ---------------------------------------------------------------------------
-// Viewport (model section 4c): `viewportGesture`, `stepInertia`,
-// `setReducedMotion`, `commitViewport` and `sync` drive `ViewportState`;
-// `invViewportPreviewReconciles` and `invViewportClamped` must hold.
+// Viewport (model section 4c): vary the zoom limit and reduced-motion setting
+// between wheel ticks, touch gestures and commits. A quiet wheel burst must
+// always reach its current target and emit exactly one End.
 // ---------------------------------------------------------------------------
 
 mod viewport {
@@ -575,7 +575,9 @@ mod viewport {
     #[derive(Clone, Debug)]
     enum Action {
         Gesture(ViewportPhase, i8, i8),
-        StepInertia(u16),
+        WheelTick(bool),
+        SetZoomLimit(i8),
+        Step(u16),
         SetReducedMotion(bool),
         Commit(i8, i8),
         CommitEcho(usize),
@@ -594,7 +596,9 @@ mod viewport {
     fn action() -> impl Strategy<Value = Action> {
         prop_oneof![
             4 => (phase(), -2i8..=2, -1i8..=1).prop_map(|(p, t, l)| Action::Gesture(p, t, l)),
-            2 => (1u16..400).prop_map(Action::StepInertia),
+            3 => any::<bool>().prop_map(Action::WheelTick),
+            2 => (2i8..=4).prop_map(Action::SetZoomLimit),
+            2 => (1u16..400).prop_map(Action::Step),
             1 => any::<bool>().prop_map(Action::SetReducedMotion),
             1 => (-3i8..=3, -1i8..=5).prop_map(|(t, l)| Action::Commit(t, l)),
             1 => (0usize..8).prop_map(Action::CommitEcho),
@@ -632,7 +636,7 @@ mod viewport {
             if inertia {
                 tokens.push("inertia");
             }
-            let policy = Interaction::parse(&tokens.join(";"));
+            let mut policy = Interaction::parse(&tokens.join(";"));
             let f = frame();
             let mut reduced = reduced0;
             let mut s = ViewportState::default();
@@ -664,7 +668,21 @@ mod viewport {
                             &mut out,
                         );
                     }
-                    Action::StepInertia(dt) => {
+                    Action::WheelTick(zoom_in) => {
+                        s.gesture(
+                            ViewportGesture::DiscreteZoom {
+                                anchor: Point::new(50.0, 50.0),
+                                factor: if zoom_in { 2.0 } else { 0.5 },
+                                source: GestureSource::Wheel,
+                            },
+                            &policy, motion, &f, now, &mut out,
+                        );
+                    }
+                    Action::SetZoomLimit(level) => {
+                        policy.max_zoom = scale(level);
+                        s.reclamp(&policy, &f);
+                    }
+                    Action::Step(dt) => {
                         now += u64::from(dt);
                         s.step(&policy, motion, &f, now, &mut out);
                     }
@@ -711,11 +729,23 @@ mod viewport {
                     GestureState::Coasting { .. } => {
                         prop_assert!(policy.inertia && !reduced);
                     }
+                    GestureState::WheelZooming { target, .. } => {
+                        prop_assert!(!reduced);
+                        prop_assert_eq!(target, clamp_viewport(target, &policy, &f));
+                        let mut quiet = s.clone();
+                        let mut events = Vec::new();
+                        for frame in 1..=60 {
+                            quiet.step(&policy, motion, &f, now + 16 * frame, &mut events);
+                        }
+                        prop_assert!(!quiet.needs_step());
+                        prop_assert!(same_viewport(quiet.preview, target));
+                        prop_assert_eq!(events.iter().filter(|e| e.phase == ViewportPhase::End).count(), 1);
+                    }
                     GestureState::Active { .. } | GestureState::Animating { .. } => {}
                 }
                 // invViewportClamped
-                prop_assert!(s.preview.scale_x >= 0.5 - 1e-9 && s.preview.scale_x <= 2.0 + 1e-9);
-                prop_assert!(s.preview.scale_y >= 0.5 - 1e-9 && s.preview.scale_y <= 2.0 + 1e-9);
+                prop_assert!(s.preview.scale_x >= 0.5 - 1e-9 && s.preview.scale_x <= policy.max_zoom + 1e-9);
+                prop_assert!(s.preview.scale_y >= 0.5 - 1e-9 && s.preview.scale_y <= policy.max_zoom + 1e-9);
                 if clamp {
                     prop_assert!(same_viewport(s.preview, clamp_viewport(s.preview, &policy, &f)));
                 }
@@ -728,18 +758,17 @@ mod viewport {
 // World-layer raster cache (model section 4d): `paint` and `resize` drive a
 // `SceneRenderer`, with restyles and pan / zoom gestures changing the
 // content and the live viewport. After each paint `invCacheValidity` must
-// hold: a composited cache matches the current content, size, DPI and 2x
-// bucket, at exactly the current mapping unless a gesture is live, and is
-// never newer than the content. At rest the frame must also equal an
-// uncached paint of the same state.
+// hold. At rest or with mixed clips the frame must match an uncached paint,
+// even when the previous paint occurred at a different scale.
 // ---------------------------------------------------------------------------
 
 mod cache {
     use std::collections::HashMap;
 
+    use host_scene::viewport::GestureState;
     use host_scene::{
-        CacheComposite, GestureSource, NodeId, NodeKind, Scene, SceneRenderer, ViewportGesture,
-        ViewportPhase,
+        CacheComposite, GestureSource, NodeId, NodeKind, Scene, SceneEvent, SceneRenderer,
+        ViewportGesture, ViewportPhase,
     };
     use kurbo::{Point, Vec2};
     use proptest::prelude::*;
@@ -747,12 +776,14 @@ mod cache {
     const CANVAS: NodeId = NodeId(1);
     const BARS: NodeId = NodeId(2);
     const OVERLAY: NodeId = NodeId(3);
+    const BACKGROUND: NodeId = NodeId(4);
 
     #[derive(Clone, Debug)]
     enum Action {
         Paint,
         Resize(u8, u8),
         Restyle(u8),
+        ToggleClips,
         Pan(i8, i8),
         Zoom(i8),
         End,
@@ -763,6 +794,7 @@ mod cache {
             4 => Just(Action::Paint),
             1 => (0u8..3, 0u8..3).prop_map(|(s, d)| Action::Resize(s, d)),
             2 => (0u8..4).prop_map(Action::Restyle),
+            1 => Just(Action::ToggleClips),
             3 => (-6i8..=6, -6i8..=6).prop_map(|(x, y)| Action::Pan(x, y)),
             2 => (-3i8..=3).prop_map(Action::Zoom),
             2 => Just(Action::End),
@@ -812,7 +844,18 @@ mod cache {
         ] {
             scene.set_attr(OVERLAY, k, v);
         }
-        scene.set_children(CANVAS, &[BARS, OVERLAY]);
+        scene.create_node(BACKGROUND, NodeKind::Layer);
+        for (k, v) in [
+            ("layer-kind", "rects"),
+            ("layer-x", "0"),
+            ("layer-y", "0"),
+            ("layer-w", "10"),
+            ("layer-h", "10"),
+            ("layer-fill", "#DDDDDDFF"),
+        ] {
+            scene.set_attr(BACKGROUND, k, v);
+        }
+        scene.set_children(CANVAS, &[BACKGROUND, BARS, OVERLAY]);
         scene.set_root(Some(CANVAS));
         scene.layout(size, 80.0, dpi);
         scene
@@ -832,6 +875,152 @@ mod cache {
         );
     }
 
+    enum WitnessStep {
+        Init,
+        Paint,
+        ToggleClips,
+        Wheel(f64),
+        Limit,
+        Quiet,
+        ReduceMotion,
+        Sync,
+    }
+
+    /// Compare the host's phase and paint history with the corresponding
+    /// deterministic Quint run. The abstract model skips fractional zoom frames.
+    fn wheel_witness(name: &str, steps: &[WitnessStep], expected: &[&str]) {
+        use WitnessStep::*;
+        let mut s = scene(true, 100.0, 1.0, FILLS[0]);
+        s.set_attr(CANVAS, "canvas-interaction", "pan;zoom:0.5..2;bounds:clamp");
+        let mut renderer = SceneRenderer::new(100, 80);
+        let mut events = Vec::new();
+        let mut states = Vec::new();
+        for (index, step) in std::iter::once(&Init).chain(steps).enumerate() {
+            match step {
+                Init => {}
+                Paint => {
+                    // Damage only the overlay, leaving the world cache intact.
+                    s.set_attr(OVERLAY, "layer-x", &index.to_string());
+                    renderer.render_damage_bgra(&mut s, 100, 80);
+                    s.clear_damage();
+                }
+                ToggleClips => s.set_attr(BARS, "layer-clip", "15,10,60,50"),
+                Wheel(factor) => {
+                    s.viewport_gesture(
+                        CANVAS,
+                        ViewportGesture::DiscreteZoom {
+                            anchor: Point::new(50.0, 40.0),
+                            factor: *factor,
+                            source: GestureSource::Wheel,
+                        },
+                    );
+                }
+                Limit => s.set_attr(
+                    CANVAS,
+                    "canvas-interaction",
+                    "pan;zoom:0.5..1.4142135623730951;bounds:clamp",
+                ),
+                Quiet => assert!(!s.step_transitions(1000)),
+                ReduceMotion => s.set_reduced_motion(true),
+                Sync => s.sync_completed(),
+            }
+            for event in s.drain_events() {
+                if let SceneEvent::ViewportChange { change, .. } = event {
+                    assert_eq!(change.source, GestureSource::Wheel);
+                    events.push(change.phase);
+                }
+            }
+            let gesture = match s.node(CANVAS).unwrap().viewport_state().unwrap().gesture {
+                GestureState::Idle => "Idle",
+                GestureState::WheelZooming { .. } => "WheelZooming",
+                GestureState::Settling { .. } => "Settling",
+                unexpected => panic!("unexpected gesture {unexpected:?}"),
+            };
+            let phase = events
+                .last()
+                .map_or_else(|| "-".to_owned(), |p| format!("Phase{p:?}"));
+            let stats = renderer.layer_cache_stats();
+            states.push(format!("{gesture} {phase} {} {}", stats.hits, stats.misses));
+        }
+        assert_eq!(events, [ViewportPhase::Begin, ViewportPhase::End]);
+        assert_eq!(states, expected, "{name}");
+
+        // The normal Rust suite needs no external tools. With fresh ITF files,
+        // check every state against Quint as well as the checked-in sequence.
+        if let Some(dir) = std::env::var_os("ROC_WINDOWS_QUINT_TRACES") {
+            let file = std::path::PathBuf::from(dir).join(format!("scene_canvas-{name}.itf.json"));
+            let output = std::process::Command::new("node")
+                .arg("-e")
+                .arg(r#"
+                    const trace = JSON.parse(require('node:fs').readFileSync(process.argv[1], 'utf8'));
+                    for (const s of trace.states) {
+                        console.log(s.gesture.tag, s.lastViewportEvent.value.phase?.tag ?? '-',
+                            s.cacheHits['#bigint'], s.cacheMisses['#bigint']);
+                    }
+                "#)
+                .arg(&file)
+                .output()
+                .expect("Node.js is required to read Quint ITF traces");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                states.join("\n"),
+                String::from_utf8(output.stdout).unwrap().trim_end(),
+                "{file:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wheel_limit_settlement_witness() {
+        use WitnessStep::*;
+        wheel_witness(
+            "wheelLimitSettlementTest",
+            &[Paint, Wheel(2.0), Limit, Paint, Quiet, Paint, Sync, Sync],
+            &[
+                "Idle - 0 0",
+                "Idle - 0 1",
+                "WheelZooming PhaseBegin 0 1",
+                "WheelZooming PhaseBegin 0 1",
+                "WheelZooming PhaseBegin 1 1",
+                "Settling PhaseEnd 1 1",
+                "Settling PhaseEnd 1 2",
+                "Settling PhaseEnd 1 2",
+                "Idle PhaseEnd 1 2",
+            ],
+        );
+    }
+
+    #[test]
+    fn mixed_clips_wheel_witness() {
+        use WitnessStep::*;
+        wheel_witness(
+            "mixedClipsWheelTest",
+            &[
+                ToggleClips,
+                Paint,
+                Wheel(0.5),
+                Paint,
+                ReduceMotion,
+                Paint,
+                Paint,
+            ],
+            &[
+                "Idle - 0 0",
+                "Idle - 0 0",
+                "Idle - 0 1",
+                "WheelZooming PhaseBegin 0 1",
+                "WheelZooming PhaseBegin 0 2",
+                "Settling PhaseEnd 0 2",
+                "Settling PhaseEnd 0 3",
+                "Settling PhaseEnd 1 3",
+            ],
+        );
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(96))]
 
@@ -845,6 +1034,7 @@ mod cache {
             let mut content_rev = 0u32;
             let mut rev_of: HashMap<u64, u32> = HashMap::new();
             let mut live = false;
+            let mut mixed = false;
             let mut overlay_x = 0u32;
             for action in &actions {
                 match *action {
@@ -868,9 +1058,12 @@ mod cache {
                             prop_assert_eq!(k.content_rev, d.current.content_rev);
                             prop_assert_eq!((k.width_px, k.height_px), (d.current.width_px, d.current.height_px));
                             prop_assert_eq!(k.dpi_bits, d.current.dpi_bits);
-                            prop_assert_eq!(k.scale_x_bucket, d.current.scale_x_bucket);
-                            prop_assert_eq!(k.scale_y_bucket, d.current.scale_y_bucket);
-                            if !live {
+                            if live && !mixed {
+                                prop_assert!(k.scale_x_bucket.abs_diff(d.current.scale_x_bucket) <= 2);
+                                prop_assert!(k.scale_y_bucket.abs_diff(d.current.scale_y_bucket) <= 2);
+                            } else {
+                                prop_assert_eq!(k.scale_x_bucket, d.current.scale_x_bucket);
+                                prop_assert_eq!(k.scale_y_bucket, d.current.scale_y_bucket);
                                 prop_assert_eq!(d.composite, Some(CacheComposite::Exact));
                             }
                         }
@@ -878,10 +1071,12 @@ mod cache {
                             let cached_rev = rev_of.get(&k.content_rev).copied();
                             prop_assert!(cached_rev.is_some_and(|c| c <= content_rev));
                         }
-                        // At rest the frame is exactly an uncached paint.
-                        if !live {
+                        if !live || mixed {
                             let (_, _, bgra) = r.bgra_frame().expect("retained");
                             let mut plain = scene(false, size, dpi, fill);
+                            if mixed {
+                                plain.set_attr(BARS, "layer-clip", "15,10,60,50");
+                            }
                             plain.set_attr(OVERLAY, "layer-x", &overlay_x.to_string());
                             let v = s.node(CANVAS).expect("canvas").live_viewport();
                             plain.set_attr(CANVAS, "canvas-viewport", &format!("{},{},{},{}", v.tx, v.ty, v.scale_x, v.scale_y));
@@ -893,6 +1088,11 @@ mod cache {
                         dpi = DPIS[usize::from(di)];
                         s.set_attr(CANVAS, "layout-w", &size.to_string());
                         s.layout(size, 80.0, dpi);
+                    }
+                    Action::ToggleClips => {
+                        mixed = !mixed;
+                        content_rev += 1;
+                        s.set_attr(BARS, "layer-clip", if mixed { "15,10,60,50" } else { "" });
                     }
                     Action::Restyle(f) => {
                         let next = FILLS[usize::from(f)];

@@ -2,16 +2,14 @@ import engine.EngineHost
 import Engine
 import ServiceWire
 
-## User-confirmed native Windows printing with live Windows 11 Print Preview
-## (`IPrintManagerInterop` + `ID2D1PrintControl`) and `PrintDlgExW` fallback.
+## Print a view or a sequence of pages with the user's confirmation.
 ##
-## **When to use:** Print a mounted scene subtree (`Canvas` chart, diagram, or
-## report) or a multi-page sequence directly to a Windows printer (including
-## *Microsoft Print to PDF*). For headless, deterministic PDF file output without
-## a printer dialog, use pure-Roc `roc-pdf`.
-## **Where to start:** Add `Grants.print` to `grants`, tag a printable element
-## with `Engine.ref`, and call `Print.scene` or `Print.pages` from a
-## user-triggered effect.
+## **When to use:** Let the user preview a chart, diagram or report and
+## choose a printer, including Microsoft Print to PDF. For PDF output
+## without a dialog, import `roc-pdf` in your app.
+## **Where to start:** Add `Grants.print`. Name the element with `Print.target`
+## or set a canvas `reference`. Call `Print.scene` from a user action. For
+## several pages, use `Print.pages`.
 Print := [].{
 
 	## Requested page orientation.
@@ -26,13 +24,9 @@ Print := [].{
 	## Whether printing switches to light paper tokens or preserves the active screen theme.
 	ThemeMode : [LightPaper, PreserveScreenTheme]
 
-	## Which native Windows print dialog experience to open.
-	##
-	## - `NativePreview` (default): Opens the modern Windows 11 Print Preview
-	##   dialog via WinRT `IPrintManagerInterop` + `ID2D1PrintControl`, falling
-	##   back cleanly to `PrintDlgExW` when WinRT print activation is unavailable.
-	## - `DirectDialog`: Opens the classic Win32 `PrintDlgExW` print dialog
-	##   directly with banded GDI spooling.
+	## `NativePreview` (default) opens Windows 11 Print Preview. If Windows
+	## cannot activate the preview, the classic print dialog opens instead.
+	## Choose `DirectDialog` to open the classic dialog immediately.
 	DialogMode : [NativePreview, DirectDialog]
 
 	## Page margins in device-independent pixels (default 36 DIP = 0.375 in).
@@ -85,8 +79,15 @@ Print := [].{
 		Refused,
 	]
 
+	## Name a mounted element for `Print.scene` or `SceneRef`. Include this
+	## attribute in `Engine.element`, using a unique, nonempty name. For
+	## `Canvas.view`, set its `reference` instead.
+	target : Str -> Engine.Attr(ctx)
+	target = |name| Engine.attr("print-ref", name)
+
 	## Open the native Windows Print dialog and print the mounted element named by
-	## `target_ref` (such as a `Canvas.view` or report container). Requires
+	## `target_ref`. Use the name from `Print.target` or a canvas `reference`.
+	## Printing captures the current view, so wait for any images to load. Requires
 	## `Grants.print`. Defaults to `Portrait`, `FitToPage`, `Standard` (300 DPI),
 	## 36 DIP margins, `LightPaper`, and `NativePreview`.
 	scene : ScenePrintProps -> Engine.Ask(PrintSummary, PrintError)

@@ -1,12 +1,19 @@
 [#desktop-integration]
 = Integrate with the Windows desktop
 
-Windows desktop apps often live beyond a single window: they minimize to the system tray, post Action Center notifications, print charts and reports, open files or custom URLs in one running instance, and reopen where the user left them. `roc-native-windows` exposes each integration as an explicit capability so apps pay only for what they declare.
+Use the system tray to keep a window available while the user works elsewhere.
+Extract the xref:apps.adoc#examples[examples ZIP] and run
+`roc run windows dev` in `examples/fluent` on Windows to try the tray
+menu. Open *Inspector* to see the current window size and DPI.
+Run the same command in `examples/http` to try saving window placement.
 
 [#desktop-grants]
-== Opt-in capabilities and zero unused overhead
+== Choose the grants your app needs
 
-Capabilities that touch Windows shell state, system dialogs, or cross-process IPC require a dedicated `Grants.*` entry in your app's `grants` export. At startup, before the window mounts, the host runs your `grants` list once and installs only the vtables you requested. Subsystems you omit are never initialized at runtime, any call to them returns `Err(NotGranted)`, and link-time optimization strips their Win32 and WinRT code from the shipping executable.
+Declare capabilities in the app's `grants` export. The host reads this list
+once, before mounting the first window. It initializes only the services you
+request. A call to a service without its required grant can return
+`Err(NotGranted)`. The linker can drop unused service code in optimized builds.
 
 [cols="2,2,3,3",options="header"]
 |===
@@ -14,7 +21,7 @@ Capabilities that touch Windows shell state, system dialogs, or cross-process IP
 
 | System tray icon & menu | `Grants.tray` | `Tray`, `Ui.window` (`tray`, `visibility`, `on_minimize`) | None
 | Windows 11 toasts | `Grants.notifications` with `app_id` | `Notifications` | Set `"aumid"` in `windows.json` for MSI builds
-| Native Windows printing | `Grants.print` | `Print.scene`, `Print.pages` | Tag targets with `reference` or `Engine.ref`
+| Native Windows printing | `Grants.print` | `Print.scene`, `Print.pages` | Name the target with a canvas `reference` or `Print.target`
 | Single-instance forwarding | `Grants.single_instance` with `app_id` | `SingleInstance.activations` | `url_schemes` and/or `launch_files` in `ProgramProps`
 | Cold-launch custom URLs | None | `Engine.boot_url(boot)` | `url_schemes` in `ProgramProps`
 | Cold-launch "Open With" files | `Grants.files` | `boot.launch_files` and `boot.launch_files_refused` | `launch_files` in `ProgramProps`
@@ -26,9 +33,15 @@ Capabilities that touch Windows shell state, system dialogs, or cross-process IP
 [#system-tray]
 == System tray icon and menu
 
-Add `Grants.tray` to `grants`, then attach `tray: Tray({ ... })` to `Ui.window`. The host derives a deterministic UUIDv5 `NOTIFYICONDATAW.guidItem` from your app identity and `key` (default `"main"`), so Windows remembers whether the user pinned the icon to the taskbar or left it in overflow. Tooltips clamp cleanly at 127 UTF-16 code units without splitting surrogate pairs, and when `explorer.exe` restarts, the host automatically replays the icon on `TaskbarCreated`.
+Add `Grants.tray` to `grants` and attach `tray: Tray({ ... })` to `Ui.window`.
+Windows remembers the user's choice to pin the icon or leave it in overflow.
+Keep the app identity and tray `key` (default `"main"`) stable across releases.
+The host derives the icon's UUIDv5 from this pair and restores the icon when
+Explorer restarts. It limits tooltips to 127 UTF-16 code units and keeps
+surrogate pairs intact.
 
-Combine `tray` with `visibility` (`Visible`, `Hidden`, or `Minimized`) and `on_minimize` for hide-to-tray behavior:
+Use `on_minimize` to set `visibility` to `Hidden` and restore it to `Visible`
+on a tray click. Choose `Minimized` to keep the window on the taskbar.
 
 [source,roc]
 ----
@@ -67,7 +80,7 @@ Ui.window(
 )
 ----
 
-`Hidden` hides the window without destroying it, so background subscriptions, timers, and `Engine.guard_leave` keep running. When the user chooses Quit from the tray menu, emit `Engine.command(Tray.quit({}))` or `Engine.command(Tray.force_quit({}))` from an `Engine.watch`:
+`Hidden` hides the window without destroying it, so background subscriptions, timers, and `Engine.guard_leave` keep running. Watch `cells.quit_requested` with `Engine.watch` and send the chosen command with `Engine.command`.
 
 * `Tray.quit({})` respects `Engine.guard_leave` and custom `close` handlers. If unsaved work is guarded, the host restores a hidden window and delivers the close request so the app can prompt the user.
 * `Tray.force_quit({})` exits immediately after the app has already confirmed or saved state.
@@ -75,9 +88,19 @@ Ui.window(
 [#action-center-notifications]
 == Windows Action Center notifications
 
-Add `Grants.notifications({ app_id: "Acme.Todos" })` to `grants`. For unpackaged local runs, the host binds the process AUMID and registers it under `HKCU\Software\Classes\AppUserModelId\<app_id>`. When packaging an MSI installer, put the same identifier in `"aumid"` in `windows.json` so Start menu shortcuts carry it.
+Use the same application user model ID (AUMID) for the notification grant
+and the MSI shortcut. For example, declare
+`Grants.notifications({ app_id: "Acme.Todos" })` and set `"aumid"` in
+`windows.json` to `"Acme.Todos"`. For unpackaged local runs, the host binds
+the process AUMID and registers it under
+`HKCU\Software\Classes\AppUserModelId\<app_id>`.
 
-Send toasts with `Notifications.send` and listen for clicks or dismissals with one long-lived `Notifications.events({})` subscription:
+Send a reminder with `Notifications.send`. Keep one subscription to
+`Notifications.events({})` for clicks and dismissals. Mount both watchers
+in the window body. Start the `notice_status` cell at `Idle` and store
+`Sent` or `SendFailed(Notifications.SendError)` when the request completes.
+Supply `mark_done` and `snooze_for_15_minutes` handlers for the task IDs
+carried in `payload`.
 
 [source,roc]
 ----
@@ -100,13 +123,18 @@ Engine.watch(
 			}),
 		]
 	},
-	Engine.ignore({}),
+	Engine.react(|_, result| match result {
+		Ok({}) => [cells.notice_status.set(Sent)]
+		Err(problem) => [cells.notice_status.set(SendFailed(problem))]
+	}),
 ),
 Engine.watch(
 	Engine.const({}),
 	|_| [Notifications.events({})],
 	Engine.react(|_, result| match result {
 		Ok(Activated({ action: Button("done"), payload, .. })) => mark_done(payload)
+		Ok(Activated({ action: Button("snooze"), payload, .. })) => snooze_for_15_minutes(payload)
+		Ok(Activated({ action: Button(_), .. })) => []
 		Ok(Activated({ action: Body, .. })) => [cells.hidden.set(Bool.False)]
 		Ok(Dismissed({ .. })) => []
 		Err(_) => []
@@ -114,24 +142,50 @@ Engine.watch(
 )
 ----
 
-Sending a toast with the same `tag` and `group` replaces the existing entry in Action Center instead of stacking duplicates. To manage notifications after posting them, use `Notifications.dismiss({ tag, group })`, `Notifications.dismiss_group(group)`, `Notifications.clear_all({})`, and `Notifications.status({})` (which returns `Enabled`, `DisabledForApp`, `DisabledForUser`, `DisabledByPolicy`, or `Unavailable`).
+Reuse a `tag` and `group` to replace an existing reminder in Action Center.
+To remove notifications, call `Notifications.dismiss({ tag, group })`,
+`Notifications.dismiss_group(group)` or `Notifications.clear_all({})`.
+`Notifications.status({})` reports `Enabled`, `DisabledForApp`,
+`DisabledForUser`, `DisabledByPolicy` or `Unavailable`.
 
-The host XML-escapes every text field and rejects NUL or illegal XML control characters before handing XML to WinRT. Keep fields within WinRT limits to avoid `Err(InvalidContent(field))`:
+The host escapes XML text and rejects NUL and illegal XML control characters.
+If a field exceeds a limit, `Notifications.send` returns
+`Err(InvalidContent(field))`.
 
-* `title`: at most 256 UTF-8 bytes; `body` and `payload`: at most 1,024 UTF-8 bytes; `attribution`: at most 128 UTF-8 bytes.
-* `tag` and `group`: at most 64 ASCII characters matching `[A-Za-z0-9._-]`.
-* `actions`: at most 5 buttons with unique IDs (`<= 64` ASCII bytes) and labels (`<= 64` UTF-8 bytes).
-* `expiration`: `DefaultExpiration` or `AfterSeconds(1..=2_592_000)` (up to 30 days).
-* `app_logo` and `hero_image`: `NoImage` or `Asset(Ui.asset(...))` packaged images only.
+[cols="2,4",options="header"]
+|===
+| Field | Limit
+| `title` | 256 UTF-8 bytes
+| `body`, `payload` | 1,024 UTF-8 bytes each
+| `attribution` | 128 UTF-8 bytes
+| `tag`, `group` | 64 ASCII characters each, matching `[A-Za-z0-9._-]`
+| `actions` | Five buttons with unique IDs. Each ID can use 64 ASCII bytes and each label 64 UTF-8 bytes.
+| `expiration` | `DefaultExpiration` or `AfterSeconds(1..=2_592_000)` (up to 30 days)
+| `app_logo`, `hero_image` | `NoImage` or a packaged image supplied as `Asset(Ui.asset(...))`
+|===
 
-`Notifications.send` also returns typed errors for `DisabledForApp`, `DisabledForUser`, `DisabledByPolicy`, `AumidNotRegistered`, `TooManyPending` (cap of 64 pending toasts), and `Unavailable`.
+Sending can also fail with `DisabledForApp`, `DisabledForUser`,
+`DisabledByPolicy`, `AumidNotRegistered`, `TooManyPending` (64 pending toasts),
+`Unavailable`, `NotGranted` or `Refused`.
 
 [#native-printing]
 == Native Windows printing
 
-Add `Grants.print` to `grants` to print mounted UI scenes or multi-page reports through the native Windows `PrintDlgExW` dialog (including *Microsoft Print to PDF*). Because `PrintDlgExW` always requires user confirmation, no app can print silently. For headless, deterministic PDF file generation without a printer dialog, use pure-Roc `roc-pdf` instead.
+Add `Grants.print` to print a mounted view or a multi-page report. Windows
+asks the user to confirm the job, including when they choose *Microsoft Print
+to PDF*. For PDF output without a printer dialog, import `roc-pdf` directly
+in your app. See xref:visual-reviews.adoc#review-export[Freeze a review].
 
-To print a single canvas or report container, give it a `reference` (on `Canvas.view`) or attach `Engine.ref("target-name")`, then call `Print.scene`:
+Both `Print.scene` and `Print.pages` default to `dialog: NativePreview`.
+This opens Windows 11 Print Preview and falls back to the classic
+`PrintDlgExW` dialog if Windows can't start the preview. To open the classic
+dialog directly, pass `dialog: DirectDialog`.
+
+For a single page, set `reference: "series-chart"` on `Canvas.view` or add
+`Print.target("series-chart")` to a report container's `Engine.element`
+attributes. Give `Print.scene` the same unique name. The page captures the
+mounted view when the request starts, so wait for images to load before
+enabling the print button.
 
 [source,roc]
 ----
@@ -145,7 +199,10 @@ Print.scene({
 })
 ----
 
-To print up to 256 pages in one job, call `Print.pages` with a list of `SceneRef(Str)` and `RasterRgba({ width, height, rgba })` entries:
+To print up to 256 pages in one job, call `Print.pages` with a list of `SceneRef(Str)` and `RasterRgba({ width, height, rgba })` entries.
+Here the first page uses a container marked with `Print.target("stock-report-target")`.
+The second uses `summary_rgba`, a list of four bytes per pixel in red, green,
+blue, alpha order.
 
 [source,roc]
 ----
@@ -159,9 +216,22 @@ Print.pages({
 })
 ----
 
-Defaults are `Portrait`, `FitToPage` (alternatives: `FillPage`, `ActualSize`), `Standard` quality (300 DPI; `Draft` caps at 150 DPI and `High` at 600 DPI), `margins` of 36 DIPs (0.375 inches) on every edge, and `LightPaper` (which switches dark-mode controls and `@viz.*` tokens to light paper tokens for printing unless you pass `PreserveScreenTheme`). The host rasterizes pages in 512-pixel horizontal bands so 600 DPI jobs do not allocate full-page bitmaps in RAM.
+Jobs default to `Portrait` orientation and `FitToPage` scaling. Use
+`FillPage` to fill the printable area or `ActualSize` to keep the original
+scale. Each margin defaults to 36 device-independent pixels (DIPs), or
+0.375 inches. The default `LightPaper` theme uses light controls and
+`@viz.*` colors. Choose `PreserveScreenTheme` to retain the window theme.
 
-Successful jobs return `Ok({ pages_printed, copies })`. Failures arrive as structured `PrintError` tags: `Cancelled` (user closed the dialog), `PrinterUnavailable`, `InvalidTarget` (missing `target_ref`), `PageRangeInvalid`, `SpoolFailed(win32_code)`, `Aborted`, `TooManyPages({ limit: 256 })`, `NotGranted`, or `Refused`.
+`Standard` quality caps resolution at 300 DPI. `Draft` caps it at 150 DPI
+and `High` at 600 DPI. The classic dialog path prints in 512-pixel bands
+to limit memory use.
+
+On success, read `Ok({ pages_printed, copies })`. Closing the dialog returns
+`Cancelled`. Check the mounted reference for `InvalidTarget` and the page
+selection for `PageRangeInvalid`. More than 256 pages returns
+`TooManyPages({ limit: 256 })` before the dialog opens. Other errors are
+`PrinterUnavailable`, `SpoolFailed(win32_code)`, `Aborted`, `NotGranted`
+and `Refused`.
 
 [#single-instance-and-launch]
 == Single-instance activation, custom URLs, and launch files
@@ -170,7 +240,7 @@ Windows can launch an app with a custom URI (`myapp://task/42`) or with file pat
 
 === Cold-launch URLs and files
 
-Declare what your app accepts in `Engine.program_store`'s `ProgramProps`:
+Declare accepted schemes and files in the `ProgramProps` passed to `Engine.program_store`.
 
 [source,roc]
 ----
@@ -192,7 +262,7 @@ Explorer launch files:: Set `launch_files: AcceptLaunchFiles` and include `Grant
 
 Add `Grants.single_instance({ app_id: "Roc.Todos" })` so only one process runs per Windows user session. When a second instance starts, the host acquires a per-session named mutex, forwards the command-line URL and file paths to the primary process over `WM_COPYDATA` (64 KiB cap), and exits the second process before mounting a window.
 
-Subscribe once in your root view to receive forwarded activations:
+Subscribe once in the root view to receive forwarded activations.
 
 [source,roc]
 ----
@@ -210,11 +280,17 @@ Engine.watch(
 If the user launches the app a second time with no arguments, `SingleInstance.activations` delivers `Ok({ url: NoUrl, files: [], refused: 0 })` so you can restore a hidden tray window (`cells.hidden.set(Bool.False)`).
 
 [#window-placement]
-== Persisting window position and size
+== Restore the window's position and size
 
-`Ui.window` reports settled window geometry through `on_placement_change` with zero capability grants required. The host suppresses initial mount chatter and interactive drag-move noise, debounces settled `WM_MOVE`, `WM_SIZE`, and `WM_DPICHANGED` events by 250 ms (100 ms after a drag or resize finishes), caches normal restored bounds while maximized, minimized, or fullscreen, and flushes any pending change synchronously on `WM_CLOSE`.
+Set `on_placement_change` on `Ui.window` to save the window's settled
+position and size. No grant is required. The host skips the initial mount
+and waits 250 ms after a change, or 100 ms after a drag or resize ends.
+It remembers the normal bounds while maximized, minimized or fullscreen
+and flushes any pending change when the window closes.
 
-Persist the serialized string in local storage (see xref:apps.adoc#local-storage[Local storage]) and decode it in `startup` on the next launch:
+Declare `"window-placement"` in `storage_keys` and save the serialized
+placement in xref:apps.adoc#local-storage[local storage]. On the next
+launch, read it from `boot` and pass it to `startup`.
 
 [source,roc]
 ----
@@ -244,12 +320,13 @@ startup_from_boot = |boot|
 	}
 ----
 
-Wire the two ends on `Ui.window` and an `Engine.watch`:
+Initialize `saved_placement` with `Engine.cell("")`. Mount the watcher beside
+`content` so it writes each change to local storage.
 
 [source,roc]
 ----
 # Inside view(boot):
-Engine.watch(
+placement_watch = Engine.watch(
 	cells.saved_placement.signal(),
 	|encoded| if (encoded.is_empty()) [] else [Engine.command(Engine.storage_set(Local, { key: "window-placement", value: encoded }))],
 	Engine.ignore({}),
@@ -260,16 +337,19 @@ Ui.window(
 		startup: startup_from_boot(boot),
 		on_placement_change: Handle(Engine.handle(|p| [cells.saved_placement.set(encode_placement(p))])),
 	},
-	content,
+	Ui.vstack({}, [content, placement_watch]),
 )
 ----
 
 `WindowPlacement` holds `x` and `y` in virtual-screen physical pixels (negative values are valid on monitors left of or above the primary display), `width` and `height` in client DIPs (`1..=16384`), `mode`, and monitor `dpi`. When restoring a saved `startup`, the host clamps coordinates against the nearest live monitor (`MONITOR_DEFAULTTONEAREST`), so unplugging an external display never strands a window off-screen.
 
 [#testing-desktop-integrations]
-== Testing desktop integrations in specs
+== Test desktop integrations
 
-In `roc windows.roc -- test`, every desktop integration runs through a deterministic virtual adapter: tests never post to Windows Action Center, open real printer dialogs, touch the desktop tray, or spawn secondary processes. See xref:spec-runner.adoc#write-a-spec[Write a behaviour spec] for running specs.
+Run `roc run windows test` in a generated app. The runner simulates
+the tray, Action Center, printer dialogs and second launches so you can
+exercise these workflows without changing the user's desktop. See
+xref:spec-runner.adoc#write-a-spec[Write a behaviour spec].
 
 [cols="2,4,4",options="header"]
 |===
@@ -278,11 +358,11 @@ In `roc windows.roc -- test`, every desktop integration runs through a determini
 | System tray | `(tray-click)`, `(tray-double-click)`, `(tray-middle-click)`, `(tray-context-menu)`, `(tray-restart-explorer)` | `(expect-tray-tooltip "...")`, `(expect-window-hidden)`, `(expect-window-visible)`
 | Notifications | `(activate-toast "tag" "action")`, `(dismiss-toast "tag" timed-out)`, `(set-notification-status disabled-for-app)` | `(expect-toast "tag" "title")`, `(expect-toast-count N)`
 | Printing | `(stub-print ok 1)`, `(stub-print ok 2 "1-2")`, `(stub-print cancelled)`, `(stub-print unavailable)`, `(stub-print spool-failed 1801)` | `(expect-printed "Doc" pages copies)`, `(expect-print-pixel page x y "#RRGGBB")`
-| Single instance & launch | Setup `(launch-url "...")`, `(launch-file "...")`; step `(second-instance "arg" ...)` | Standard UI assertions on the primary window
-| Window placement | Setup `(local-storage "window-placement" "...")`; steps `(move-window x y)`, `(resize-window w h)`, `(set-window-mode minimized)`, `(advance-time 300)` | Assert persisted readout or `(expect-window-hidden)`
+| Single instance & launch | Set up `(launch-url "...")` and `(launch-file "...")`, then run `(second-instance "arg" ...)` | Standard UI assertions on the primary window
+| Window placement | Set up `(local-storage "window-placement" "...")`, then run `(move-window x y)`, `(resize-window w h)`, `(set-window-mode minimized)`, `(advance-time 300)` | Assert persisted readout or `(expect-window-hidden)`
 |===
 
-A spec can exercise cold launch, warm single-instance forwarding, tray minimization, notifications, and printing without real OS state:
+This spec checks the reconciliation toast, prints a two-page report and cancels the next print job.
 
 [source,scheme]
 ----
@@ -301,4 +381,14 @@ A spec can exercise cold launch, warm single-instance forwarding, tray minimizat
     (expect-visible (text "Print report cancelled."))))
 ----
 
-To see complete working setups and their specs, inspect `tests/todos-fixture` (tray, notifications, deep links, single instance, and placement), `examples/files` (launch files, single-instance file forwarding, and `Print.scene`), `tests/workers-fixture` (`Notifications.send` and multi-page `Print.pages`), `examples/fluent` (tray menu and placement), `examples/http` (zero-grant deep links and placement), and `examples/starter` (placement persistence).
+For a working spec, open the `tests/specs` directory under the corresponding app.
+
+[cols="2,4",options="header"]
+|===
+| App | What to try
+| `tests/todos-fixture` | Follow a deep link into a running app, restore a hidden window and react to a notification.
+| `examples/files` | Forward launch files to an existing window and print a scene.
+| `tests/workers-fixture` | Send a notification and print a multi-page report.
+| `examples/fluent` | Open the tray menu, toggle *Theme Inspector* and change the window bounds in *Appearance*.
+| `examples/http` | Open a deep link and restore window placement.
+|===

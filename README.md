@@ -1,48 +1,66 @@
 # roc-native-windows
 
-Build native Windows desktop apps in Roc. [Roc Signals](https://github.com/lukewilliamboswell/roc-signals) connects application state to pure-Roc Fluent 2 controls, and a Rust host renders each window onto a single DirectComposition surface with Windows UI Automation.
+Build desktop apps for Windows x64 and ARM64 in Roc. [Roc Signals](https://github.com/lukewilliamboswell/roc-signals) keeps Fluent 2 controls in sync with your app’s state. The Windows host draws each window and exposes the controls to screen readers through UI Automation.
 
-The platform targets Windows x64 and ARM64. See the [Windows validation checklist](docs/contributing.adoc#windows-handoff) for the native test coverage and remaining checks.
+## Install the Windows tool
 
-## Create an app
+These instructions apply to 0.5.0. For 0.4.0, follow its [published instructions](https://github.com/lukewilliamboswell/roc-native-windows/releases/tag/0.4.0).
 
-Install [Roc 0.1.0](https://github.com/roc-lang/roc/releases/tag/0.1.0) as `roc` and pin that versioned release for app development (see the [platform release notes](https://github.com/lukewilliamboswell/roc-native-windows/releases) for the verified compiler version). Copy the URL of the release's `windows-VERSION-HASH.tar.zst` CLI bundle and set `$env:WINDOWS_TOOL_URL` to it in PowerShell.
+Install [Roc 0.1.0](https://github.com/roc-lang/roc/releases/tag/0.1.0) on Windows, macOS or Linux. From the [platform release](https://github.com/lukewilliamboswell/roc-native-windows/releases), copy the full URL of the `windows-VERSION-HASH.tar.zst` bundle. Paste it at the PowerShell prompt below.
 
 ```powershell
-roc $env:WINDOWS_TOOL_URL -- init my-app
+roc install windows (Read-Host 'Windows CLI bundle URL')
+roc run windows init my-app
 Set-Location my-app
-roc windows.roc -- package --target x64mingw
+roc run windows test --check
+roc run windows package --target x64mingw --profile size
 ```
 
-This creates the reading-list starter and writes `dist/my-app-x64mingw.msi`. Build on macOS, Linux, or Windows. Install and run the app on Windows. Use `init --simple my-app` for a single-file counter.
+`init` creates Aurora, a media player with music, videos and a sync test. You can check the project and build its installer on all three systems. Use `--target arm64mingw` to package for Windows on Arm.
 
-- [Build, test, and package an app](docs/apps.adoc)
-- [Capability-oriented security and grants](docs/security.adoc)
-- [Fluent 2 controls and Canvas reference](docs/ui.adoc)
-- Topic guides: [Shells and grids](docs/guide-shells-and-grids.adoc) · [Forms and formatting](docs/guide-forms-and-formatting.adoc) · [Graphics, charts, and maps](docs/guide-graphics-charts-maps.adoc) · [Desktop integration](docs/guide-desktop-integration.adoc)
-- [Run the examples on Windows and contribute](docs/contributing.adoc)
-- [Read the manual](https://lukewilliamboswell.github.io/roc-native-windows/) · [PDF](https://lukewilliamboswell.github.io/roc-native-windows/roc-native-windows.pdf)
+On Windows x64, open `dist/my-app-x64mingw.msi` to install Aurora. To edit the app on Windows, run `roc run windows dev` in `my-app` and press Ctrl+R in the app after each change. Run `roc run windows test` for native scenarios.
+
+For a smaller project, run `roc run windows init --simple my-counter` in the parent directory.
+
+To try another release alongside your existing one, install its CLI under a new name such as `windows_next`. Installing a tool leaves existing apps pinned to their platform in `src/main.roc`. Follow the [upgrade guide](docs/apps.adoc#upgrade-cli) to move an app. After switching Roc versions, install the tool for that compiler.
+
+The [online manual](https://lukewilliamboswell.github.io/roc-native-windows/), [PDF](https://lukewilliamboswell.github.io/roc-native-windows/roc-native-windows.pdf) and [searchable API reference](https://lukewilliamboswell.github.io/roc-native-windows/api/) follow the main branch. The guides below describe this checkout. Read the [0.5.0 migration notes](docs/releases/0.5.0.adoc) before updating an existing app.
+
+| Task | Guide |
+| --- | --- |
+| Develop and ship an app | [Build, test and package](docs/apps.adoc) · [Choose grants](docs/security.adoc) |
+| Design a window | [Fluent 2 controls](docs/ui.adoc) · [Shells and grids](docs/guide-shells-and-grids.adoc) · [Forms and formatting](docs/guide-forms-and-formatting.adoc) |
+| Explain data | [Graphics, charts and maps](docs/guide-graphics-charts-maps.adoc) · [Link a chart to a row](docs/chart-activation.adoc) · [Save a report](docs/visual-reviews.adoc) |
+| Work with Windows | [Desktop integration](docs/guide-desktop-integration.adoc) · [Accessibility](docs/accessibility.adoc) |
+| Check behavior and performance | [Write a scenario](docs/spec-runner.adoc) · [Diagnose slow frames](docs/observatory.adoc) · [Measure executable size](docs/visualization-cost.adoc) |
 
 ## Examples
 
-Select a recording to open its example folder. [Run the examples on Windows](docs/contributing.adoc#verify-native-windows).
+Download `roc-windows-examples-VERSION.zip` from the [same release](https://github.com/lukewilliamboswell/roc-native-windows/releases) as your CLI. Extract the entire archive. Each app points to the platform built for that release. From the extracted folder on Windows, try the business simulation.
+
+```powershell
+Set-Location examples/business-dashboard
+roc run windows dev
+```
+
+The previews below link to the contributor sources. Running those files from this repository requires [building the platform from source](docs/contributing.adoc#verify-native-windows).
 
 <table>
   <tr>
     <td width="33%" valign="top">
-      <a href="examples/starter/"><img src="docs/images/starter.gif" width="100%" alt="Reading List adds Roc guide and marks it as read"></a><br>
-      <a href="examples/starter/"><strong>Reading List</strong></a><br>
-      Add a title and mark it read.
+      <a href="examples/media-player/"><img src="docs/images/media-player.png" width="100%" alt="Aurora media player and waveform"></a><br>
+      <a href="examples/media-player/"><strong>Aurora</strong></a><br>
+      Play audio and video or compare a flash with a beep in Sync test.
     </td>
     <td width="33%" valign="top">
-      <a href="examples/fluent/"><img src="docs/images/fluent.gif" width="100%" alt="Fluent 2 Gallery showcases all controls, themes, and light and dark modes"></a><br>
+      <a href="examples/fluent/"><img src="docs/images/fluent.gif" width="100%" alt="Fluent 2 Gallery switches between controls and themes"></a><br>
       <a href="examples/fluent/"><strong>Fluent 2 Gallery</strong></a><br>
-      WinUI 3-style reference of every control, token, and curated theme.
+      Try Fluent 2 controls and tune the theme, density and window frame.
     </td>
     <td width="33%" valign="top">
       <a href="examples/graphics/"><img src="docs/images/graphics.gif" width="100%" alt="Graphics pans a 12,000-sample time series, selects a node graph stage, and filters a region map"></a><br>
       <a href="examples/graphics/"><strong>Graphics</strong></a><br>
-      Retained vector canvases: time series, node graph, and region map.
+      Pan a time series, select a graph node and filter a map.
     </td>
   </tr>
   <tr>
@@ -57,18 +75,27 @@ Select a recording to open its example folder. [Run the examples on Windows](doc
       Fetch a response and inspect its status and body.
     </td>
     <td width="33%" valign="top">
-      <a href="examples/appearance/"><img src="docs/images/appearance.gif" width="100%" alt="Appearance switches between light and dark mode and the example themes"></a><br>
-      <a href="examples/appearance/"><strong>Appearance</strong></a><br>
-      Switch mode and theme and watch the window restyle.
+      <a href="examples/business-dashboard/"><img src="docs/images/business-dashboard.png" width="100%" alt="Harbourline weekly decisions and cold-chain delivery forecast"></a><br>
+      <a href="examples/business-dashboard/"><strong>Harbourline</strong></a><br>
+      Run a cold chain for 13 weeks. Balance service, spoilage and profit.
     </td>
   </tr>
 </table>
 
-More examples in [`examples/`](examples/): [**Counter**](examples/counter/) and [**TCP**](examples/tcp/).
+| Name | What to try |
+| --- | --- |
+| [database-browser](examples/database-browser/) | Explore a 50,000-row sample, cancel a query and export a page of results. |
+| [shaders](examples/shaders/) | Adjust a raymarched surface and compare display sync with uncapped rendering. |
+| [system-monitor](examples/system-monitor/) | Chart CPU and memory use, then sort running programs by resource use. |
+| [terminal-workspace](examples/terminal-workspace/) | Run interactive shells in tabs, resize the console and interrupt a running command. |
+| [device-configurator](examples/device-configurator/) | Try a virtual echo device, inspect reports and compare ASCII with hex. |
+| [clipboard-history](examples/clipboard-history/) | Search copied items and keep the app in the notification area. |
+| [counter](examples/counter/) | Connect buttons and keyboard input to one piece of state. |
+| [tcp](examples/tcp/) | Inspect a streamed response over TLS. |
 
 ## Architecture
 
-`roc-native-windows` splits UI into three testable layers: pure Roc Fluent 2 controls built from eight primitives, a portable Rust scene and accessibility engine, and a native Windows host presenting each window on a single DirectComposition surface with Windows UI Automation and Mica/Acrylic backdrops. See the [architecture guide](docs/architecture.adoc) for the full design.
+Roc builds Fluent 2 controls from eight primitives. The Rust scene engine lays out the controls, draws them and builds the accessibility tree. The Windows host presents the scene through DirectComposition and sends input back to Roc. The [architecture guide](docs/architecture.adoc) explains how these layers work together.
 
 ```mermaid
 flowchart LR
@@ -79,16 +106,18 @@ flowchart LR
     win -.->|"Events & input"| roc
 ```
 
-### Built on the Rust GUI & Open-Source Ecosystem
+### Projects behind the platform
 
-This platform builds on these open-source crates and communities:
+| Project | Role |
+| --- | --- |
+| [Roc](https://github.com/roc-lang/roc) and [Roc Signals](https://github.com/lukewilliamboswell/roc-signals) | App code, controls and reactive state |
+| [Dioxus Labs](https://github.com/DioxusLabs) | [Taffy](https://github.com/DioxusLabs/taffy) lays out controls with Flexbox and CSS Grid. |
+| [Linebender](https://github.com/linebender) | [Parley and Fontique](https://github.com/linebender/parley) handle text layout and font selection. [Kurbo](https://github.com/linebender/kurbo) and [Peniko](https://github.com/linebender/peniko) describe geometry and brushes. [Vello](https://github.com/linebender/vello) rasterizes the scene with `vello_cpu`. |
+| [Fontations](https://github.com/googlefonts/fontations) and [HarfRust](https://github.com/harfbuzz/harfrust) | Parse OpenType fonts and shape text for Parley. |
+| [AccessKit](https://github.com/AccessKit/accesskit) | Exposes the accessibility tree through Windows UI Automation. |
+| [Microsoft windows-rs](https://github.com/microsoft/windows-rs) | Rust bindings for Win32, DirectComposition, Direct3D 11, DXGI, DWM, WIC and OLE |
+| [Quint](https://github.com/quint-co/quint) and [Apalache](https://github.com/apalache-mc/apalache) | Check [models](models/) of concurrency, input, overlays, canvases and collections. |
 
-- **[Linebender](https://github.com/linebender)** ([`vello_cpu`](https://github.com/linebender/vello), [`parley` & `fontique`](https://github.com/linebender/parley), [`kurbo`](https://github.com/linebender/kurbo), [`peniko`](https://github.com/linebender/peniko)) — 2D vector and retained canvas rasterization, geometry, brushes, font fallback, and rich text layout.
-- **[Dioxus Labs](https://github.com/DioxusLabs)** ([`taffy`](https://github.com/DioxusLabs/taffy)) — Flexbox and CSS Grid layout engine.
-- **[AccessKit](https://github.com/AccessKit/accesskit)** (`accesskit`, `accesskit_windows`) — cross-platform accessibility tree model and native Windows UI Automation provider.
-- **[Google Fonts / Fontations](https://github.com/googlefonts/fontations)** (`skrifa`, `read-fonts`) & **[HarfRust](https://github.com/harfbuzz/harfrust)** (`harfrust`, via `parley`) — pure-Rust OpenType shaping and font parsing.
-- **[Microsoft `windows-rs`](https://github.com/microsoft/windows-rs)** (`windows`, `windows-sys`) — Win32, DirectComposition, Direct3D 11, DXGI, DWM, WIC, and OLE bindings.
-- **[Roc](https://github.com/roc-lang/roc)** & **[`roc-signals`](https://github.com/lukewilliamboswell/roc-signals)** — pure functional language, platform architecture, and fine-grained reactive signal runtime.
-- **[Informal Systems](https://github.com/informalsystems)** ([`quint`](https://github.com/quint-co/quint)) & **[Apalache](https://github.com/apalache-mc/apalache)** — formal specification and model checking of host concurrency, input, overlay, canvas, and collections invariants (see [`models/`](models/)).
+See the [Windows validation checklist](docs/contributing.adoc#windows-handoff) for test coverage and outstanding checks.
 
 [Report an issue](https://github.com/lukewilliamboswell/roc-native-windows/issues) · [License](LICENSE) · [Third-party notices](THIRD_PARTY_LICENSES.md)

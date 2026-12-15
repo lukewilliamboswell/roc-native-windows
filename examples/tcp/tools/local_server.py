@@ -3,7 +3,7 @@
 Run it, then record the example's fixtures against it:
 
     python tools/local_server.py
-    roc ../../cli/windows.roc -- record-fixtures --config dev tests/dev/reuse.scm
+    roc run windows record-fixtures --config dev tests/dev/reuse.scm
 
 It listens only on 127.0.0.1:47700, keeps connections open between
 requests, answers HEAD for any path, and answers `GET /long` with a long

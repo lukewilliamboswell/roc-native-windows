@@ -44,6 +44,48 @@ fn system_backdrop_applies_and_solid_restores() {
         c.attr(WINDOW, "backdrop", Some("solid"));
     });
     assert!(ground::current(window).is_none(), "{work}");
+    assert_eq!(work.get(Op::RedrawMaterial), 1, "{work}");
+    assert_eq!(work.get(Op::RedrawAllChildren), 1, "{work}");
+}
+
+// The Fluent gallery changes both accent and custom palette while the
+// underlying material and light/dark scheme stay the same.
+#[test]
+fn fluent_palette_changes_preserve_the_composited_background() {
+    const DEFAULT: &str =
+        "0,120,212;243,243,243/251,251,251/27,27,27/32,32,32/43,43,43/255,255,255";
+    const IRIS: &str = "99,91,255;244,243,251/252,252,255/28,26,46/26,25,38/36,35,54/244,243,255";
+    for mode in ["light", "dark"] {
+        let appearance =
+            |palette: &str| format!("{mode};{palette};system;system;system;rounded;standard");
+        for backdrop in ["mica", "mica-alt", "acrylic", "solid"] {
+            let mut host = TestHost::mount(&appearance(DEFAULT), |c| {
+                page(c);
+                c.attr(WINDOW, "backdrop", Some(backdrop));
+            });
+            crate::native::shown_by_app(host.window(), true);
+            for palette in [IRIS, DEFAULT] {
+                let old = ground::current(host.window());
+                let work = host.apply(|c| {
+                    c.attr(WINDOW, "appearance", Some(&appearance(palette)));
+                });
+                if let Some((material, old_key)) = old {
+                    let (current, key) = ground::current(host.window()).unwrap();
+                    assert_eq!(current, material);
+                    assert_ne!(key, old_key, "the new palette must reach the compositor");
+                }
+                work.at_most(&[
+                    (Op::DwmSet, 0),
+                    (Op::FrameChanged, 0),
+                    (Op::InvalidateErase, 0),
+                    (Op::RedrawErase, 0),
+                    (Op::RedrawAllChildren, 0),
+                    (Op::RedrawMaterial, 0),
+                ]);
+            }
+            crate::native::shown_by_app(host.window(), false);
+        }
+    }
 }
 
 #[test]
@@ -63,7 +105,7 @@ fn assets() -> std::path::PathBuf {
         .parent()
         .unwrap()
         .join("examples")
-        .join("appearance")
+        .join("fluent")
         .join("assets")
 }
 
@@ -122,6 +164,7 @@ fn shader_backdrop_bakes_once_and_rebakes_on_param_change() {
         (Op::SetProp, 0),
         (Op::Invalidate, 0),
         (Op::DwmSet, 0),
+        (Op::RedrawMaterial, 0),
     ]);
     assert!(!crate::shader::ready(), "a parameter change bakes again");
     bake(&mut host);

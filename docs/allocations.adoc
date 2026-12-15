@@ -1,23 +1,30 @@
 = Number and name allocations
 
-This reference table records the stable, non-overlapping ranges of names,
-numbers, result codes, and loopback test ports used across the platform
-and host. Do not reuse a taken number for a new meaning.
+Before adding a host call or assigning a number, check the relevant
+table and record your allocation here. Keep existing meanings stable,
+including retired numbers. Request kinds, answer tags and job failures
+have separate number spaces.
 
 == Hosted function names
 
-Each symbol in the `hosted` block of `platform/main.roc` uses the prefix
-for its subsystem.
+`platform/main.roc` lists the calls the host provides to Roc under
+`hosted` and the engine entry points Roc provides to the host under
+`provides`.
 
 [cols="2,3,4",options="header"]
 |===
 | Subsystem | Prefix | Notes
 | Core file effects | `roc_task_` | Job file effects (`platform/Hosted.roc`).
-| Engine entry points | `roc_engine_` | Provided entry points, not hosted (`roc_engine_register`, the startup pass).
+| Engine entry points | `roc_engine_` | Roc exports these functions, including `roc_engine_register` for startup.
 | Feature registration | `roc_windows_register_` | One per feature, named `roc_windows_register_<feature>` (`roc_windows_register_tcp`, `roc_windows_register_cmd`, etc.).
 | Workers and waits | `roc_wait_` | The wait primitive and `System.sleep!`.
 | Host-owned handles | `roc_handle_` | Typed heap operations and the test-only probe resource.
 | TCP, TLS, and job inputs | `roc_tcp_`, `roc_tls_`, `roc_job_clock_`, `roc_job_random_` | Connections, TLS, and job-side clocks and random bytes.
+| Text measurement | `roc_job_label_` | Measure a batch of label widths with `roc_job_label_widths`.
+| Device access | `roc_device_`, `roc_serial_`, `roc_hid_` | Box device handles and run serial and HID operations.
+| Audio | `roc_audio_` | Open, box and write task-local PCM outputs.
+| SQLite | `roc_sqlite_` | Open, transfer and use worker databases.
+| Interactive consoles (`Pty`) | `roc_pty_` | Console launch, control, output and waits.
 | External programs (`Cmd`) | `roc_cmd_` | Process launch, pipes, and waits.
 | Streaming tasks | `roc_stream_` | Streaming task delivery.
 | Spec simulation | `roc_spec_` | Reserved for spec forms that need a hosted call.
@@ -43,8 +50,14 @@ the sealed grant table.
 | Spec simulation | Reserved | 36–39
 | Build-time values | Reserved | 40–43
 | Desktop capabilities (`0.4.0`) | `tray` 44, `notifications` 45, `print` 46, `single_instance` 47 | 44–47
+| Audio playback | `audio` 48 | 48
+| Local video playback | `video` 49 | 49
+| Device access | `serial` 50, `hid` 51 | 50–51
+| SQLite | `sqlite` 52 | 52
+| Interactive consoles | `pty` 53 | 53
+| Resource usage | `telemetry` 54 | 54
 | Clipboard watch & read | `clipboard_read` 55 | 55
-| Unassigned | | 48–54, 56–255
+| Unassigned | | 56–255
 |===
 
 == Handle kind numbers
@@ -63,15 +76,18 @@ so it is a byte.
 | Streaming tasks | 56–63 | Stream cursors, if any.
 | Spec simulation | 64–71 | Simulated resources that need a kind of their own.
 | Build-time values | 72–79 | Reserved.
-| Unassigned | 80–255 |
+| Audio | 80 | Page tracks and task-local PCM streams.
+| Device access | 82–83 | Movable COM ports (82) and HID collections (83).
+| SQLite | 84 | Movable database connections.
+| Interactive consoles (`Pty`) | 85 | Sessions and split controls.
+| Unassigned | 81, 86–255 |
 |===
 
 == Result and fault code bytes
 
 === Codes shared by the whole platform
 
-These answer the same way from every effect that can produce them, so
-Roc decodes them to one tag with one name everywhere.
+Roc decodes each shared code to the same tag across effects.
 
 [cols="1,1,4",options="header"]
 |===
@@ -93,11 +109,14 @@ Each subsystem answers from its own range, plus the shared codes above.
 | Workers and waits | 32–47 | Waits, `sleep!`, and their outcomes.
 | Host-owned handles | 48–63 | Dead handle (`Closed`), cap reached, and handle contract violations.
 | TCP, TLS, and job inputs | 64–111 | Connect, I/O, and TLS failures (`ConnectError`, `IoError`, `TlsError`), and job inputs.
-| External programs (`Cmd`) | 112–143 | Launch, I/O, and wait failures.
+| External programs (`Cmd`, `Pty`) | 112–143 | Launch, I/O, and wait failures. `Pty` uses 122 for invalid dimensions.
 | Streaming tasks | 144–159 | Stream delivery.
 | Spec simulation | 160–175 | Simulation-only failures (`host_spec_io::codes`), such as 160 `NO_FIXTURE`, 161 `FIXTURE_EXHAUSTED`, 162 `MISMATCH`, 163 `INPUTS_EXHAUSTED`.
 | Build-time values | 176–191 | Reserved.
-| Unassigned | 192–239 |
+| PCM output | 192–195 | Invalid format or incomplete frame, device lost, unavailable, refused. Also 48 (`Closed`).
+| SQLite | 216–219 | Invalid name, invalid file, connection cap, Windows or SQLite diagnostic.
+| Device access | 220–226 | Invalid settings, disconnected, timed out, busy, too large, unavailable, wrong report size.
+| Unassigned | 196–215, 227–239 |
 |===
 
 === Registration results
@@ -128,7 +147,8 @@ The failure byte of a worker job's answer (`host/src/effects/workers.rs`).
 | Streaming tasks | 48–55 | Stream ended by the host.
 | Spec simulation | 56–59 | Reserved.
 | Build-time values | 60–63 | Reserved.
-| Unassigned | 64–255 |
+| Unassigned | 64–239 |
+| Shared platform codes | 240–255 | Includes `NotGranted` (253) when the app omits `Grants.workers`.
 |===
 
 == Service answer tags
@@ -154,15 +174,15 @@ up to 87 are used by core services (including 87 for `locale_info`).
 | Canvas export & copy (`0.4.0`) | 260–263 | 260–261 (`canvas_export_png`), 262–263 (`canvas_copy_image`).
 | Save file (`0.4.0`) | 264–265 | 264 (`files_save_file` saved/cancelled), 265 (`files_save_file` typed error).
 | Clipboard watch & read | 268–271 | 268 (`clipboard_change_summary`), 269 (`clipboard_read_text_answer`), 270 (`clipboard_read_image_answer`), 271 (`clipboard_read_error`).
-| Unassigned | 245–247, 250–255, 257–259, 266–267, 272 and above |
+| Telemetry | 300–302 | 300 (system sample), 301 (error), 302 (process list).
+| Device access | 320–329 | Change (320) or failure (321) for either watch.
+| Audio | 340–343 | 340 (track), 341 (playback state), 342 (devices), 343 (error).
+| Unassigned | 245–247, 250–255, 257–259, 266–267, 272–299, 303–319, 330–339, 344 and above |
 |===
 
 == Service kinds
 
-The `U16` kind of a service request. Kinds 1–23, 40–65 (including 62
-`locale_info`, 64 `canvas_copy_image`, and 65 `files_save_file`), 120
-(`bind_raster`), 121 (`bind_buffer`), 122 (`scene_scroll`), and 123
-(`canvas_export_png`) are used by core, canvas, and file services.
+The host dispatches each service request by its `U16` kind.
 
 [cols="2,2,4",options="header"]
 |===
@@ -183,7 +203,11 @@ The `U16` kind of a service request. Kinds 1–23, 40–65 (including 62
 | Single instance (`0.4.0`) | 224 | Single-instance activation forwarding.
 | Tray (`0.4.0`) | 232–233 | System tray commands (`quit`, `force_quit`).
 | Clipboard watch & read | 262–264 | 262 (`clipboard_watch_changes`), 263 (`clipboard_read_text`), 264 (`clipboard_read_image`).
-| Unassigned | 24–39, 66–119, 213–215, 220–223, 225–231, 234–261, 265 and above |
+| Telemetry | 300–302 | 300 (sample system), 301 (watch system), 302 (list processes).
+| Device access | 320–329 | Serial (320) and HID (321) watches.
+| Audio | 340–343 | 340 (open), 341 (watch), 342 (list devices), 343 (control).
+| Video | 360 | Bind a local source to a mounted video view. Status uses a scene event.
+| Unassigned | 24–39, 66–119, 213–215, 220–223, 225–231, 234–261, 265–299, 303–319, 330–339, 344–359, 361 and above |
 |===
 
 == Boot and declaration sections

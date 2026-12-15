@@ -3,13 +3,16 @@
 [#engine-and-host]
 == How Roc and Win32 fit together
 
-A Roc app describes a view and how events change its state. The
-Roc Signals engine owns the reactive state and emits incremental
-commands. The Rust host applies those commands to a retained scene of
-composable `prim-*` primitives (`SceneHost`) rendered onto the window's
-single DirectComposition surface (with a GDI fallback) and owned popup
-overlays (`OverlayBridge`). It translates Win32 input and UI Automation
-notifications into Roc events on the window thread.
+A Roc app describes a view and how events change its state. Roc Signals
+tracks that state and emits incremental commands. The Rust host keeps
+a scene of `prim-*` elements for each window (`SceneHost`) and manages
+its popups (`OverlayBridge`). It paints the scene on a DirectComposition
+surface, falling back to GDI when necessary.
+
+The window thread translates Win32 input and UI Automation actions into
+Roc events. Live apps run Roc UI turns on a dedicated `roc-engine` thread.
+The spec runner runs those turns on the window thread so it can measure
+the work of each step.
 
 Worker jobs have their own Roc instances. The UI thread receives their
 results from the host event pump. Jobs run as fibers on a fixed set of
@@ -17,7 +20,7 @@ worker threads. When an app no longer wants a result, the host stops the
 job at its next safe point and tears it down on a reaper thread. A job
 that waits on the outside world parks its fiber and holds no thread
 while it waits. A Roc crash in a job ends that job with
-`Lost(AppCrash)`; the process goes on.
+`Lost(AppCrash)`. The app keeps running.
 
 [#clock-preemption]
 === Stopping a job that never yields
@@ -29,74 +32,71 @@ queues a special user APC that carries the interrupted context
 (`QueueUserAPC2`); where that is missing it suspends the thread and
 redirects it. A startup self-test picks the tier that works.
 
-On Windows ARM64 the host is cooperative by default: it switches jobs
-only at those yield points. Waiting jobs are served as on x64, since every
-wait yields. What it cannot do is interrupt a loop that never allocates,
-waits or calls an effect. Such a job is not stopped or timed out until it
-next yields, and because a job stays on the worker thread it started on,
-it can keep ready jobs on that thread from running. The special-APC
-tier is built for ARM64 but off until the host's preemption tests have
-passed on real ARM64 hardware. Set `ROC_WINDOWS_ARM64_PREEMPT=1` in the
-app's environment to opt in; the startup self-test then probes it and
-falls back to cooperative if it fails. The hosted `windows-11-arm` CI job
-runs the host's unit tests with this set. The suspend-and-redirect tier
-stays x64-only.
+On Windows ARM64 the host switches jobs cooperatively by default.
+A loop that never allocates, waits or calls an effect can delay
+cancellation and timeouts indefinitely. Each job stays on its original
+worker thread, so the loop can also block other ready jobs on that thread.
+
+Set `ROC_WINDOWS_ARM64_PREEMPT=1` to try the special-APC tier on ARM64.
+The startup self-test falls back to cooperative scheduling if the probe
+fails. The hosted `windows-11-arm` CI job tests the host with this setting.
+Only x64 supports the suspend-and-redirect tier.
+
+=== Images, shaders and playback
 
 Windows Imaging Component decodes bounded images off the window thread.
 The image worker resamples large images to their display size and keeps
 the immutable source available for shader input. A separate Direct3D 11
 worker retains textures and coalesces pending changes for each view.
-It reads back the committed frame for compositing in the view surface.
-Screenshots and recordings use that same frame.
+For static views it reads back the committed frame for compositing in the
+scene. Display-synced and capped animations draw into a flip-model
+swapchain. A high-resolution timer tracks numeric caps against successive
+deadlines. A late wake does not shift the entire schedule. Window changes
+and shutdown interrupt the wait. Uncapped benchmarks draw into a texture
+at the view's resolution, wait for GPU completion in batches of four and
+copy a preview only when the swapchain has room. A child visual follows
+the node's position and ancestor clips.
+Pointer events update one atomic sample. The shader reads it on the
+render thread, so moving the pointer alone requires no Roc event.
+Scenarios step the clock explicitly and read back each requested frame
+for screenshots and pixel assertions.
+
+Video uses the same child visual layout and clipping. Media Foundation
+decodes local files into a windowless swapchain using the shared D3D11
+device. The host sends transport commands and samples playback status on
+the UI thread. Audio tracks use a separate decoder and a shared-mode
+WASAPI render thread. Audio and video both read through the same seekable
+COM stream. Its position is relative to the granted file slice. Clones
+hold the original file open and seek independently.
 
 [#incremental-sync]
 === Incremental sync
 
-The wire tree records what each batch of commands changed
-(`Tree::changes`): the nodes created or changed in value, and the parents
-whose children changed. Every node also carries the newest revision of
-any change below it. After a batch, `SurfaceRegistry::sync_changed`
-skips every window whose declaration has no newer change, so editing one
-window leaves the others alone. In a window it changes, `Surface::sync_changed`
-does work in proportion to the change:
+`Tree::changes` records new nodes, nodes whose values changed and parents
+whose child lists changed. A node also carries the latest revision of
+its subtree. `SurfaceRegistry` skips a window whose declaration, appearance
+and rasters are unchanged.
 
-* It syncs only the changed and created nodes and the parents whose
-  children changed. A text change updates only the affected primitive
-  node. A change inside a list, data grid, tree, option list, canvas
-  layer or shader syncs that widget or layer, which reads only its own
-  changed rows or columns. A collection whose subtree revision is
-  unchanged since its last read skips its rows.
-* Semantic `@token` references resolve directly against the window's
-  active Fluent theme tokens inside `host-scene`, so switching Light,
-  Dark, High Contrast or custom palettes repaints the scene without
-  rebuilding controls or re-emitting per-control colour attributes.
-* Inside `SceneHost`, layout (`taffy`), text shaping (`parley`), paint
-  damage tracking, focus and scrolling (`prim-scroll`) operate directly
-  on the retained primitive tree over a single surface with zero
-  per-control child HWNDs and no 16-bit Win32 `SetWindowPos` coordinate
-  clamp. Only dirty subtrees re-layout and only damaged regions
-  re-rasterize.
-* For top-level layout updates and focus transitions, the host saves and
-  restores focus only when a node's children change or the focused node
-  or one of its ancestors changes.
+For an existing scene, `Surface::sync_changed_guarded` passes the changes to
+`SceneHost::sync_wire_changes`. The host updates the affected entries in
+its image, shader and input registries. A new scene or a change of scene
+root requires a full walk with `sync_wire_tree`.
 
-Raster updates land before the batch's one sync. An image whose pixels
-arrive shows them at its laid-out size, and the sync visits nothing else
-in the window.
+The retained scene handles layout (`taffy`), text shaping (`parley`),
+focus and scrolling on one surface. A control needs no child HWND, so
+scrolling avoids the 16-bit coordinate limit of `SetWindowPos`. The
+renderer tracks damaged regions and repaints them. Semantic `@token`
+references resolve against the active Fluent palette, so changing a theme
+can repaint existing controls without rebuilding them in Roc.
 
-The full walk, `Surface::sync`, is the reference. It visits every node,
-restyles every control and lays the window out again. On a surface's initial
-mount, `SceneHost` builds the retained primitive scene and runs one-time host
-initialization—creating the Direct3D 11 / DirectComposition device
-(`d3d11-init`), loading system and packaged fonts (`font-load`), and baking
-initial shaders (`shader-bake`). Observatory marks that first sync with
-`is_mount = 1` in `syncs` and records those initialization phases in `spans`
-so cold-mount time stays distinct from steady-state incremental syncs
-(`Surface::sync_changed`). `ROC_WINDOWS_FULL_SYNC=1` forces every batch onto
-the full walk `Surface::sync`, to tell an incremental sync bug from an app
-bug or to measure what incremental sync saves. The differential test in
-`host/src/sync_differential.rs` and the spec verify mode's fresh twins check
-that incremental sync and the full walk produce the same native state. See
+The first sync may create a Direct3D 11 device, load fonts or prepare
+shaders. The observatory records these phases as `d3d11-init`, `font-load`
+and `shader-bake`. Filter `syncs` by `is_mount = 0` to exclude startup
+when timing interactive updates.
+
+Set `ROC_WINDOWS_FULL_SYNC=1` to force a full walk after every batch.
+If a bug disappears, check the incremental path. To compare the window
+state with a fresh mount after each spec step, see
 xref:contributing.adoc#host-oracles[Check the host against oracles].
 
 [#event-pump]
@@ -197,11 +197,10 @@ xref:apps.adoc#run-programs[Run other programs].
 === A waiting job is cheap
 
 A job that waits holds no worker thread and no admission slot. Its
-arena returns its free pages, then its fiber parks. A small waiter costs
-about 40 KiB, measured from 100 to 10,000 waiters at once
-(xref:contributing.adoc#crawl-benchmark[Waiting-job crawl benchmark]).
-Thousands of waiting jobs are ordinary. Up to 10,000 jobs may wait apart
-from a slot; past that, a job waits in its slot, and nothing fails.
+arena returns its free pages, then its fiber parks. Use the
+xref:contributing.adoc#crawl-benchmark[waiting-job benchmark] to measure
+memory per waiter. Up to 10,000 jobs can park outside the admission
+slots. Once that limit is reached, a waiting job keeps its slot.
 Waiting jobs together hold at most half the worker memory budget, so a
 fresh job always fits beside them. A waiting job is never stopped for
 memory.
@@ -354,20 +353,18 @@ xref:contributing.adoc#host-crates[Host crates] for the commands.
 
 === Standing rules
 
-* A crate under `host/crates/` has no `windows-sys` in its manifest,
-  starts no thread, reads no clock and owns no global. Time arrives as a
-  number. The operating system sits behind a small trait that the host
-  crate implements. `cargo tree -p <crate>` shows the rule holds. If a
-  state transition cannot be tested without Win32, the seam is in the
-  wrong place.
+* Keep `windows` and `windows-sys` out of the normal dependency tree of
+  crates under `host/crates/`. Pass in time as a number. The host owns
+  threads, clocks and global state and implements any OS callbacks a
+  pure crate needs.
 * Every exported `roc_*` function and `roc_windows_register_*` entry
   point stays in the host crate and calls into the others. The Roc ABI
   types then live in one place, and so does what a feature links.
 * A crate does not import the host's `observe`, `abi` or `wire` modules.
   It returns typed results and events, and the host crate adapts them.
-* Pure crates do not depend on each other, with one exception:
-  `host-spec-io` uses `host-net`'s connection and `host-cmd`'s pipes, so
-  a simulation runs the same code as the real thing.
+* Two crates use other pure crates. `host-spec-io` uses `host-net`
+  connections and `host-cmd` pipes to simulate I/O. `host-a11y` reads
+  the scene from `host-scene` to build the accessibility tree.
 * Moving code into a crate is a commit of its own with no change in
   behaviour and the existing tests unaltered. The redesign follows in
   later commits.
@@ -382,6 +379,7 @@ xref:contributing.adoc#host-crates[Host crates] for the commands.
 [cols="1,3,2",options="header"]
 |===
 | Crate | What it owns | Its shell, in the host crate
+| `host-desktop` | Tray icon replay, toast XML, print geometry, launch and activation data, window placement | `host/src/tray.rs`, `notifications.rs`, `print.rs`, `single_instance.rs`, `window/`
 | `host-policy` | Canonical HTTP origins and TCP endpoints and the match against them; the write-once grant table; which caller context may call which effect | `host/src/grants.rs`, `host/src/context.rs`, `effects/http.rs`, `effects/tcp/mod.rs`
 | `host-scheduler` | Worker admission, memory budget, eviction and slices; the waiting and ready sets and re-admission; a streaming task's delivery queue (`stream`) | `effects/scheduler.rs` (the low-memory notification), `worker_coordinator.rs`, `effects/streams.rs`
 | `host-reactor` | The wait vocabulary and register-against-wake latch; the deadline heap; numeric time | `effects/reactor.rs` (the completion port thread, high-resolution timer, `IoOp`, `CancelIoEx`), `effects/waits.rs`
@@ -393,7 +391,7 @@ xref:contributing.adoc#host-crates[Host crates] for the commands.
 | `host-a11y` | The AccessKit tree built from a scene, text runs for UIA text ranges, and the translation of AccessKit actions back to scene actions | `host/src/scene/a11y.rs`
 |===
 
-=== The traits at the seams
+=== Host callbacks
 
 Where a pure crate must call back into the host crate, it defines a small
 trait that the host crate implements:
@@ -407,48 +405,51 @@ trait that the host crate implements:
 * `host_spec_io::net::Admitted` and `process::CmdAdmitted` are proofs
   that only the host's policy check makes.
 
-The other pure crates need no callback traits: `host-scheduler` returns
-`ReleaseActions` and decisions that `worker_coordinator.rs` applies;
-`host-reactor` exposes `Latch` and `DeadlineHeap`, driven directly by
-`effects/reactor.rs` and `effects/preempt.rs`; `host-policy`, `host-net`
-and `host-cmd` take bytes and values and return decisions.
+`host-scheduler` returns `ReleaseActions` and decisions to
+`worker_coordinator.rs`. The reactor and preemption code drive the
+`Latch` and `DeadlineHeap` types in `host-reactor`. `host-policy`,
+`host-net` and `host-cmd` take bytes and values and return decisions.
 
 === Models and their checks
 
-[cols="2,2,3,2",options="header"]
+[cols="3,3,5",options="header"]
 |===
-| Model | Crate | Property test | `loom`
-| `http_policy.qnt` | `host-policy` (`http.rs`) | `tests/http_policy_model.rs` | none
-| `tcp_policy.qnt` | `host-policy` (`tcp.rs`) | `tests/tcp_policy_model.rs` | none
-| `worker_scheduler.qnt` | `host-scheduler` (`scheduler.rs`) | `src/wait_model.rs` | none
-| `stream_delivery.qnt` | `host-scheduler` (`stream.rs`) | `src/stream_model.rs` | none
-| `host_reactor.qnt` | `host-reactor` | `tests/latch_model.rs` | `loom_tests` in `latch.rs`
-| `host_handles.qnt` | `host-handles` | `tests/model.rs` | `tests/loom.rs`
-| `scene_input.qnt` | `host-scene` | `tests/scene_input_model.rs` | none
-| `scene_canvas.qnt` | `host-scene` | `tests/scene_canvas_model.rs` | none
-| none | `host-a11y` | `tests/a11y_tests.rs` | none
-| none | `host-net` | `tests/budget.rs`, `tests/conn.rs`, `tests/io.rs`, and in `tls.rs` | none
-| none | `host-cmd` | `tests/quoting.rs`, `tests/batch.rs`, `tests/pipes.rs` | none
-| none | `host-spec-io` | `tests/transcript.rs`, `tests/process.rs` | none
+| Model | Crate | Property test
+| `http_policy.qnt` | `host-policy` (`http.rs`) | `tests/http_policy_model.rs`
+| `tcp_policy.qnt` | `host-policy` (`tcp.rs`) | `tests/tcp_policy_model.rs`
+| `worker_scheduler.qnt` | `host-scheduler` (`scheduler.rs`) | `src/wait_model.rs`
+| `stream_delivery.qnt` | `host-scheduler` (`stream.rs`) | `src/stream_model.rs`
+| `host_reactor.qnt` | `host-reactor` | `tests/latch_model.rs`
+| `host_handles.qnt` | `host-handles` | `tests/model.rs`
+| `scene_input.qnt` | `host-scene` | `tests/scene_input_model.rs`
+| `scene_canvas.qnt` | `host-scene` | `tests/scene_canvas_model.rs`
+| `scene_dnd.qnt` | `host-scene` | `tests/drag_drop_model.rs`
+| `scene_collections.qnt` | `host-scene` | `tests/virtual_scroll_model.rs`, `tests/sticky_layout_model.rs`
+| none | `host-desktop` | Inline tests in `src/`
+| none | `host-a11y` | `tests/a11y_tests.rs`
+| none | `host-net` | `tests/budget.rs`, `tests/conn.rs`, `tests/io.rs`, and in `tls.rs`
+| none | `host-cmd` | `tests/quoting.rs`, `tests/batch.rs`, `tests/pipes.rs`
+| none | `host-spec-io` | `tests/transcript.rs`, `tests/process.rs`
 |===
 
-`blueprint run test-models` checks the models. The property tests run
-in `cargo test --workspace`, and `blueprint run check` runs both `loom`
-steps. The other models describe code that stays in the host crate and
-name its files; `models/README.md` lists them all.
+Run `blueprint run test-models` to check the Quint models and
+`cargo test --manifest-path host/Cargo.toml --workspace` to run the Rust
+property tests. To check concurrent access with `loom`, run
+`blueprint run check`. It exercises `loom_tests` in
+`host-reactor/src/latch.rs` and `host-handles/tests/loom.rs`.
+`models/README.md` lists all the models, including those for the host
+and Roc controls. For example, `models/grid_columns.qnt` checks that
+dragging a column preserves every key and keeps the active editor on
+the same column.
 
-=== What has not moved
+=== Code that needs Windows
 
-`preempt.rs` and `arena.rs` stay in the host crate. They are bound to
-fibers, virtual memory, the thread environment block and APCs, and
-`models/worker_preempt.qnt` names their files. The wiring between
-crates stays there too: `workers.rs`, `worker_coordinator.rs` and the
-effect pool in `effects.rs`. So do top-level windows, backdrops, shaders, and the thin Win32 shell
-around `host-scene` (`host/src/scene/`), alongside any remaining
-transitional host helpers (`host/src/controls/`, `host/src/theme/`).
-Each moves when it is next rewritten, by the same rules. The scene
-engine behind the composable primitives has already moved: see
-<<composable-ui>>.
+`preempt.rs` and `arena.rs` depend on Windows fibers, virtual memory,
+the thread environment block and APCs. `models/worker_preempt.qnt`
+covers their interaction. The host crate also connects the worker pool,
+coordinator and effect pool in `workers.rs`, `worker_coordinator.rs` and
+`effects.rs`. It owns top-level windows, backdrops, shaders and the
+Win32 integration for `host-scene` in `host/src/scene/`.
 
 [#composable-ui]
 == Composable UI Primitives
@@ -474,11 +475,9 @@ into three layers, each testable without the one below it.
   codecs for all eight primitives: `prim-box`, `prim-text`,
   `prim-shape`, `prim-scroll`, `prim-text-edit`, `prim-image`,
   `prim-canvas` and `prim-layer` (layout, paint, text, vector marks,
-  input and `a11y-*` attributes). Zero-waste static primitive builders
-  emit only non-default wire attributes and skip reactive signal
-  allocations for static properties, while semantic `@token` colour
-  references let controls resolve against the window's active Fluent
-  theme in the host without per-control `roc-system-facts` churn.
+  input and `a11y-*` attributes). Static builders omit default attributes
+  and allocate signals only for dynamic properties. The host resolves
+  `@token` colours against the window theme.
 * Six pure-Roc modules compose the Fluent 2 controls from primitives and
   tokens, matching WinUI 3's colours, spacing, motion, keyboard handling,
   and UI Automation properties. A control's look in each state, its
@@ -613,7 +612,10 @@ it registers (see <<native-linking>>). The scene loads DirectComposition,
 Direct3D and ICU at run time, and the size-profile build of each example
 checks its executable's import table: `d3d11.dll` appears only in the
 apps that register Direct3D shaders, and Winsock, SChannel and process
-creation only in the apps that use them.
+creation only in the apps that use them. For code loaded at run time, the
+build also checks the export names the host looks up. For instance,
+`MFCreateDXGIDeviceManager` belongs to video and
+`MFCreateSourceReaderFromByteStream` to audio.
 
 [#native-linking]
 == Link native features at startup
@@ -973,6 +975,50 @@ it and everything it started (`host/src/effects/cmd/process.rs`).
   stopped while its program stalls still stops, and the program ends.
 
 See xref:apps.adoc#run-programs[Run other programs].
+
+[#security-interactive]
+=== Interactive consoles
+
+`Grants.pty` lets every dependency start a program as the signed-in user
+from a worker. The command and argument rules in <<security-cmd>> apply.
+Treat pasted text as input to that program. In a shell, even a single
+newline can submit a command.
+
+A session owns the child process tree. A split control holds a weak
+reference to the session so a pending input operation cannot keep a shell
+alive after its reader closes. The handle table in
+`host/src/effects/cmd/pty.rs` allows 64 handles per owner and 128 per app.
+Both the reader and the control count toward those limits.
+
+[#security-local-io]
+=== Databases and peripherals
+
+A worker can use `Grants.sqlite` without file access for an in-memory or
+app-private database. Picked databases and directories require a file
+or folder handle. Keep writable databases in a trusted directory because
+SQLite opens sidecar files by path. A single result is bounded by
+`MAX_ROWS` (100,000) and `MAX_BYTES` (16 MiB) in
+`host/src/effects/sqlite.rs`. Stopping a job interrupts its statement.
+
+With `Grants.serial` or `Grants.hid`, every dependency can communicate
+with matching devices. A device can claim another device's identifiers.
+Validate received data before acting on it. The host checks the scope at
+discovery, on device changes and again at open. For handle limits and
+device selection see xref:security.adoc#object-capabilities[Object capabilities].
+
+[#security-media]
+=== Playback and system measurements
+
+`Grants.audio` allows output and endpoint enumeration. `Grants.video`
+also allows the sound in a clip to play. Both accept declared assets or
+existing file handles. Neither lets a decoder open an arbitrary URL.
+The audio table in `host/src/effects/audio/mod.rs` limits tracks and PCM
+streams to 16 per owner and 32 per app. A full PCM queue parks the worker.
+
+`Grants.telemetry` discloses process names and resource counters to all
+dependencies. The sampler in `host/src/effects/telemetry.rs` admits 64
+requests at once, combines requests for the same reading and returns up
+to 2,048 processes. A watch samples at most four times per second.
 
 [#security-workers]
 === Workers and streaming tasks

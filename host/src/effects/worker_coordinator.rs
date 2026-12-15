@@ -1828,9 +1828,12 @@ mod tests {
             arena_rows >= 2,
             "expected arena_released rows >= 2 MiB for both normal finish and crash, got {arena_rows}"
         );
+        // The recorder is process-wide. Other coordinators running in
+        // parallel can reuse effect IDs 1 and 2 for unrelated tasks.
         let job_rows = db
             .query_rows(
-                "SELECT effect_id, outcome FROM worker_jobs ORDER BY effect_id",
+                "SELECT effect_id, outcome FROM worker_jobs
+                 WHERE task IN ('live/normal', 'live/crash') ORDER BY effect_id",
                 2,
             )
             .unwrap();

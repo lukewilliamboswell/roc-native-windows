@@ -506,7 +506,7 @@ mod tests {
             let input = spec(
                 arch,
                 "demo",
-                Some("Reading List"),
+                Some("Aurora Player"),
                 "org.example.demo",
                 "1.2.3",
                 "Example",
@@ -539,7 +539,7 @@ mod tests {
                 .collect::<std::collections::BTreeMap<_, _>>();
             assert_eq!(properties["ProductVersion"], "1.2.3");
             assert_eq!(properties["Manufacturer"], "Example");
-            assert_eq!(properties["ProductName"], "Reading List");
+            assert_eq!(properties["ProductName"], "Aurora Player");
             let shortcuts = package
                 .select_rows(Select::table("Shortcut"))
                 .unwrap()
@@ -548,7 +548,7 @@ mod tests {
                 panic!("expected one Start menu shortcut")
             };
             assert_eq!(shortcut[1].as_str(), Some("AppProgramMenuFolder"));
-            assert!(shortcut[2].as_str().unwrap().ends_with("|Reading List"));
+            assert!(shortcut[2].as_str().unwrap().ends_with("|Aurora Player"));
             let (install_dir, start_menu_group) = directory_names(&mut package);
             assert!(install_dir.ends_with("|roc-org.example.demo"));
             assert_eq!(install_dir, start_menu_group);
@@ -631,7 +631,7 @@ mod tests {
         let other_app = spec(
             MsiArch::X86_64,
             "demo",
-            Some("Reading List"),
+            Some("Aurora Player"),
             "con.example.other",
             "1.2.3",
             "Example",
@@ -682,7 +682,7 @@ mod tests {
         assert!(
             validate_metadata(
                 "demo",
-                "Reading List",
+                "Aurora Player",
                 "org.example.demo",
                 "1.2.3",
                 "Example",
@@ -694,7 +694,7 @@ mod tests {
             assert!(
                 validate_metadata(
                     "demo",
-                    "Reading List",
+                    "Aurora Player",
                     "org.example.demo",
                     "1.2.3",
                     "Example",

@@ -496,23 +496,57 @@ impl Surface {
         bake.set_size(client.right, client.bottom);
     }
 
+    pub(crate) fn register_video(
+        &self,
+        key: Key,
+        view: &std::rc::Rc<std::cell::RefCell<crate::video::View>>,
+    ) {
+        if let Some(host) = &self.scene_host {
+            host.borrow_mut()
+                .register_video(host_scene::NodeId(key as u64), view);
+        }
+    }
+
+    pub(crate) fn shader_stats(&self) -> impl Iterator<Item = crate::scene::SceneWireEvent> + '_ {
+        self.scene_shaders.iter().filter_map(|(&node, entry)| {
+            let (fps, duration) = entry.bake.live()?.stats.lock().unwrap().take()?;
+            Some(crate::scene::SceneWireEvent {
+                node,
+                event: "shader-stats",
+                payload: format!("{fps},{duration}"),
+            })
+        })
+    }
+
+    pub(crate) fn step_shader_clock(&mut self, ms: u32) {
+        for entry in self.scene_shaders.values_mut() {
+            entry.bake.step(ms);
+        }
+    }
+
     pub(crate) fn poll_shaders(&mut self) {
         if let Some(bake) = &mut self.bake
             && let Some(baked) = bake.poll()
         {
-            theme::ground::set_image(self.window, baked.as_deref());
+            theme::ground::set_image(self.window, baked);
             if let Some(host) = &self.scene_host
                 && let Ok(mut host) = host.inner().try_borrow_mut()
             {
                 let _ = host.invalidate_backdrop_and_present();
             }
         }
-        if !self.scene_shaders.is_empty()
-            && let Some(host) = &self.scene_host
+        if let Some(host) = &self.scene_host
             && let Ok(mut host) = host.inner().try_borrow_mut()
         {
             let mut updated = false;
+            host.clear_shader_bindings();
             for (&key, entry) in &mut self.scene_shaders {
+                if let Some(live) = entry.bake.live() {
+                    host.register_shader(host_scene::NodeId(key as u64), live);
+                    if live.chain.lock().unwrap().is_some() {
+                        entry.status = "rendered";
+                    }
+                }
                 if let Some(baked) = entry.bake.poll() {
                     let node_id = host_scene::NodeId(key as u64);
                     match baked {
@@ -536,6 +570,8 @@ impl Surface {
                     updated = true;
                 }
             }
+            host.poll_video_frames();
+            host.sync_live_shaders();
             if updated {
                 let _ = host.present_with_inset_if_dirty();
             }
@@ -922,13 +958,11 @@ mod tests {
     use super::*;
     use crate::wire_builder::Commands;
 
-    fn appearance_assets() -> PathBuf {
+    fn example_assets() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
             .join("examples")
-            .join("appearance")
-            .join("assets")
     }
 
     fn sync_surface(surface: &mut Surface, tree: &Tree, content: Key, status: Option<Key>) {
@@ -1076,6 +1110,82 @@ mod tests {
     }
 
     #[test]
+    fn animated_shader_presents_without_baking_and_sleeps_when_hidden() {
+        crate::shader::register_for_tests();
+        crate::window::register_test_class();
+        let window = crate::window::create_window("animated-shader").unwrap();
+        // SAFETY: Set a client area without showing the test HWND.
+        unsafe {
+            MoveWindow(window.0, 0, 0, 320, 320, 0);
+        }
+        let mut tree = Tree::new();
+        let mut cmds = Commands::new();
+        cmds.element(1, 0, 0, "prim-box")
+            .attr(1, "layout-w", Some("100%"))
+            .attr(1, "layout-h", Some("100%"))
+            .element(2, 1, 0, "prim-image")
+            .attr(2, "spec-kind", Some("shader-view"))
+            .attr(2, "shader", Some("fluent/assets/glow.cso"))
+            .attr(2, "parameters", Some("hue=0.5\nstrength=1"))
+            .attr(2, "shader-clock", Some("running"))
+            .attr(2, "shader-fps", Some("30"))
+            .attr(2, "shader-stats", Some("enabled"))
+            .attr(2, "layout-w", Some("64"))
+            .attr(2, "layout-h", Some("48"));
+        cmds.apply(&mut tree).unwrap();
+        let key = tree.key(2).unwrap();
+        let mut surface = Surface::new(
+            window.0,
+            DisplayPreferences {
+                text_scale: 1.0,
+                animations: true,
+            },
+            FontRegistry::default(),
+        )
+        .unwrap();
+        surface.set_assets(example_assets());
+        sync_surface(&mut surface, &tree, tree.key(1).unwrap(), None);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while surface.shader_status(key).unwrap() == "pending" {
+            surface.poll_shaders();
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(surface.shader_status(key).unwrap(), "rendered");
+        assert!(surface.shader_pixel(key, 0, 0).is_err());
+        let live = surface.scene_shaders[&key].bake.live().unwrap();
+        let chain = live.chain.lock().unwrap().clone().unwrap();
+        // SAFETY: Querying DXGI presentation counts does not bind the render context.
+        let count = || unsafe { chain.GetLastPresentCount().unwrap() };
+        let first = count();
+        assert!(!live.visible());
+        let started = std::time::Instant::now();
+        live.show(true);
+        while live.stats.lock().unwrap().is_none() {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        live.show(false);
+        let (fps, ms) = live.stats.lock().unwrap().unwrap();
+        assert!(fps.is_finite() && fps > 0.0 && (fps * ms - 1000.0).abs() < 0.01);
+        // The cap schedules frame starts. A slow first Present can shorten
+        // the meter's first completion-to-completion sample. Count actual
+        // presents from visibility instead, allowing the first immediately.
+        let presented = count() - first;
+        let elapsed = started.elapsed();
+        assert!(presented >= 2);
+        let period = std::time::Duration::from_nanos(1_000_000_000 / 30);
+        assert!(
+            period * (presented - 1) <= elapsed,
+            "{presented} presents in {elapsed:?} at a 30 fps cap"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let hidden = count();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(count(), hidden);
+    }
+
+    #[test]
     fn prim_image_raster_asset_and_scene_shaders_render_in_top_level_scene_host() {
         crate::shader::register_for_tests();
         crate::window::register_test_class();
@@ -1100,19 +1210,23 @@ mod tests {
             // 2. Packaged asset `prim-image` (`spec-kind="asset-image"`)
             .element(3, 1, 0, "prim-image")
             .attr(3, "spec-kind", Some("asset-image"))
-            .attr(3, "asset", Some("appearance.png"))
+            .attr(3, "asset", Some("counter/assets/counter.png"))
             .attr(3, "layout-w", Some("40"))
             .attr(3, "layout-h", Some("40"))
             // 3. Card ShaderSurface (`prim-box` with `backdrop="shader\nglow.cso\n..."`)
             .element(4, 1, 0, "prim-box")
-            .attr(4, "backdrop", Some("shader\nglow.cso\nhue=0.6\nstrength=1"))
+            .attr(
+                4,
+                "backdrop",
+                Some("shader\nfluent/assets/glow.cso\nhue=0.6\nstrength=1"),
+            )
             .attr(4, "radius", Some("8"))
             .attr(4, "layout-w", Some("64"))
             .attr(4, "layout-h", Some("48"))
             // 4. `shader-view` (`prim-image` with `spec-kind="shader-view"`)
             .element(5, 1, 0, "prim-image")
             .attr(5, "spec-kind", Some("shader-view"))
-            .attr(5, "shader", Some("glow.cso"))
+            .attr(5, "shader", Some("fluent/assets/glow.cso"))
             .attr(5, "parameters", Some("hue=0.6\nstrength=1\ndark=0"))
             .attr(5, "layout-w", Some("64"))
             .attr(5, "layout-h", Some("48"));
@@ -1133,7 +1247,7 @@ mod tests {
             FontRegistry::default(),
         )
         .unwrap();
-        surface.set_assets(appearance_assets());
+        surface.set_assets(example_assets());
         sync_surface(&mut surface, &tree, root_key, None);
 
         // Deliver a solid orange 2x2 raster via `set_raster` + `sync_rasters`.
@@ -1153,7 +1267,7 @@ mod tests {
             let asset_size = host.node_image_natural_size(host_scene::NodeId(asset_key as u64));
             assert!(
                 asset_size.is_some_and(|(w, h)| w > 0 && h > 0),
-                "expected decoded appearance.png in SceneHost, got {asset_size:?}"
+                "expected decoded counter.png in SceneHost, got {asset_size:?}"
             );
         }
 

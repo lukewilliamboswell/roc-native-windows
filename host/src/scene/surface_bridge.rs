@@ -25,8 +25,8 @@ use super::choice::{ChoiceKind, ChoiceTarget};
 use super::split_pane::SplitTarget;
 use super::{
     SCENE_HOSTS, SceneHost, SceneWireEvent, apply_text_shortcuts, default_attr_value,
-    find_theme_carrier_child, has_non_empty, is_semantic_attr, is_token_metric_attr, notify_root,
-    overlay, parse_density_attr, resolve_attr_value, system_facts,
+    find_theme_carrier_child, has_non_empty, is_semantic_attr, is_token_metric_attr, overlay,
+    parse_density_attr, resolve_attr_value, system_facts,
 };
 
 /// Convert top-down premultiplied BGRA8 (`crate::raster::Pixels.bgra`) into
@@ -152,10 +152,8 @@ impl SceneHost {
         self.layout_scene_with_splits(w as f32 / scale, eff_h as f32 / scale, scale);
         self.compositor
             .present(self.hwnd, &mut self.scene, w, h, scale)?;
-        self.collect_scene_events();
-        if !self.pending_wire_events.is_empty() {
-            notify_root(self.hwnd);
-        }
+        self.sync_live_shaders();
+        self.flush_wire_event_notification();
         self.sync_animation_timer();
         Ok(())
     }
@@ -476,9 +474,9 @@ impl SceneHost {
         }
 
         self.scene.sync_completed();
-        self.collect_scene_events();
-        self.sync_animation_timer();
         self.layout_to_client_with_inset();
+        self.flush_wire_event_notification();
+        self.sync_animation_timer();
         let a11y = self.a11y.sync(&mut self.scene, &self.title);
         self.flush_realize_completions();
         Ok(a11y)

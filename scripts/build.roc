@@ -1,4 +1,4 @@
-#!/usr/bin/env roc
+#!/usr/bin/env roc-stable
 app [main!] {
 	cli: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
 	roc: "0.1.0",
@@ -19,7 +19,11 @@ zig_version = "0.17.1"
 
 zig_probe_cache = "build/link-inputs/zig-cache"
 
-examples = ["starter", "counter", "files", "http", "appearance", "tcp", "graphics", "fluent", "clipboard-history"]
+examples = ["counter", "files", "http", "tcp", "graphics", "fluent", "clipboard-history", "database-browser", "shaders", "system-monitor", "terminal-workspace", "media-player", "device-configurator", "business-dashboard"]
+
+star_families = ["charts", "plots", "diagrams"]
+
+star_examples = ["database-browser", "shaders", "system-monitor", "terminal-workspace", "media-player", "device-configurator", "business-dashboard"]
 
 # The host benchmark app (scripts/bench.roc). It is checked and built for x64
 # alongside the examples, never shipped, and its scenarios run only through the
@@ -32,10 +36,11 @@ bench_app = "bench/app"
 variant_specs = [("examples/tcp", "tests/dev", "dev")]
 
 # Apps that exist only for their specs: checked, built and run with the
-# examples, never shipped. `cmd-ungranted` uses `Cmd` without the grant.
+# examples, never shipped. The ungranted apps exercise authority checks.
 test_apps = [
 	"tests/native-input",
 	"tests/cmd-ungranted",
+	"tests/video-ungranted",
 	"tests/desktop-features",
 	"tests/variants-fixture",
 	"tests/cmd-app",
@@ -111,6 +116,7 @@ BuildError : [
 	UnexpectedWinHttpImports(Str),
 	UnexpectedD3dImports(Str),
 	UnexpectedTcpImports({ dll : Str, path : Str }),
+	UnexpectedDeviceImports({ name : Str, path : Str }),
 	UnexpectedProcessImports({ name : Str, path : Str }),
 	UnexpectedDesktopImports({ name : Str, path : Str }),
 	ZigVersionReadFailed(Str),
@@ -130,11 +136,11 @@ BuildError : [
 
 format_build_error : BuildError -> Str
 format_build_error = |err| match err {
-	Usage(TestNative) => "Usage: scripts/build.roc -- test-native [--target TARGET] [--skip-expects]\n       scripts/build.roc -- test-native --target TARGET --stage DIR"
+	Usage(TestNative) => "Usage: scripts/build.roc -- test-native [--target TARGET] [--skip-expects] [--observe]\n       scripts/build.roc -- test-native --target TARGET --stage DIR"
 	Usage(TestAccessibility) => "Usage: scripts/build.roc -- test-accessibility [run.ps1 options]\n       scripts/build.roc -- test-accessibility --target TARGET --stage DIR"
 	Usage(TestNativeVerify) => "Usage: scripts/build.roc -- test-native-verify [--target TARGET] [--skip-expects]"
 	Usage(RunExample) => "Usage: scripts/build.roc -- run <name> [--dev] [--skip-host] [--target x64mingw|arm64mingw] [--config CONFIG]\nExamples: ${Str.join_with(examples, ", ")}"
-	Usage(General) => "Usage: scripts/build.roc -- check | build | bundle | run <name> [--dev] [--skip-host] [--target TARGET] [--config CONFIG] | test-native [--target TARGET] [--skip-expects] | test-native-verify [--target TARGET] [--skip-expects] | test-accessibility"
+	Usage(General) => "Usage: scripts/build.roc -- check | check-docs | test-star | prepare-star | bench-viz [charts|plots|diagrams] | build | bundle | run <name> [--dev] [--skip-host] [--target TARGET] [--config CONFIG] | test-native [--target TARGET] [--skip-expects] [--observe] | test-native-verify [--target TARGET] [--skip-expects] | test-accessibility"
 	WindowsOnly(TestNative) => "Run the test-native task on Windows"
 	WindowsOnly(TestAccessibility) => "Run test-accessibility in an interactive Windows desktop session"
 	WindowsOnly(RunExample) => "Run an example on Windows"
@@ -156,6 +162,7 @@ format_build_error = |err| match err {
 	UnexpectedWinHttpImports(path) => "Unexpected WinHTTP import configuration: ${path}"
 	UnexpectedD3dImports(path) => "Unexpected Direct3D import configuration: ${path}"
 	UnexpectedTcpImports({ dll, path }) => "Unexpected TCP import configuration (${dll}): ${path}"
+	UnexpectedDeviceImports({ name, path }) => "Unexpected device import ${name} in ${path}"
 	UnexpectedProcessImports({ name, path }) => "Unexpected process launcher configuration (${name}): ${path}"
 	UnexpectedDesktopImports({ name, path }) => "Unexpected desktop integration import configuration (${name}): ${path}"
 	ZigVersionReadFailed(detail) => "Could not determine the Zig version: ${detail}"
@@ -191,14 +198,19 @@ main! = |args| {
 dispatch! : List(Str), Str => Try({}, BuildError)
 dispatch! = |args, roc| match args {
 	["check"] => check!(roc)
+	["check-docs"] => check_docs_hygiene!(roc)
+	["test-star"] => test_star!(roc)
+	["prepare-star"] => stage_star!()
+	["bench-viz"] => bench_viz!(roc, star_families)
+	["bench-viz", family] if star_families.contains(family) => bench_viz!(roc, [family])
 	["build"] => build!(roc)
 	["run", .. as options] => {
 		parsed = parse_run_options(options)?
 		run_example!(roc, parsed)
 	}
-	["test-native", .. as options] => match options.drop_if(|arg| arg == "--skip-expects") {
+	["test-native", .. as options] => match options.drop_if(|arg| arg == "--skip-expects" or arg == "--observe") {
 		[] | ["--target", "x64mingw"] | ["--target", "arm64mingw"] => test_native!(roc, options, Bool.False)
-		["--target", target, "--stage", dir] => {
+		["--target", target, "--stage", dir] if !options.contains("--observe") => {
 			found = windows_targets.find_first(|t| t.roc == target) ? |_| Usage(TestNative)
 			stage_native!(roc, found, dir)
 		}
@@ -286,7 +298,7 @@ expect parse_run_options(["fluent", "--skip-host"]) == Ok({ name: "fluent", mode
 expect parse_run_options(["tcp", "--config", "dev"]) == Ok({ name: "tcp", mode: Launch, host_build: RebuildHost, target: "x64mingw", config: "dev" })
 
 ## `--target arm64mingw` selects the ARM64 Windows target.
-expect parse_run_options(["starter", "--target", "arm64mingw"]) == Ok({ name: "starter", mode: Launch, host_build: RebuildHost, target: "arm64mingw", config: "" })
+expect parse_run_options(["media-player", "--target", "arm64mingw"]) == Ok({ name: "media-player", mode: Launch, host_build: RebuildHost, target: "arm64mingw", config: "" })
 
 ## Missing example name returns the `run` usage error.
 expect parse_run_options([]) == Err(Usage(RunExample))
@@ -385,7 +397,7 @@ bundle! = |roc| {
 	mkdir!("dist/platform")?
 	out = Path.absolute!(Path.utf8("dist/platform")) ? |error| FsFailed({ action: "Invalid platform output directory", detail: Str.inspect(error) })
 	entries = Path.list!(Path.utf8("platform")) ? |error| FsFailed({ action: "Could not list platform source", detail: Str.inspect(error) })
-	modules = entries.keep_oks(|path| Path.filename(path).map_ok(Path.display)).keep_if(|name| name.ends_with(".roc"))
+	modules = entries.keep_oks(|path| Path.filename(path).map_ok(Path.display)).keep_if(|name| name.ends_with(".roc") and name != "test.roc")
 	for target in windows_targets {
 		mkdir!("${stage}/targets/${target.roc}")?
 	}
@@ -401,17 +413,114 @@ bundle! = |roc| {
 	run!(command(roc, arguments).cwd(Path.utf8(stage)), "bundle the Windows platform and both hosts")
 }
 
+supports_roc_fuzz! = || {
+	system = System.target!()
+	match (system.os(), system.arch()) {
+		(MacOS(_), Arm64) | (Linux(_), X64) => Bool.True
+		_ => Bool.False
+	}
+}
+
+# The planner modules also import Windows UI code. roc-star supplies its
+# own platform, so bind only the four effect modules to fail-on-use
+# implementations. Every planner is copied verbatim from the checkout.
+stage_star! = || {
+	dir = "build/star/platform"
+	if Path.exists!(Path.utf8(dir)) ?? Bool.False {
+		Path.delete_all!(Path.utf8(dir)) ? |error| FsFailed({ action: "Could not refresh ${dir}", detail: Str.inspect(error) })
+	}
+	mkdir!(dir)?
+	effects = ["Hosted.roc", "JobInputHost.roc", "StreamHost.roc", "WaitHost.roc"]
+	entries = Path.list!(Path.utf8("platform")) ? |error| FsFailed({ action: "Could not list platform source", detail: Str.inspect(error) })
+	for name in entries.keep_oks(|file| Path.filename(file).map_ok(Path.display)) {
+		if name.ends_with(".roc") and name != "main.roc" {
+			source = if (effects.contains(name)) "tests/star/host" else "platform"
+			copy!("${source}/${name}", "${dir}/${name}")?
+		}
+	}
+	Ok({})
+}
+
+# Windows resolves the executable before applying the child working directory.
+star_executable! = |dir, name| {
+	file = match System.target!().os() {
+		Windows(_) => "${name}.exe"
+		_ => name
+	}
+	Path.absolute!(Path.utf8("${dir}/${file}")).map_err(|error| FsFailed({ action: "Could not resolve ${file}", detail: Str.inspect(error) }))
+}
+
+# Keep instrumented correctness builds separate from the cost measurements.
+star_campaign! = |roc, can_fuzz, name, source| {
+	step!(roc, ["check", source])?
+	step!(roc, ["test", source])?
+	if can_fuzz {
+		dir = "build/star/${name}"
+		mkdir!(dir)?
+		exe = star_executable!(dir, "campaign")?
+		step!(roc, ["build", "--fuzz", source, "--output=${exe.display()}"])?
+		run!(
+			command(exe.display(), ["run", "--seed=1", "--runs=10000", "--agent"]).cwd(Path.utf8(dir)),
+			"${name} roc-star campaign",
+		)?
+	}
+	Ok({})
+}
+
+test_star! = |roc| {
+	system = System.target!()
+	can_fuzz = match (system.os(), system.arch()) {
+		(Windows(_), X64) | (MacOS(_), Arm64) | (Linux(_), X64) => Bool.True
+		_ => Bool.False
+	}
+	if !can_fuzz {
+		_ = Stdout.line!("roc-star campaigns require Windows x64, Linux x64 or Apple Silicon macOS. Running checks and expect tests only.")
+	}
+	for example in star_examples {
+		star_campaign!(roc, can_fuzz, example, "examples/${example}/tests/star/correctness.roc")?
+	}
+	stage_star!()?
+	for family in star_families {
+		star_campaign!(roc, can_fuzz, "viz-${family}", "tests/star/${family}/correctness.roc")?
+	}
+	workloads = star_families.map(|family| "tests/star/${family}/perf.roc")
+	for source in workloads {
+		step!(roc, ["check", source])?
+		step!(roc, ["test", source])?
+	}
+	Ok({})
+}
+
+bench_viz! = |roc, families| {
+	stage_star!()?
+	for family in families {
+		dir = "build/star/viz-${family}"
+		mkdir!(dir)?
+		exe = star_executable!(dir, "measure")?
+		step!(roc, ["build", "--debug", "tests/star/${family}/perf.roc", "--output=${exe.display()}"])?
+		args = ["--time=0.75", "--min-time=0.2", "--no-cpu", "--no-allocs", "--fail-on=super-linear,max-growth", "--output=results", "--agent"]
+		# Only the hosted growth check needs software instrumentation.
+		# Keep ordinary local timings native and isolate cases by default.
+		measure = if (Env.var_str!("ROC_WINDOWS_CACHEGRIND") ?? "") == "1" {
+			command("valgrind", ["--tool=cachegrind", "--cache-sim=no", "--cachegrind-out-file=cachegrind.out", exe.display(), "bench", "--in-process"].concat(args))
+		} else {
+			command(exe.display(), ["bench"].concat(args))
+		}
+		run!(measure.cwd(Path.utf8(dir)), "${family} roc-star performance")?
+	}
+	Ok({})
+}
+
 check! = |roc| {
 	step!("roc", ["fmt", "--check", "scripts"])?
-	# Pinned roc-nightly-2026-11-26-890d6c8 `roc fmt` sorts `requires` entries
-	# alphabetically, moving `grants` ahead of `[Store : st] for main` and
-	# producing syntax Roc's own parser rejects. Check every other platform module.
+	# Exclude the platform header while roc fmt moves grants ahead of
+	# [Store : st] for main, which must come first in requires.
 	platform_entries = Path.list!(Path.utf8("platform")) ? |error| FsFailed({ action: "Could not list platform source", detail: Str.inspect(error) })
 	platform_fmt_files = platform_entries
 		.keep_oks(|path| Path.filename(path).map_ok(Path.display))
 		.keep_if(|name| name.ends_with(".roc") and name != "main.roc")
 		.map(|name| "platform/${name}")
-	step!(roc, ["fmt", "--check"].concat(platform_fmt_files).concat(["examples", "cli", "${bench_app}/src", "tests/forged-registration/allowed.roc"]))?
+	step!(roc, ["fmt", "--check"].concat(platform_fmt_files).concat(["examples", "tests/star", "cli", "${bench_app}/src", "tests/forged-registration/allowed.roc"]))?
 	for test_app in test_apps {
 		step!(roc, ["fmt", "--check", "${test_app}/src"])?
 	}
@@ -463,22 +572,15 @@ check! = |roc| {
 	for (file, diagnostic) in forged_registrations {
 		refused!(roc, "tests/forged-registration/${file}", diagnostic)?
 	}
-	system = System.target!()
-	can_fuzz = match (system.os(), system.arch()) {
-		(MacOS(_), Arm64) | (Linux(_), X64) => Bool.True
-		_ => Bool.False
-	}
+	can_run_roc_fuzz = supports_roc_fuzz!()
 	cmd_tool!("x86_64-windows-gnu")?
 	for example in examples {
 		app_tool!(roc, "examples/${example}", ["test", "--check"])?
-		if can_fuzz and example == "files" {
+		if can_run_roc_fuzz and example == "files" {
 			app_tool!(roc, "examples/${example}", ["fuzz", "--check"])?
 		}
 	}
-	for star_suite in ["examples/starter/tests/star/correctness.roc", "examples/starter/tests/star/perf.roc"] {
-		step!(roc, ["check", star_suite])?
-		step!(roc, ["test", star_suite])?
-	}
+	test_star!(roc)?
 	app_tool!(roc, bench_app, ["test", "--check"])?
 	for test_app in test_apps {
 		app_tool!(roc, test_app, ["test", "--check"])?
@@ -528,6 +630,13 @@ test_native! = |roc, options, verify| {
 	for example in examples {
 		spec_tool!(roc, "examples/${example}", ["test"].concat(options), mode)?
 	}
+	# Exercise the decorative shader's system preference independently of
+	# the developer's desktop settings during the existing fresh-mount run.
+	if verify {
+		args = ["test", "--specs", "tests/reduced-motion", "--skip-expects"].concat(options.drop_if(|arg| arg == "--skip-expects"))
+		cmd = app_command!(roc, "examples/shaders", args).env("ROC_HOST_ANIMATIONS", "0").env("ROC_WINDOWS_SPEC_VERIFY", "fresh")
+		run!(cmd, "examples/shaders: verify reduced motion")?
+	}
 	for (dir, specs, variant) in variant_specs {
 		spec_tool!(roc, dir, ["test", "--config", variant, "--specs", specs].concat(options), mode)?
 	}
@@ -572,19 +681,19 @@ stage_native! = |roc, target, out| {
 # keep the two lists in step.
 accessibility_apps = [
 	("counter", "examples/counter"),
-	("starter", "examples/starter"),
+	("media-player", "examples/media-player"),
 	("todos", "tests/todos-fixture"),
 	("files", "examples/files"),
 	("http", "examples/http"),
 	("workers", "tests/workers-fixture"),
-	("appearance", "examples/appearance"),
 	("progress", "tests/accessibility/progress"),
 	("fluent", "examples/fluent"),
 	("graphics", "examples/graphics"),
+	("business-dashboard", "examples/business-dashboard"),
 	("virtual-grid", "tests/accessibility/virtual-grid"),
 ]
 
-# Build the accessibility probe apps, and a freshly generated Reading List,
+# Build the accessibility probe apps, and a freshly generated Aurora,
 # for `target` into `out/accessibility/<name>` for `run.ps1 -BuiltApps` on a
 # Windows machine of that architecture. Works on any host OS.
 stage_accessibility! = |roc, target, out| {
@@ -592,13 +701,13 @@ stage_accessibility! = |roc, target, out| {
 		app_tool!(roc, dir, ["build", "--target", target.roc, "--profile", "dev"])?
 		copy_tree!("${dir}/build/${target.roc}", "${out}/accessibility/${name}")?
 	}
-	generated = "build/accessibility-stage/reading-list"
+	generated = "build/accessibility-stage/media-player"
 	if Path.exists!(Path.utf8(generated)) ?? Bool.False {
 		Path.delete_all!(Path.utf8(generated)) ? |error| FsFailed({ action: "Could not clean ${generated}", detail: Str.inspect(error) })
 	}
 	step!(roc, ["cli/windows.roc", "--", "init", "--platform", "platform/main.roc", generated])?
-	run!(command(roc, ["windows.roc", "--", "build", "--target", target.roc, "--profile", "dev"]).cwd(Path.utf8(generated)), "${generated}: build --target ${target.roc}")?
-	copy_tree!("${generated}/build/${target.roc}", "${out}/accessibility/fresh-starter")
+	app_tool!(roc, generated, ["build", "--target", target.roc, "--profile", "dev"])?
+	copy_tree!("${generated}/build/${target.roc}", "${out}/accessibility/fresh-player")
 }
 
 # Copy the directory `source` into `destination`, recursively.
@@ -771,9 +880,7 @@ expect hygiene_issues("host/src/scene/mod.rs", "See ${design_fluent_prefix}/x.md
 
 ui_internal_leaks = ["encode_a11y_announce", "announce_attr", "with_raster_binding", "surface_input"]
 
-# Run `roc docs` with the curated search config and enforce docs UX invariants:
-# zero empty modules, zero dead exposed-module aliases, mandatory module headers,
-# and zero internal plumbing helpers leaked on `Ui`.
+# Check the same generated pages that carry the curated search index.
 check_docs_hygiene! = |roc| {
 	out_dir = "build/docs-hygiene"
 	out_path = Path.utf8(out_dir)
@@ -798,13 +905,140 @@ check_docs_hygiene! = |roc| {
 	if modules.is_empty() {
 		$problems = $problems.append("  no exposed module documentation directories were generated")
 	}
+	var $targets = Set.empty()
+	var $links = Set.empty()
 	for mod_name in modules {
 		page_path = "${out_dir}/${mod_name}/index.html"
 		html = Path.read_utf8!(Path.utf8(page_path)) ? |error| FsFailed({ action: "Could not read ${page_path}", detail: Str.inspect(error) })
 		$problems = $problems.concat(docs_module_issues(mod_name, html, modules))
+		$problems = $problems.concat(docs_entry_issues(mod_name, html))
+		for id in docs_attributes(html, "id") {
+			$targets = $targets.insert("${mod_name}/#${id}")
+		}
+		for link in docs_fragment_links(mod_name, html) {
+			$links = $links.insert(link)
+		}
 	}
+	for link in $links.to_list() {
+		if !$targets.contains(link) {
+			$problems = $problems.append("  no generated documentation target for ${link}")
+		}
+	}
+	if (!$problems.is_empty()) return Err(DocsHygieneFailed($problems))
+	check_docs_examples!(roc, out_dir)?
 	Path.delete_all!(out_path) ? |error| FsFailed({ action: "Could not clean ${out_dir}", detail: Str.inspect(error) })
-	if ($problems.is_empty()) Ok({}) else Err(DocsHygieneFailed($problems))
+	Ok({})
+}
+
+# Read examples directly from the manual and doc comments. The template
+# supplies imports, state and callbacks for blocks that are fragments.
+check_docs_examples! = |roc, out_dir| {
+	template = read_docs_source!("scripts/docs-examples.roc.in")?
+	var $lines = []
+	for line in template.split_on("\n") {
+		match line.split_on("# snippet ") {
+			[indent, selector] => {
+				parts = selector.split_on(" ")
+				path = parts.first() ?? ""
+				needle = Str.join_with(parts.drop_first(1), " ")
+				source = read_docs_source!(path)?
+				block = docs_example(source, path.ends_with(".roc"), needle) ? |_| DocsHygieneFailed(["  expected one Roc example in ${path} containing '${needle}'"])
+				$lines = $lines.append("${indent}${block.replace_each("\n", "\n${indent}")}")
+			}
+			_ => {
+				$lines = $lines.append(line)
+			}
+		}
+	}
+	app_path = "${out_dir}/examples.roc"
+	write_text!(app_path, Str.join_with($lines, "\n"))?
+	step!(roc, ["check", app_path])
+}
+
+read_docs_source! = |path| {
+	raw = Path.read_utf8!(Path.utf8(path)) ? |error| FsFailed({ action: "Could not read ${path}", detail: Str.inspect(error) })
+	Ok(raw.replace_each("\r\n", "\n"))
+}
+
+docs_example : Str, Bool, Str -> Try(Str, [MissingOrAmbiguous])
+docs_example = |source, is_comment, needle| {
+	(text, opening, closing) = if is_comment {
+		(source.replace_each("\t## ", ""), "```roc\n", "\n```")
+	} else {
+		(source, "[source,roc]\n----\n", "\n----")
+	}
+	var $found = []
+	for rest in text.split_on(opening).drop_first(1) {
+		match rest.split_on(closing) {
+			[block, _, ..] if block.contains(needle) => {
+				$found = $found.append(block)
+			}
+			_ => {}
+		}
+	}
+	match $found {
+		[one] => Ok(one)
+		_ => Err(MissingOrAmbiguous)
+	}
+}
+
+## Reject ambiguous selectors and exclude prose outside the fences.
+expect {
+	block = "[source,roc]\n----\nvalue = 42\n----\nprose"
+	comment = "\t## ```roc\n\t## value = 42\n\t## ```"
+	docs_example(comment, Bool.True, "value") == Ok("value = 42")
+		and docs_example(block, Bool.False, "prose") == Err(MissingOrAmbiguous)
+		and docs_example("${block}\n${block}", Bool.False, "value") == Err(MissingOrAmbiguous)
+}
+
+docs_attributes : Str, Str -> List(Str)
+docs_attributes = |html, name|
+	html.split_on(" ${name}=\"").drop_first(1).map(|rest| rest.split_on("\"").first() ?? "")
+
+docs_fragment_links : Str, Str -> List(Str)
+docs_fragment_links = |mod_name, html| {
+	var $links = []
+	for href in docs_attributes(html, "href") {
+		if href.starts_with("#") {
+			$links = $links.append("${mod_name}/${href}")
+		} else if href.starts_with("../") and href.contains("/#") {
+			$links = $links.append(href.drop_prefix("../"))
+		}
+	}
+	$links
+}
+
+# Splitting at each opening article keeps a nested method's description
+# from counting as documentation for its parent type.
+docs_entry_issues : Str, Str -> List(Str)
+docs_entry_issues = |mod_name, html| {
+	entries = html.split_on("<article class=\"entry ").drop_first(1)
+	if (entries.is_empty()) return ["  ${mod_name}: could not find roc docs entries"]
+	var $issues = []
+	for entry in entries {
+		id = docs_attributes(entry, "id").first() ?? ""
+		derived = [".is_eq", ".to_hash", ".encoder_for", ".parser_for"].any(|suffix| id.ends_with(suffix))
+		if id.is_empty() {
+			$issues = $issues.append("  ${mod_name}: generated entry has no id")
+		} else if !derived and !entry.contains("<div class=\"entry-doc\">") {
+			$issues = $issues.append("  ${id}: add a ## description")
+		}
+	}
+	$issues
+}
+
+## Local and sibling links use the same path as their generated targets.
+expect {
+	html = "<a href=\"#A.x\"></a><a href=\"../B/#B.y\"></a><a href=\"https://example.org/#z\"></a>"
+	docs_fragment_links("A", html) == ["A/#A.x", "B/#B.y"]
+}
+
+## A documented method cannot mask its undocumented type. Skip compiler-generated methods.
+expect {
+	parent = "<article class=\"entry entry-type\" id=\"A.T\">"
+	child = "<article class=\"entry entry-value\" id=\"A.T.make\"><div class=\"entry-doc\">Create.</div></article>"
+	derived = "<article class=\"entry entry-value\" id=\"A.T.is_eq\"></article>"
+	docs_entry_issues("A", "${parent}${child}${derived}</article>") == ["  A.T: add a ## description"]
 }
 
 docs_module_issues : Str, Str, List(Str) -> List(Str)
@@ -875,21 +1109,16 @@ build! = |roc| {
 			app_tool!(roc, test_app, ["build", "--target", target.roc, "--profile", "dev"])?
 		}
 	}
-	# The dev backend links every host feature, so feature gating is checked
-	# on optimized builds: one app without optional grants, one with
-	# WinHTTP (`Grants.http`), one with Direct3D (`Grants.direct3d`) and one
-	# with `Cmd` (`Grants.cmd`), none of which may import TLS; and two that
-	# use `Tcp` (`Grants.tcp`), which must.
-	for example in ["starter", "http", "files", "tcp"] {
+	# The dev backend links every host feature. Audit optional imports in
+	# optimized apps, including a fixture that calls both launch APIs without grants.
+	for example in ["counter", "http", "files", "tcp", "system-monitor", "terminal-workspace", "media-player", "shaders", "database-browser", "device-configurator", "business-dashboard"] {
 		app_tool!(roc, "examples/${example}", ["build", "--target", "x64mingw", "--profile", "size"])?
 		check_linked_features!("examples/${example}/build/x64mingw/${example}.exe", example)?
 	}
-	app_tool!(roc, "tests/cmd-app", ["build", "--target", "x64mingw", "--profile", "size"])?
-	check_linked_features!("tests/cmd-app/build/x64mingw/cmd-app.exe", "cmd-app")?
-	app_tool!(roc, "tests/native-input", ["build", "--target", "x64mingw", "--profile", "size"])?
-	check_linked_features!("tests/native-input/build/x64mingw/native-input.exe", "native-input")?
-	app_tool!(roc, "tests/desktop-features", ["build", "--target", "x64mingw", "--profile", "size"])?
-	check_linked_features!("tests/desktop-features/build/x64mingw/desktop-features.exe", "desktop-features")?
+	for fixture in ["cmd-ungranted", "video-ungranted", "cmd-app", "native-input", "desktop-features"] {
+		app_tool!(roc, "tests/${fixture}", ["build", "--target", "x64mingw", "--profile", "size"])?
+		check_linked_features!("tests/${fixture}/build/x64mingw/${fixture}.exe", fixture)?
+	}
 	Ok({})
 }
 
@@ -922,7 +1151,7 @@ check_linked_features! = |path, example| {
 	if dlls.contains("winhttp.dll") != (example == "http") {
 		return Err(UnexpectedWinHttpImports(path))
 	}
-	if dlls.contains("d3d11.dll") != ["files", "workers-fixture", "app"].contains(example) {
+	if dlls.contains("d3d11.dll") != ["files", "workers-fixture", "app", "shaders", "media-player"].contains(example) {
 		return Err(UnexpectedD3dImports(path))
 	}
 	# Sockets and TLS are reached only from `Tcp` / `Grants.tcp` (D11): only the apps
@@ -934,21 +1163,48 @@ check_linked_features! = |path, example| {
 			return Err(UnexpectedTcpImports({ dll, path }))
 		}
 	}
-	# Starting a process is reached only from `Grants.cmd` and
-	# `Cmd` (D11), which only `tests/cmd-app` and `tests/native-input`
-	# use: those two must contain them and no other app may. Its functions
-	# are in kernel32, which every app imports, so look for their names.
+	for dll in ["iphlpapi.dll", "dxgi.dll", "pdh.dll"] {
+		if dlls.contains(dll) != (example == "system-monitor") {
+			return Err(UnexpectedDesktopImports({ name: dll, path }))
+		}
+	}
+	# Every app imports kernel32. Check individual functions to distinguish
+	# shared process support from the ConPTY entry points.
 	text = Str.from_utf8_lossy(bytes)
-	cmd = ["native-input", "cmd-app"].contains(example)
+	# SetupAPI and HID resolve at run time. Check their export names as
+	# well as the serial and notification imports retained by the linker.
+	for name in ["SetupDiGetClassDevsW", "HidD_GetAttributes", "HidD_GetFeature", "SetCommState", "RegisterDeviceNotificationW", "UnregisterDeviceNotification"] {
+		if text.contains(name) != (example == "device-configurator") {
+			return Err(UnexpectedDeviceImports({ name, path }))
+		}
+	}
+	# Both media backends load System32 exports dynamically. An optimized
+	# binary includes only the entry points for the grants it requested.
+	for (name, granted) in [
+		("MFStartup", example == "media-player"),
+		("MFCreateSourceReaderFromByteStream", example == "media-player"),
+		("AvSetMmThreadCharacteristicsW", example == "media-player"),
+		("MFCreateDXGIDeviceManager", example == "media-player"),
+	] {
+		if text.contains(name) != granted {
+			return Err(UnexpectedDesktopImports({ name, path }))
+		}
+	}
+	cmd = ["native-input", "cmd-app", "terminal-workspace"].contains(example)
 	for name in ["CreateProcessW", "CreateJobObjectW", "CreateNamedPipeW"] {
 		if text.contains(name) != cmd {
+			return Err(UnexpectedProcessImports({ name, path }))
+		}
+	}
+	for name in ["CreatePseudoConsole", "ResizePseudoConsole", "ClosePseudoConsole"] {
+		if text.contains(name) != (example == "terminal-workspace") {
 			return Err(UnexpectedProcessImports({ name, path }))
 		}
 	}
 	# Windows desktop integration features (Tray, Notifications, Print,
 	# SingleInstance) are independently vtable-gated behind their respective
 	# `Grants.*` entries (D11): each binary may link only the desktop features
-	# it explicitly grants, while `starter`, `http`, `tcp`, and `native-input`
+	# it explicitly grants, while `counter`, `http`, `tcp`, and `native-input`
 	# must dead-strip all four.
 	has_tray = example == "desktop-features"
 	has_notifications = example == "desktop-features"
@@ -1066,7 +1322,7 @@ stage_runtime_target! = |target| {
 	mkdir!(scratch)?
 	_ = Stdout.line!("+ stage Windows runtime inputs for ${target.roc}")
 	probe_args = ["cc", "-target", target.zig, "-O2", "-fno-sanitize=all", "-s", "-v", "-mwindows", "host/windows/link_probe.c", "-o", "${scratch}/probe.exe"]
-	libraries = ["unwind", "comctl32", "comdlg32", "ole32", "oleaut32", "shell32", "user32", "gdi32", "winhttp", "bcrypt", "windowscodecs", "d3d11", "uiautomationcore", "oleacc", "dwmapi", "usp10", "shlwapi", "ws2_32", "advapi32", "secur32", "crypt32", "ntdll", "userenv", "psapi", "api-ms-win-core-winrt-l1-1-0", "api-ms-win-core-winrt-string-l1-1-0"]
+	libraries = ["unwind", "comctl32", "comdlg32", "ole32", "oleaut32", "shell32", "user32", "gdi32", "winhttp", "bcrypt", "windowscodecs", "d3d11", "uiautomationcore", "oleacc", "dwmapi", "usp10", "shlwapi", "ws2_32", "advapi32", "secur32", "crypt32", "ntdll", "userenv", "psapi", "iphlpapi", "dxgi", "pdh", "api-ms-win-core-winrt-l1-1-0", "api-ms-win-core-winrt-string-l1-1-0"]
 	probe = command("zig", probe_args.concat(libraries.map(|name| "-l${name}")))
 		.env("ZIG_GLOBAL_CACHE_DIR", OsStr.from_str(zig_probe_cache))
 		.stdout(Null)

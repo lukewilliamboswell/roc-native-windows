@@ -8,6 +8,7 @@
     (click (button "Print Report"))
     (expect-printed "Stock Counts Report" 2 1)
     (expect-print-pixel 1 0 0 "#FFFFFF")
+    (expect-print-pixel 2 550 750 "#185A9D")
     (expect-visible (text "Printed Stock Counts Report (2 pages, 1 copy)."))
     (stub-print cancelled)
     (click (button "Print Report"))

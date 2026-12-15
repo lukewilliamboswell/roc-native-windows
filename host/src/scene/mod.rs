@@ -9,6 +9,7 @@ pub(crate) mod fonts;
 pub(crate) mod icu;
 pub(crate) mod ime;
 pub(crate) mod input;
+mod live;
 pub(crate) mod manipulation;
 pub(crate) mod popup;
 pub(crate) mod split_pane;
@@ -89,6 +90,7 @@ const MAX_FONT_ASSET_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Timer ID driving active `host_scene` property transitions (killed when settled).
 pub(crate) const SCENE_ANIM_TIMER: usize = 0x5343_4E45;
+pub(crate) const VISIBILITY_TIMER: usize = 0x5343_4E46;
 /// Animation tick interval (~60 Hz while transitions are active).
 const SCENE_ANIM_INTERVAL_MS: u32 = 16;
 /// Posted from a `ScenePopup` or `OverlayBridge` surface to its top-level owner
@@ -147,6 +149,7 @@ impl Drop for SceneHandle {
     fn drop(&mut self) {
         if let Ok(mut host) = self.inner.try_borrow_mut() {
             host.stop_animation_timer();
+            host.watch_visibility(false);
             host.close_combo_popup(false);
         }
         SCENE_HOSTS.with(|map| {
@@ -323,6 +326,9 @@ pub(crate) struct SceneHost {
     hwnd: HWND,
     scene: Scene,
     compositor: Compositor,
+    visibility_timer: bool,
+    video_views: HashMap<NodeId, std::rc::Weak<std::cell::RefCell<crate::video::View>>>,
+    shader_views: HashMap<NodeId, std::sync::Weak<crate::shader::Live>>,
     a11y: A11yShell,
     title: String,
     dpi: u32,
@@ -370,6 +376,8 @@ pub(crate) struct SceneHost {
     scroll_targets: HashMap<String, NodeId>,
     open_combo_popup: Option<OpenComboPopup>,
     pending_wire_events: Vec<SceneWireEvent>,
+    /// Coalesces `SCENE_CHILD_EVENTS` posts until `drain_wire_events` drains the queue.
+    child_events_notified: bool,
     pending_hwnd_focus: bool,
     non_activating: bool,
     /// Cached `(avail_w_bits, avail_h_bits, dpi, (w, h))` from `measure_preferred_dip`.
@@ -398,6 +406,9 @@ impl SceneHost {
             hwnd,
             scene,
             compositor: Compositor::new(allow_dcomp),
+            visibility_timer: false,
+            video_views: HashMap::new(),
+            shader_views: HashMap::new(),
             a11y: A11yShell::new(hwnd),
             title: title.into(),
             dpi,
@@ -431,6 +442,7 @@ impl SceneHost {
             scroll_targets: HashMap::new(),
             open_combo_popup: None,
             pending_wire_events: Vec::new(),
+            child_events_notified: false,
             pending_hwnd_focus: false,
             non_activating: false,
             measure_cache: None,
@@ -876,9 +888,9 @@ impl SceneHost {
             self.manipulation = manipulation::Manipulation::new(self.hwnd);
         }
 
-        self.collect_scene_events();
-        self.sync_animation_timer();
         self.layout_to_client();
+        self.flush_wire_event_notification();
+        self.sync_animation_timer();
         let a11y = self.a11y.sync(&mut self.scene, &self.title);
         self.flush_realize_completions();
         Ok(a11y)
@@ -959,6 +971,34 @@ impl SceneHost {
         };
         let (_, target) = landmarks[next_idx];
         self.scene.set_focus(Some(target))
+    }
+
+    /// Use the normal font registration, text projection, token resolution and
+    /// widget construction on a print worker, without window events or timers.
+    pub(crate) fn materialize_print_scene(
+        tree: &WireTree,
+        root: WireKey,
+        tokens: &SceneTokens,
+    ) -> Result<Scene> {
+        let mut host = Self::new(std::ptr::null_mut(), false, "");
+        host.set_tokens(tokens.clone());
+        host.scene.set_reduced_motion(true);
+        let id = host
+            .sync_wire_node(tree, root, root, None, tokens.density, &mut HashSet::new())?
+            .ok_or("invalid print target")?;
+        for attr in [
+            "layout-margin",
+            "layout-pos",
+            "layout-inset",
+            "layout-grow",
+            "layout-min-w",
+            "layout-min-h",
+            "layout-max-w",
+            "layout-max-h",
+        ] {
+            host.scene.set_attr(id, attr, default_attr_value(attr));
+        }
+        Ok(host.scene)
     }
 
     fn sync_wire_node(
@@ -1267,8 +1307,10 @@ impl SceneHost {
             ) {
                 self.ensure_fonts_for_text(v);
             }
-            if k == "text-style" || k == "text-tone" {
-                if prev_attrs.get(k) != Some(v) || (k == "text-style" && density_changed) {
+            if k == "text-style" || k == "text-tone" || k == "font-size-scale" {
+                if prev_attrs.get(k) != Some(v)
+                    || ((k == "text-style" || k == "font-size-scale") && density_changed)
+                {
                     shortcuts_dirty = true;
                 }
                 next_attrs.insert(k.clone(), v.clone());
@@ -1319,6 +1361,10 @@ impl SceneHost {
                         self.scene
                             .set_attr(id, "color", default_attr_value("color"));
                     }
+                    continue;
+                }
+                if old_k == "font-size-scale" {
+                    shortcuts_dirty = true;
                     continue;
                 }
                 self.scene.set_attr(id, old_k, default_attr_value(old_k));
@@ -1833,6 +1879,18 @@ impl SceneHost {
             self.scene.layout(logical_w, logical_h, scale);
         }
         self.drain_scene_work_counters();
+        self.flush_wire_event_notification();
+    }
+
+    /// Collect any queued `host_scene` events (such as `Size` or `ViewportWindow`)
+    /// into `pending_wire_events` and post `SCENE_CHILD_EVENTS` to the top-level
+    /// owner window once per batch so non-input layout/paint passes never strand events.
+    pub(super) fn flush_wire_event_notification(&mut self) {
+        self.collect_scene_events();
+        if !self.pending_wire_events.is_empty() && !self.child_events_notified {
+            self.child_events_notified = true;
+            notify_root(self.hwnd);
+        }
     }
 
     fn drain_scene_work_counters(&mut self) {
@@ -1893,12 +1951,9 @@ impl SceneHost {
             }
         }
         self.drain_scene_work_counters();
-        self.collect_scene_events();
+        self.flush_wire_event_notification();
         self.sync_animation_timer();
         let _ = self.present_with_inset_if_dirty();
-        if !self.pending_wire_events.is_empty() {
-            notify_root(self.hwnd);
-        }
         true
     }
 
@@ -1985,10 +2040,8 @@ impl SceneHost {
         self.layout_scene_with_splits(w as f32 / scale, eff_h as f32 / scale, scale);
         self.compositor
             .present(self.hwnd, &mut self.scene, w, h, scale)?;
-        self.collect_scene_events();
-        if !self.pending_wire_events.is_empty() {
-            notify_root(self.hwnd);
-        }
+        self.sync_live_shaders();
+        self.flush_wire_event_notification();
         self.sync_animation_timer();
         Ok(())
     }
@@ -2024,6 +2077,7 @@ impl SceneHost {
         unsafe {
             EndPaint(self.hwnd, &ps);
         }
+        self.flush_wire_event_notification();
         Ok(())
     }
 
@@ -2119,6 +2173,7 @@ impl SceneHost {
     /// Drain all accumulated wire events ready for `App::deliver_control_event`.
     pub(crate) fn drain_wire_events(&mut self) -> Vec<SceneWireEvent> {
         self.collect_scene_events();
+        self.child_events_notified = false;
         std::mem::take(&mut self.pending_wire_events)
     }
 
@@ -2260,6 +2315,7 @@ impl SceneHost {
     fn spec_finish(&mut self) {
         self.collect_scene_events();
         let _ = self.present_if_dirty();
+        self.sync_animation_timer();
     }
 
     /// Spec `key-press`: press and release `key` with `mods` as keyboard
@@ -3244,10 +3300,7 @@ impl SceneHost {
         }
         // Touchpad gestures and coasting report `viewport-change` from the
         // timer, with no input message to carry them to Roc.
-        self.collect_scene_events();
-        if !self.pending_wire_events.is_empty() {
-            notify_root(self.hwnd);
-        }
+        self.flush_wire_event_notification();
         Ok(())
     }
 
@@ -3262,6 +3315,9 @@ impl SceneHost {
         lparam: LPARAM,
     ) -> (bool, Option<QueuedEvents>) {
         self.scene.set_now_ms(self.now_ms());
+        if !self.shader_views.is_empty() {
+            self.shader_pointer(message, wparam, lparam);
+        }
         // Mark events report the modifiers held during the pointer input.
         self.scene.set_input_modifiers(current_modifiers());
         if matches!(
@@ -3478,6 +3534,7 @@ impl SceneHost {
                 self.scene.wheel(x_dip, y_dip, dx, dy, mods);
                 self.collect_scene_events();
                 let _ = self.present_if_dirty();
+                self.sync_animation_timer();
                 let a11y = self.a11y.sync(&mut self.scene, &self.title);
                 (true, a11y)
             }
@@ -5534,6 +5591,7 @@ pub(super) fn is_token_metric_attr(key: &str, value: &str) -> bool {
 pub(super) fn is_semantic_attr(key: &str, value: &str) -> bool {
     key == "text-style"
         || key == "text-tone"
+        || key == "font-size-scale"
         || key == "density"
         || is_token_color_attr(key, value)
         || is_token_metric_attr(key, value)
@@ -5597,11 +5655,22 @@ pub(super) fn apply_text_shortcuts(
     if let Some(style_name) = attrs.get("text-style")
         && let Some(preset) = tokens.resolve_text_style_for(density, style_name)
     {
+        let size_scale = attrs
+            .get("font-size-scale")
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(0.5, 2.0))
+            .unwrap_or(1.0);
+        let resolved_size = if (size_scale - 1.0).abs() > f32::EPSILON {
+            ((preset.font_size * size_scale) * 2.0).round() / 2.0
+        } else {
+            preset.font_size
+        };
         if !has_non_empty(attrs, "font-family") {
             scene.set_attr(id, "font-family", preset.font_family);
         }
         if !has_non_empty(attrs, "font-size") {
-            scene.set_attr(id, "font-size", &preset.font_size.to_string());
+            scene.set_attr(id, "font-size", &resolved_size.to_string());
         }
         if !has_non_empty(attrs, "font-weight") {
             scene.set_attr(id, "font-weight", &preset.font_weight.to_string());
@@ -7069,6 +7138,56 @@ mod token_engine_tests {
     }
 
     #[test]
+    fn font_size_scale_adjusts_text_style_across_densities() {
+        let mut tree = Tree::new();
+        let mut cmd = Commands::new();
+        cmd.element(1, 0, 0, "prim-box")
+            .attr(1, "density", Some("compact"));
+        cmd.element(2, 1, 0, "prim-text")
+            .attr(2, "text-style", Some("body"))
+            .attr(2, "font-size-scale", Some("0.92"))
+            .text(3, 2, 0, "Scaled cell");
+        cmd.element(4, 1, 0, "prim-text")
+            .attr(4, "text-style", Some("caption-strong"))
+            .text(5, 4, 0, "Column header");
+        cmd.apply(&mut tree).unwrap();
+        let _ = tree.take_changes();
+        let root_key = tree.key(1).unwrap();
+        let cell_id = NodeId(tree.key(2).unwrap() as u64);
+        let hdr_id = NodeId(tree.key(4).unwrap() as u64);
+
+        let mut host = SceneHost::new(null_mut(), false, "Font Scale Test");
+        host.sync_wire_tree(&tree, root_key).unwrap();
+        host.scene_mut().layout(300.0, 100.0, 1.0);
+
+        // Compact body 13.0 * 0.92 = 11.96 -> rounded to nearest 0.5 DIP = 12.0; line-height stays 18.0
+        let cell = host.scene().node(cell_id).unwrap();
+        assert_eq!(cell.text_props.font_size, 12.0);
+        assert_eq!(cell.text_props.line_height, Some(18.0));
+
+        // Compact caption-strong resolves to 11.0 semibold (weight 600)
+        let hdr = host.scene().node(hdr_id).unwrap();
+        assert_eq!(hdr.text_props.font_size, 11.0);
+        assert_eq!(hdr.text_props.font_weight, 600);
+        assert_eq!(hdr.text_props.line_height, Some(14.0));
+
+        // Switching subtree to Standard re-scales body 14.0 * 0.92 = 12.88 -> 13.0, header -> 12.0
+        let mut upd = Commands::new();
+        upd.attr(1, "density", Some("standard"));
+        upd.apply(&mut tree).unwrap();
+        let changes = tree.take_changes();
+        host.sync_wire_changes(&tree, root_key, &changes).unwrap();
+        assert_eq!(
+            host.scene().node(cell_id).unwrap().text_props.font_size,
+            13.0
+        );
+        assert_eq!(
+            host.scene().node(hdr_id).unwrap().text_props.font_size,
+            12.0
+        );
+    }
+
+    #[test]
     fn f6_and_shift_f6_cycle_mounted_focusable_landmarks_and_skip_empty_or_disabled() {
         let mut tree = Tree::new();
         let mut cmd = Commands::new();
@@ -7586,6 +7705,56 @@ mod token_engine_tests {
                 .iter()
                 .any(|e| e.node == 1 && e.event == "overlay-dismiss"),
             "Tab in non-modal menu must emit overlay-dismiss on menu root, got {tab_evs:?}"
+        );
+    }
+
+    #[test]
+    fn size_observer_collects_and_notifies_on_layout_and_dpi_change() {
+        let mut tree = crate::wire::Tree::new();
+        let mut cmd = crate::wire_builder::Commands::new();
+        cmd.element(1, 0, 0, "prim-box");
+        cmd.attr(1, "layout-w", Some("100%"));
+        cmd.attr(1, "layout-h", Some("100%"));
+        cmd.element(2, 1, 0, "prim-canvas");
+        cmd.attr(2, "layout-w", Some("100%"));
+        cmd.attr(2, "layout-h", Some("100%"));
+        cmd.listen_with(2, 10, "size", 7, 0);
+        cmd.apply(&mut tree).unwrap();
+
+        let root_key = tree.key(1).unwrap();
+        let canvas_key = tree.key(2).unwrap();
+        let mut host = SceneHost::new(null_mut(), false, "SizeNotifyTest");
+        host.sync_wire_tree(&tree, root_key).unwrap();
+        host.layout_scene_with_splits(800.0, 600.0, 1.0);
+
+        // Layout must collect `size` and arm `child_events_notified` without
+        // requiring pointer input or a separate `present()` call.
+        assert!(host.child_events_notified);
+        assert!(
+            host.pending_wire_events
+                .iter()
+                .any(|e| e.node == canvas_key && e.event == "size" && e.payload == "800,600"),
+            "expected size=800,600 in pending_wire_events, got {:?}",
+            host.pending_wire_events
+        );
+        let initial = host.drain_wire_events();
+        assert!(!host.child_events_notified);
+        assert!(
+            initial
+                .iter()
+                .any(|e| e.node == canvas_key && e.event == "size" && e.payload == "800,600")
+        );
+
+        // Resizing at 150% DPI (144 DPI) reports logical DIPs, not physical pixels.
+        host.set_dpi(144);
+        host.layout_scene_with_splits(960.0, 720.0, 1.5);
+        assert!(host.child_events_notified);
+        let resized = host.drain_wire_events();
+        assert!(
+            resized
+                .iter()
+                .any(|e| e.node == canvas_key && e.event == "size" && e.payload == "960,720"),
+            "expected logical DIP size=960,720 at 150% DPI, got {resized:?}"
         );
     }
 }

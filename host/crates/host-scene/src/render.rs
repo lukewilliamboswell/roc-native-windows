@@ -713,7 +713,11 @@ fn paint_subtree(
     let pushed_clip = clip && (!children.is_empty() || kind == NodeKind::Scroll);
     if pushed_clip {
         ctx.set_transform(node_transform);
-        let clip_path = rounded_rect_path(rect, radius);
+        let clip_path = if kind == NodeKind::Scroll {
+            scene.nodes[&node_id].scrollport_clip().to_path(0.1)
+        } else {
+            rounded_rect_path(rect, radius)
+        };
         ctx.push_clip_layer(&clip_path);
     }
 
@@ -725,7 +729,17 @@ fn paint_subtree(
                 paint_subtree(ctx, resources, scene, cid, node_transform, cull, caches);
             }
         } else {
+            // Ranks 0 and 1 are scrolling rows and pinned columns. Their
+            // pixels must never blend into the fixed header at fractional DPI.
+            let body = scene.nodes[&node_id].virtual_body_rect();
+            if let Some(rect) = body {
+                ctx.set_transform(node_transform);
+                ctx.push_clip_layer(&rect.to_path(0.1));
+            }
             for rank in 0u8..=3u8 {
+                if rank == 2 && body.is_some() {
+                    ctx.pop_layer();
+                }
                 for &cid in &children {
                     let child_rank = scene
                         .nodes
@@ -741,6 +755,12 @@ fn paint_subtree(
 
     // Pass 4: Built-in Fluent 2 scrollbars above sticky headers/footers, clipped to scrollport.
     if kind == NodeKind::Scroll {
+        if scene.nodes[&node_id].scroll_props.scrollbar_mode == ScrollbarMode::Gutter {
+            // Reserved tracks live outside the children's clip.
+            ctx.pop_layer();
+            ctx.set_transform(node_transform);
+            ctx.push_clip_layer(&rounded_rect_path(rect, radius));
+        }
         paint_scrollbars(ctx, scene, node_id, node_transform);
     }
 
@@ -1240,9 +1260,8 @@ fn paint_world_hover_overlay(
     }
 }
 
-/// Determine whether all world layers share one clip rectangle (enabling
-/// artifact-free `Panned` pixel-shift strictly inside that plot area), have no
-/// clip, or mix different clips (disabling `Panned` shift).
+/// Mixed clips are baked into the raster. Shifting or scaling that raster
+/// would move the clips along with the marks.
 fn world_cache_clip(scene: &Scene, world: &[NodeId], content: Rect) -> (Option<Rect>, bool) {
     let mut first_set = false;
     let mut shared: Option<Rect> = None;
@@ -1363,6 +1382,7 @@ fn paint_canvas_layers(
     let content = canvas.content_rect();
     let radius = canvas.effective_radius();
     let canvas_transform = canvas.canvas_transform();
+    let rest_transform = canvas.rest_canvas_transform();
     let use_cache = canvas.canvas_props.cache;
     let live = canvas
         .viewport_state()
@@ -1403,7 +1423,7 @@ fn paint_canvas_layers(
         dpi,
     };
     let composite = if use_cache && !world.is_empty() {
-        let (clip_rect, allow_pan_shift) = world_cache_clip(scene, &world, content);
+        let (clip_rect, allow_transform_reuse) = world_cache_clip(scene, &world, content);
         let plan = CachePlan {
             content_rev: world_content_rev(scene, &world),
             scale_x,
@@ -1412,9 +1432,10 @@ fn paint_canvas_layers(
             live,
             canvas_to_device: transform,
             transform: canvas_transform,
+            rest_transform,
             content,
             clip_rect,
-            allow_pan_shift,
+            allow_transform_reuse,
         };
         // The raster covers the whole visible content, not just this tile.
         let mut raster =
@@ -1435,9 +1456,24 @@ fn paint_canvas_layers(
     };
     match composite {
         Some(composite) => {
-            ctx.set_transform(composite.transform);
-            ctx.set_paint(composite.image);
-            ctx.fill_rect(&composite.rect);
+            let clipped = composite.clip_rect.is_some();
+            if let Some(cr) = composite.clip_rect {
+                ctx.set_transform(transform);
+                ctx.push_clip_layer(&rounded_rect_path(cr, 0.0));
+            }
+            if let Some(base) = composite.base {
+                ctx.set_transform(base.transform);
+                ctx.set_paint(base.image);
+                for rect in &base.rects {
+                    ctx.fill_rect(rect);
+                }
+            }
+            ctx.set_transform(composite.primary.transform);
+            ctx.set_paint(composite.primary.image);
+            ctx.fill_rect(&composite.primary.rect);
+            if clipped {
+                ctx.pop_layer();
+            }
             paint_world_hover_overlay(ctx, resources, scene, &world, &target);
         }
         None => paint_layer_list(ctx, resources, scene, &world, &target, LayerPass::Full),

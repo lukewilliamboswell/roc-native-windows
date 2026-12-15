@@ -4,13 +4,40 @@ import JobInputHost
 import ServiceWire
 import WaitHost
 
-## Native Windows clocks, regional presentation, secure entropy, and machine identity.
+## Read clocks and regional settings, measure text and generate random bytes.
 ##
-## **When to use:** Read monotonic or wall clocks, query Windows regional
-## settings, format timestamps, draw CSPRNG bytes, or sleep in worker tasks.
-## **Where to start:** No grant is required. Call `System.monotonic`,
-## `System.regional_settings`, `System.format_timestamps`, or `System.sleep!`.
+## **When to use:** Measure elapsed time, format timestamps or size a layout
+## using the Windows UI font.
+## **Where to start:** Call `System.monotonic` or `System.regional_settings`
+## without a grant. Run `System.measure_labels!` and `System.sleep!` in a
+## worker with `Grants.workers`.
 System := [].{
+
+	## Shape a batch of labels in a worker using the system UI face and tabular
+	## digits. The output follows input order in DIPs. Use one batch per layout,
+	## with up to 4096 single-line labels and a total encoded size of 1 MiB.
+	measure_labels! : List({ text : Str, size : F32 }) => Try(List(F32), [WrongContext, InvalidBatch])
+	measure_labels! = |labels| {
+		if labels.is_empty() {
+			return Ok([])
+		}
+		if labels.len() > 4096 {
+			return Err(InvalidBatch)
+		}
+		var $packet = []
+		for label in labels {
+			if !label.size.is_finite() or label.size < 1 or label.size > 512 or label.text.to_utf8().len() + $packet.len() + 8 > 1048576 {
+				return Err(InvalidBatch)
+			}
+			$packet = ServiceWire.put_str(ServiceWire.put_u32($packet, label.size.to_bits()), label.text)
+		}
+		reply = JobInputHost.label_widths!($packet)
+		match reply {
+			[0, ..] if reply.len() == 1 + labels.len() * 4 => Ok(labels.map_with_index(|_, i| F32.from_bits(U32.from_le_bytes(reply, 1 + i * 4) ?? 0)))
+			[254] => Err(WrongContext)
+			_ => Err(InvalidBatch)
+		}
+	}
 
 	## `Unavailable`: Windows could not supply the value. `Refused`: the request
 	## was not admitted or the host could not run it.
@@ -45,6 +72,7 @@ System := [].{
 		is_eq : Mark, Mark -> Bool
 		is_eq = |Mark.(first), Mark.(second)| first == second
 
+		## Measure `later.elapsed_ms_since(earlier)`. Reversing the marks returns `Err(OutOfOrder)`.
 		elapsed_ms_since : Mark, Mark -> Try(U64, [OutOfOrder])
 		elapsed_ms_since = |Mark.(later), Mark.(earlier)|
 			if (later < earlier) Err(OutOfOrder) else Ok(later - earlier)

@@ -188,7 +188,25 @@ fn write_queued(local: &Local, shared: &(Mutex<Queue>, Condvar), persist: Persis
     }
 }
 
+static SPEC_ROOT: Mutex<Option<Local>> = Mutex::new(None);
+
+pub(super) fn set_spec_root(root: Option<Local>) {
+    *SPEC_ROOT.lock().unwrap() = root;
+}
+
 impl Local {
+    pub(super) fn databases() -> io::Result<Directory> {
+        let mut local = SPEC_ROOT
+            .lock()
+            .unwrap()
+            .clone()
+            .or_else(Self::discover)
+            .ok_or_else(|| io::Error::other("local database directory unavailable"))?;
+        local.layout.pop();
+        local.layout.push("db".into());
+        local.directory(true)
+    }
+
     pub(super) fn discover() -> Option<Self> {
         let mut path = std::ptr::null_mut();
         // SAFETY: Request the current user's known folder and take ownership of

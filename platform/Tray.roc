@@ -2,13 +2,13 @@ import engine.EngineHost
 import Engine
 import FluentOverlays
 
-## Windows notification area (system tray) icon, Fluent cursor menu, and clean exit commands.
+## Keep an app available in the Windows notification area.
 ##
-## **When to use:** Keep an app reachable from the Windows taskbar notification
-## area with click and context-menu handling, hide-to-tray behavior, and
-## automatic icon recovery if Explorer restarts.
-## **Where to start:** Add `Grants.tray` to `grants`, attach `tray: Tray({ ... })`
-## on `Ui.window`, and pair it with `Ui.WindowProps.visibility` and `Tray.quit`.
+## **When to use:** Users need to reopen a hidden window or choose a menu
+## command from its tray icon. Windows can restart Explorer while the app
+## runs, so the host restores the icon after a restart.
+## **Where to start:** Add `Grants.tray` and set `tray` on `Ui.window`. Use
+## `visibility` to hide the window and `Tray.quit` to exit the app.
 Tray := [].{
 
 	## Icon image shown in the Windows notification area.

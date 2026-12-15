@@ -254,7 +254,7 @@ view = || {
 				Engine.element(
 					"prim-box",
 					[
-						Engine.test_id("print-target"),
+						Print.target("print-target"),
 						Engine.attr("layout-w", "120"),
 						Engine.attr("layout-h", "120"),
 						Engine.attr("fill", "#CC2010FF"),
