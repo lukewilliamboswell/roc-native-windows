@@ -1113,6 +1113,7 @@ blueprint run check
 blueprint run build
 blueprint run bundle
 blueprint run docs
+blueprint run docs-api
 ----
 
 [cols="1,4",options="header"]
@@ -1121,10 +1122,11 @@ blueprint run docs
 | `check` | Runs Rust formatting, lint and tests. Checks generated ABI bindings against `host/glue/RustGlue.roc`, runs Roc tests and validates spec syntax.
 | `build` | Cross-builds examples under `examples/<name>/build/<target>/`. Checks optional imports in optimized x64 apps.
 | `bundle` | Stages the Windows platform archive with both hosts in `dist/platform/`.
-| `docs` | Uses the locked `roc-docs` renderer on macOS or Linux to write the website, Markdown and PDF under `.docs-out/`.
+| `docs` | Builds the website, Markdown and PDF under `.docs-out/` with the locked `roc-docs` renderer. This task also runs on Windows x64.
+| `docs-api` | Adds the API reference to `.docs-out/site/api/`. Run it after `docs` so guide links in the API search results open the matching manual.
 |===
 
-The Documentation workflow builds the manual for pull requests and
+The Documentation workflow builds the manual and API reference for pull requests and
 publishes the main branch to
 https://lukewilliamboswell.github.io/roc-native-windows/[GitHub Pages].
 
@@ -1353,34 +1355,29 @@ for release evidence.
 [#roc-error-handling]
 == Structure Roc errors as tag unions
 
-Return structured error tag unions (`Try(value, MyError)`) from Roc
-functions instead of `Try(value, Str)`. Tag unions let callers match
-failure cases exhaustively, attach typed payloads, and test specific
-conditions without matching prose.
-
-* Define a focused tag union for each decoder, validator, or task boundary
-  (for example `DecodeError`, `PeStripError`, or `CheckError`).
-* Propagate matching errors with `?` and wrap child errors with context
-  using `? |err| Context(err)`.
-* Supply fallback defaults with `??` when the error case needs no
-  distinction.
-* Format structured errors to `Str` only at the final display, CLI,
-  `crash`, or foreign-platform boundary (such as an `EngineHost` callback
-  or the compiler's `platform glue` entry point, commenting why the
-  boundary requires `Str`).
+Use a tag for each failure the caller can act on. For example, when
+both colors use the same parser, the caller still needs to know which
+field to highlight. With `import pf.SystemFacts`, wrap each parse error
+as it leaves the function.
 
 [source,roc]
 ----
-DecodeError : [
-	WrongFieldCount(U64),
-	InvalidAccent(RgbaError),
-	InvalidUiFont(UnescapeError),
+PaletteError : [
+	InvalidAccent(SystemFacts.RgbaError),
+	InvalidBackground(SystemFacts.RgbaError),
 ]
 
-decode : Str -> Try(SystemFacts, DecodeError)
-decode = |wire| {
-	accent = parse_rgba(accent_part) ? |err| InvalidAccent(err)
-	ui_font = unescape_field(font_part) ? |err| InvalidUiFont(err)
-	...
+Palette(a) : { accent : a, background : a }
+
+parse_palette : Palette(Str) -> Try(Palette(SystemFacts.Rgba), PaletteError)
+parse_palette = |fields| {
+	accent = SystemFacts.parse_rgba(fields.accent) ? |err| InvalidAccent(err)
+	background = SystemFacts.parse_rgba(fields.background) ? |err| InvalidBackground(err)
+	Ok({ accent, background })
 }
 ----
+
+Use `?` on its own when the caller already accepts the error. Use
+`??` only where the fallback is a valid result. A malformed color
+should reach the field that needs correction. Format the error as text
+when displaying it or passing it to an interface that requires a string.

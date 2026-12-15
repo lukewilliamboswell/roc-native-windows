@@ -1,9 +1,9 @@
 # Counter
 
-On Windows, start with `roc run windows dev` from this directory. If you
-need the tool, copy the `roc install windows` command from the
-[release notes](https://github.com/lukewilliamboswell/roc-native-windows/releases).
-Installing a newer tool leaves the platform in `src/main.roc` unchanged.
+On Windows, run `roc run windows dev` from this directory. If you need
+the tool, use the `roc install windows` command from the
+[release notes](https://github.com/lukewilliamboswell/roc-native-windows/releases)
+for the platform version in `src/main.roc`.
 
 Click **Increase** or **Decrease** to change the count. The badge changes as
 you cross zero. **Reset** clears the count.

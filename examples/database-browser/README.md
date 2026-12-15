@@ -24,8 +24,9 @@ NULL and hexadecimal blobs.
 moves a connection between jobs. Cancelling drops the connection, so the
 next run opens a fresh one. A query times out after one minute.
 
-**Open .db File...** accepts other SQLite databases, including a closed
-`--host-observe` capture. Try a single SELECT from
+**Open .db File...** accepts other SQLite databases. To inspect another
+app, run `roc run windows dev --observe=build/session.db` in that app’s
+directory and close it before opening `build/session.db`. Try one SELECT from
 [`observatory/queries`](../../observatory/queries). Windows supplies the
 SQLite version, so available functions can differ between machines.
 
@@ -38,8 +39,7 @@ a statement. Avoid saving secrets.
 
 ## Test
 
-From this directory, run `roc run windows test --target x64mingw`
-with the local platform built. The native scenario uses the packaged sample
+Run `roc run windows test` here on Windows. The native scenario uses the packaged sample
 and saves queries under the scenario's temporary directory. The pure Roc
 target in `tests/star/correctness.roc` checks identifier quoting, parameter
 binding and hexadecimal output with roc-star.

@@ -132,7 +132,7 @@ Worker := [].{
 		parser_for = |format| |state| Err(WireCodec.Format.invalid_value(format, state))
 	}
 
-	## What `task` is told about a task.
+	## Configure the task name, job function and resource limits.
 	##
 	## - `name`: namespaced and unversioned (`"example.org/search/filter"`).
 	##   Every instance runs the same module, so a name means one function,
@@ -235,12 +235,11 @@ Worker := [].{
 		result = |t, res| answered(res, t.receive)
 	}
 
-	## The task a props record describes:
-	## `Worker.task({ name: "example.org/words/count", run!: |text| Ok(count_words(text)) })`.
-	## A job runs `run!` on the input it is sent and answers with what it
-	## returns. The input, the output and the error must be `Wire.Sendable`;
-	## a file in any of them crosses as a handle. Names share the
-	## catalogue's namespace with preparations and their tasks.
+	## Create a worker task that runs `run!` once per job and returns
+	## one result. Register it with `Program.with_workers` and grant
+	## `Grants.workers`. Choose a name unique across all tasks and
+	## preparations. The input, output and error types must implement
+	## `Advanced.Wire.Sendable`. Files pass as handles.
 	task : TaskProps(input, output, error) -> Task(input, output, error)
 		where [input.Wire.Sendable, output.Wire.Sendable, error.Wire.Sendable]
 	task = |props| {
@@ -545,12 +544,10 @@ Worker := [].{
 
 	# -- Preparations ---------------------------------------------------------
 
-	## What `preparation` is told about a preparation: its `name`, namespaced
-	## like a task's, and `prepare!`, which turns its input into the state its
-	## tasks read, or fails with `error`, the error its tasks share. It may
-	## read the files its input holds, and its answer must be a function of
-	## its input alone, as every job's is. The input must be
-	## `Wire.Sendable`; the state need not be.
+	## Choose a name unique across tasks and preparations. `prepare!` can
+	## read files supplied in the input and must produce the same state
+	## for the same input. Its tasks share its error type. The input
+	## must implement `Advanced.Wire.Sendable`. The state stays in the worker.
 	PreparationProps(init, state, error) := {
 		name : Str,
 		prepare! : init => Try(state, error),
@@ -593,10 +590,9 @@ Worker := [].{
 		}
 	}
 
-	## What a preparation's `task` is told about a task: as [TaskProps],
-	## with `run!` taking the preparation's state beside the job's own
-	## input. `timeout`, `memory_expect` and `memory_limit` cover the whole job,
-	## preparing included.
+	## Configure a task as in [TaskProps]. Its `run!` function receives
+	## the prepared state and the job's input. The timeout and both
+	## memory settings include the cost of preparation.
 	PreparedTaskProps(state, input, output, error) := {
 		name : Str,
 		run! : (state, input => Try(output, error)),
@@ -677,12 +673,10 @@ WorkerPreparation(init, state, error) :: {
 	fail : (error -> List(U8)),
 }.{
 
-	## The task a props record describes, over this preparation's state:
-	## `document.task({ name, run!: |lines, input| Ok(search(lines, input)) })`
-	## answers `run!(state, input)` from the state the preparation
-	## built. The input and the output must be `Wire.Sendable`, and the
-	## task shares the preparation's error type. Names share the
-	## catalogue's namespace with every other task.
+	## Run a task against the prepared state. The task shares the
+	## preparation's error type. Its input and output must implement
+	## `Advanced.Wire.Sendable`. Choose a name unique across all tasks
+	## and preparations.
 	task : Worker.Preparation(init, state, error), Worker.PreparedTaskProps(state, input, output, error) -> Worker.PreparedTask(init, state, input, output, error)
 		where [input.Wire.Sendable, output.Wire.Sendable, error.Wire.Sendable]
 	task = |p, props| {

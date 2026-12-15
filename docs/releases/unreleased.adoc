@@ -55,14 +55,15 @@ replace positional callbacks and handle stale events.
 
 == Charts, diagrams and reports
 
-Run these examples from the repository root on Windows.
+Extract the examples ZIP for this release. On Windows, open an example
+directory and run `roc run windows dev`.
 
 [cols="3,4",options="header"]
 |===
-| Command | What to try
-| `blueprint run example -- business-dashboard` | Run Harbourline for a quarter. Test weekly decisions against simulated demand, trace service failures, rank investments and export financial reports.
-| `blueprint run example -- fluent` | Open Appearance to compare themes and test window constraints.
-| `blueprint run example -- media-player` | Choose Sync test to compare audio and video timing.
+| Directory | What to try
+| `examples/business-dashboard` | Run Harbourline for a quarter. Test weekly decisions against simulated demand, trace service failures, rank investments and export financial reports.
+| `examples/fluent` | Open Appearance to compare themes and test window constraints.
+| `examples/media-player` | Choose Sync test to compare audio and video timing.
 |===
 
 === Choose a view
@@ -103,16 +104,16 @@ or PDF, import the corresponding writer in your app. Harbourline
 uses the same frozen rows for editable charts, connected shapes, a
 static preview and paginated briefs.
 
-== Test correctness and growth
+== Test correctness and growth in a contributor checkout
 
 With https://github.com/lukewilliamboswell/roc-star/releases/tag/0.10.0[roc-star 0.10.0],
-`blueprint run test-star` runs 10 seeded campaigns directly on Windows x64,
+`blueprint run test-star` runs seeded campaigns directly on Windows x64,
 Linux x64 and Apple Silicon macOS. Each campaign generates 10,000 inputs.
 `blueprint run check` includes these campaigns.
 
 Run `blueprint run bench-viz` separately to check how chart, plot and
-diagram planners scale. On Windows, Star measures elapsed time and reports
-allocations. Short timings can vary. CI checks the growth limits on Linux
+diagram planners scale. The command measures elapsed time with allocation
+tracking disabled. CI checks the growth limits on Linux
 and requires a verdict for every workload.
 
 == System monitoring, databases and terminals
@@ -125,7 +126,7 @@ memory, disk and network throughput, GPU memory and uptime. Use
 `Telemetry.list_processes` returns up to 2,048 processes, including
 names and IDs for processes whose resource counters Windows protects.
 
-Run `blueprint run example -- system-monitor` to chart the last 60
+Open `examples/system-monitor` to chart the last 60
 samples or filter and sort the process table.
 
 === Query a SQLite database
@@ -138,7 +139,7 @@ Use `Files.open_asset` or a file picker with `Sqlite.open_readonly_file!`
 to inspect a database without changing it. Use a trusted local directory
 for writable databases because SQLite opens journal and WAL files by path.
 
-Run `blueprint run example -- database-browser` to explore a 50,000-row
+Open `examples/database-browser` to explore a 50,000-row
 sample, run parameterized SQL, save queries and export a page as CSV.
 
 `Sqlite.Db.query!` accepts `skip_rows` for paging. Data grid headings
@@ -152,7 +153,7 @@ Split off a `Pty.Control` to send keystrokes and resize the terminal
 while `Worker.stream` reads output. Add `Grants.workers` and `Grants.pty`
 only if you trust every dependency to run arbitrary programs as the current user.
 
-Run `blueprint run example -- terminal-workspace` to open PowerShell,
+Use `examples/terminal-workspace` to open PowerShell,
 Command Prompt or WSL in separate tabs. The example draws its screen on
 a Canvas and handles common VT cursor, erase and color sequences in Roc.
 
@@ -170,7 +171,7 @@ reports with HID collections under `Grants.hid`. Both grants limit
 discovery, connection notifications and I/O to the devices you specify.
 Specs can replay device traffic and disconnections without hardware.
 
-Run `blueprint run example -- device-configurator` to configure a port,
+Open `examples/device-configurator` to configure a port,
 exchange hex or text messages and inspect HID reports. Start with the
 virtual echo device before connecting hardware.
 
@@ -184,7 +185,7 @@ through `Audio.open_pcm!`. Specs use a silent output device.
 When pausing or switching outputs, the player checks how many queued
 frames the previous endpoint consumed before it stopped.
 
-Run `blueprint run example -- media-player` to open Aurora. Its
+Run Aurora from `examples/media-player`. Its
 visualizer responds to *Polymorphic Defunctionalization* by Luke Boswell.
 Choose *Waveform* for a static view. Open files or add a folder to
 play music and video in the same queue.
@@ -209,7 +210,7 @@ time and pointer coordinates. The app can receive frame statistics twice a secon
 A hollow recording frame such as LICEcap's keeps the shader running.
 An opaque window covering the whole shader still suspends drawing.
 `Ui.window` now reports display and accessibility preferences through
-`on_system_facts`. Try the four studies in `blueprint run example -- shaders`.
+`on_system_facts`. Try the four studies in `examples/shaders`.
 Specs can advance running views with `(step-shader-clock 16)`.
 
 == Keyboard shortcuts and accessible labels

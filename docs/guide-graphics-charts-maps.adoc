@@ -267,7 +267,8 @@ asset. The CLI checks the `RGEO` signature, version `1`, coordinate
 encoding (`0` for raw `f32`, `1` for zigzag-delta-varint), one to eight
 levels of detail, consistent index flags and a 32 MiB (33,554,432 byte)
 limit. Run `rgeo-info` to inspect feature and vertex counts, level
-thresholds, the spatial index and world bounds.
+thresholds, the spatial index and world bounds. Replace `assets/counties.rgeo`
+with the path to your geometry file.
 
 [source,powershell]
 ----

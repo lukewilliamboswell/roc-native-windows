@@ -31,6 +31,8 @@ and xref:allocations.adoc[host number and name allocations].
 == Platform module map
 
 Import the modules you use from the platform, for example `import pf.Ui`.
+Search the https://lukewilliamboswell.github.io/roc-native-windows/api/[API reference]
+for types, functions and examples. It follows the main branch.
 The https://github.com/lukewilliamboswell/roc-native-windows/releases[release notes]
 give the platform URL for your app.
 

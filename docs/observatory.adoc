@@ -5,8 +5,8 @@
 
 To investigate a slow frame, record a session and open the capture in
 SQLite. The capture links UI ticks to Roc turns, native syncs and paints.
-It shows which thread ran each operation and how long it took. The SQL
-queries in `observatory/queries/` help you trace a turn to a handler,
+It shows which thread ran each operation and how long it took. Use the
+xref:#observatory-queries[SQL queries] to trace a turn to a handler,
 its view commands, the effects it started and its allocations.
 
 Recording is off by default. A user can turn it on in a shipped app.
@@ -106,20 +106,23 @@ chose is left alone, and Ctrl+C in the terminal does not end the app.
 The host uses the SQLite that ships with Windows, `winsqlite3.dll`, so the
 platform bundles nothing for it. Where that DLL is missing, as under Wine,
 or the file cannot be created, the host prints one line to standard error
-and the app runs unrecorded. Recording never changes what the app does.
+and the app runs unrecorded.
 
-In a generated app, add `--observe` to the installed tool’s `dev` or `test` command.
+In a generated app, choose one of these commands on Windows. For a capture
+you can read with the queries below, run the second command from your
+project directory, try the app and close it.
 
 [source,powershell]
 ----
 roc run windows dev --observe
-roc run windows dev --observe=build/todos.db
+roc run windows dev --observe=build/player.db
 roc run windows test --observe
 ----
 
 `dev --observe` records each launch to the default path. With
-`--observe=PATH`, the first launch records to `PATH` and each Ctrl+R
-relaunch to its own file next to it: `todos-2.db`, `todos-3.db` and so on.
+`--observe=PATH`, the first launch records to `PATH`. In the example,
+each Ctrl+R relaunch creates a file alongside it, starting with
+`player-2.db` and `player-3.db`.
 A bare `--observe` keeps a `ROC_HOST_OBSERVE` path you already set.
 `test --observe` records each spec run to `observatory.db` in that spec's
 artifacts directory under `build/specs/`, and the CLI prints the
@@ -292,14 +295,18 @@ happened only when its family is `complete`. Every loss is also a row in
 [#observatory-queries]
 == Read a capture with the query pack
 
-The queries in `observatory/queries/` are the supported way to read a
-capture. Run one with the SQLite shell. PowerShell has no `<`, so use
-`.read` there.
+If you used `init`, open the https://github.com/lukewilliamboswell/roc-native-windows/tree/main/observatory/queries[query pack]
+and select the tag for your platform release. Copy the SQL files into
+`observatory/queries/` in your project. The platform checkout already
+includes them.
+
+Run the following commands from the folder containing `observatory/`.
+Replace `build/player.db` with your capture path.
 
 [source,powershell]
 ----
-sqlite3 -readonly -header -column build/todos.db ".read observatory/queries/health.sql"
-sqlite3 -readonly -header -column build/todos.db ".read observatory/queries/turns.sql"
+sqlite3 -readonly -header -column build/player.db ".read observatory/queries/health.sql"
+sqlite3 -readonly -header -column build/player.db ".read observatory/queries/turns.sql"
 ----
 
 Every result has `evidence_status` and `evidence_reason` columns.

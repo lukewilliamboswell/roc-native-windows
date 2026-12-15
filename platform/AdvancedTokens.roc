@@ -7,7 +7,7 @@ import SystemFacts
 AdvancedTokens := [].{
 	# --- Colors & Data Visualization Palettes ---
 
-	## Straight-alpha sRGB color (`#RRGGBBAA` on the wire).
+	## Straight-alpha sRGB color. Set `a` to 0 for transparent or 255 for opaque.
 	Rgba : SystemFacts.Rgba
 
 	## Construct an opaque sRGB color (`a = 255`).
@@ -39,9 +39,8 @@ AdvancedTokens := [].{
 
 	# --- Semantic Tokens, Typography, and Transitions ---
 
-	## Every host-resolved Fluent 2 semantic `@token` supported by `SceneTokens`.
-	## Resolved on the host per Light, Dark, custom-accent, and Windows High
-	## Contrast change with zero Roc turns.
+	## Fluent 2 colors that follow the current theme. Windows updates them
+	## when the user changes light or dark mode, accent color or high contrast.
 	Token : [
 		# Text
 		TextPrimary,
@@ -285,7 +284,7 @@ AdvancedTokens := [].{
 	## Visual density scale for controls, spacing, rows, and typography.
 	Density : FluentTokens.Density
 
-	## Density-scaled DIP metrics matching `host/src/scene/tokens.rs::DensityMetrics`.
+	## Control dimensions and spacing in device-independent pixels at the selected density.
 	DensityMetrics : FluentTokens.DensityMetrics
 
 	## Constant DIP metric table for a [Density] preset.
@@ -316,7 +315,7 @@ AdvancedTokens := [].{
 		TextCaptionLh,
 	]
 
-	## Encode a [MetricToken] to its exact `SceneTokens::resolve_metric_for` wire token string.
+	## Get the name of a [MetricToken] for a layout attribute.
 	encode_metric_token : MetricToken -> Str
 	encode_metric_token = |metric| match metric {
 		SizeControlH => "@size.control-h"

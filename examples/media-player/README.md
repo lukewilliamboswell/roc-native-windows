@@ -1,6 +1,6 @@
 # Aurora
 
-On Windows, start with `roc run windows dev` from this directory. If you need the tool, copy the `roc install windows` command from the [release notes](https://github.com/lukewilliamboswell/roc-native-windows/releases). Installing a newer tool leaves the platform in `src/main.roc` unchanged.
+On Windows, run `roc run windows dev` from this directory. If you need the tool, use the `roc install windows` command from the [release notes](https://github.com/lukewilliamboswell/roc-native-windows/releases) for the platform version in `src/main.roc`.
 
 Aurora opens stopped on **Polymorphic Defunctionalization** by Luke Boswell. Press **Play** to hear the track and watch the light trails respond. The collection works offline.
 
@@ -40,7 +40,7 @@ Use Tab to reach the queue, transport and sliders. Arrow keys adjust the focused
 
 ## Check audio and video sync
 
-Select **Sync test** in the top bar. Aurora adds a ten-second clip to the end of the queue and plays it at 1× with the whole ruler visible. Select it again to restart. The test keeps your volume and mute settings. Video uses the Windows default audio device.
+Select **Sync test** in the top bar. Aurora adds a ten-second clip to the end of the queue and plays it at 1× with the whole ruler visible. Select it again to restart. If you hear nothing, check Aurora’s volume and mute settings and the Windows default audio device. The music output setting has no effect on video.
 
 Listen for nine short beeps, one second apart. Each beep should start when the gold marker crosses zero and **IN SYNC** lights up. Read the ruler at the beep.
 

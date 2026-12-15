@@ -585,15 +585,15 @@ FluentDataGrid := [].{
 		selected_rows : GridController -> Set(Str)
 		selected_rows = |GridController.(s)| s.selected_rows
 
-		## Record the latest `a11y-find-result` wire payload for UIA off-screen lookup.
+		## Save the encoded result of an off-screen row lookup for UI Automation.
 		set_find_result : GridController, Str -> GridController
 		set_find_result = |GridController.(s), res| GridController.({ ..s, find_result: res })
 
-		## Latest `a11y-find-result` wire payload.
+		## Read the last encoded row lookup result for UI Automation.
 		find_result : GridController -> Str
 		find_result = |GridController.(s)| s.find_result
 
-		## Scroll target name for `AdvancedPrimitives.scroll_to_index`.
+		## Scroll target name for `Advanced.Primitives.scroll_to_index`.
 		target : GridController -> Str
 		target = |GridController.(s)| s.target
 

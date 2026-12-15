@@ -1036,9 +1036,14 @@ Use `on_stats: Handle(handler)` to receive `frames_per_sec` and
 worker and GPU work and any pacing waits. In `Uncapped` mode the rate includes
 frames the monitor skips. Compare runs at the same view size and DPI. Use
 `Ui.window`'s `on_system_facts` to pause decorative motion when Windows
-sets `reduced_motion`. Run `roc run windows dev` in `examples/shaders` from
-the xref:apps.adoc#examples[examples ZIP] to try both
-in the Ambient Mesh tab.
+sets `reduced_motion`.
+
+To compare rates, run `roc run windows dev` in `examples/shaders` from the
+xref:apps.adoc#examples[examples ZIP]. Select *Raymarched SDF* and keep
+the window size and sliders fixed. Compare *Render rate* under *Display sync*
+and *Uncapped*. Return to *Display sync* after the test. To check reduced
+motion, turn off animation effects in Windows and select *Ambient Mesh*.
+It stays paused at every pacing setting.
 
 [#custom-surface-input]
 == Surface input and sliders

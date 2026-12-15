@@ -4,9 +4,8 @@
 [#get-started]
 == Create and package Aurora
 
-Build Aurora, an audio and video player, and package it as an x64 Windows installer. You can
-build the MSI on Windows, macOS or Linux. To try the app, run the
-installer on Windows.
+Build an x64 Windows installer for Aurora, an audio and video player.
+You can create the MSI on Windows, macOS or Linux. Run it on Windows.
 
 These instructions cover the next release. If you are using 0.4.0,
 follow its https://github.com/lukewilliamboswell/roc-native-windows/releases/tag/0.4.0[published instructions].
@@ -31,14 +30,22 @@ roc run windows package --target x64mingw --profile size
 Roc builds the CLI once and saves it under the name `windows`. You can
 use `roc run windows` from any project. Pass arguments directly after
 `windows`. The CLI downloads and verifies `media-player-VERSION.bin`
-when you run `init`. The project includes the tracks, clips, icon and compiled
+when you run `init`. The first build needs internet access to fetch Roc
+dependencies. The project includes the tracks, clips, icon and compiled
 visualizer shader. The bundled collection plays offline.
 
 Open `dist/my-app-x64mingw.msi` on Windows x64. After installation, launch
 Aurora from the Start menu. Select *Play* to hear the opening track and
 watch the visualization. Select *Signal* to try video playback.
-To try a change to the app, run xref:apps.adoc#hot-reloading[`roc run windows dev`] in `my-app`
-on Windows, edit the source and press *Ctrl+R* in the app.
+
+Select *Sync test* to compare sound and picture. Each beep should start
+when the gold marker crosses zero. At the beep, a marker left of zero
+means the audio is early. A marker to the right means it is late. Video uses the
+Windows default audio device even if you chose another output for music.
+Use the live app for this check. The test runner simulates playback.
+
+To try an edit on Windows, run xref:apps.adoc#hot-reloading[`roc run windows dev`]
+in `my-app`, change the source and press *Ctrl+R* in the app.
 
 Edit the Roc Signals view in `src/main.roc`. The `logic/` package contains
 queue navigation and audio analysis in `Player.roc` and seeking in
@@ -115,7 +122,7 @@ and checks its SHA-256 before running it.
 == Choose a build profile
 
 `build` and `package` accept `--profile dev`, `--profile size` and
-`--profile speed`. If you generated your project with the 0.4.0 CLI, use
+`--profile speed`. If you build with the 0.4.0 CLI, use
 `--profile size` as in the quick start. The default `speed` build can
 crash in Roc 0.1.0's lambda-set solver.
 
@@ -132,7 +139,7 @@ development. `test` uses `dev` unless you specify another profile.
 ====
 `roc run windows test --observe` defaults to `--profile dev`. Under the
 dev backend, Roc turn latency and per-turn allocations are much higher than
-in an optimised build. Pass `--profile size` whenever you profile turns,
+in an optimized build. Pass `--profile size` whenever you profile turns,
 allocations or CI performance budgets with `test --observe`.
 ====
 
@@ -168,54 +175,46 @@ Anyone with the executable can inspect embedded values. See
 [#build-module]
 === Keep the values in one module
 
-Give one module the files and the parser, so the rest of the app sees only
+Keep the file imports and parser in one module. The rest of the app reads
 typed values. The xref:apps.adoc#examples[TCP example] does this in
-`src/Server.roc` for its host and loopback settings. For a build label,
-service address and debug flag, you could use `src/Build.roc`.
+`src/Server.roc` for its host and loopback settings.
+
+For a single switch, put `off` in `config/release/build.txt` and `on` in
+`config/dev/build.txt`. The <<build-variants,CLI copies the chosen file>>
+into `config/selected/`. In `src/Build.roc`, parse it at compile time.
 
 [source,roc]
 ----
 import "../config/selected/build.txt" as build_text : Str
 
 Build := [].{
-	Config : { label : Str, service : Str, debug_panel : Bool }
+	## Whether this build shows the debug panel.
+	is_debug_enabled : Bool
+	is_debug_enabled = parse(build_text)
 
-	## Parsed at compile time, so a bad file fails the build, never the app.
-	config : Config
-	config = parse(build_text)
-
-	parse : Str -> Config
-	parse = |text| ...
+	parse : Str -> Bool
+	parse = |text| match text.trim() {
+		"on" => Bool.True
+		"off" => Bool.False
+		_ => crash "build.txt: expected on or off"
+	}
 }
 ----
 
-The path is relative to the importing file. Use `: List(U8)` for data that
-is not text, such as a public key in DER form that the app checks a
-signature against:
+Import `Build` in `src/main.roc` and read `Build.is_debug_enabled`. A
+missing file or a `crash` in the parser stops the build. Name the file
+in the error so the developer knows where to look. A fallback such as
+`?? default` can hide an invalid value. Use `expect` to test the parser.
+`roc run windows test` runs those checks by default, including with
+`--check`. The `build` command skips them.
+
+Import paths are relative to the importing file. Use `: List(U8)` for
+binary data such as a DER public key.
 
 [source,roc]
 ----
 import "../config/selected/update-key.der" as update_key : List(U8)
 ----
-
-Parse in the constant and `crash` on bad input, with a message that names
-the file. Roc evaluates the constant while compiling, so the crash is a
-compile error that stops `build`, `dev`, `package` and `test` before
-anything runs:
-
-[source,roc]
-----
-debug_panel: match value(fields, "debug_panel") {
-	"on" => Bool.True
-	"off" => Bool.False
-	_ => crash "build.txt: debug_panel must be on or off"
-},
-----
-
-A missing file is a compile error too. Two forms do not stop a build. A
-parser that falls back to a default (`?? default`) accepts anything, and a
-top-level `expect` runs only in `roc test` and `test --check`, not in
-`build`. Use `expect` for extra checks of the parser itself.
 
 In the Variants fixture, the compiler omitted unused values, the raw
 text after parsing and code behind a compile-time `false` flag. This can
@@ -301,11 +300,13 @@ run time or have the app call a server that holds the secret.
 
 Commit a `.example` file for each personal configuration file and ignore
 the local copy in Git. Keep test accounts for local servers in a `dev`
-variant. The Variants fixture uses a compile-time check to prevent a
-release from showing its debug panel.
+variant. The https://github.com/lukewilliamboswell/roc-native-windows/blob/main/tests/variants-fixture/src/Build.roc[Variants fixture]
+defines a `Config` record for the build settings. Its compile-time
+checks include this guard against shipping the debug panel.
 
 [source,roc]
 ----
+checked : Config -> Config
 checked = |candidate|
 	if candidate.kind == Release and candidate.debug_panel {
 		crash "build.txt: a release build must not show the debug panel"
@@ -1283,16 +1284,16 @@ roc run windows dev
 
 [cols="1,3",options="header"]
 |===
-| Example | What it demonstrates
-| Aurora (`media-player`) | The default project. Play audio and video, seek through tracks and switch between waveform and music visualization. Explore the pure logic package, behaviour specs and roc-star tests.
-| Counter (`counter`) | Local state and a label updated by button actions
-| Fluent 2 Gallery (`fluent`) | Fluent 2 controls, adaptive layouts, live theme and density changes, and window sizing
-| Files (`files`) | File selection, text and raster previews, contrast adjustment, image comparison and SHA-256
-| HTTP (`http`) | WinHTTP requests and bounded response previews
-| TCP (`tcp`) | Connections from worker tasks: `connect_tls!` to any host on port 443, a connection kept in state and reused across requests, a response streamed line by line, a distinct message for each failure, and a dev variant that grants a loopback test server
-| Graphics (`graphics`) | Vector canvases from Roc data: a 12,000-sample time series decimated to the chart's width with a sparkline, a node graph with clickable stages, and a region map with hover, picking and a companion data table
+| Example | What to try
+| Aurora (`media-player`) | Play a song, view its waveform and check audio and video sync in the default project.
+| Counter (`counter`) | Change a count with buttons and watch the label update. This is the `init --simple` project.
+| Fluent 2 Gallery (`fluent`) | Open *Appearance* to change the theme, density and window limits across the gallery.
+| Files (`files`) | Preview text, adjust image contrast, compare images and compute a SHA-256 digest.
+| HTTP (`http`) | Send a WinHTTP request and preview the response.
+| TCP (`tcp`) | Reuse a TLS connection for two requests or stream a response line by line in a worker.
+| Graphics (`graphics`) | Plot 12,000 samples, click a stage in a graph or match a map region to its table row.
 | Harbourline (`business-dashboard`) | Run a 13-week cold chain, assess investments, trace dispatch delays and export a frozen financial report.
-| Shaders (`shaders`) | Animate a Direct3D shader and respond to pointer input.
+| Shader Studio (`shaders`) | Move the pointer over a Direct3D shader and compare display sync with uncapped rendering.
 | Clipboard History (`clipboard-history`) | Watch for new clipboard entries and inspect text and images.
 | Database Browser (`database-browser`) | Query a SQLite database in a worker.
 | Device Configurator (`device-configurator`) | Discover serial and HID devices and inspect reports.

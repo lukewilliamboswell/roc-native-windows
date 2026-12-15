@@ -6,21 +6,25 @@ Build desktop apps for Windows x64 and ARM64 in Roc. [Roc Signals](https://githu
 
 These instructions cover the next release. For 0.4.0, follow its [published instructions](https://github.com/lukewilliamboswell/roc-native-windows/releases/tag/0.4.0).
 
-Install [Roc 0.1.0](https://github.com/roc-lang/roc/releases/tag/0.1.0) on Windows, macOS or Linux. Open the [latest platform release](https://github.com/lukewilliamboswell/roc-native-windows/releases/latest) and copy its `roc install windows` command, or paste the `windows-VERSION-HASH.tar.zst` URL when prompted in PowerShell.
+Install [Roc 0.1.0](https://github.com/roc-lang/roc/releases/tag/0.1.0) on Windows, macOS or Linux. From the [platform release](https://github.com/lukewilliamboswell/roc-native-windows/releases), copy the full URL of the `windows-VERSION-HASH.tar.zst` bundle. Paste it at the PowerShell prompt below.
 
 ```powershell
 roc install windows (Read-Host 'Windows CLI bundle URL')
 roc run windows init my-app
 Set-Location my-app
 roc run windows test --check
-roc run windows package --target x64mingw
+roc run windows package --target x64mingw --profile size
 ```
 
-`init` creates Aurora, a media player with music, videos and a sync test. For a smaller project, use `roc run windows init --simple my-counter`. On Windows x64, open `dist/my-app-x64mingw.msi` or run `roc run windows dev` and press Ctrl+R after an edit. Run `roc run windows test` for native scenarios. Use `--target arm64mingw` for Windows on Arm.
+`init` creates Aurora, a media player with music, videos and a sync test. You can check the project and build its installer on all three systems. Use `--target arm64mingw` to package for Windows on Arm.
+
+On Windows x64, open `dist/my-app-x64mingw.msi` to install Aurora. To edit the app on Windows, run `roc run windows dev` in `my-app` and press Ctrl+R in the app after each change. Run `roc run windows test` for native scenarios.
+
+For a smaller project, run `roc run windows init --simple my-counter` in the parent directory.
 
 To try another release alongside your existing one, install its CLI under a new name such as `windows_next`. Installing a tool leaves existing apps pinned to their platform in `src/main.roc`. Follow the [upgrade guide](docs/apps.adoc#upgrade-cli) to move an app. After switching Roc versions, install the tool for that compiler.
 
-The [online manual](https://lukewilliamboswell.github.io/roc-native-windows/) and [PDF](https://lukewilliamboswell.github.io/roc-native-windows/roc-native-windows.pdf) follow the main branch. The guides below describe this checkout. See [unreleased changes](docs/releases/unreleased.adoc) for features added since the last release.
+The [online manual](https://lukewilliamboswell.github.io/roc-native-windows/), [PDF](https://lukewilliamboswell.github.io/roc-native-windows/roc-native-windows.pdf) and [searchable API reference](https://lukewilliamboswell.github.io/roc-native-windows/api/) follow the main branch. The guides below describe this checkout. See [unreleased changes](docs/releases/unreleased.adoc) for features added since the last release.
 
 | Task | Guide |
 | --- | --- |
@@ -32,7 +36,7 @@ The [online manual](https://lukewilliamboswell.github.io/roc-native-windows/) an
 
 ## Examples
 
-Download `roc-windows-examples-VERSION.zip` from the [same release](https://github.com/lukewilliamboswell/roc-native-windows/releases/latest). Extract the entire archive. Each app points to the platform built for that release. From the extracted folder on Windows, try the business simulation.
+Download `roc-windows-examples-VERSION.zip` from the [same release](https://github.com/lukewilliamboswell/roc-native-windows/releases) as your CLI. Extract the entire archive. Each app points to the platform built for that release. From the extracted folder on Windows, try the business simulation.
 
 ```powershell
 Set-Location examples/business-dashboard
@@ -81,7 +85,7 @@ The previews below link to the contributor sources. Running those files from thi
 | Name | What to try |
 | --- | --- |
 | [database-browser](examples/database-browser/) | Explore a 50,000-row sample, cancel a query and export a page of results. |
-| [shaders](examples/shaders/) | Move the pointer through a field of lights, adjust a raymarched surface and compare frame rates. |
+| [shaders](examples/shaders/) | Adjust a raymarched surface and compare display sync with uncapped rendering. |
 | [system-monitor](examples/system-monitor/) | Chart CPU and memory use, then sort running programs by resource use. |
 | [terminal-workspace](examples/terminal-workspace/) | Run interactive shells in tabs, resize the console and interrupt a running command. |
 | [device-configurator](examples/device-configurator/) | Try a virtual echo device, inspect reports and compare ASCII with hex. |
