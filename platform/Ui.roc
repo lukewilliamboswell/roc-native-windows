@@ -1107,9 +1107,10 @@ Ui := [].{
 	toolbar_separator : () -> ToolbarItem(ctx)
 	toolbar_separator = || ToolbarSeparator
 
-	## Outcome reported by `copy_button`. `NotGranted` means `Grants.clipboard`
-	## was not registered; `TooLarge` means the text exceeded 64 KiB in UTF-16.
-	CopyResult : [Copied, NotGranted, Unavailable, InvalidText, TooLarge]
+	## Outcome reported by `copy_button` and `copy_html_button`. `NotGranted`
+	## means `Grants.clipboard` was not registered; `NotAllowed` means user-gesture
+	## authority was missing; `TooLarge` means the payload exceeded the host cap.
+	CopyResult : [Copied, NotGranted, NotAllowed, Unavailable, InvalidText, TooLarge]
 
 	## Properties for `copy_button`.
 	CopyButtonProps(ctx) := {
@@ -1132,19 +1133,47 @@ Ui := [].{
 	copy_button = |title, props| {
 		on_result = props.on_result.from_payload_by(
 			Engine.const({}),
-			|_, report| match report {
-				"copied" => Copied
-				"not-granted" => NotGranted
-				"invalid" => InvalidText
-				"too-large" => TooLarge
-				_ => Unavailable
-			},
+			|_, report| decode_copy_result(report),
 		)
 		FluentControls.hosted_copy_button(
 			title,
 			{
 				text: props.text,
 				shortcut: props.shortcut,
+				on_result,
+				enabled: props.enabled,
+				icon: props.icon,
+				emphasis: props.emphasis,
+				tooltip: props.tooltip,
+			},
+		)
+	}
+
+	## Properties for `copy_html_button`.
+	CopyHtmlButtonProps(ctx) := {
+		html : Signal(ctx, Str),
+		text : Signal(ctx, Str),
+		on_result : HandlerOf(ctx, CopyResult),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		icon : Signal(ctx, CommandIcon) ?? Engine.const(NoIcon),
+		emphasis : ButtonEmphasis ?? Standard,
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+	}
+
+	## A native button that writes both Windows `"HTML Format"` (UTF-8) and
+	## `CF_UNICODETEXT` fallback text in a single clipboard transaction.
+	## Requires `Grants.clipboard`. Combined UTF-8 payloads are capped at 8 MiB.
+	copy_html_button : Signal(ctx, Str), CopyHtmlButtonProps(ctx) -> Elem(ctx)
+	copy_html_button = |title, props| {
+		on_result = props.on_result.from_payload_by(
+			Engine.const({}),
+			|_, report| decode_copy_result(report),
+		)
+		FluentControls.hosted_copy_html_button(
+			title,
+			{
+				html: props.html,
+				text: props.text,
 				on_result,
 				enabled: props.enabled,
 				icon: props.icon,
@@ -2106,9 +2135,9 @@ Ui := [].{
 	export_grid_csv : GridController, List({ key : Str, heading : Str }), List(List(Str)), Format.CsvProps -> Str
 	export_grid_csv = FluentDataGrid.export_csv
 
-	## A keyed tree item with an optional icon before its label. The list
-	## order defines the order of siblings.
-	TreeNode := { key : Str, label : Str, parent : [Root, ChildOf(Str)], icon : CommandIcon ?? NoIcon }
+	## A keyed tree item with an optional icon before its label and text tone.
+	## The list order defines the order of siblings.
+	TreeNode := { key : Str, label : Str, parent : [Root, ChildOf(Str)], icon : CommandIcon ?? NoIcon, tone : SemanticTone ?? Primary }
 
 	## A flat tree entry with controlled expansion ready for `Ui.tree_view`.
 	TreeItem : FluentCollections.TreeItem
@@ -2169,6 +2198,7 @@ Ui := [].{
 						label: item.label,
 						parent: item.parent,
 						icon: command_icon_display(item.icon),
+						tone: item.tone,
 						expanded: open.contains(item.key),
 					},
 				),
@@ -2299,6 +2329,65 @@ Ui := [].{
 				emphasis: props.emphasis,
 				tooltip: props.tooltip,
 				extra_attrs: [Engine.on_files(Change, handler)],
+			},
+		)
+	}
+
+	## Open the native Windows Save As dialog and deliver a deferred `Files.SaveTarget`.
+	SaveFileButtonProps(ctx) := {
+		on_save : HandlerOf(ctx, Files.SaveFileButtonResult),
+		suggested_name : Signal(ctx, Str) ?? Engine.const(""),
+		filters : List(Files.FileFilter) ?? [],
+		default_extension : [NoDefaultExtension, Extension(Str)] ?? NoDefaultExtension,
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		icon : Signal(ctx, CommandIcon) ?? Engine.const(NoIcon),
+		emphasis : ButtonEmphasis ?? Standard,
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+	}
+
+	## Open the native Windows Save As dialog without creating or truncating on
+	## disk until `target.write(...)` is called. Requires `Grants.files`.
+	save_file_button : Signal(ctx, Str), SaveFileButtonProps(ctx) -> Elem(ctx)
+	save_file_button = |title, props| {
+		handler = props.on_save.from_payload_by(
+			Engine.const({}),
+			|_, { files, refused }| match (files, refused) {
+				([file], 0) => SaveTargetChosen(FilesInternal.save_target_from_file(file))
+				([], 0) => SaveTargetCancelled
+				(_, 1) => SaveTargetRefused(NotGranted)
+				(_, 2) => SaveTargetRefused(NotAllowed)
+				(_, 3) => SaveTargetRefused(AccessDenied)
+				(_, 4) => SaveTargetRefused(InvalidName)
+				(_, 6) => SaveTargetRefused(Refused)
+				_ => SaveTargetRefused(Unavailable)
+			},
+		)
+		base = [
+			Engine.attr_s("suggested-name", props.suggested_name),
+			Engine.attr(
+				"default-extension",
+				match props.default_extension {
+					NoDefaultExtension => ""
+					Extension(ext) => ext
+				},
+			),
+			Engine.on_files(Change, handler),
+		]
+		encoded = encode_file_filters(props.filters)
+		extra_attrs = if encoded.is_empty() {
+			base
+		} else {
+			base.append(Engine.attr("filters", encoded))
+		}
+		FluentControls.hosted_host_button(
+			title,
+			{
+				spec_kind: "save-file-button",
+				enabled: props.enabled,
+				icon: props.icon,
+				emphasis: props.emphasis,
+				tooltip: props.tooltip,
+				extra_attrs,
 			},
 		)
 	}
@@ -3155,6 +3244,16 @@ expect feedback_text(Clear) == ""
 
 fluent_feedback : Ui.Feedback -> FluentControls.Feedback
 fluent_feedback = |feedback| feedback
+
+decode_copy_result : Str -> Ui.CopyResult
+decode_copy_result = |report| match report {
+	"copied" => Copied
+	"not-granted" => NotGranted
+	"not-allowed" => NotAllowed
+	"invalid" => InvalidText
+	"too-large" => TooLarge
+	_ => Unavailable
+}
 
 fluent_progress : Ui.Progress -> FluentControls.Progress
 fluent_progress = |state| match state {
@@ -4774,4 +4873,61 @@ expect {
 		PackagedFont(face) => face.size_scale_pct == 92
 		SystemFont => Bool.False
 	}
+}
+
+## `Ui.copy_html_button`, `Ui.save_file_button`, and `Ui.TreeNode` tone forward expected wire attributes.
+expect {
+	copy_html_bytes = ui_mount_wire_bytes(
+		|| Engine.state(
+			"",
+			|local| Ui.copy_html_button(
+				Engine.const("Copy Table"),
+				{
+					html: Engine.const("<table><tr><td>A</td></tr></table>"),
+					text: Engine.const("A"),
+					on_result: local.set_value(|_, res| Str.inspect(res)),
+				},
+			),
+		),
+	)
+	save_btn_bytes = ui_mount_wire_bytes(
+		|| Engine.state(
+			"",
+			|local| Ui.save_file_button(
+				Engine.const("Export Zip"),
+				{
+					suggested_name: Engine.const("project.zip"),
+					filters: [{ label: "Zip Archive", extensions: ["zip"] }],
+					default_extension: Extension("zip"),
+					on_save: local.set_value(|_, res| Str.inspect(res)),
+				},
+			),
+		),
+	)
+	node_default : Ui.TreeNode
+	node_default = { key: "k1", label: "Active", parent: Root }
+	node_muted : Ui.TreeNode
+	node_muted = { key: "k2", label: "Archived", parent: Root, tone: Secondary }
+	tree_bytes = ui_mount_wire_bytes(
+		|| Engine.state(
+			NoSelection,
+			|local| Ui.tree_view(
+				{
+					label: Engine.const("Projects"),
+					selected: local.signal(),
+					on_select: local.set_value(|_, next| next),
+					on_expand: local.set_value(|s, _| s),
+				},
+				Ui.tree_nodes(Engine.const([node_default, node_muted]), Engine.const(Set.empty())),
+			),
+		),
+	)
+	ui_wire_contains(copy_html_bytes, "host-copy-html")
+		and ui_wire_contains(copy_html_bytes, "host-copy-html-text")
+		and ui_wire_contains(copy_html_bytes, "host-copy-result")
+		and ui_wire_contains(save_btn_bytes, "save-file-button")
+		and ui_wire_contains(save_btn_bytes, "project.zip")
+		and ui_wire_contains(tree_bytes, "@text.primary")
+		and ui_wire_contains(tree_bytes, "@text.secondary")
+		and decode_copy_result("not-allowed") == NotAllowed
 }

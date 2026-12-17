@@ -49,6 +49,27 @@ Clipboard := [].{
 		read_copy,
 	)
 
+	## Write both Windows `"HTML Format"` (UTF-8) and `CF_UNICODETEXT` fallback
+	## text to the Windows clipboard in a single transaction. Requires
+	## `Grants.clipboard` and active user-gesture authority. Combined UTF-8
+	## payloads over 8 MiB return `Err(TooLarge)`.
+	write_html : { html : Str, text : Str } -> Engine.Ask({}, [NotGranted, NotAllowed, Unavailable, TooLarge, Refused])
+	write_html = |{ html, text: plain_text }| {
+		html_len = html.to_utf8().len()
+		text_len = plain_text.to_utf8().len()
+		too_large = html_len > max_write_html_bytes or text_len > max_write_html_bytes - html_len
+		EngineHost.service_ask(
+			{
+				kind: write_html_kind,
+				payload: if (too_large) [] else ServiceWire.put_str(ServiceWire.put_str([], html), plain_text),
+				handles: [],
+				policy: { dispose: Keep, supersede: Cancel, keep_current: Allow, delivery: OneShot, exclusive: 0 },
+				local_refusal: if (too_large) Refused([4]) else None,
+			},
+			read_write_html,
+		)
+	}
+
 	## Render the referenced canvas off-screen and write both `CF_DIBV5` and
 	## `"PNG"` formats to the Windows clipboard.
 	## Requires `Grants.clipboard` and active user-gesture authority.
@@ -148,6 +169,18 @@ read_text_kind = 263
 read_image_kind : U16
 read_image_kind = 264
 
+write_html_kind : U16
+write_html_kind = 67
+
+write_html_ok_tag : U16
+write_html_ok_tag = 272
+
+write_html_err_tag : U16
+write_html_err_tag = 273
+
+max_write_html_bytes : U64
+max_write_html_bytes = 8_388_608
+
 summary_tag : U16
 summary_tag = 268
 
@@ -168,6 +201,19 @@ read_copy = |result| match result {
 	Answered({ tag: 24, payload: [2], handles: [] }) => Err(Unavailable)
 	Refused => Err(Refused)
 	_ => crash "contract: clipboard text received an unrelated result"
+}
+
+read_write_html : EngineHost.ServiceOutcome -> Try({}, [NotGranted, NotAllowed, Unavailable, TooLarge, Refused])
+read_write_html = |result| match result {
+	Answered({ tag, payload: [], handles: [] }) if tag == write_html_ok_tag => Ok({})
+	Answered({ tag, payload: [1], handles: [] }) if tag == write_html_err_tag => Err(NotGranted)
+	Answered({ tag, payload: [2], handles: [] }) if tag == write_html_err_tag => Err(NotAllowed)
+	Answered({ tag, payload: [3], handles: [] }) if tag == write_html_err_tag => Err(Unavailable)
+	Answered({ tag, payload: [4], handles: [] }) if tag == write_html_err_tag => Err(TooLarge)
+	Answered({ tag, payload: [5], handles: [] }) if tag == write_html_err_tag => Err(Refused)
+	LocalRefused([4]) => Err(TooLarge)
+	Refused => Err(Refused)
+	_ => crash "contract: clipboard write_html received an unrelated result"
 }
 
 read_copy_image : EngineHost.ServiceOutcome -> Try({}, Clipboard.ImageCopyError)
@@ -395,4 +441,31 @@ expect {
 	]
 		== [Err(NotGranted), Err(Empty), Err(TooLarge), Err(InvalidImage), Err(Unavailable), Err(Refused)]
 	ok_decoded and errs_ok
+}
+
+## `write_html` frames kind 67 with html and text strings, decodes every error code, and enforces 8 MiB locally.
+expect {
+	framed_ok = match Clipboard.write_html({ html: "<b>Hi</b>", text: "Hi" }).sent() {
+		ServiceRequest(req) =>
+			req.kind() == 67
+				and req.payload() == ServiceWire.put_str(ServiceWire.put_str([], "<b>Hi</b>"), "Hi")
+		_ => Bool.False
+	}
+	big_chunk = Str.repeat("a", 4_194_305)
+	over_8mib = match Clipboard.write_html({ html: big_chunk, text: big_chunk }).sent() {
+		ServiceRequest(req) => req.kind() == 67 and req.payload() == []
+		_ => Bool.False
+	}
+	outcomes_ok = [
+		read_write_html(Answered({ tag: 272, payload: [], handles: [] })),
+		read_write_html(Answered({ tag: 273, payload: [1], handles: [] })),
+		read_write_html(Answered({ tag: 273, payload: [2], handles: [] })),
+		read_write_html(Answered({ tag: 273, payload: [3], handles: [] })),
+		read_write_html(Answered({ tag: 273, payload: [4], handles: [] })),
+		read_write_html(Answered({ tag: 273, payload: [5], handles: [] })),
+		read_write_html(LocalRefused([4])),
+		read_write_html(Refused),
+	]
+		== [Ok({}), Err(NotGranted), Err(NotAllowed), Err(Unavailable), Err(TooLarge), Err(Refused), Err(TooLarge), Err(Refused)]
+	framed_ok and over_8mib and outcomes_ok
 }

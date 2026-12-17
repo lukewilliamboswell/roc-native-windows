@@ -717,6 +717,7 @@ copy_result_message : Ui.CopyResult -> Str
 copy_result_message = |result| match result {
 	Copied => "SHA-256 copied to clipboard."
 	NotGranted => "Clipboard copy requires Grants.clipboard."
+	NotAllowed => "Clipboard copy requires a user action."
 	TooLarge => "Digest is too large to copy."
 	InvalidText => "Digest could not be copied."
 	Unavailable => "Clipboard is busy; try again."

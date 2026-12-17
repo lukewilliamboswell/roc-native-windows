@@ -58,7 +58,10 @@ pub(crate) fn spec_scene_click_target(tree: &Tree, key: Key) -> Option<Key> {
         return None;
     }
     let node = tree.node(key);
-    if node.listens("click") || node.attr("host-copy").is_some() {
+    if node.listens("click")
+        || node.attr("host-copy").is_some()
+        || node.attr("host-copy-html").is_some()
+    {
         return Some(key);
     }
     for &child in &node.children {
@@ -329,6 +332,7 @@ impl Surface {
                             | "button"
                             | "file-button"
                             | "folder-button"
+                            | "save-file-button"
                             | "text"
                             | "status-text"
                             | "file-drop-target"

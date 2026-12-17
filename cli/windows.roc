@@ -1600,6 +1600,12 @@ spec_step = |expr| {
 			spec_texts([Quoted(path, pos)], "Expected an image fixture path in quotes")
 		("expect-clipboard", [count, Quoted(value, _)]) =>
 			spec_number(count, "clipboard writes", 0, 4294967295).map_ok(|number| [number, value])
+		("expect-clipboard-html", [count, Quoted(html, _), Quoted(text, _)]) =>
+			spec_number(count, "html clipboard writes", 0, 4294967295).map_ok(|number| [number, html, text])
+		("file-changed", [Quoted(path, pos)]) =>
+			spec_texts([Quoted(path, pos)], "Expected a watched path in quotes")
+		("file-removed", [Quoted(path, pos)]) =>
+			spec_texts([Quoted(path, pos)], "Expected a watched path in quotes")
 		("screenshot", [Quoted(name, pos)]) => spec_screenshot_name(name, pos).map_ok(|stem| [stem])
 		("screenshot", [locator, Quoted(name, pos)]) => {
 			surface = spec_native_surface(locator, "")?
@@ -1878,7 +1884,7 @@ spec_screenshot_name = |name, pos|
 
 spec_locator_parts : SpecExpr -> Try(List(Str), SpecIssue)
 spec_locator_parts = |expr| {
-	kinds = ["button", "checkbox", "toggle-switch", "text-field", "text-area", "search-box", "text", "file-button", "folder-button", "file-drop-target", "image", "test-id", "combo-box", "list-box", "radio-group", "list-view", "date-picker", "time-picker", "date-field", "time-field", "data-grid", "tabs", "progress-bar", "progress-ring", "toolbar", "toolbar-button", "tree-view", "slider", "range-slider", "shader-view"]
+	kinds = ["button", "checkbox", "toggle-switch", "text-field", "text-area", "search-box", "text", "file-button", "folder-button", "save-file-button", "file-drop-target", "image", "test-id", "combo-box", "list-box", "radio-group", "list-view", "date-picker", "time-picker", "date-field", "time-field", "data-grid", "tabs", "progress-bar", "progress-ring", "toolbar", "toolbar-button", "tree-view", "slider", "range-slider", "shader-view"]
 	match expr {
 		Form([Word("within", _), outer, inner], _) => {
 			left = spec_locator_parts(outer)?

@@ -32,12 +32,16 @@ pub(super) const PATH_TIMED_OUT: u8 = 6;
 /// The host could not run the open: its work queue was full or the open
 /// ended without an answer.
 pub(super) const PATH_REFUSED: u8 = 7;
+/// Windows reported a sharing or lock violation on the target path.
+pub(super) const PATH_SHARING_VIOLATION: u8 = 8;
 /// `Grants.files` was not registered.
 pub(super) const PATH_NOT_GRANTED: u8 = 253;
 
 const ERROR_FILE_NOT_FOUND: i32 = 2;
 const ERROR_PATH_NOT_FOUND: i32 = 3;
 const ERROR_ACCESS_DENIED: i32 = 5;
+const ERROR_SHARING_VIOLATION: i32 = 32;
+const ERROR_LOCK_VIOLATION: i32 = 33;
 const ERROR_BAD_NETPATH: i32 = 53;
 const ERROR_BAD_NET_NAME: i32 = 67;
 const ERROR_INVALID_NAME: i32 = 123;
@@ -234,6 +238,12 @@ pub(super) fn classify_file_error(error: &io::Error) -> u8 {
 }
 
 fn classify_common_error(error: &io::Error) -> u8 {
+    if matches!(
+        error.raw_os_error(),
+        Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+    ) {
+        return PATH_SHARING_VIOLATION;
+    }
     if error.kind() == io::ErrorKind::PermissionDenied
         || error.raw_os_error() == Some(ERROR_ACCESS_DENIED)
     {
@@ -648,6 +658,22 @@ mod tests {
         assert_eq!(classify_folder_error(&err), PATH_NOT_FOUND);
         let err = files::Entry::open_file_at(&missing).err().unwrap();
         assert_eq!(classify_file_error(&err), PATH_NOT_FOUND);
+
+        // Sharing violation classification when another handle holds share_mode(0).
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let locked_path = folder_path.join("locked.xlsx");
+            let _lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(&locked_path)
+                .unwrap();
+            let err = files::Entry::open_file_at(&locked_path).err().unwrap();
+            assert_eq!(classify_file_error(&err), PATH_SHARING_VIOLATION);
+        }
 
         // Reparse point classification (test live symlink if permitted on this machine).
         let link_dir = root.0.join("dir-link");

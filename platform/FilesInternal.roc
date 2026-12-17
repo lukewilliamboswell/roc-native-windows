@@ -22,7 +22,7 @@ FilesInternal := [].{
 	## Errors returned when opening a subdirectory or file relative to a folder.
 	## `NotGranted` means `Grants.files` was not registered; `TimedOut` means
 	## the open took longer than 10 seconds.
-	FolderOpenError : [NotGranted, NotFound, InvalidName, Unavailable, TimedOut, Refused]
+	FolderOpenError : [NotGranted, NotFound, InvalidName, SharingViolation, Unavailable, TimedOut, Refused]
 
 	## An immediate child of a folder: either an ordinary file or a subdirectory.
 	FolderChild : [ChildFile(Engine.File), ChildFolder(Folder)]
@@ -30,7 +30,7 @@ FilesInternal := [].{
 	## Errors returned when opening a folder or file directly by filesystem path.
 	## `NotGranted` means `Grants.files` was not registered; `TimedOut` means
 	## the open took longer than 10 seconds.
-	PathOpenError : [NotGranted, NotFound, NotADirectory, NotAFile, InvalidPath, AccessDenied, Unavailable, TimedOut, Refused]
+	PathOpenError : [NotGranted, NotFound, NotADirectory, NotAFile, InvalidPath, AccessDenied, SharingViolation, Unavailable, TimedOut, Refused]
 
 	## Errors returned when reopening a folder from a persisted capability bookmark.
 	## `NotGranted` means `Grants.files` was not registered; `TimedOut` means
@@ -113,6 +113,39 @@ FilesInternal := [].{
 				local_refusal: None,
 			},
 			read_folder_children,
+		)
+
+		## Request immediate entries (files and subdirectories) of a folder.
+		## Alias of `Folder.children`.
+		entries : Folder, FolderChildrenProps -> Engine.Ask(FolderChildren, FolderListError)
+		entries = |folder, props| Folder.children(folder, props)
+
+		## Request immediate subdirectories, in UTF-16 name order, up to the
+		## limit (1 through 256), optionally resuming after a previous folder name.
+		subdirectories : Folder, FolderChildrenProps -> Engine.Ask(FolderSubdirectories, FolderListError)
+		subdirectories = |folder, props| EngineHost.service_ask(
+			{
+				kind: folder_subdirectories_kind,
+				payload: list_payload(folder.file, props.limit, props.after),
+				handles: [FileInternal.blob_handle(folder.file)],
+				policy: one_shot_policy,
+				local_refusal: None,
+			},
+			read_folder_subdirectories,
+		)
+
+		## Traverse descendants recursively without opening per-file handles,
+		## returning relative `/` paths, leaf names, entry kinds, and file byte sizes.
+		walk : Folder, WalkProps -> Engine.Ask(FolderWalk, FolderListError)
+		walk = |folder, props| EngineHost.service_ask(
+			{
+				kind: folder_walk_kind,
+				payload: walk_payload(folder.file, props),
+				handles: [FileInternal.blob_handle(folder.file)],
+				policy: one_shot_policy,
+				local_refusal: None,
+			},
+			read_folder_walk,
 		)
 
 		## Open a subdirectory relative to this folder by a `/`- or `\`-separated
@@ -318,6 +351,112 @@ FilesInternal := [].{
 		completeness : [Complete, Partial({ limit_reached : Bool, skipped_entries : Bool })],
 	}
 
+	## One page of subdirectories returned by `Folder.subdirectories`.
+	FolderSubdirectories : {
+		folders : List(Folder),
+		completeness : [Complete, Partial({ limit_reached : Bool, skipped_entries : Bool })],
+	}
+
+	## Defaults to 4,096 entries and depth 32 (capped at 16,384 entries and depth 64).
+	WalkProps := { max_entries : U32 ?? 4096, max_depth : U16 ?? 32 }
+
+	## A recursive descendant entry discovered by `Folder.walk`.
+	WalkEntry : {
+		path : Str,
+		name : Str,
+		kind : [File, Folder],
+		size : U64,
+	}
+
+	## Recursive directory traversal result returned by `Folder.walk`.
+	FolderWalk : {
+		entries : List(WalkEntry),
+		completeness : [Complete, Partial({ limit_reached : Bool, skipped_entries : Bool })],
+	}
+
+	## Change classification emitted by `Files.watch_paths`.
+	WatchChangeKind : [Modified, Removed]
+
+	## A debounced change event for one explicitly watched file path.
+	WatchEvent : { path : Str, kind : WatchChangeKind }
+
+	## Typed failures returned by `Files.watch_paths`.
+	WatchError : [NotGranted, InvalidPath, Unavailable, Refused]
+
+	## Paths to watch and per-path debounce window in milliseconds (default 200 ms).
+	WatchPathsProps := { paths : List(Str), debounce_ms : U32 ?? 200 }
+
+	## Watch exact file paths for modifications, atomic replacements, and
+	## removals, ignoring temporary `~$*` Office lock files. Requires `Grants.files`.
+	watch_paths : WatchPathsProps -> Engine.Ask(WatchEvent, WatchError)
+	watch_paths = |props| EngineHost.service_ask(
+		{
+			kind: watch_paths_kind,
+			payload: encode_watch_paths(props),
+			handles: [],
+			policy: { dispose: Cancel, supersede: Cancel, keep_current: Forbid, delivery: Subscription, exclusive: 0 },
+			local_refusal: None,
+		},
+		read_watch_paths,
+	)
+
+	## Result reported after writing to a deferred `SaveTarget`.
+	SaveTargetWriteResult : { name : Str, path : Str, bytes_written : U64 }
+
+	## Deferred destination bound by `Files.pick_save_file` or `Ui.save_file_button`.
+	## Inspect `target.path()` before calling `target.write(...)`; rejecting a
+	## destination without calling `write` leaves the disk untouched.
+	SaveTarget :: { blob : EngineHost.HostHandle, name : Str, path : Str }.{
+
+		## Display leaf name of the chosen save destination.
+		name : SaveTarget -> Str
+		name = |target| target.name
+
+		## Native filesystem path of the chosen save destination.
+		path : SaveTarget -> Str
+		path = |target| target.path
+
+		## Write bytes, UTF-8 text, or a file handle into this save target once.
+		write : SaveTarget, SavePayload -> Engine.Ask(SaveTargetWriteResult, SaveError)
+		write = |target, payload| {
+			encoded = encode_write_save_target(target, payload)
+			EngineHost.service_ask(
+				{
+					kind: write_save_target_kind,
+					payload: encoded.payload,
+					handles: encoded.handles,
+					policy: one_shot_policy,
+					local_refusal: if (encoded.too_large) Refused([3]) else None,
+				},
+				read_write_save_target,
+			)
+		}
+	}
+
+	## Options for opening the native Windows Save As dialog without writing yet.
+	PickSaveFileProps := {
+		suggested_name : Str ?? "",
+		filters : List(FileFilter) ?? [],
+		default_extension : [NoDefaultExtension, Extension(Str)] ?? NoDefaultExtension,
+	}
+
+	## Outcome of `Files.pick_save_file`: a deferred write target or `Cancelled`.
+	PickSaveFileResult : [Chosen(SaveTarget), Cancelled]
+
+	## Typed failures returned when opening the Save As target picker.
+	PickSaveFileError : [NotGranted, NotAllowed, AccessDenied, InvalidName, Unavailable, Refused]
+
+	## Outcome of `Ui.save_file_button`: a deferred write target, cancellation, or refusal.
+	SaveFileButtonResult : [SaveTargetChosen(SaveTarget), SaveTargetCancelled, SaveTargetRefused(PickSaveFileError)]
+
+	## Internal constructor used by `Ui.save_file_button` to wrap a host-granted save target.
+	save_target_from_file : Engine.File -> SaveTarget
+	save_target_from_file = |file| SaveTarget.{
+		blob: FileInternal.blob_handle(file),
+		name: file.name(),
+		path: file.mime(),
+	}
+
 	## Internal constructor used by `Ui.folder_button` to wrap a host-granted folder handle.
 	folder_from_file : Engine.File -> Folder
 	folder_from_file = |file| Folder.{ file }
@@ -454,6 +593,21 @@ FilesInternal := [].{
 		)
 	}
 
+	## Open the native Windows Save As dialog and return a deferred `SaveTarget`
+	## carrying the chosen path before anything is created or truncated on disk.
+	## Requires `Grants.files` and active user-gesture authority.
+	pick_save_file : PickSaveFileProps -> Engine.Ask(PickSaveFileResult, PickSaveFileError)
+	pick_save_file = |props| EngineHost.service_ask(
+		{
+			kind: pick_save_target_kind,
+			payload: encode_pick_save_file(props),
+			handles: [],
+			policy: one_shot_policy,
+			local_refusal: None,
+		},
+		read_pick_save_file,
+	)
+
 	## How a builder starts: the new file's `name`, its media `mime` type
 	## (`Auto`: the type of the file it starts from, or none), and what it
 	## starts with: nothing (`Empty`), or a copy of a file the job holds
@@ -547,6 +701,51 @@ save_file_ok_tag = 264
 save_file_err_tag : U16
 save_file_err_tag = 265
 
+watch_paths_kind : U16
+watch_paths_kind = 66
+
+watch_event_tag : U16
+watch_event_tag = 266
+
+watch_error_tag : U16
+watch_error_tag = 267
+
+pick_save_target_kind : U16
+pick_save_target_kind = 68
+
+pick_save_target_ok_tag : U16
+pick_save_target_ok_tag = 274
+
+pick_save_target_err_tag : U16
+pick_save_target_err_tag = 275
+
+write_save_target_kind : U16
+write_save_target_kind = 69
+
+write_save_target_ok_tag : U16
+write_save_target_ok_tag = 276
+
+write_save_target_err_tag : U16
+write_save_target_err_tag = 277
+
+folder_subdirectories_kind : U16
+folder_subdirectories_kind = 70
+
+folder_subdirectories_ok_tag : U16
+folder_subdirectories_ok_tag = 278
+
+folder_subdirectories_err_tag : U16
+folder_subdirectories_err_tag = 279
+
+folder_walk_kind : U16
+folder_walk_kind = 71
+
+folder_walk_ok_tag : U16
+folder_walk_ok_tag = 280
+
+folder_walk_err_tag : U16
+folder_walk_err_tag = 281
+
 max_inline_write_bytes : U64
 max_inline_write_bytes = 33_554_432
 
@@ -578,6 +777,23 @@ list_payload = |file, raw_limit, after| {
 	)
 }
 
+walk_payload : Engine.File, FilesInternal.WalkProps -> List(U8)
+walk_payload = |file, props| {
+	max_entries = props.max_entries.max(1).min(16_384)
+	max_depth = props.max_depth.max(1).min(64)
+	{ start, len, .. } = FileInternal.file_ref(file)
+	put_u16(ServiceWire.put_u32(ServiceWire.put_u64(ServiceWire.put_u64([], start), len), max_entries), max_depth)
+}
+
+encode_watch_paths : FilesInternal.WatchPathsProps -> List(U8)
+encode_watch_paths = |props| {
+	if props.paths.len() > 4294967295 {
+		crash "contract: watched path count exceeds wire width"
+	}
+	header = ServiceWire.put_u32(ServiceWire.put_u32([], props.debounce_ms), props.paths.len().to_u32_wrap())
+	props.paths.fold(header, |acc, path| ServiceWire.put_str(acc, path))
+}
+
 open_payload : Engine.File, Str -> List(U8)
 open_payload = |file, rel_path| {
 	{ start, len, .. } = FileInternal.file_ref(file)
@@ -600,7 +816,12 @@ ContractError : [
 	UnknownWriteErrorCode(U8),
 	UnknownPathErrorCode(U8),
 	UnknownSaveErrorCode(U8),
+	UnknownPickSaveErrorCode(U8),
+	UnknownWatchErrorCode(U8),
 	InvalidSavePayload,
+	InvalidPickSavePayload,
+	InvalidWatchPayload,
+	InvalidWalkPayload,
 	ChildrenCountMismatch,
 	UnknownChildKind,
 	InvalidPathPayload,
@@ -619,7 +840,12 @@ format_contract_error = |err| match err {
 	UnknownWriteErrorCode(code) => "unknown folder write error code ${code.to_str()}"
 	UnknownPathErrorCode(code) => "unknown path open error code ${code.to_str()}"
 	UnknownSaveErrorCode(code) => "unknown save file error code ${code.to_str()}"
+	UnknownPickSaveErrorCode(code) => "unknown save picker error code ${code.to_str()}"
+	UnknownWatchErrorCode(code) => "unknown file watch error code ${code.to_str()}"
 	InvalidSavePayload => "a save file reply with an empty name or trailing bytes"
+	InvalidPickSavePayload => "a save target picker reply with an empty name, empty path, or trailing bytes"
+	InvalidWatchPayload => "a file watch event with an unknown kind, empty path, or trailing bytes"
+	InvalidWalkPayload => "a folder walk reply with an unknown entry kind or trailing bytes"
 	ChildrenCountMismatch => "a children count that does not match its handles"
 	UnknownChildKind => "an unknown child kind"
 	InvalidPathPayload => "a path that is empty or not UTF-8"
@@ -646,6 +872,7 @@ decode_open_error = |code| match code {
 	3 => Ok(Unavailable)
 	4 => Ok(TimedOut)
 	5 => Ok(Refused)
+	6 => Ok(SharingViolation)
 	253 => Ok(NotGranted)
 	_ => Err(UnknownOpenErrorCode(code))
 }
@@ -746,6 +973,123 @@ encode_save_file = |props| {
 			{ payload, handles: [FileInternal.blob_handle(file)], too_large: Bool.False }
 		}
 	}
+}
+
+encode_pick_save_file : FilesInternal.PickSaveFileProps -> List(U8)
+encode_pick_save_file = |props| {
+	with_name = ServiceWire.put_str([], props.suggested_name)
+	with_filters = encode_filters(with_name, props.filters)
+	match props.default_extension {
+		NoDefaultExtension => with_filters.append(0)
+		Extension(ext) => ServiceWire.put_str(with_filters.append(1), ext)
+	}
+}
+
+encode_write_save_target : FilesInternal.SaveTarget, FilesInternal.SavePayload -> { payload : List(U8), handles : List(EngineHost.HostHandle), too_large : Bool }
+encode_write_save_target = |target, payload| {
+	too_large = match payload {
+		Bytes(bytes) => bytes.len() > max_save_inline_bytes
+		Text(text) => text.to_utf8().len() > max_save_inline_bytes
+		File(_) => Bool.False
+	}
+	if too_large {
+		return { payload: [], handles: [], too_large: Bool.True }
+	}
+	match payload {
+		Bytes(bytes) => {
+			wire = ServiceWire.put_u32([0], bytes.len().to_u32_wrap()).concat(bytes)
+			{ payload: wire, handles: [target.blob], too_large: Bool.False }
+		}
+		Text(text) => {
+			wire = ServiceWire.put_str([1], text)
+			{ payload: wire, handles: [target.blob], too_large: Bool.False }
+		}
+		File(file) => {
+			{ start, len, .. } = FileInternal.file_ref(file)
+			wire = ServiceWire.put_u64(ServiceWire.put_u64([2], start), len)
+			{ payload: wire, handles: [target.blob, FileInternal.blob_handle(file)], too_large: Bool.False }
+		}
+	}
+}
+
+decode_pick_save_error : U8 -> Try(FilesInternal.PickSaveFileError, [UnknownPickSaveErrorCode(U8)])
+decode_pick_save_error = |code| match code {
+	1 => Ok(NotGranted)
+	2 => Ok(NotAllowed)
+	3 => Ok(AccessDenied)
+	4 => Ok(InvalidName)
+	5 => Ok(Unavailable)
+	6 => Ok(Refused)
+	_ => Err(UnknownPickSaveErrorCode(code))
+}
+
+read_pick_save_file : EngineHost.ServiceOutcome -> Try(FilesInternal.PickSaveFileResult, FilesInternal.PickSaveFileError)
+read_pick_save_file = |outcome| checked("a save target picker", decode_pick_save_file(outcome))
+
+decode_pick_save_file : EngineHost.ServiceOutcome -> Try(Try(FilesInternal.PickSaveFileResult, FilesInternal.PickSaveFileError), ContractError)
+decode_pick_save_file = |outcome| match outcome {
+	Refused => Ok(Err(Refused))
+	Answered({ tag, payload: [0], handles: [] }) if tag == pick_save_target_ok_tag => Ok(Ok(Cancelled))
+	Answered({ tag, payload: [1, .. as rest], handles: [blob] }) if tag == pick_save_target_ok_tag => {
+		(name, next) = ServiceWire.get_str(rest, 0) ? |err| Wire(err)
+		(path, end) = ServiceWire.get_str(rest, next) ? |err| Wire(err)
+		if end != rest.len() or name.is_empty() or path.is_empty() {
+			return Err(InvalidPickSavePayload)
+		}
+		Ok(Ok(Chosen(FilesInternal.SaveTarget.{ blob, name, path })))
+	}
+	Answered({ tag, payload: [code], handles: [] }) if tag == pick_save_target_err_tag =>
+		Ok(Err(decode_pick_save_error(code) ? |UnknownPickSaveErrorCode(c)| UnknownPickSaveErrorCode(c)))
+	_ => Err(UnrelatedResult)
+}
+
+read_write_save_target : EngineHost.ServiceOutcome -> Try(FilesInternal.SaveTargetWriteResult, FilesInternal.SaveError)
+read_write_save_target = |outcome| checked("a save target write", decode_write_save_target(outcome))
+
+decode_write_save_target : EngineHost.ServiceOutcome -> Try(Try(FilesInternal.SaveTargetWriteResult, FilesInternal.SaveError), ContractError)
+decode_write_save_target = |outcome| match outcome {
+	Refused => Ok(Err(Refused))
+	LocalRefused([3]) => Ok(Err(TooLarge))
+	Answered({ tag, payload, handles: [] }) if tag == write_save_target_ok_tag => {
+		bytes_written = ServiceWire.get_u64(payload, 0) ? |_| Wire(ShortOperand)
+		(name, next) = ServiceWire.get_str(payload, 8) ? |err| Wire(err)
+		(path, end) = ServiceWire.get_str(payload, next) ? |err| Wire(err)
+		if end != payload.len() or name.is_empty() or path.is_empty() {
+			return Err(InvalidSavePayload)
+		}
+		Ok(Ok({ name, path, bytes_written }))
+	}
+	Answered({ tag, payload: [code], handles: [] }) if tag == write_save_target_err_tag =>
+		Ok(Err(decode_save_error(code) ? |UnknownSaveErrorCode(c)| UnknownSaveErrorCode(c)))
+	_ => Err(UnrelatedResult)
+}
+
+read_watch_paths : EngineHost.ServiceOutcome -> Try(FilesInternal.WatchEvent, FilesInternal.WatchError)
+read_watch_paths = |outcome| checked("a file watcher", decode_watch_paths(outcome))
+
+decode_watch_paths : EngineHost.ServiceOutcome -> Try(Try(FilesInternal.WatchEvent, FilesInternal.WatchError), ContractError)
+decode_watch_paths = |outcome| match outcome {
+	Refused => Ok(Err(Refused))
+	Answered({ tag, payload: [kind_byte, .. as rest], handles: [] }) if tag == watch_event_tag => {
+		kind = match kind_byte {
+			0 => Modified
+			1 => Removed
+			_ => return Err(InvalidWatchPayload)
+		}
+		(path, end) = ServiceWire.get_str(rest, 0) ? |err| Wire(err)
+		if end != rest.len() or path.is_empty() {
+			return Err(InvalidWatchPayload)
+		}
+		Ok(Ok({ path, kind }))
+	}
+	Answered({ tag, payload: [code], handles: [] }) if tag == watch_error_tag => match code {
+		1 => Ok(Err(InvalidPath))
+		2 => Ok(Err(Unavailable))
+		3 => Ok(Err(Refused))
+		253 => Ok(Err(NotGranted))
+		_ => Err(UnknownWatchErrorCode(code))
+	}
+	_ => Err(UnrelatedResult)
 }
 
 decode_save_error : U8 -> Try(FilesInternal.SaveError, [UnknownSaveErrorCode(U8)])
@@ -857,6 +1201,57 @@ decode_folder_children = |outcome| match outcome {
 	_ => Err(UnrelatedResult)
 }
 
+read_folder_subdirectories : EngineHost.ServiceOutcome -> Try(FilesInternal.FolderSubdirectories, FilesInternal.FolderListError)
+read_folder_subdirectories = |outcome| checked("a folder subdirectories listing", decode_folder_subdirectories(outcome))
+
+decode_folder_subdirectories : EngineHost.ServiceOutcome -> Try(Try(FilesInternal.FolderSubdirectories, FilesInternal.FolderListError), ContractError)
+decode_folder_subdirectories = |outcome| match outcome {
+	Answered({ tag, payload: [flags, .. as rest], handles }) if tag == folder_subdirectories_ok_tag and flags <= 3 => {
+		files = FileInternal.decode_snapshot_list(rest, handles) ? |err| FileWire(err)
+		folders = files.map(|file| FilesInternal.Folder.{ file })
+		Ok(Ok({ folders, completeness: decode_completeness(flags) }))
+	}
+	Answered({ tag, payload: [code], handles: [] }) if tag == folder_subdirectories_err_tag =>
+		Ok(Err(decode_list_error(code) ? |UnknownListErrorCode(c)| UnknownListErrorCode(c)))
+	Refused => Ok(Err(Refused))
+	_ => Err(UnrelatedResult)
+}
+
+read_folder_walk : EngineHost.ServiceOutcome -> Try(FilesInternal.FolderWalk, FilesInternal.FolderListError)
+read_folder_walk = |outcome| checked("a folder recursive walk", decode_folder_walk(outcome))
+
+decode_folder_walk : EngineHost.ServiceOutcome -> Try(Try(FilesInternal.FolderWalk, FilesInternal.FolderListError), ContractError)
+decode_folder_walk = |outcome| match outcome {
+	Answered({ tag, payload: [flags, .. as rest], handles: [] }) if tag == folder_walk_ok_tag and flags <= 3 => {
+		count = (ServiceWire.get_u32(rest, 0) ? |_| Wire(ShortOperand)).to_u64()
+		var $entries = List.with_capacity(count)
+		var $at = 4.U64
+		var $index = 0.U64
+		while $index < count {
+			(path, next_a) = ServiceWire.get_str(rest, $at) ? |err| Wire(err)
+			(name, next_b) = ServiceWire.get_str(rest, next_a) ? |err| Wire(err)
+			kind_byte = rest.get(next_b) ? |_| Wire(ShortOperand)
+			kind = match kind_byte {
+				0 => File
+				1 => Folder
+				_ => return Err(InvalidWalkPayload)
+			}
+			size = ServiceWire.get_u64(rest, next_b + 1) ? |_| Wire(ShortOperand)
+			$entries = $entries.append({ path, name, kind, size })
+			$at = next_b + 9
+			$index = $index + 1
+		}
+		if $at != rest.len() {
+			return Err(InvalidWalkPayload)
+		}
+		Ok(Ok({ entries: $entries, completeness: decode_completeness(flags) }))
+	}
+	Answered({ tag, payload: [code], handles: [] }) if tag == folder_walk_err_tag =>
+		Ok(Err(decode_list_error(code) ? |UnknownListErrorCode(c)| UnknownListErrorCode(c)))
+	Refused => Ok(Err(Refused))
+	_ => Err(UnrelatedResult)
+}
+
 read_folder_subdirectory : EngineHost.ServiceOutcome -> Try(FilesInternal.Folder, FilesInternal.FolderOpenError)
 read_folder_subdirectory = |outcome| checked("a subdirectory open", decode_folder_subdirectory(outcome))
 
@@ -935,6 +1330,7 @@ decode_path_error = |code, wrong_kind| match code {
 	5 => Ok(Unavailable)
 	6 => Ok(TimedOut)
 	7 => Ok(Refused)
+	8 => Ok(SharingViolation)
 	253 => Ok(NotGranted)
 	_ => Err(UnknownPathErrorCode(code))
 }
@@ -1092,19 +1488,19 @@ expect {
 	file_snap = ServiceWire.put_str(ServiceWire.put_str(ServiceWire.put_u64([], 9), "data.csv"), "text/csv")
 	sub = |outcome| decoded_text(decode_folder_subdirectory(outcome), |result| Str.inspect(result.map_ok(|folder| folder.name())))
 	file = |outcome| decoded_text(decode_folder_file(outcome), |result| Str.inspect(result.map_ok(|f| "${f.name()}:${f.mime()}:${f.size().to_str()}")))
-	codes = [1, 2, 3, 4, 5]
+	codes = [1, 2, 3, 4, 5, 6]
 	actual =
 		\\sub_ok: ${sub(Answered({ tag: 47, payload: dir_snap, handles: [blob] }))}
 		\\file_ok: ${file(Answered({ tag: 49, payload: file_snap, handles: [blob] }))}
 		\\sub_errors: ${Str.inspect(codes.map(|code| sub(Answered({ tag: 48, payload: [code], handles: [] }))))}
 		\\file_errors: ${Str.inspect(codes.map(|code| file(Answered({ tag: 50, payload: [code], handles: [] }))))}
 		\\refused: ${sub(Refused)}, ${file(Refused)}
-		\\malformed: ${sub(Answered({ tag: 48, payload: [], handles: [] }))}, ${sub(Answered({ tag: 47, payload: dir_snap.append(0), handles: [blob] }))}, ${file(Answered({ tag: 49, payload: file_snap, handles: [] }))}, ${file(Answered({ tag: 50, payload: [6], handles: [] }))}
+		\\malformed: ${sub(Answered({ tag: 48, payload: [], handles: [] }))}, ${sub(Answered({ tag: 47, payload: dir_snap.append(0), handles: [blob] }))}, ${file(Answered({ tag: 49, payload: file_snap, handles: [] }))}, ${file(Answered({ tag: 50, payload: [7], handles: [] }))}
 	expected =
 		\\sub_ok: Ok("nested")
 		\\file_ok: Ok("data.csv:text/csv:9")
-		\\sub_errors: ["Err(NotFound)", "Err(InvalidName)", "Err(Unavailable)", "Err(TimedOut)", "Err(Refused)"]
-		\\file_errors: ["Err(NotFound)", "Err(InvalidName)", "Err(Unavailable)", "Err(TimedOut)", "Err(Refused)"]
+		\\sub_errors: ["Err(NotFound)", "Err(InvalidName)", "Err(Unavailable)", "Err(TimedOut)", "Err(Refused)", "Err(SharingViolation)"]
+		\\file_errors: ["Err(NotFound)", "Err(InvalidName)", "Err(Unavailable)", "Err(TimedOut)", "Err(Refused)", "Err(SharingViolation)"]
 		\\refused: Err(Refused), Err(Refused)
 		\\malformed: contract, contract, contract, contract
 	actual == expected
@@ -1174,11 +1570,11 @@ expect {
 	actual = [
 		show(Answered({ tag: 59, payload: snapshot, handles: [blob] })),
 		show(Refused),
-	].concat([1, 2, 3, 4, 5, 6, 7].map(|code| show(Answered({ tag: 60, payload: [code], handles: [] }))))
+	].concat([1, 2, 3, 4, 5, 6, 7, 8].map(|code| show(Answered({ tag: 60, payload: [code], handles: [] }))))
 		.concat([
 			show(Answered({ tag: 59, payload: [], handles: [blob] })),
 			show(Answered({ tag: 60, payload: [], handles: [] })),
-			show(Answered({ tag: 60, payload: [8], handles: [] })),
+			show(Answered({ tag: 60, payload: [9], handles: [] })),
 		])
 	expected = [
 		"Ok(\"master\")",
@@ -1190,6 +1586,7 @@ expect {
 		"Err(Unavailable)",
 		"Err(TimedOut)",
 		"Err(Refused)",
+		"Err(SharingViolation)",
 		"contract",
 		"contract",
 		"contract",
@@ -1205,7 +1602,7 @@ expect {
 	actual = [
 		show(Answered({ tag: 61, payload: snapshot, handles: [blob] })),
 		show(Refused),
-	].concat([1, 2, 3, 4, 5, 6, 7].map(|code| show(Answered({ tag: 62, payload: [code], handles: [] }))))
+	].concat([1, 2, 3, 4, 5, 6, 7, 8].map(|code| show(Answered({ tag: 62, payload: [code], handles: [] }))))
 		.concat([
 			show(Answered({ tag: 61, payload: snapshot, handles: [] })),
 			show(Answered({ tag: 62, payload: [99], handles: [] })),
@@ -1220,6 +1617,7 @@ expect {
 		"Err(Unavailable)",
 		"Err(TimedOut)",
 		"Err(Refused)",
+		"Err(SharingViolation)",
 		"contract",
 		"contract",
 	]

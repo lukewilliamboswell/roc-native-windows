@@ -7,6 +7,7 @@ mod cmd;
 #[cfg(test)]
 mod crawl_bench;
 pub(crate) mod devices;
+mod file_watch;
 mod files;
 mod folder_write;
 mod folders;
@@ -59,7 +60,7 @@ use crate::wire::{Declarations, MAX_ENV_VALUE_BYTES, Reader, service_answer};
 use crate::work::{self, Span};
 use crate::{Event, Result};
 
-pub(crate) use files::SAVE_FILE_KIND;
+pub(crate) use files::{PICK_SAVE_TARGET_KIND, SAVE_FILE_KIND};
 pub(crate) use pickers::parse_filters;
 pub(crate) use waits::simulation_time;
 
@@ -179,6 +180,7 @@ type FolderList = fn(folders::ListRequest, &AtomicBool) -> Outcome;
 type FolderOpen = fn(folders::OpenRequest, &AtomicBool) -> Outcome;
 type FolderWrite = fn(folder_write::Request, &AtomicBool) -> Outcome;
 type CopyText = fn(HWND, &str) -> bool;
+type CopyHtml = fn(HWND, &str, &str) -> std::result::Result<(), u8>;
 type CopyImage = fn(HWND, u32, u32, &[u8], &[u8]) -> bool;
 type DroppedPaths = (Option<POINT>, Vec<PathBuf>);
 
@@ -202,6 +204,7 @@ struct FileOperations {
     run: fn(files::FileTask, &AtomicBool) -> Vec<u8>,
     list: FolderList,
     entries: FolderList,
+    subdirectories: FolderList,
     subdirectory: FolderOpen,
     open_file: FolderOpen,
     write: FolderWrite,
@@ -213,6 +216,7 @@ thread_local! {
     static FILES: Cell<Option<FileOperations>> = const { Cell::new(None) };
     static WORKER_RUN: Cell<Option<worker_coordinator::WorkerBodyFn>> = const { Cell::new(None) };
     static COPY_TEXT: Cell<Option<CopyText>> = const { Cell::new(None) };
+    static COPY_HTML: Cell<Option<CopyHtml>> = const { Cell::new(None) };
     static COPY_IMAGE: Cell<Option<CopyImage>> = const { Cell::new(None) };
 }
 
@@ -255,6 +259,17 @@ fn install_files() {
                 folders::ListError::Unavailable,
             )),
         },
+        subdirectories: |request, stop| match request.folder.list_subdirectories(
+            request.limit,
+            &request.after,
+            stop,
+        ) {
+            Ok((files, flags)) => Outcome::FolderSubdirectories { files, flags },
+            Err(_) => Outcome::Bytes(folders::list_error(
+                folders::SUBDIRS_ERROR,
+                folders::ListError::Unavailable,
+            )),
+        },
         subdirectory: |request, stop| match request
             .folder
             .open_subdirectory(&request.rel_path, stop)
@@ -294,6 +309,7 @@ extern "C" fn roc_windows_register_clipboard() -> u8 {
 
 fn install_clipboard() {
     COPY_TEXT.set(Some(|owner, text| clipboard::write(owner, text).is_some()));
+    COPY_HTML.set(Some(clipboard::write_html));
     COPY_IMAGE.set(Some(|owner, w, h, bgra, png| {
         clipboard::write_image(owner, w, h, bgra, png).is_some()
     }));
@@ -373,6 +389,21 @@ pub(crate) enum ModalDialog {
         name: String,
     },
     SaveFileAsk(Box<SaveFileAskRequest>),
+    PickSaveTargetAsk {
+        owner: HWND,
+        id: u32,
+        suggested_name: String,
+        filters: Vec<pickers::FileFilter>,
+        default_extension: Option<String>,
+    },
+    SaveFileButton {
+        owner: HWND,
+        node: u32,
+        handler: u32,
+        suggested_name: String,
+        filters: Vec<pickers::FileFilter>,
+        default_extension: Option<String>,
+    },
     SaveError {
         owner: HWND,
         message: String,
@@ -451,13 +482,15 @@ pub(crate) enum ModalOutcome {
 impl ModalDialog {
     pub(crate) fn ask_id(&self) -> Option<u32> {
         match self {
-            Self::OpenAsk { id, .. } | Self::FolderAsk { id, .. } | Self::Print { id, .. } => {
-                Some(*id)
-            }
+            Self::OpenAsk { id, .. }
+            | Self::FolderAsk { id, .. }
+            | Self::PickSaveTargetAsk { id, .. }
+            | Self::Print { id, .. } => Some(*id),
             Self::SaveFileAsk(req) => Some(req.id),
             Self::Open { .. }
             | Self::Folder { .. }
             | Self::Save { .. }
+            | Self::SaveFileButton { .. }
             | Self::SaveError { .. } => None,
         }
     }
@@ -467,7 +500,10 @@ impl ModalDialog {
         match self {
             Self::Open { .. } | Self::OpenAsk { .. } => "file picker",
             Self::Folder { .. } | Self::FolderAsk { .. } => "folder picker",
-            Self::Save { .. } | Self::SaveFileAsk(_) => "Save As dialog",
+            Self::Save { .. }
+            | Self::SaveFileAsk(_)
+            | Self::PickSaveTargetAsk { .. }
+            | Self::SaveFileButton { .. } => "Save As dialog",
             Self::SaveError { .. } => "save error message box",
             Self::Print { .. } => "print dialog",
         }
@@ -621,6 +657,84 @@ impl ModalDialog {
                     outcome,
                 }))
             }
+            Self::PickSaveTargetAsk {
+                owner,
+                id,
+                suggested_name,
+                filters,
+                default_extension,
+            } => {
+                let outcome = (operations.save_ask)(
+                    owner,
+                    &suggested_name,
+                    &filters,
+                    default_extension.as_deref(),
+                );
+                let (record, handles) = match outcome {
+                    Ok(Some(destination)) => {
+                        let entry = files::Entry::from_save_target(
+                            files::SaveTargetState::Destination(destination),
+                            false,
+                        );
+                        match files::pick_save_target_chosen_answer(entry) {
+                            Some((rec, h)) => (rec, h),
+                            None => (
+                                files::pick_save_target_err_answer(
+                                    files::PickSaveFileError::Unavailable,
+                                ),
+                                Vec::new(),
+                            ),
+                        }
+                    }
+                    Ok(None) => (files::pick_save_target_cancelled_answer(), Vec::new()),
+                    Err(_) => (
+                        files::pick_save_target_err_answer(files::PickSaveFileError::Unavailable),
+                        Vec::new(),
+                    ),
+                };
+                Ok(ModalOutcome::AskFiles {
+                    id,
+                    record,
+                    handles: FileHandles(handles),
+                })
+            }
+            Self::SaveFileButton {
+                owner,
+                node,
+                handler,
+                suggested_name,
+                filters,
+                default_extension,
+            } => {
+                let (record, handles) = match (operations.save_ask)(
+                    owner,
+                    &suggested_name,
+                    &filters,
+                    default_extension.as_deref(),
+                ) {
+                    Ok(Some(destination)) => {
+                        let entry = files::Entry::from_save_target(
+                            files::SaveTargetState::Destination(destination),
+                            true,
+                        );
+                        files::save_target_button_record(
+                            Some(entry),
+                            files::PickSaveFileError::Unavailable as u32,
+                        )
+                    }
+                    Ok(None) => files::save_target_button_record(None, 0),
+                    Err(_) => files::save_target_button_record(
+                        None,
+                        files::PickSaveFileError::Unavailable as u32,
+                    ),
+                };
+                Ok(ModalOutcome::Files {
+                    node,
+                    handler,
+                    record,
+                    handles: FileHandles(handles),
+                })
+            }
             Self::SaveError { .. } | Self::Print { .. } => unreachable!(),
         }
     }
@@ -747,6 +861,27 @@ fn resolve_spec_save_path(
     Ok(dest)
 }
 
+fn resolve_spec_pick_save_path(output_root: &Path, raw_path: &str) -> Option<(PathBuf, bool)> {
+    use std::path::Component;
+
+    if raw_path.is_empty() {
+        return None;
+    }
+    let candidate = Path::new(raw_path);
+    let (dest, create_parent) = if candidate.is_absolute() {
+        (candidate.to_path_buf(), false)
+    } else if candidate
+        .components()
+        .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
+    {
+        return None;
+    } else {
+        (output_root.join("saved").join(candidate), true)
+    };
+    let leaf = dest.file_name()?.to_str()?;
+    valid_file_name(leaf).then_some((dest, create_parent))
+}
+
 /// A folder listing (`error_tag` 41 or 52) answers its own timeout and
 /// refusal codes.
 fn folder_list_options(error_tag: u16) -> WorkOptions {
@@ -821,6 +956,10 @@ enum Outcome {
         kinds: Vec<u8>,
         entries: Vec<files::Entry>,
     },
+    FolderSubdirectories {
+        flags: u8,
+        files: Vec<files::Entry>,
+    },
     FolderOpen {
         tag: u16,
         error_tag: u16,
@@ -879,6 +1018,8 @@ pub(crate) struct SpecState {
     pub(crate) simulated: Simulated,
     pub(crate) clipboard_writes: usize,
     pub(crate) clipboard_text: String,
+    pub(crate) clipboard_html_writes: usize,
+    pub(crate) clipboard_html: String,
     pub(crate) clipboard_busy: bool,
     pub(crate) clipboard_image_writes: usize,
     pub(crate) clipboard_image_png: Vec<u8>,
@@ -906,6 +1047,8 @@ impl SpecState {
             simulated,
             clipboard_writes: 0,
             clipboard_text: String::new(),
+            clipboard_html_writes: 0,
+            clipboard_html: String::new(),
             clipboard_busy: false,
             clipboard_image_writes: 0,
             clipboard_image_png: Vec::new(),
@@ -967,6 +1110,7 @@ pub(crate) struct Effects {
     streams: streams::Streams,
     audio: audio::Pump,
     device_watches: devices::Watches,
+    file_watches: file_watch::Watches,
     telemetry: telemetry::Pump,
     timers: HashMap<u32, Timer>,
     session: HashMap<String, String>,
@@ -1024,6 +1168,7 @@ impl Effects {
             streams: streams::Streams::default(),
             audio: audio::Pump::default(),
             device_watches: devices::Watches::default(),
+            file_watches: file_watch::Watches::default(),
             telemetry: telemetry::Pump::default(),
             timers: HashMap::new(),
             session: HashMap::new(),
@@ -1286,6 +1431,7 @@ impl Effects {
         if self.device_watches.busy() {
             self.device_watches.poll(&mut answers);
         }
+        self.file_watches.poll(&mut answers);
         if !self.telemetry.is_empty() || !self.audio.is_empty() {
             let simulated = self.spec.as_ref().map(|spec| spec.simulated.mono);
             let clock = simulated.unwrap_or_else(|| self.started.elapsed().as_millis() as u64);
@@ -1397,6 +1543,19 @@ impl Effects {
                             &[],
                             folders::list_error(
                                 folders::CHILDREN_ERROR,
+                                folders::ListError::Unavailable,
+                            ),
+                        );
+                    }
+                    Outcome::FolderSubdirectories { flags, files } => {
+                        self.file_answer(
+                            id,
+                            278,
+                            folders::answer_body(files.len(), flags),
+                            files,
+                            &[],
+                            folders::list_error(
+                                folders::SUBDIRS_ERROR,
                                 folders::ListError::Unavailable,
                             ),
                         );
@@ -1795,6 +1954,7 @@ impl Effects {
             false
         };
         let device_watch = self.device_watches.cancel(id);
+        let file_watch = self.file_watches.cancel(id);
         let sampled = self.audio.cancel(id) | self.telemetry.cancel(id);
         let timer = self.timers.remove(&id);
         let cap_sub = self.capacity_subs.remove(&id).is_some();
@@ -1814,6 +1974,7 @@ impl Effects {
         if observe::admits(Detail::Standard)
             && (simulated
                 || device_watch
+                || file_watch
                 || sampled
                 || timer.is_some()
                 || cap_sub
@@ -2089,11 +2250,11 @@ impl Effects {
                 let keep = streams::keep_of(reader.u8()?)?;
                 self.start_worker(id, handles, reader, Some(keep))?;
             }
-            40 | 47 => {
-                let error_tag = if kind == 40 {
-                    folders::FILES_ERROR
-                } else {
-                    folders::CHILDREN_ERROR
+            40 | 47 | 70 => {
+                let error_tag = match kind {
+                    40 => folders::FILES_ERROR,
+                    47 => folders::CHILDREN_ERROR,
+                    _ => folders::SUBDIRS_ERROR,
                 };
                 let request = folders::list_request(handles, reader)?;
                 let Some(operations) = FILES.get() else {
@@ -2104,10 +2265,10 @@ impl Effects {
                     return Ok(());
                 };
                 if let Some(request) = request {
-                    let list = if kind == 40 {
-                        operations.list
-                    } else {
-                        operations.entries
+                    let list = match kind {
+                        40 => operations.list,
+                        47 => operations.entries,
+                        _ => operations.subdirectories,
                     };
                     self.spawn(id, folder_list_options(error_tag), move |stop, _| {
                         list(request, stop)
@@ -2116,6 +2277,40 @@ impl Effects {
                     self.answer(
                         id,
                         folders::list_error(error_tag, folders::ListError::Unavailable),
+                    );
+                }
+            }
+            71 => {
+                let request = folders::walk_request(handles, reader)?;
+                if FILES.get().is_none() {
+                    self.answer(
+                        id,
+                        folders::list_error(folders::WALK_ERROR, folders::ListError::NotGranted),
+                    );
+                    return Ok(());
+                }
+                if let Some(request) = request {
+                    self.spawn(
+                        id,
+                        folder_list_options(folders::WALK_ERROR),
+                        move |stop, _| match request.folder.walk(
+                            request.max_entries,
+                            request.max_depth,
+                            stop,
+                        ) {
+                            Ok((entries, flags)) => {
+                                Outcome::Bytes(folders::walk_answer(&entries, flags))
+                            }
+                            Err(_) => Outcome::Bytes(folders::list_error(
+                                folders::WALK_ERROR,
+                                folders::ListError::Unavailable,
+                            )),
+                        },
+                    );
+                } else {
+                    self.answer(
+                        id,
+                        folders::list_error(folders::WALK_ERROR, folders::ListError::Unavailable),
                     );
                 }
             }
@@ -2772,6 +2967,26 @@ impl Effects {
                     }
                 }
             }
+            file_watch::KIND_WATCH_PATHS => {
+                let request = file_watch::parse_request(handles, reader)?;
+                if FILES.get().is_none() {
+                    self.answer(id, file_watch::encode_error(file_watch::ERR_NOT_GRANTED));
+                    return Ok(());
+                }
+                if let Err(code) = self
+                    .file_watches
+                    .subscribe(id, request, self.spec.is_some())
+                {
+                    self.answer(id, file_watch::encode_error(code));
+                    return Ok(());
+                }
+                if self.request == Some((id, file_watch::KIND_WATCH_PATHS)) {
+                    self.request = None;
+                }
+            }
+            files::WRITE_SAVE_TARGET_KIND => {
+                self.start_write_save_target(id, handles, reader)?;
+            }
             _ => return Err(format!("unsupported effect kind {kind}")),
         }
         Ok(())
@@ -2880,6 +3095,106 @@ impl Effects {
             Err(clipboard::CopyRefusal::InvalidText) => "invalid",
             Err(clipboard::CopyRefusal::TooLarge) => "too-large",
         }
+    }
+
+    pub(crate) fn copy_html_from_button(
+        &mut self,
+        owner: HWND,
+        html: &str,
+        text: &str,
+    ) -> &'static str {
+        match self.perform_write_html(owner, html, text) {
+            Ok(()) => "copied",
+            Err(clipboard::HTML_ERR_NOT_GRANTED) => "not-granted",
+            Err(clipboard::HTML_ERR_NOT_ALLOWED) => "not-allowed",
+            Err(clipboard::HTML_ERR_TOO_LARGE) => "too-large",
+            Err(clipboard::HTML_ERR_REFUSED) => "invalid",
+            Err(_) => "unavailable",
+        }
+    }
+
+    pub(crate) fn write_clipboard_html(
+        &mut self,
+        id: u32,
+        owner: HWND,
+        has_user_gesture: bool,
+        handles: &[u64],
+        reader: &mut Reader<'_>,
+    ) -> Result<()> {
+        if !handles.is_empty() {
+            return Err("clipboard write_html takes no handles".into());
+        }
+        let raw = reader.raw(reader.rest().len())?;
+        let (html, text) = clipboard::decode_write_html_request(raw)?;
+        let html = html.to_owned();
+        let text = text.to_owned();
+        if COPY_HTML.get().is_none() {
+            self.answer(
+                id,
+                clipboard::encode_write_html_err(clipboard::HTML_ERR_NOT_GRANTED),
+            );
+            return Ok(());
+        }
+        if !has_user_gesture {
+            self.answer(
+                id,
+                clipboard::encode_write_html_err(clipboard::HTML_ERR_NOT_ALLOWED),
+            );
+            return Ok(());
+        }
+        match self.perform_write_html(owner, &html, &text) {
+            Ok(()) => self.answer(id, clipboard::encode_write_html_ok()),
+            Err(code) => self.answer(id, clipboard::encode_write_html_err(code)),
+        }
+        Ok(())
+    }
+
+    fn perform_write_html(
+        &mut self,
+        owner: HWND,
+        html: &str,
+        text: &str,
+    ) -> std::result::Result<(), u8> {
+        let Some(copy_html) = COPY_HTML.get() else {
+            return Err(clipboard::HTML_ERR_NOT_GRANTED);
+        };
+        clipboard::validate_write_html(html, text)?;
+        if let Some(spec) = &mut self.spec {
+            if std::mem::take(&mut spec.clipboard_busy) {
+                return Err(clipboard::HTML_ERR_UNAVAILABLE);
+            }
+            spec.clipboard_writes += 1;
+            spec.clipboard_text.clear();
+            spec.clipboard_text.push_str(text);
+            spec.clipboard_html_writes += 1;
+            spec.clipboard_html.clear();
+            spec.clipboard_html.push_str(html);
+            spec.clipboard_has_text = true;
+            spec.clipboard_image_pixels = None;
+            spec.clipboard_seq = spec.clipboard_seq.wrapping_add(1).max(1);
+            spec.clipboard_owner_app = Some("self.exe".into());
+            let summary = clipboard::ClipboardSummary {
+                sequence: spec.clipboard_seq,
+                formats: vec![
+                    clipboard::ClipboardFormat::Html,
+                    clipboard::ClipboardFormat::PlainText,
+                ],
+                owner_app: spec.clipboard_owner_app.clone(),
+            };
+            self.deliver_clipboard_summary(&summary);
+            return Ok(());
+        }
+        copy_html(owner, html, text)
+    }
+
+    pub(crate) fn simulate_file_watch(&mut self, raw_path: &str, kind: u8) -> Result<()> {
+        let mut answers = Vec::new();
+        self.file_watches
+            .simulate_event(raw_path, kind, &mut answers)?;
+        for (id, payload) in answers {
+            self.answer(id, payload);
+        }
+        Ok(())
     }
 
     pub(crate) fn canvas_export_png_err(&mut self, id: u32, code: u8) {
@@ -3656,6 +3971,298 @@ impl Effects {
         ))))
     }
 
+    pub(crate) fn prepare_pick_save_target(
+        &mut self,
+        id: u32,
+        owner: HWND,
+        has_user_gesture: bool,
+        handles: &[u64],
+        reader: &mut Reader<'_>,
+    ) -> Result<Option<ModalDialog>> {
+        if !handles.is_empty() {
+            return Err("pick_save_file request takes no handles".into());
+        }
+        let suggested_name = reader.string()?.to_owned();
+        let filter_count = reader.u32()? as usize;
+        let mut filters = Vec::new();
+        for _ in 0..filter_count {
+            let label = pickers::sanitize_label(reader.string()?);
+            let ext_count = reader.u32()? as usize;
+            let mut extensions = Vec::new();
+            for _ in 0..ext_count {
+                if let Some(ext) = pickers::sanitize_extension(reader.string()?) {
+                    extensions.push(ext);
+                }
+            }
+            if !label.is_empty() && !extensions.is_empty() {
+                filters.push(pickers::FileFilter { label, extensions });
+            }
+        }
+        let default_extension = match reader.u8()? {
+            0 => None,
+            1 => pickers::sanitize_extension(reader.string()?),
+            other => {
+                return Err(format!(
+                    "invalid pick_save_file default_extension tag {other}"
+                ));
+            }
+        };
+        if FILES.get().is_none() {
+            self.answer(
+                id,
+                files::pick_save_target_err_answer(files::PickSaveFileError::NotGranted),
+            );
+            return Ok(None);
+        }
+        if !has_user_gesture {
+            self.answer(
+                id,
+                files::pick_save_target_err_answer(files::PickSaveFileError::NotAllowed),
+            );
+            return Ok(None);
+        }
+        if !suggested_name.is_empty() && !valid_file_name(&suggested_name) {
+            self.answer(
+                id,
+                files::pick_save_target_err_answer(files::PickSaveFileError::InvalidName),
+            );
+            return Ok(None);
+        }
+        if let Some(spec) = self.spec.as_mut() {
+            let Some(outcome) = spec.save_file_queue.pop_front() else {
+                self.answer(
+                    id,
+                    files::pick_save_target_err_answer(files::PickSaveFileError::Unavailable),
+                );
+                return Ok(None);
+            };
+            match outcome {
+                StubSaveFileOutcome::Cancel => {
+                    self.answer(id, files::pick_save_target_cancelled_answer());
+                }
+                StubSaveFileOutcome::SaveAt(raw_path) => {
+                    let Some((dest, create_parent)) =
+                        resolve_spec_pick_save_path(&spec.options.output, &raw_path)
+                    else {
+                        self.answer(
+                            id,
+                            files::pick_save_target_err_answer(
+                                files::PickSaveFileError::InvalidName,
+                            ),
+                        );
+                        return Ok(None);
+                    };
+                    let entry = files::Entry::from_save_target(
+                        files::SaveTargetState::Path {
+                            path: dest,
+                            create_parent,
+                        },
+                        false,
+                    );
+                    match files::pick_save_target_chosen_answer(entry) {
+                        Some((record, handles)) => {
+                            let _ = self.send_files(EFFECT_NODE, id, record, handles);
+                        }
+                        None => {
+                            self.answer(
+                                id,
+                                files::pick_save_target_err_answer(
+                                    files::PickSaveFileError::Unavailable,
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            return Ok(None);
+        }
+        Ok(Some(ModalDialog::PickSaveTargetAsk {
+            owner,
+            id,
+            suggested_name,
+            filters,
+            default_extension,
+        }))
+    }
+
+    pub(crate) fn prepare_save_file_button(
+        &mut self,
+        owner: HWND,
+        node: u32,
+        handler: u32,
+        suggested_name: String,
+        filters: Vec<pickers::FileFilter>,
+        default_extension: Option<String>,
+    ) -> Result<Option<ModalDialog>> {
+        if FILES.get().is_none() {
+            let (record, handles) =
+                files::save_target_button_record(None, files::PickSaveFileError::NotGranted as u32);
+            self.send_files(node, handler, record, handles)?;
+            return Ok(None);
+        }
+        if !suggested_name.is_empty() && !valid_file_name(&suggested_name) {
+            let (record, handles) = files::save_target_button_record(
+                None,
+                files::PickSaveFileError::InvalidName as u32,
+            );
+            self.send_files(node, handler, record, handles)?;
+            return Ok(None);
+        }
+        if let Some(spec) = self.spec.as_mut() {
+            let Some(outcome) = spec.save_file_queue.pop_front() else {
+                let (record, handles) = files::save_target_button_record(
+                    None,
+                    files::PickSaveFileError::Unavailable as u32,
+                );
+                self.send_files(node, handler, record, handles)?;
+                return Ok(None);
+            };
+            let (record, handles) = match outcome {
+                StubSaveFileOutcome::Cancel => files::save_target_button_record(None, 0),
+                StubSaveFileOutcome::SaveAt(raw_path) => {
+                    if let Some((dest, create_parent)) =
+                        resolve_spec_pick_save_path(&spec.options.output, &raw_path)
+                    {
+                        let entry = files::Entry::from_save_target(
+                            files::SaveTargetState::Path {
+                                path: dest,
+                                create_parent,
+                            },
+                            true,
+                        );
+                        files::save_target_button_record(
+                            Some(entry),
+                            files::PickSaveFileError::Unavailable as u32,
+                        )
+                    } else {
+                        files::save_target_button_record(
+                            None,
+                            files::PickSaveFileError::InvalidName as u32,
+                        )
+                    }
+                }
+            };
+            self.send_files(node, handler, record, handles)?;
+            return Ok(None);
+        }
+        Ok(Some(ModalDialog::SaveFileButton {
+            owner,
+            node,
+            handler,
+            suggested_name,
+            filters,
+            default_extension,
+        }))
+    }
+
+    fn start_write_save_target(
+        &mut self,
+        id: u32,
+        handles: &[u64],
+        reader: &mut Reader<'_>,
+    ) -> Result<()> {
+        enum RawPayload<'a> {
+            Bytes(&'a [u8]),
+            File { token: u64, start: u64, len: u64 },
+        }
+        let target_token = match reader.u8()? {
+            0 => {
+                if handles.len() != 1 {
+                    return Err(
+                        "write_save_target Bytes payload requires one SaveTarget handle".into(),
+                    );
+                }
+                RawPayload::Bytes({
+                    let len = reader.u32()? as usize;
+                    reader.raw(len)?
+                })
+            }
+            1 => {
+                if handles.len() != 1 {
+                    return Err(
+                        "write_save_target Text payload requires one SaveTarget handle".into(),
+                    );
+                }
+                RawPayload::Bytes(reader.string()?.as_bytes())
+            }
+            2 => {
+                if handles.len() != 2 {
+                    return Err(
+                        "write_save_target FileSlice requires SaveTarget and File handles".into(),
+                    );
+                }
+                let start = reader.u64()?;
+                let len = reader.u64()?;
+                RawPayload::File {
+                    token: handles[1],
+                    start,
+                    len,
+                }
+            }
+            other => return Err(format!("invalid write_save_target payload tag {other}")),
+        };
+        if FILES.get().is_none() {
+            self.answer(
+                id,
+                files::write_save_target_err_answer(files::SaveFileError::NotGranted),
+            );
+            return Ok(());
+        }
+        let Ok(target_entry) = files::resolve(handles[0]) else {
+            self.answer(
+                id,
+                files::write_save_target_err_answer(files::SaveFileError::Unavailable),
+            );
+            return Ok(());
+        };
+        let payload = match target_token {
+            RawPayload::Bytes(bytes) => {
+                if bytes.len() > files::MAX_SAVE_INLINE_BYTES {
+                    self.answer(
+                        id,
+                        files::write_save_target_err_answer(files::SaveFileError::TooLarge),
+                    );
+                    return Ok(());
+                }
+                files::SavePayload::Bytes(bytes.to_vec())
+            }
+            RawPayload::File { token, start, len } => {
+                let Ok(entry) = files::resolve(token) else {
+                    self.answer(
+                        id,
+                        files::write_save_target_err_answer(files::SaveFileError::Unavailable),
+                    );
+                    return Ok(());
+                };
+                if !start.checked_add(len).is_some_and(|end| end <= entry.size) {
+                    self.answer(
+                        id,
+                        files::write_save_target_err_answer(files::SaveFileError::Unavailable),
+                    );
+                    return Ok(());
+                }
+                files::SavePayload::File { entry, start, len }
+            }
+        };
+        let Some(state) = target_entry.take_save_target() else {
+            self.answer(
+                id,
+                files::write_save_target_err_answer(files::SaveFileError::Unavailable),
+            );
+            return Ok(());
+        };
+        let work_options = WorkOptions {
+            timeout: 0,
+            timed_out: Vec::new(),
+            finish_on_cancel: false,
+            unavailable: files::write_save_target_err_answer(files::SaveFileError::Refused),
+        };
+        self.spawn(id, work_options, move |stop, _| {
+            Outcome::Bytes(files::run_save_target_write(payload, state, stop))
+        });
+        Ok(())
+    }
+
     pub(crate) fn deliver_folder(
         &mut self,
         node: u32,
@@ -3998,6 +4605,7 @@ impl Outcome {
             Outcome::Audio(_)
             | Outcome::Folder { .. }
             | Outcome::FolderEntries { .. }
+            | Outcome::FolderSubdirectories { .. }
             | Outcome::FolderOpen { .. }
             | Outcome::Entry { .. }
             | Outcome::FolderWrite { .. } => 0,

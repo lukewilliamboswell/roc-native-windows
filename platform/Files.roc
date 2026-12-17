@@ -26,6 +26,19 @@ Files := [].{
 	save_file : SaveFileProps -> Engine.Ask(SaveResult, SaveError)
 	save_file = FilesInternal.save_file
 
+	## Open the native Windows Save As dialog and return a deferred `SaveTarget`
+	## carrying the chosen path before anything is created or truncated on disk.
+	## Inspect `target.path()`, reject invalid destinations without calling
+	## `target.write(...)`, or call `target.write(...)` to write once. Requires
+	## `Grants.files` and active user-gesture authority.
+	pick_save_file : PickSaveFileProps -> Engine.Ask(PickSaveFileResult, PickSaveFileError)
+	pick_save_file = FilesInternal.pick_save_file
+
+	## Watch exact file paths for modifications, atomic replacements, and
+	## removals, ignoring temporary `~$*` Office lock files. Requires `Grants.files`.
+	watch_paths : WatchPathsProps -> Engine.Ask(WatchEvent, WatchError)
+	watch_paths = FilesInternal.watch_paths
+
 	## Reopen a folder previously persisted with `Folder.bookmark`. Requires `Grants.files`.
 	open_bookmark : Bookmark -> Engine.Ask(Folder, BookmarkError)
 	open_bookmark = FilesInternal.open_bookmark
@@ -91,8 +104,38 @@ Files := [].{
 	## Outcome of `Files.save_file`: the confirmed file name and byte count, or `Cancelled`.
 	SaveResult : FilesInternal.SaveResult
 
-	## Typed failures returned by `Files.save_file`.
+	## Typed failures returned by `Files.save_file` and `SaveTarget.write`.
 	SaveError : FilesInternal.SaveError
+
+	## Deferred destination bound by `Files.pick_save_file` or `Ui.save_file_button`.
+	SaveTarget : FilesInternal.SaveTarget
+
+	## Result reported after writing to a deferred `SaveTarget`.
+	SaveTargetWriteResult : FilesInternal.SaveTargetWriteResult
+
+	## Options for opening the native Windows Save As dialog without writing yet.
+	PickSaveFileProps : FilesInternal.PickSaveFileProps
+
+	## Outcome of `Files.pick_save_file`: a deferred write target or `Cancelled`.
+	PickSaveFileResult : FilesInternal.PickSaveFileResult
+
+	## Typed failures returned when opening the Save As target picker.
+	PickSaveFileError : FilesInternal.PickSaveFileError
+
+	## Outcome of `Ui.save_file_button`: a deferred write target, cancellation, or refusal.
+	SaveFileButtonResult : FilesInternal.SaveFileButtonResult
+
+	## Change classification emitted by `Files.watch_paths`.
+	WatchChangeKind : FilesInternal.WatchChangeKind
+
+	## A debounced change event for one explicitly watched file path.
+	WatchEvent : FilesInternal.WatchEvent
+
+	## Typed failures returned by `Files.watch_paths`.
+	WatchError : FilesInternal.WatchError
+
+	## Paths to watch and per-path debounce window in milliseconds (default 200 ms).
+	WatchPathsProps : FilesInternal.WatchPathsProps
 
 	## Result of a folder picker button (`FolderChosen(Folder)` or `FolderRefused(FolderFailure)`).
 	FolderSelection : FilesInternal.FolderSelection
@@ -148,8 +191,20 @@ Files := [].{
 	## Defaults to 64 children from the start. The supported limit is 1 through 256.
 	FolderChildrenProps : FilesInternal.FolderChildrenProps
 
-	## One page of immediate children (files and subdirectories) returned by `Folder.children`.
+	## One page of immediate children (files and subdirectories) returned by `Folder.children` or `Folder.entries`.
 	FolderChildren : FilesInternal.FolderChildren
+
+	## One page of immediate subdirectories returned by `Folder.subdirectories`.
+	FolderSubdirectories : FilesInternal.FolderSubdirectories
+
+	## Defaults to 4,096 entries and depth 32 (capped at 16,384 entries and depth 64).
+	WalkProps : FilesInternal.WalkProps
+
+	## A recursive descendant entry discovered by `Folder.walk`.
+	WalkEntry : FilesInternal.WalkEntry
+
+	## Recursive directory traversal result returned by `Folder.walk`.
+	FolderWalk : FilesInternal.FolderWalk
 
 	## How a builder starts: the new file's `name`, its media `mime` type
 	## (`Auto`: the type of the file it starts from, or none), and what it

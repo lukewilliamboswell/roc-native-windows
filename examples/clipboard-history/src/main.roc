@@ -467,6 +467,7 @@ detail_pane = |design, active_entry| {
 										cells.status.set("Copied back to clipboard"),
 									]
 									NotGranted => [cells.status.set("Clipboard copy requires Grants.clipboard")]
+									NotAllowed => [cells.status.set("Clipboard copy requires a user action")]
 									TooLarge => [cells.status.set("Text exceeds 64 KiB copy limit")]
 									InvalidText => [cells.status.set("Text contains invalid NUL bytes")]
 									Unavailable => [cells.status.set("Clipboard is busy or unavailable")]

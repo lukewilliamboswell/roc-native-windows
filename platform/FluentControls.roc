@@ -162,6 +162,17 @@ FluentControls := [].{
 		on_system_facts : [NoHandler, Handle(Handler(ctx))] ?? NoHandler,
 	}
 
+	## Props for `FluentControls.hosted_copy_html_button`.
+	CopyHtmlButtonProps(ctx) := {
+		html : Signal(ctx, Str),
+		text : Signal(ctx, Str),
+		on_result : Handler(ctx),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		icon : Signal(ctx, IconInternal.CommandIcon) ?? Engine.const(NoIcon),
+		emphasis : ButtonEmphasis ?? Standard,
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+	}
+
 	## Props for `FluentControls.hosted_host_button` (host-handled action buttons
 	## such as native file and folder pickers).
 	HostButtonProps(ctx) := {
@@ -595,6 +606,20 @@ FluentControls := [].{
 			NoShortcut => []
 			CtrlShiftC => [Engine.attr("host-copy-shortcut", "ctrl-shift-c")]
 		},
+	)
+
+	## Self-hosted Fluent 2 rich HTML + plain-text copy button as a single `prim-box`.
+	hosted_copy_html_button : Signal(ctx, Str), CopyHtmlButtonProps(ctx) -> Elem(ctx)
+	hosted_copy_html_button = |title, props| hosted_button_view(
+		title,
+		HostCopyHtml({ html: props.html, text: props.text, on_result: props.on_result }),
+		props.enabled,
+		Standard,
+		props.icon,
+		props.emphasis,
+		props.tooltip,
+		"button",
+		[],
 	)
 
 	## Self-hosted Fluent 2 button whose activation is intercepted by the host
@@ -8546,7 +8571,7 @@ infobar_message_token = |severity| match severity {
 	Critical => "@infobar.error.message"
 }
 
-hosted_button_view : Signal(ctx, Str), [Press(HandlerOf(ctx, Engine.Click)), HostCopy({ text : Signal(ctx, Str), on_result : Handler(ctx) }), HostAction], Signal(ctx, Bool), [Standard, WindowDefault], Signal(ctx, IconInternal.CommandIcon), FluentControls.ButtonEmphasis, Signal(ctx, Str), Str, List(Attr(ctx)) -> Elem(ctx)
+hosted_button_view : Signal(ctx, Str), [Press(HandlerOf(ctx, Engine.Click)), HostCopy({ text : Signal(ctx, Str), on_result : Handler(ctx) }), HostCopyHtml({ html : Signal(ctx, Str), text : Signal(ctx, Str), on_result : Handler(ctx) }), HostAction], Signal(ctx, Bool), [Standard, WindowDefault], Signal(ctx, IconInternal.CommandIcon), FluentControls.ButtonEmphasis, Signal(ctx, Str), Str, List(Attr(ctx)) -> Elem(ctx)
 hosted_button_view = |title, action, enabled, enter_action, icon, emphasis, tooltip, spec_kind, extra_attrs| {
 	glyph_text = icon.map(
 		|ic| match ic {
@@ -8661,6 +8686,14 @@ hosted_button_view = |title, action, enabled, enter_action, icon, emphasis, tool
 			NoHandler,
 			[
 				Engine.attr_s("host-copy", text),
+				Engine.on("host-copy-result", on_result),
+			],
+		)
+		HostCopyHtml({ html, text, on_result }) => (
+			NoHandler,
+			[
+				Engine.attr_s("host-copy-html", html),
+				Engine.attr_s("host-copy-html-text", text),
 				Engine.on("host-copy-result", on_result),
 			],
 		)
