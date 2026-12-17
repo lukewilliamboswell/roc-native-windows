@@ -32,6 +32,13 @@ pub(crate) const MAX_SAVE_INLINE_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const SAVE_FILE_KIND: u16 = 65;
 pub(crate) const SAVE_FILE_OK_TAG: u16 = 264;
 pub(crate) const SAVE_FILE_ERR_TAG: u16 = 265;
+/// Service kind and answer tags for `Files.pick_save_file` and `SaveTarget.write` (`docs/allocations.adoc`).
+pub(crate) const PICK_SAVE_TARGET_KIND: u16 = 68;
+pub(crate) const PICK_SAVE_TARGET_OK_TAG: u16 = 274;
+pub(crate) const PICK_SAVE_TARGET_ERR_TAG: u16 = 275;
+pub(crate) const WRITE_SAVE_TARGET_KIND: u16 = 69;
+pub(crate) const WRITE_SAVE_TARGET_OK_TAG: u16 = 276;
+pub(crate) const WRITE_SAVE_TARGET_ERR_TAG: u16 = 277;
 const SAVE_COPY_CHUNK: usize = 64 * 1024;
 /// Files open at once, process-wide: live plus retired, so a burst of
 /// drops the reaper has yet to finish still counts.
@@ -40,6 +47,32 @@ pub(super) const MAX_HANDLES: usize = 4096;
 pub(super) const MAX_JOB_FILES: u32 = 256;
 /// The file kind, matching `FileInternal.handle_kind`.
 pub(crate) const KIND: Kind = Kind(1);
+
+/// Deferred destination bound by `Files.pick_save_file` or `Ui.save_file_button`.
+pub(super) enum SaveTargetState {
+    Destination(pickers::Destination),
+    Path { path: PathBuf, create_parent: bool },
+}
+
+impl SaveTargetState {
+    pub(super) fn name(&self) -> String {
+        match self {
+            Self::Destination(dest) => dest.name().to_owned(),
+            Self::Path { path, .. } => path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+                .into_owned(),
+        }
+    }
+
+    pub(super) fn path(&self) -> PathBuf {
+        match self {
+            Self::Destination(dest) => dest.path(),
+            Self::Path { path, .. } => path.clone(),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Entry {
@@ -50,6 +83,7 @@ pub(super) struct Entry {
     pub(super) folder: Option<Arc<Folder>>,
     file: Option<Arc<Mutex<File>>>,
     pub(super) image: Option<Arc<crate::raster::Pixels>>,
+    pub(super) save_target: Option<Arc<Mutex<Option<SaveTargetState>>>>,
 }
 
 impl Entry {
@@ -138,6 +172,7 @@ impl Entry {
             folder: None,
             file: Some(Arc::new(Mutex::new(file))),
             image: None,
+            save_target: None,
         })
     }
 
@@ -159,6 +194,7 @@ impl Entry {
             folder: Some(folder),
             file: None,
             image: None,
+            save_target: None,
         })
     }
 
@@ -172,6 +208,7 @@ impl Entry {
             folder: Some(Arc::new(folder)),
             file: None,
             image: None,
+            save_target: None,
         }
     }
 
@@ -195,6 +232,7 @@ impl Entry {
             folder: None,
             file: Some(Arc::new(Mutex::new(file))),
             image: None,
+            save_target: None,
         }
     }
 
@@ -220,6 +258,7 @@ impl Entry {
             folder: None,
             file: Some(Arc::new(Mutex::new(file))),
             image: None,
+            save_target: None,
         })
     }
 
@@ -232,7 +271,40 @@ impl Entry {
             folder: None,
             file: None,
             image: Some(pixels),
+            save_target: None,
         }
+    }
+
+    pub(super) fn from_save_target(state: SaveTargetState, encode_path_as_mime: bool) -> Self {
+        let name = state.name();
+        let clean = clean_win32_path(state.path());
+        let mime = if encode_path_as_mime {
+            clean.to_string_lossy().into_owned()
+        } else {
+            mime(&clean).to_owned()
+        };
+        Self {
+            size: 0,
+            name,
+            mime,
+            path: Some(clean),
+            folder: None,
+            file: None,
+            image: None,
+            save_target: Some(Arc::new(Mutex::new(Some(state)))),
+        }
+    }
+
+    pub(super) fn path_string(&self) -> String {
+        self.path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn take_save_target(&self) -> Option<SaveTargetState> {
+        let slot = self.save_target.as_ref()?;
+        slot.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
     pub(super) fn read_range(&self, start: u64, len: u64) -> io::Result<Vec<u8>> {
@@ -725,6 +797,66 @@ pub(crate) fn save_file_err_answer(code: SaveFileError) -> Vec<u8> {
     service_answer(true, SAVE_FILE_ERR_TAG, 0, &[code as u8])
 }
 
+/// Wire error codes for `Files.pick_save_file` (answer tag `275`) and `Ui.save_file_button`.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum PickSaveFileError {
+    NotGranted = 1,
+    NotAllowed = 2,
+    AccessDenied = 3,
+    InvalidName = 4,
+    Unavailable = 5,
+    Refused = 6,
+}
+
+pub(crate) fn pick_save_target_cancelled_answer() -> Vec<u8> {
+    service_answer(true, PICK_SAVE_TARGET_OK_TAG, 0, &[0])
+}
+
+pub(crate) fn pick_save_target_err_answer(code: PickSaveFileError) -> Vec<u8> {
+    service_answer(true, PICK_SAVE_TARGET_ERR_TAG, 0, &[code as u8])
+}
+
+pub(crate) fn pick_save_target_chosen_answer(entry: Entry) -> Option<(Vec<u8>, Vec<u64>)> {
+    let path = entry.path_string();
+    let name = entry.name.clone();
+    let mut dummy_record = Vec::new();
+    let handles = mint_entries(vec![entry], &mut dummy_record)?;
+    let mut body = Vec::with_capacity(1 + 4 + name.len() + 4 + path.len());
+    body.push(1);
+    put_string(&mut body, &name);
+    put_string(&mut body, &path);
+    Some((
+        service_answer(true, PICK_SAVE_TARGET_OK_TAG, handles.len(), &body),
+        handles,
+    ))
+}
+
+pub(super) fn save_target_button_record(entry: Option<Entry>, refused: u32) -> (Vec<u8>, Vec<u64>) {
+    if let Some(entry) = entry {
+        let mut record = vec![1, 0, 0, 0, 0, 0, 0, 0];
+        if let Some(handles) = mint_entries(vec![entry], &mut record) {
+            return (record, handles);
+        }
+    }
+    let mut record = vec![0, 0, 0, 0];
+    record.extend(refused.to_le_bytes());
+    (record, Vec::new())
+}
+
+pub(crate) fn write_save_target_ok_answer(name: &str, path: &str, bytes_written: u64) -> Vec<u8> {
+    let mut body = Vec::with_capacity(8 + 4 + name.len() + 4 + path.len());
+    body.extend(bytes_written.to_le_bytes());
+    put_string(&mut body, name);
+    put_string(&mut body, path);
+    service_answer(true, WRITE_SAVE_TARGET_OK_TAG, 0, &body)
+}
+
+pub(crate) fn write_save_target_err_answer(code: SaveFileError) -> Vec<u8> {
+    service_answer(true, WRITE_SAVE_TARGET_ERR_TAG, 0, &[code as u8])
+}
+
 pub(super) fn classify_save_io_error(error: &io::Error) -> SaveFileError {
     if let Some(code) = error.raw_os_error() {
         let code = code as u32;
@@ -887,6 +1019,39 @@ pub(super) fn run_save_file_to_path(
     match write_save_payload(payload, || open_fixture_export(&path), stop) {
         Ok(bytes_written) => save_file_saved_answer(&name, bytes_written),
         Err(err) => save_file_err_answer(err),
+    }
+}
+
+pub(super) fn run_save_target_write(
+    payload: SavePayload,
+    state: SaveTargetState,
+    stop: &AtomicBool,
+) -> Vec<u8> {
+    let name = state.name();
+    let path = clean_win32_path(state.path())
+        .to_string_lossy()
+        .into_owned();
+    let outcome = match state {
+        SaveTargetState::Destination(destination) => {
+            write_save_payload(payload, || destination.open(), stop)
+        }
+        SaveTargetState::Path {
+            path: dest_path,
+            create_parent,
+        } => write_save_payload(
+            payload,
+            || {
+                if create_parent && let Some(parent) = dest_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                open_fixture_export(&dest_path)
+            },
+            stop,
+        ),
+    };
+    match outcome {
+        Ok(bytes_written) => write_save_target_ok_answer(&name, &path, bytes_written),
+        Err(err) => write_save_target_err_answer(err),
     }
 }
 
@@ -1280,6 +1445,32 @@ mod tests {
             classify_save_io_error(&io::Error::from_raw_os_error(ERROR_INVALID_NAME as i32)),
             SaveFileError::InvalidName
         );
+
+        // 6. SaveTarget does not create or truncate on bind, writes once, and cannot double-write.
+        let target_new_path = root.join("rejected.txt");
+        let bound_new = pickers::Destination::bind(&target_new_path).unwrap();
+        let rejected_entry =
+            Entry::from_save_target(SaveTargetState::Destination(bound_new), false);
+        assert!(!target_new_path.exists());
+        drop(rejected_entry);
+        assert!(!target_new_path.exists());
+
+        let existing_path = root.join("existing.txt");
+        std::fs::write(&existing_path, b"original-data").unwrap();
+        let bound_existing = pickers::Destination::bind(&existing_path).unwrap();
+        let entry = Entry::from_save_target(SaveTargetState::Destination(bound_existing), false);
+        assert_eq!(std::fs::read(&existing_path).unwrap(), b"original-data");
+        let state = entry.take_save_target().unwrap();
+        let ok_ans = run_save_target_write(SavePayload::Bytes(b"replaced".to_vec()), state, &stop);
+        let expected_path = clean_win32_path(existing_path.clone())
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            ok_ans,
+            write_save_target_ok_answer("existing.txt", &expected_path, 8)
+        );
+        assert_eq!(std::fs::read(&existing_path).unwrap(), b"replaced");
+        assert!(entry.take_save_target().is_none());
 
         let _ = std::fs::remove_dir_all(&root);
     }

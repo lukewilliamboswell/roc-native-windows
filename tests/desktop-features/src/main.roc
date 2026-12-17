@@ -1,6 +1,8 @@
 app [grants, main] { pf: platform "../../../platform/main.roc" }
 
+import pf.Clipboard
 import pf.Engine exposing [Elem]
+import pf.Files
 import pf.Grants
 import pf.Notifications
 import pf.Print
@@ -31,6 +33,7 @@ main = Engine.program_store(
 
 grants = Grants.use([
 	Grants.files,
+	Grants.clipboard,
 	Grants.tray,
 	Grants.notifications({ app_id: "Roc.DesktopFeatures" }),
 	Grants.print,
@@ -42,6 +45,35 @@ ToastAction : [Idle, SendValid, SendInvalid, DismissDue, ClearAll, QueryStatus]
 PrintAction : [Idle, PrintScene, PrintPages]
 
 QuitMode : [StayOpen, SoftQuit, ForceQuit]
+
+HtmlAskAction : [IdleHtmlAsk, AskNoGesture, AskTooLarge]
+
+FolderTraverseReq := { seq : U64, target : [NoFolderTarget, FolderTarget(Files.Folder)] }.{
+	is_eq : FolderTraverseReq, FolderTraverseReq -> Bool
+	is_eq = |a, b| a.seq == b.seq
+}
+
+SaveTargetWriteReq := { seq : U64, target : [NoSaveTarget, SaveTarget(Files.SaveTarget)] }.{
+	is_eq : SaveTargetWriteReq, SaveTargetWriteReq -> Bool
+	is_eq = |a, b| a.seq == b.seq
+}
+
+VerifyAbsentReq := { seq : U64, name : Str, path : Str }.{
+	is_eq : VerifyAbsentReq, VerifyAbsentReq -> Bool
+	is_eq = |a, b| a.seq == b.seq
+}
+
+initial_html_ask : HtmlAskAction
+initial_html_ask = IdleHtmlAsk
+
+no_folder_req : FolderTraverseReq
+no_folder_req = FolderTraverseReq.{ seq: 0, target: NoFolderTarget }
+
+no_save_req : SaveTargetWriteReq
+no_save_req = SaveTargetWriteReq.{ seq: 0, target: NoSaveTarget }
+
+no_absent_req : VerifyAbsentReq
+no_absent_req = VerifyAbsentReq.{ seq: 0, name: "", path: "" }
 
 initial_toast : ToastAction
 initial_toast = Idle
@@ -71,6 +103,21 @@ store_with_boot = |boot_url_text, boot_files_text| Engine.store(
 		print_action: Engine.cell(initial_print),
 		print_result: Engine.cell("none"),
 		quit_mode: Engine.cell(initial_quit),
+		copy_html_result: Engine.cell("idle"),
+		copy_html_ask_seq: Engine.cell(0.U64),
+		copy_html_ask_action: Engine.cell(initial_html_ask),
+		copy_html_auto: Engine.cell("idle"),
+		copy_html_ask: Engine.cell("idle"),
+		watch_event: Engine.cell("waiting"),
+		folder_req: Engine.cell(no_folder_req),
+		folder_entries: Engine.cell(""),
+		folder_subdirs: Engine.cell(""),
+		folder_walk: Engine.cell(""),
+		save_write_req: Engine.cell(no_save_req),
+		verify_absent_req: Engine.cell(no_absent_req),
+		save_result: Engine.cell("idle"),
+		tree_selected: Engine.cell(Ui.Selection.NoSelection),
+		tree_expanded: Engine.cell(Set.empty()),
 	}.Engine.Cells,
 )
 
@@ -242,6 +289,122 @@ view = || {
 					},
 					Engine.ignore({}),
 				),
+				Engine.watch(
+					Engine.const(["tests/fixtures/sample.txt"]),
+					|paths| [Files.watch_paths({ paths, debounce_ms: 50 })],
+					Engine.react(
+						|_, res| match res {
+							Ok({ path, kind }) => {
+								label = match kind {
+									Modified => "modified"
+									Removed => "removed"
+								}
+								[cells.watch_event.set("${label}:${path}")]
+							}
+							Err(err) => [cells.watch_event.set("err:${Str.inspect(err)}")]
+						},
+					),
+				),
+				Engine.watch(
+					Engine.const({}),
+					|_| [Clipboard.write_html({ html: "<b>auto</b>", text: "auto" })],
+					Engine.react(
+						|_, res| match res {
+							Ok({}) => [cells.copy_html_auto.set("ok")]
+							Err(err) => [cells.copy_html_auto.set("err:${Str.inspect(err)}")]
+						},
+					),
+				),
+				Engine.watch(
+					cells.copy_html_ask_seq.signal().map2(cells.copy_html_ask_action.signal(), |seq, act| (seq, act)),
+					|(_, act)| match act {
+						IdleHtmlAsk => []
+						AskNoGesture => [Clipboard.write_html({ html: "<b>hi</b>", text: "hi" })]
+						AskTooLarge => {
+							half = Str.repeat("a", 4_194_305)
+							[Clipboard.write_html({ html: half, text: half })]
+						}
+					},
+					Engine.react(
+						|_, res| match res {
+							Ok({}) => [cells.copy_html_ask.set("ok")]
+							Err(err) => [cells.copy_html_ask.set("err:${Str.inspect(err)}")]
+						},
+					),
+				),
+				Engine.watch(
+					cells.folder_req.signal(),
+					|FolderTraverseReq.({ target, .. })| match target {
+						NoFolderTarget => []
+						FolderTarget(folder) => [folder.entries({})]
+					},
+					Engine.react(
+						|_, res| match res {
+							Ok({ children, .. }) => [cells.folder_entries.set("entries=${children.len().to_str()}")]
+							Err(err) => [cells.folder_entries.set("entries=err:${Str.inspect(err)}")]
+						},
+					),
+				),
+				Engine.watch(
+					cells.folder_req.signal(),
+					|FolderTraverseReq.({ target, .. })| match target {
+						NoFolderTarget => []
+						FolderTarget(folder) => [folder.subdirectories({})]
+					},
+					Engine.react(
+						|_, res| match res {
+							Ok({ folders, .. }) => [cells.folder_subdirs.set("subdirs=${Str.join_with(folders.map(|f| f.name()), ",")}")]
+							Err(err) => [cells.folder_subdirs.set("subdirs=err:${Str.inspect(err)}")]
+						},
+					),
+				),
+				Engine.watch(
+					cells.folder_req.signal(),
+					|FolderTraverseReq.({ target, .. })| match target {
+						NoFolderTarget => []
+						FolderTarget(folder) => [folder.walk({})]
+					},
+					Engine.react(
+						|_, res| match res {
+							Ok({ entries, .. }) => {
+								formatted = entries.map(
+									|entry| {
+										k = match entry.kind {
+											File => "File"
+											Folder => "Folder"
+										}
+										"${entry.path}:${k}:${entry.size.to_str()}"
+									},
+								)
+								[cells.folder_walk.set("walk=${Str.join_with(formatted, ",")}")]
+							}
+							Err(err) => [cells.folder_walk.set("walk=err:${Str.inspect(err)}")]
+						},
+					),
+				),
+				Engine.watch(
+					cells.save_write_req.signal(),
+					|SaveTargetWriteReq.({ target, .. })| match target {
+						NoSaveTarget => []
+						SaveTarget(save_target) => [save_target.write(Text("zip-payload"))]
+					},
+					Engine.react(
+						|_, res| match res {
+							Ok({ name, bytes_written, .. }) => [cells.save_result.set("saved:${name}:${bytes_written.to_str()}")]
+							Err(err) => [cells.save_result.set("err:${Str.inspect(err)}")]
+						},
+					),
+				),
+				Engine.watch(
+					cells.verify_absent_req.signal(),
+					|VerifyAbsentReq.({ path, .. })| if (path.is_empty()) [] else [Files.open_file_at(path)],
+					Engine.react(
+						|_, res| match res {
+							Err(NotFound) => [cells.save_result.update(|cur| "${cur}:absent")]
+							_ => [cells.save_result.update(|cur| "${cur}:unexpected")]
+						},
+					),
+				),
 				labelled_text("boot-url", cells.boot_url.signal()),
 				labelled_text("boot-files", cells.boot_files.signal()),
 				labelled_text("warm-url", cells.warm_url.signal()),
@@ -251,6 +414,19 @@ view = || {
 				labelled_text("toast-status", cells.toast_status.signal()),
 				labelled_text("toast-event", cells.toast_event.signal()),
 				labelled_text("print-result", cells.print_result.signal()),
+				labelled_text("copy-html-result", cells.copy_html_result.signal()),
+				labelled_text("copy-html-auto", cells.copy_html_auto.signal()),
+				labelled_text("copy-html-ask", cells.copy_html_ask.signal()),
+				labelled_text("watch-event", cells.watch_event.signal()),
+				labelled_text(
+					"folder-traverse",
+					{
+						e: cells.folder_entries.signal(),
+						s: cells.folder_subdirs.signal(),
+						w: cells.folder_walk.signal(),
+					}.Engine.Signal.map(|{ e, s, w }| "${e};${s};${w}"),
+				),
+				labelled_text("save-result", cells.save_result.signal()),
 				Engine.element(
 					"prim-box",
 					[
@@ -306,6 +482,92 @@ view = || {
 							},
 						),
 					],
+				),
+				Ui.hstack(
+					{ spacing: 6 },
+					[
+						Ui.copy_html_button(
+							"Copy Html",
+							{
+								html: Engine.const("<table><tr><td>Col1</td><td>Col2</td></tr></table>"),
+								text: Engine.const("Col1\tCol2"),
+								on_result: Engine.handle(|res| [cells.copy_html_result.set(Str.inspect(res))]),
+							},
+						),
+						Ui.button(
+							"Html No Gesture",
+							{
+								on_press: Engine.handle(|_| [cells.copy_html_ask_seq.update(|n| n + 1), cells.copy_html_ask_action.set(AskNoGesture)]),
+							},
+						),
+						Ui.button(
+							"Html Too Large",
+							{
+								on_press: Engine.handle(|_| [cells.copy_html_ask_seq.update(|n| n + 1), cells.copy_html_ask_action.set(AskTooLarge)]),
+							},
+						),
+						Ui.folder_button(
+							"Inspect Folder",
+							{
+								on_folder: Engine.handle(
+									|sel| match sel {
+										FolderChosen(folder) => [
+											cells.folder_req.update(|prev| FolderTraverseReq.{ seq: prev.seq + 1, target: FolderTarget(folder) }),
+										]
+										FolderRefused(_) => [cells.folder_entries.set("refused")]
+									},
+								),
+							},
+						),
+						Ui.save_file_button(
+							"Save Export",
+							{
+								suggested_name: Engine.const("export.zip"),
+								filters: [{ label: "Zip Archive", extensions: ["zip"] }],
+								default_extension: Extension("zip"),
+								on_save: Engine.handle(
+									|sel| match sel {
+										SaveTargetChosen(target) =>
+											if target.path().ends_with("blocked.zip") {
+												[
+													cells.save_result.set("rejected:${target.name()}"),
+													cells.verify_absent_req.update(|prev| VerifyAbsentReq.{ seq: prev.seq + 1, name: target.name(), path: target.path() }),
+												]
+											} else {
+												[cells.save_write_req.update(|prev| SaveTargetWriteReq.{ seq: prev.seq + 1, target: SaveTarget(target) })]
+											}
+										SaveTargetCancelled => [cells.save_result.set("cancelled")]
+										SaveTargetRefused(err) => [cells.save_result.set("refused:${Str.inspect(err)}")]
+									},
+								),
+							},
+						),
+					],
+				),
+				Ui.tree_view(
+					{
+						label: Engine.const("Project Tree"),
+						selected: cells.tree_selected.signal(),
+						on_select: Engine.handle(|sel| [cells.tree_selected.set(sel)]),
+						on_expand: Engine.handle(
+							|{ key, expansion }| [
+								cells.tree_expanded.update(
+									|set| match expansion {
+										Expanded => set.insert(key)
+										Collapsed => set.remove(key)
+									},
+								),
+							],
+						),
+						visible_rows: 2,
+					},
+					Ui.tree_nodes(
+						Engine.const([
+							{ key: "active", label: "Active Node", parent: Root, tone: Primary },
+							{ key: "archived", label: "Archived Node", parent: Root, tone: Secondary },
+						]),
+						cells.tree_expanded.signal(),
+					),
 				),
 			],
 		),

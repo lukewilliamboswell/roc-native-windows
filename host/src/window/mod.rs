@@ -872,6 +872,34 @@ impl App {
                         )? {
                             self.queue_dialog(dialog)?;
                         }
+                    } else if kind == crate::effects::PICK_SAVE_TARGET_KIND {
+                        let owner = self
+                            .surface
+                            .handle(self.surface.selected())
+                            .or_else(|| self.surface.legacy_handle())
+                            .unwrap_or(null_mut());
+                        if let Some(dialog) = self.effects.prepare_pick_save_target(
+                            id,
+                            owner,
+                            self.user_gesture_depth > 0,
+                            &handles,
+                            &mut body,
+                        )? {
+                            self.queue_dialog(dialog)?;
+                        }
+                    } else if kind == crate::clipboard::KIND_WRITE_HTML {
+                        let owner = self
+                            .surface
+                            .handle(self.surface.selected())
+                            .or_else(|| self.surface.legacy_handle())
+                            .unwrap_or(null_mut());
+                        self.effects.write_clipboard_html(
+                            id,
+                            owner,
+                            self.user_gesture_depth > 0,
+                            &handles,
+                            &mut body,
+                        )?;
                     } else if kind == crate::effects::CANVAS_EXPORT_PNG_KIND {
                         if self.user_gesture_depth > 0 {
                             self.gesture_effect_ids.insert(id);
@@ -1801,6 +1829,27 @@ impl App {
         }
     }
 
+    fn find_scene_host_copy_html(
+        &self,
+        mut key: crate::wire::Key,
+    ) -> Option<(crate::wire::Key, String, String)> {
+        loop {
+            if !self.tree.contains(key) {
+                return None;
+            }
+            let node = self.tree.node(key);
+            if !matches!(&node.kind, crate::wire::Kind::Element(tag) if crate::scene::is_primitive_tag(tag))
+            {
+                return None;
+            }
+            if let Some(html) = node.attr("host-copy-html") {
+                let text = node.attr("host-copy-html-text").unwrap_or("").to_owned();
+                return Some((key, html.to_owned(), text));
+            }
+            key = self.tree.parent(key)?;
+        }
+    }
+
     fn find_scene_host_picker(
         &self,
         mut key: crate::wire::Key,
@@ -1817,6 +1866,7 @@ impl App {
             match node.attr("spec-kind") {
                 Some("file-button") => return Some((key, "file-button")),
                 Some("folder-button") => return Some((key, "folder-button")),
+                Some("save-file-button") => return Some((key, "save-file-button")),
                 _ => {}
             }
             key = self.tree.parent(key)?;
@@ -1895,6 +1945,25 @@ impl App {
             let report = self.copy_canvas_from_button(hwnd, &spec);
             return self.deliver_control_event(copy_key, "host-copy-result", report.into());
         }
+        if let Some((copy_key, html, text)) = self.find_scene_host_copy_html(key) {
+            let owner = self
+                .surface
+                .for_key(&self.tree, copy_key)
+                .unwrap_or_else(|| self.surface.selected());
+            if self.window_blocked(owner)
+                || self
+                    .surface
+                    .at(owner)
+                    .is_some_and(|s| s.spec_disabled(&self.tree, copy_key).unwrap_or(false))
+            {
+                return Ok(());
+            }
+            let Some(hwnd) = self.surface.handle(owner) else {
+                return Ok(());
+            };
+            let report = self.effects.copy_html_from_button(hwnd, &html, &text);
+            return self.deliver_control_event(copy_key, "host-copy-result", report.into());
+        }
         if let Some((copy_key, text)) = self.find_scene_host_copy(key) {
             let owner = self
                 .surface
@@ -1951,6 +2020,28 @@ impl App {
                         multiple,
                         filters,
                     })?;
+                } else if kind == "save-file-button" {
+                    let picker_node = self.tree.node(picker_key);
+                    let suggested_name =
+                        picker_node.attr("suggested-name").unwrap_or("").to_owned();
+                    let filters = picker_node
+                        .attr("filters")
+                        .map(crate::effects::parse_filters)
+                        .unwrap_or_default();
+                    let default_extension = picker_node
+                        .attr("default-extension")
+                        .filter(|ext| !ext.is_empty())
+                        .map(str::to_owned);
+                    if let Some(dialog) = self.effects.prepare_save_file_button(
+                        owner_hwnd,
+                        node,
+                        listener.handler,
+                        suggested_name,
+                        filters,
+                        default_extension,
+                    )? {
+                        self.queue_dialog(dialog)?;
+                    }
                 } else {
                     self.queue_dialog(crate::effects::ModalDialog::Folder {
                         owner: owner_hwnd,

@@ -20,7 +20,10 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
     FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
 };
-use windows_sys::Win32::Foundation::{ERROR_NO_MORE_FILES, RtlNtStatusToDosError, UNICODE_STRING};
+use windows_sys::Win32::Foundation::{
+    ERROR_LOCK_VIOLATION, ERROR_NO_MORE_FILES, ERROR_SHARING_VIOLATION, RtlNtStatusToDosError,
+    UNICODE_STRING,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -55,10 +58,30 @@ pub(super) struct OpenRequest {
     pub(super) rel_path: String,
 }
 
+pub(super) struct WalkRequest {
+    pub(super) folder: Arc<Folder>,
+    pub(super) max_entries: usize,
+    pub(super) max_depth: usize,
+}
+
+pub(super) struct WalkEntry {
+    pub(super) rel_path: String,
+    pub(super) name: String,
+    pub(super) is_dir: bool,
+    pub(super) size: u64,
+}
+
+const MAX_WALK_ENTRIES: usize = 16_384;
+const MAX_WALK_DEPTH: usize = 64;
+
 /// The error answer of `Folder.files`.
 pub(super) const FILES_ERROR: u16 = 41;
-/// The error answer of `Folder.children`.
+/// The error answer of `Folder.children` / `Folder.entries`.
 pub(super) const CHILDREN_ERROR: u16 = 52;
+/// The error answer of `Folder.subdirectories`.
+pub(super) const SUBDIRS_ERROR: u16 = 279;
+/// The error answer of `Folder.walk`.
+pub(super) const WALK_ERROR: u16 = 281;
 
 /// Why a folder listing produced no page: the code in a `FILES_ERROR` or
 /// `CHILDREN_ERROR` answer.
@@ -89,6 +112,8 @@ pub(super) enum OpenError {
     /// The host could not run the open: its work queue was full or the
     /// open ended without an answer.
     Refused = 5,
+    /// Windows reported a sharing or lock violation on the target file.
+    SharingViolation = 6,
     /// `Grants.files` was not registered.
     NotGranted = 253,
 }
@@ -148,6 +173,44 @@ pub(super) fn open_request(
     })
 }
 
+pub(super) fn walk_request(
+    handles: &[u64],
+    reader: &mut Reader<'_>,
+) -> Result<Option<WalkRequest>> {
+    if handles.len() != 1 {
+        return Err("folder walk expects one folder handle".into());
+    }
+    let start = reader.u64()?;
+    let len = reader.u64()?;
+    let max_entries = (reader.u32()? as usize).clamp(1, MAX_WALK_ENTRIES);
+    let max_depth = usize::from(reader.u16()?).clamp(1, MAX_WALK_DEPTH);
+    let folder = files::resolve(handles[0])
+        .ok()
+        .and_then(|entry| entry.folder);
+    Ok(if start == 0 && len == 0 {
+        folder.map(|folder| WalkRequest {
+            folder,
+            max_entries,
+            max_depth,
+        })
+    } else {
+        None
+    })
+}
+
+pub(super) fn walk_answer(entries: &[WalkEntry], flags: u8) -> Vec<u8> {
+    let mut body = Vec::with_capacity(5 + entries.len() * 32);
+    body.push(flags);
+    body.extend((entries.len() as u32).to_le_bytes());
+    for entry in entries {
+        super::put_string(&mut body, &entry.rel_path);
+        super::put_string(&mut body, &entry.name);
+        body.push(u8::from(entry.is_dir));
+        body.extend(entry.size.to_le_bytes());
+    }
+    service_answer(true, 280, 0, &body)
+}
+
 pub(super) fn answer_body(count: usize, flags: u8) -> Vec<u8> {
     let mut record = Vec::with_capacity(5);
     record.push(flags);
@@ -204,7 +267,7 @@ impl Folder {
     ) -> io::Result<(Vec<Entry>, u8)> {
         let limit = limit.clamp(1, MAX_RESULTS);
         let handle = self.0.lock().unwrap();
-        let (names, mut issues) = candidates(&handle, limit, after, false, stop)?;
+        let (names, mut issues) = candidates(&handle, limit, after, EntryFilter::FilesOnly, stop)?;
         let mut files = Vec::new();
         for (name, candidate) in names {
             check_cancelled(stop)?;
@@ -224,7 +287,8 @@ impl Folder {
     ) -> io::Result<(Vec<Entry>, Vec<u8>, u8)> {
         let limit = limit.clamp(1, MAX_RESULTS);
         let handle = self.0.lock().unwrap();
-        let (names, mut issues) = candidates(&handle, limit, after, true, stop)?;
+        let (names, mut issues) =
+            candidates(&handle, limit, after, EntryFilter::FilesAndDirs, stop)?;
         let mut entries = Vec::with_capacity(names.len());
         let mut kinds = Vec::with_capacity(names.len());
         for (name, candidate) in names {
@@ -248,6 +312,50 @@ impl Folder {
             }
         }
         Ok((entries, kinds, issues))
+    }
+
+    pub(super) fn list_subdirectories(
+        &self,
+        limit: usize,
+        after: &[u16],
+        stop: &AtomicBool,
+    ) -> io::Result<(Vec<Entry>, u8)> {
+        let limit = limit.clamp(1, MAX_RESULTS);
+        let handle = self.0.lock().unwrap();
+        let (names, mut issues) = candidates(&handle, limit, after, EntryFilter::DirsOnly, stop)?;
+        let mut folders = Vec::with_capacity(names.len());
+        for (name, candidate) in names {
+            check_cancelled(stop)?;
+            match open_child_dir(&handle, name, candidate.id) {
+                Ok(folder) => folders.push(folder),
+                Err(_) => issues |= 2,
+            }
+        }
+        Ok((folders, issues))
+    }
+
+    pub(super) fn walk(
+        &self,
+        max_entries: usize,
+        max_depth: usize,
+        stop: &AtomicBool,
+    ) -> io::Result<(Vec<WalkEntry>, u8)> {
+        let max_entries = max_entries.clamp(1, MAX_WALK_ENTRIES);
+        let max_depth = max_depth.clamp(1, MAX_WALK_DEPTH);
+        let handle = self.0.lock().unwrap();
+        let mut out = Vec::new();
+        let mut issues = 0u8;
+        walk_dir(
+            &handle,
+            "",
+            0,
+            max_depth,
+            max_entries,
+            &mut out,
+            &mut issues,
+            stop,
+        )?;
+        Ok((out, issues))
     }
 
     pub(super) fn open_subdirectory(
@@ -300,18 +408,106 @@ impl Folder {
     }
 }
 
+#[derive(Clone, Copy)]
+enum EntryFilter {
+    FilesOnly,
+    FilesAndDirs,
+    DirsOnly,
+}
+
+impl EntryFilter {
+    fn matches(self, is_dir: bool) -> bool {
+        match self {
+            Self::FilesOnly => !is_dir,
+            Self::FilesAndDirs => true,
+            Self::DirsOnly => is_dir,
+        }
+    }
+}
+
 struct Candidate {
     id: u64,
     is_dir: bool,
+    size: u64,
 }
 
 type Names = BTreeMap<Vec<u16>, Candidate>;
+
+#[allow(clippy::too_many_arguments)]
+fn walk_dir(
+    folder: &File,
+    prefix: &str,
+    depth: usize,
+    max_depth: usize,
+    max_entries: usize,
+    out: &mut Vec<WalkEntry>,
+    issues: &mut u8,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    check_cancelled(stop)?;
+    let (names, scan_issues) = candidates(
+        folder,
+        MAX_WALK_ENTRIES,
+        &[],
+        EntryFilter::FilesAndDirs,
+        stop,
+    )?;
+    *issues |= scan_issues;
+    for (name_utf16, candidate) in names {
+        check_cancelled(stop)?;
+        if out.len() >= max_entries {
+            *issues |= 1;
+            return Ok(());
+        }
+        let Ok(leaf) = validate_enumerated_leaf(&name_utf16) else {
+            *issues |= 2;
+            continue;
+        };
+        let name = leaf.to_string_lossy().into_owned();
+        let rel_path = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        out.push(WalkEntry {
+            rel_path: rel_path.clone(),
+            name,
+            is_dir: candidate.is_dir,
+            size: if candidate.is_dir { 0 } else { candidate.size },
+        });
+        if candidate.is_dir && depth + 1 < max_depth {
+            if out.len() >= max_entries {
+                *issues |= 1;
+                return Ok(());
+            }
+            match open_relative_dir(folder, name_utf16, false, candidate.id) {
+                Ok(child_dir) => {
+                    walk_dir(
+                        &child_dir,
+                        &rel_path,
+                        depth + 1,
+                        max_depth,
+                        max_entries,
+                        out,
+                        issues,
+                        stop,
+                    )?;
+                    if *issues & 1 != 0 && out.len() >= max_entries {
+                        return Ok(());
+                    }
+                }
+                Err(_) => *issues |= 2,
+            }
+        }
+    }
+    Ok(())
+}
 
 fn candidates(
     folder: &File,
     limit: usize,
     after: &[u16],
-    include_dirs: bool,
+    filter: EntryFilter,
     stop: &AtomicBool,
 ) -> io::Result<(Names, u8)> {
     let mut buffer = [0u64; 4096];
@@ -355,12 +551,13 @@ fn candidates(
                     issues |= 2;
                 } else {
                     let is_dir = item.attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
-                    if !is_dir || include_dirs {
+                    if filter.matches(is_dir) {
                         names.insert(
                             item.name,
                             Candidate {
                                 id: item.id,
                                 is_dir,
+                                size: item.size,
                             },
                         );
                         if names.len() > limit {
@@ -387,6 +584,7 @@ struct DirectoryItem {
     next: usize,
     attributes: u32,
     id: u64,
+    size: u64,
     name: Vec<u16>,
 }
 
@@ -413,11 +611,14 @@ fn directory_item(bytes: &[u8]) -> io::Result<DirectoryItem> {
         .map(|&pair| u16::from_le_bytes(pair))
         .collect();
     let id_at = offset_of!(Info, FileId);
+    let size_at = offset_of!(Info, EndOfFile);
+    let end_of_file = i64::from_le_bytes(header[size_at..size_at + 8].try_into().unwrap());
     Ok(DirectoryItem {
         next,
         name,
         attributes: word(offset_of!(Info, FileAttributes)),
         id: u64::from_le_bytes(header[id_at..id_at + 8].try_into().unwrap()),
+        size: end_of_file.max(0) as u64,
     })
 }
 
@@ -616,6 +817,9 @@ fn nt_open_relative(
 fn nt_open_error(status: i32) -> OpenError {
     // SAFETY: Convert the NTSTATUS returned by NtCreateFile.
     let code = unsafe { RtlNtStatusToDosError(status) };
+    if code == ERROR_SHARING_VIOLATION || code == ERROR_LOCK_VIOLATION {
+        return OpenError::SharingViolation;
+    }
     match io::Error::from_raw_os_error(code as i32).kind() {
         io::ErrorKind::NotFound => OpenError::NotFound,
         _ => OpenError::Unavailable,
@@ -1000,5 +1204,65 @@ mod tests {
         );
 
         files::discard_entries(tokens);
+    }
+
+    #[test]
+    fn subdirectories_walk_and_sharing_violation_behave_cleanly() {
+        let root = Scratch::new("walk-subdirs");
+        std::fs::create_dir_all(root.0.join("alpha").join("nested")).unwrap();
+        std::fs::create_dir_all(root.0.join("beta")).unwrap();
+        std::fs::write(root.0.join("root.csv"), "1,2,3").unwrap();
+        std::fs::write(root.0.join("alpha").join("a.txt"), "hi").unwrap();
+        std::fs::write(root.0.join("alpha").join("nested").join("deep.bin"), "abcd").unwrap();
+
+        let folder = Folder::open(&root.0).unwrap();
+        let stop = AtomicBool::new(false);
+
+        let (subdirs, sub_flags) = folder.list_subdirectories(16, &[], &stop).unwrap();
+        assert_eq!(sub_flags, 0);
+        let subdir_names: Vec<&str> = subdirs.iter().map(|e| e.name()).collect();
+        assert_eq!(subdir_names, vec!["alpha", "beta"]);
+
+        let (walked, walk_flags) = folder.walk(64, 8, &stop).unwrap();
+        assert_eq!(walk_flags, 0);
+        let summary: Vec<(&str, bool, u64)> = walked
+            .iter()
+            .map(|e| (e.rel_path.as_str(), e.is_dir, e.size))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("alpha", true, 0),
+                ("alpha/a.txt", false, 2),
+                ("alpha/nested", true, 0),
+                ("alpha/nested/deep.bin", false, 4),
+                ("beta", true, 0),
+                ("root.csv", false, 5),
+            ]
+        );
+
+        // Depth limit 1 returns immediate entries only.
+        let (shallow, _) = folder.walk(64, 1, &stop).unwrap();
+        assert_eq!(shallow.len(), 3);
+
+        // Entry limit caps cleanly with limit_reached flag (1).
+        let (capped, cap_flags) = folder.walk(2, 8, &stop).unwrap();
+        assert_eq!(capped.len(), 2);
+        assert_ne!(cap_flags & 1, 0);
+
+        // Exclusively locked file returns SharingViolation.
+        let locked_path = root.0.join("locked.xlsx");
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(&locked_path)
+            .unwrap();
+        assert_eq!(
+            folder.open_file("locked.xlsx", &stop).err(),
+            Some(OpenError::SharingViolation)
+        );
     }
 }

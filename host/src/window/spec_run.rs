@@ -1074,6 +1074,20 @@ impl App {
                 expect(spec.clipboard_writes, number(count)?)?;
                 expect(spec.clipboard_text.as_str(), *text)
             }
+            ("expect-clipboard-html", [count, html, text]) => {
+                let spec = self.effects.spec()?;
+                expect(spec.clipboard_html_writes, number(count)?)?;
+                expect(spec.clipboard_html.as_str(), *html)?;
+                expect(spec.clipboard_text.as_str(), *text)
+            }
+            ("file-changed", [path]) => {
+                self.effects.simulate_file_watch(path, 0)?;
+                self.poll()
+            }
+            ("file-removed", [path]) => {
+                self.effects.simulate_file_watch(path, 1)?;
+                self.poll()
+            }
             ("stub-http", [url, status, body, count, headers @ ..]) => {
                 let count: usize = number(count)?;
                 if count.checked_mul(2) != Some(headers.len()) {
@@ -1701,7 +1715,7 @@ impl App {
                         self.enter(surface.handle, None)?;
                         Ok(())
                     }
-                    Some("button" | "file-button" | "folder-button") => {
+                    Some("button" | "file-button" | "folder-button" | "save-file-button") => {
                         let target =
                             crate::view::spec_scene_click_target(&self.tree, key).unwrap_or(key);
                         self.invoke_scene_click(target)
@@ -2516,6 +2530,7 @@ impl App {
                                     | "button"
                                     | "file-button"
                                     | "folder-button"
+                                    | "save-file-button"
                                     | "file-drop-target"
                                     | "split-pane"
                                     | "scroll-view"

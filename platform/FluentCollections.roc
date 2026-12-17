@@ -124,13 +124,14 @@ FluentCollections := [].{
 	## One node of a flat tree description: siblings keep list order.
 	TreeEntry : { key : Str, parent : TreeParent, expanded : Bool }
 
-	## One item rendered by `tree_view`: flat key/parent/expanded plus label and optional icon.
+	## One item rendered by `tree_view`: flat key/parent/expanded plus label, optional icon, and text tone.
 	TreeItem := {
 		key : Str,
 		label : Str,
 		parent : TreeParent,
 		expanded : Bool ?? Bool.False,
 		icon : Str ?? "",
+		tone : SemanticTone ?? Primary,
 	}.{
 		is_eq : _
 	}
@@ -837,7 +838,7 @@ FluentCollections := [].{
 							"prim-text",
 							[
 								Engine.attr("text-style", "body"),
-								Engine.attr("color", "@text.primary"),
+								Engine.attr_s("color", entry_sig.map(|e| tone_token(e.tone))),
 								Engine.attr("text-wrap", "ellipsis"),
 								Engine.attr("layout-grow", "1"),
 								Engine.attr("layout-min-w", "0"),
@@ -2105,7 +2106,7 @@ pill_fill_token = |tone, pres| match pres {
 	Plain | Heat1 | Heat2 | Heat3 | Heat4 | Heat5 | Heat6 => "#00000000"
 }
 
-FlatTreeRow : { row : FluentCollections.VisibleTreeRow, label : Str, icon : Str }
+FlatTreeRow : { row : FluentCollections.VisibleTreeRow, label : Str, icon : Str, tone : FluentCollections.SemanticTone }
 
 flatten_tree_items : List(FluentCollections.TreeItem) -> { visible : List(FlatTreeRow), expanded_keys : Str, all_keys : Str }
 flatten_tree_items = |items| {
@@ -2134,8 +2135,8 @@ flatten_tree_items = |items| {
 	visible = fresh_map(
 		visible_vrows,
 		|vrow| match $by_key.get(vrow.key) {
-			Ok(it) => { row: vrow, label: it.label, icon: it.icon }
-			Err(_) => { row: vrow, label: vrow.key, icon: "" }
+			Ok(it) => { row: vrow, label: it.label, icon: it.icon, tone: it.tone }
+			Err(_) => { row: vrow, label: vrow.key, icon: "", tone: Primary }
 		},
 	)
 	{
