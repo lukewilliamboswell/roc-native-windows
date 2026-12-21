@@ -1281,10 +1281,11 @@ blueprint run bundle
 blueprint run release -- --packagers dist/msi 0.1.1 dist/platform/HASH.tar.zst "$RELEASE_BASE_URL" dist/release
 ----
 
-The output directory must be new. Every attachment includes the version.
-The CLI and platform bundle use underscores in the version so Roc can
-read URLs containing a dotted release tag. The examples ZIP, project
-downloads and two license files use the dotted version. The release CLI verifies
+The output directory must be new. The examples ZIP, project downloads and
+two license files include the dotted version in their names. The CLI and
+platform bundle names do not: the release tag in the URL path carries the
+version, and a stable name prefix lets package indexes treat all releases
+as one package. The release CLI verifies
 the selected project's download, `media-player-VERSION.bin` for Aurora or
 `counter-VERSION.bin` for `--simple`. Both projects use the installed tool.
 
@@ -1315,7 +1316,7 @@ The preview server uses Basic CLI's TCP support and binds to
 pass the matching loopback URL to the release task when staging the files.
 
 In another terminal, set `TOOL_BUNDLE` to the generated
-`windows-0_1_1-HASH.tar.zst` filename and use a fresh directory and cache
+`windows-HASH.tar.zst` filename and use a fresh directory and cache
 to check the first-user path.
 
 [source,sh]
