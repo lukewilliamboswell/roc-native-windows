@@ -115,7 +115,7 @@ safe_name = |name|
 		|byte| (byte >= 'A' and byte <= 'Z') or (byte >= 'a' and byte <= 'z') or (byte >= '0' and byte <= '9') or ['-', '_', '.'].contains(byte),
 	)
 
-expect request("GET /windows-0_1_0-HASH.tar.zst HTTP/1.1") == Ok({ head: Bool.False, name: "windows-0_1_0-HASH.tar.zst" })
+expect request("GET /windows-HASH.tar.zst HTTP/1.1") == Ok({ head: Bool.False, name: "windows-HASH.tar.zst" })
 expect request("HEAD / HTTP/1.0") == Ok({ head: Bool.True, name: "" })
 expect request("POST / HTTP/1.1") == Err(Method)
 expect ["GET /../LICENSE HTTP/1.1", "GET /%2e%2e HTTP/1.1", "GET /folder\\file HTTP/1.1"].all(|line| request(line) == Err(BadRequest))

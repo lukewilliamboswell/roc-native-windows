@@ -14,7 +14,7 @@ Install https://github.com/roc-lang/roc/releases/tag/0.1.0[Roc 0.1.0] as
 `roc`. On the
 https://github.com/lukewilliamboswell/roc-native-windows/releases[platform release page],
 choose the matching release and copy the link to the
-`windows-VERSION-HASH.tar.zst` CLI bundle. Keep the full URL, including
+`windows-HASH.tar.zst` CLI bundle. Keep the full URL, including
 the hash. In PowerShell, paste it at the prompt.
 
 [source,powershell]
@@ -89,7 +89,7 @@ roc run windows_next test --check
 Use `windows_next` in place of `windows` to keep using this CLI. It selects
 the MSI packager for that release. Existing apps keep the platform URL in
 `src/main.roc`. To upgrade an app, update its `pf: platform` declaration to
-the matching `roc-native-windows-VERSION-HASH.tar.zst` URL from the same
+the matching `roc-native-windows-HASH.tar.zst` URL from the same
 release and run `roc run windows_next test` on Windows. Keep the old URL
 in version control so you can test the previous combination again.
 

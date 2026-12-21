@@ -537,12 +537,11 @@ resolve = |source, version, assets, base_url, compiler, build_compiler| {
 		Ok(text) => parse_compiler_version(text)?
 		Err(SameCompiler) => roc_version
 	}
-	bundle_version = version.replace_each(".", "_")
 	var $text = source
 	for marker in unique(markers(source)).drop_if(|marker| metadata_markers.contains(marker)) {
 		name = match marker {
-			"{platform-url}" => unique_bundle(assets, "roc-native-windows-${bundle_version}-")?
-			"{cli-url}" => unique_bundle(assets, "windows-${bundle_version}-")?
+			"{platform-url}" => unique_bundle(assets, "roc-native-windows-")?
+			"{cli-url}" => unique_bundle(assets, "windows-")?
 			"{examples-url}" => "roc-windows-examples-${version}.zip"
 			"{checksums-url}" => "SHA256SUMS"
 			_ => return Err("Unknown release binding: ${marker}")
@@ -661,9 +660,9 @@ expect read_notes(note_source.drop_suffix("----\n"), "n", "0.0.1") == Err("n has
 expect markers("{a-url}{b-version}{-url}{c-url {d_url} {e-url}x") == ["{a-url}", "{b-version}", "{e-url}"]
 expect has_word("see include::x[]", "include::") and !has_word("seeinclude::x[]", "include::") and has_word("include::x", "include::")
 
-platform_fixture = "roc-native-windows-0_0_1-${Str.repeat("P", 43)}.tar.zst"
+platform_fixture = "roc-native-windows-${Str.repeat("P", 43)}.tar.zst"
 
-cli_fixture = "windows-0_0_1-${Str.repeat("C", 43)}.tar.zst"
+cli_fixture = "windows-${Str.repeat("C", 43)}.tar.zst"
 
 base_fixture = "https://example.test/releases/download/0.0.1"
 
@@ -674,7 +673,7 @@ expect {
 	rendered.contains("${base_fixture}/${platform_fixture}") and rendered.contains("${base_fixture}/${cli_fixture}") and rendered.contains("Built with nightly-2026-11-26-890d6c8.")
 }
 expect resolve("${note_source}{checksums-url}", "0.0.1", [platform_fixture, cli_fixture], base_fixture, "Roc compiler version 0.1.0", Err(SameCompiler)) == Err("Missing staged release asset: SHA256SUMS")
-expect resolve(note_source, "0.0.1", [platform_fixture, cli_fixture, cli_fixture.replace_each("C", "D")], base_fixture, "Roc compiler version 0.1.0", Err(SameCompiler)) == Err("Expected exactly one staged bundle with prefix 'windows-0_0_1-'")
+expect resolve(note_source, "0.0.1", [platform_fixture, cli_fixture, cli_fixture.replace_each("C", "D")], base_fixture, "Roc compiler version 0.1.0", Err(SameCompiler)) == Err("Expected exactly one staged bundle with prefix 'windows-'")
 
 # Removes renderer headings without touching code.
 prepared_fixture =
@@ -698,8 +697,8 @@ expect github_body("${prepared_fixture}```\n", "0.0.1").is_err()
 # Resolves a versioned Roc release and the nightly that built the platform.
 expect {
 	authored = "${Str.join_with(split_lines(template).drop_if(|line| line.trim_start().starts_with("//")), "\n").replace_each("<version>", "0.4.0")}\n"
-	platform_name = "roc-native-windows-0_4_0-${Str.repeat("P", 43)}.tar.zst"
-	cli = "windows-0_4_0-${Str.repeat("C", 43)}.tar.zst"
+	platform_name = "roc-native-windows-${Str.repeat("P", 43)}.tar.zst"
+	cli = "windows-${Str.repeat("C", 43)}.tar.zst"
 	base = "https://example.test/releases/download/0.4.0"
 	source = read_notes(authored, "n", "0.4.0") ?? ""
 	rendered = resolve(source, "0.4.0", [platform_name, cli, "roc-windows-examples-0.4.0.zip"], base, "0.1.0", Ok("Roc compiler version nightly-2026-11-26-890d6c8")) ?? ""

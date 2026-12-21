@@ -6,7 +6,7 @@ Build desktop apps for Windows x64 and ARM64 in Roc. [Roc Signals](https://githu
 
 These instructions apply to 0.5.0. For 0.4.0, follow its [published instructions](https://github.com/lukewilliamboswell/roc-native-windows/releases/tag/0.4.0).
 
-Install [Roc 0.1.0](https://github.com/roc-lang/roc/releases/tag/0.1.0) on Windows, macOS or Linux. From the [platform release](https://github.com/lukewilliamboswell/roc-native-windows/releases), copy the full URL of the `windows-VERSION-HASH.tar.zst` bundle. Paste it at the PowerShell prompt below.
+Install [Roc 0.1.0](https://github.com/roc-lang/roc/releases/tag/0.1.0) on Windows, macOS or Linux. From the [platform release](https://github.com/lukewilliamboswell/roc-native-windows/releases), copy the full URL of the `windows-HASH.tar.zst` bundle. Paste it at the PowerShell prompt below.
 
 ```powershell
 roc install windows (Read-Host 'Windows CLI bundle URL')

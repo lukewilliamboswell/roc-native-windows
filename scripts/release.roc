@@ -252,10 +252,11 @@ assemble! = |staging, version, base, archive, archive_name, out, packagers, loca
 	work = staging.display()
 	assets = "${work}/assets"
 	mkdir!(assets)?
-	# The release tag can already be a dotted version. Roc accepts one
-	# MAJOR.MINOR.PATCH occurrence before the content hash in a URL.
-	bundle_version = version.replace_each(".", "_")
-	platform_name = "roc-native-windows-${bundle_version}-${archive_name}"
+	# The release tag in the URL path already carries the version. Roc accepts
+	# one MAJOR.MINOR.PATCH occurrence before the content hash in a URL, and
+	# package indexes treat the text before the hash as the package identity,
+	# so the file names keep a stable prefix across releases.
+	platform_name = "roc-native-windows-${archive_name}"
 	copy!(archive, "${assets}/${platform_name}")?
 	packager_entries = if (packagers.is_empty()) built_packagers!(work, assets, base)? else pinned_packagers!(assets, base, version, packagers, local)?
 	copy!("LICENSE", "${assets}/LICENSE-${version}.txt")?
@@ -303,7 +304,7 @@ assemble! = |staging, version, base, archive, archive_name, out, packagers, loca
 		[hashed] => hashed
 		_ => return Err(ExpectedSingleCliBundle)
 	}
-	tool_name = "windows-${bundle_version}-${hashed_name}"
+	tool_name = "windows-${hashed_name}"
 	Path.rename!(Path.utf8("${assets}/${hashed_name}"), Path.utf8("${assets}/${tool_name}")) ? |error| RenameCliBundleFailed(Str.inspect(error))
 	Path.rename!(Path.utf8(assets), Path.utf8(out)) ? |error| PublishDirFailed({ kind: "release", detail: Str.inspect(error) })
 	Stdout.line!("Release assets staged in ${out} with URLs under ${base}.").map_err(|error| StdoutFailed(Str.inspect(error)))
