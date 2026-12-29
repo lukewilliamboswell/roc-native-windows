@@ -308,9 +308,9 @@ enum SubKind {
 }
 
 pub(in crate::effects) struct Watches {
-    subs: HashMap<u32, SubKind>,
-    incoming_send: mpsc::Sender<(u32, Vec<u8>)>,
-    incoming_recv: mpsc::Receiver<(u32, Vec<u8>)>,
+    subs: HashMap<u64, SubKind>,
+    incoming_send: mpsc::Sender<(u64, Vec<u8>)>,
+    incoming_recv: mpsc::Receiver<(u64, Vec<u8>)>,
 }
 
 impl Default for Watches {
@@ -327,7 +327,7 @@ impl Default for Watches {
 impl Watches {
     pub(in crate::effects) fn subscribe(
         &mut self,
-        id: u32,
+        id: u64,
         req: WatchRequest,
         simulated: bool,
     ) -> std::result::Result<(), u8> {
@@ -403,11 +403,11 @@ impl Watches {
         Ok(())
     }
 
-    pub(in crate::effects) fn cancel(&mut self, id: u32) -> bool {
+    pub(in crate::effects) fn cancel(&mut self, id: u64) -> bool {
         self.subs.remove(&id).is_some()
     }
 
-    pub(in crate::effects) fn poll(&mut self, answers: &mut Vec<(u32, Vec<u8>)>) {
+    pub(in crate::effects) fn poll(&mut self, answers: &mut Vec<(u64, Vec<u8>)>) {
         while let Ok((id, payload)) = self.incoming_recv.try_recv() {
             if self.subs.contains_key(&id) {
                 answers.push((id, payload));
@@ -419,7 +419,7 @@ impl Watches {
         &self,
         raw_path: &str,
         kind: u8,
-        answers: &mut Vec<(u32, Vec<u8>)>,
+        answers: &mut Vec<(u64, Vec<u8>)>,
     ) -> crate::Result<()> {
         let normalized = bookmarks::validate_path(raw_path, true)
             .map_err(|_| format!("invalid simulated watch path {raw_path:?}"))?;
@@ -438,12 +438,12 @@ impl Watches {
 }
 
 fn run_watch_loop(
-    sub_id: u32,
+    sub_id: u64,
     mut dirs: Vec<DirWatcher>,
     debounce: Duration,
     stopped: Arc<AtomicBool>,
     iocp: Arc<HandleGuard>,
-    sender: mpsc::Sender<(u32, Vec<u8>)>,
+    sender: mpsc::Sender<(u64, Vec<u8>)>,
 ) {
     // Keyed by `(dir_idx, target_idx)` -> debounce fire deadline.
     let mut pending_debounce = HashMap::<(usize, usize), Instant>::new();

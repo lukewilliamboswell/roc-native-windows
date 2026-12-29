@@ -15,10 +15,11 @@ platform ""
 	}
 	exposes [Advanced, Audio, Canvas, Charts, Clipboard, Cmd, Dashboard, Diagrams, Engine, Evidence, Files, Format, Forms, GeoMap, Grants, Hid, Notifications, Plots, Print, Pty, Reports, Serial, SingleInstance, Sqlite, System, SystemFacts, Tcp, Telemetry, Tray, Ui, Video, Viz, Worker]
 	packages {
-		engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.10.0/engine-DEgjeYswFwzf74NtPnnwgoTVc2rToDkrsjxUhHRS5nAF.tar.zst",
+		engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.11.0/engine-8VU7TTHm1Q4G4MsnVS2ZKHidEghvXSqzPVj4VHMB8gCC.tar.zst",
 		layout: "https://github.com/lukewilliamboswell/roc-graph-layout/releases/download/0.4.0/layout-21Hp5xxSFLU3WN25NxREEzxZ8JHqEBTt9j3VNRJkLCL4.tar.zst",
 	}
 	provides {
+		"roc_engine_answer": answer_for_host,
 		"roc_engine_ask": ask_for_host!,
 		"roc_engine_drop": drop_for_host,
 		"roc_engine_event": event_for_host,
@@ -165,9 +166,39 @@ import WorkerRuntime
 ## by the host and passed back into the next call for reuse).
 Step : { cmds : List(U8), state : Handle, work : List(U8) }
 
-## The host keeps the boxed engine state between calls. It passes the box
-## back to Roc without reading its contents.
-Handle : Box(EngineHost.App(Store))
+## The host owns one opaque box containing the store as plain Roc data and
+## the site tree beside it. The host neither inspects nor shares either part.
+Handle : Box({ store : Store, sites : Box(Iter(EngineHost.Sites(Store))) })
+
+## The handle over the state the host keeps until its next call.
+hold : EngineHost.App(Store) -> Handle
+hold = |engine| {
+	(store, sites) = EngineHost.split(engine)
+	Box.box({
+		store,
+		sites: Box.box(
+			Iter.custom(
+				Some(sites),
+				Ok(1),
+				|seed|
+					match seed {
+						Some(state) => Ok((state, None))
+						None => Err(NoMore)
+					},
+			),
+		),
+	})
+}
+
+## The state a handle holds; the host passes each handle back once.
+release : Handle -> EngineHost.App(Store)
+release = |handle| {
+	{ store, sites } = Box.unbox(handle)
+	match Box.unbox(sites).next() {
+		One({ item, rest: _ }) => EngineHost.join(store, item)
+		_ => crash "internal: the host passed an engine handle whose state was already taken"
+	}
+}
 
 ## The wire protocol version the engine speaks.
 version_for_host : () -> U32
@@ -190,23 +221,31 @@ register_for_host! = || GrantHost.run_all!(grants)
 init_for_host! : List(U8), List(Box(U64)) => Step
 init_for_host! = |boot, launch_handles| {
 	(state, cmds, work) = ProgramCore.init_with_handles(main, boot, launch_handles)
-	{ cmds, state: Box.box(state), work }
+	{ cmds, state: hold(state), work }
 }
 
 ## Route an event (node id, handler number, payload bytes) through one
 ## turn, reusing the previous call's command and work buffers.
 event_for_host : Handle, List(U8), List(U8), U32, U32, List(U8) -> Step
 event_for_host = |boxed, buf, wbuf, node, handler, payload| {
-	(next, cmds, work) = ((ProgramCore.driver(main)).event)(Box.unbox(boxed), buf, wbuf, node, handler, payload)
-	{ cmds, state: Box.box(next), work }
+	(next, cmds, work) = EngineHost.deliver_event(release(boxed), buf, wbuf, node, handler, payload)
+	{ cmds, state: hold(next), work }
 }
 
-## Route a handle-bearing event or service result (node id, handler number,
-## record bytes, and staged handles) through one turn.
+## Route a handle-bearing UI event (node id, handler number, record bytes,
+## and staged handles) through one turn.
 files_for_host : Handle, List(U8), List(U8), U32, U32, List(U8), List(Box(U64)) -> Step
 files_for_host = |boxed, buf, wbuf, node, handler, record, blobs| {
-	(next, cmds, work) = ((ProgramCore.driver(main)).handles)(Box.unbox(boxed), buf, wbuf, node, handler, record, blobs)
-	{ cmds, state: Box.box(next), work }
+	(next, cmds, work) = EngineHost.deliver_handles(release(boxed), buf, wbuf, node, handler, record, blobs)
+	{ cmds, state: hold(next), work }
+}
+
+## Route a service answer (64-bit request id, record bytes, and staged
+## handles) through one turn.
+answer_for_host : Handle, List(U8), List(U8), U64, List(U8), List(Box(U64)) -> Step
+answer_for_host = |boxed, buf, wbuf, id, record, blobs| {
+	(next, cmds, work) = ProgramCore.deliver_answer(main, release(boxed), buf, wbuf, { id, record, handles: blobs })
+	{ cmds, state: hold(next), work }
 }
 
 ## A worker instance's job: run the task named in the payload (`name:str

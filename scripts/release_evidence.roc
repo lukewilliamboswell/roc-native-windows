@@ -81,15 +81,15 @@ roc_dependencies = [
 	{ name: "roc-zip", owner: "lukewilliamboswell", release: "0.3.0-rc4", revision: "302ff68787c69a0b5b2913436687fc77686e434c", license: "Apache-2.0" },
 	{ name: "roc-crc32", owner: "niclas-ahden", release: "2.0.1", revision: "4c358f787ad3ba5fdb85f312a77f12ed26ed7076", license: "Apache-2.0" },
 	{ name: "roc-deflate", owner: "lukewilliamboswell", release: "0.6.0-rc1", revision: "8a2d340925b81844e446088b4be83a75a0b7d554", license: "Apache-2.0" },
-	{ name: "roc-signals", owner: "lukewilliamboswell", release: "0.10.0", revision: "7c3d662a84f5608df64a3dc34a526e0515595037", license: "UPL-1.0" },
+	{ name: "roc-signals", owner: "lukewilliamboswell", release: "0.11.0", revision: "234cfa8181be121d986c0afdae17f6e5e83f42c0", license: "UPL-1.0" },
 	{ name: "roc-ansi", owner: "lukewilliamboswell", release: "0.13.3", revision: "31a6c97b1647c7785eb71d1f2bd6e6096c7b714e", license: "UPL-1.0" },
 	{ name: "path", owner: "roc-lang", release: "4.0.0", revision: "87577de0197ccb1bcf52df79723010fa53021382", license: "UPL-1.0" },
 	{ name: "roc-star", owner: "lukewilliamboswell", release: "0.10.0", revision: "7d2971f0758431ee97de7e5708a84e065d3fabe8", license: "MIT" },
 	{ name: "rocsat", owner: "lukewilliamboswell", release: "0.0.2", revision: "136a723eb3336bc0ebecad4a1667c73bb8d17ea2", license: "Apache-2.0" },
 	{ name: "roc-fuzz", owner: "lukewilliamboswell", release: "0.7.0", revision: "df47430d5bb06f6155019569d251fcea59d625d7", license: "UPL-1.0" },
 	{ name: "roc-graph-layout", owner: "lukewilliamboswell", release: "0.4.0", revision: "3bc37fd6b9209090c5c5d28f4b816e5835e12f40", license: "UPL-1.0" },
-	{ name: "roc-cbor", owner: "lukewilliamboswell", release: "0.6.3", revision: "9873532fdd188b587d7583365581c519fc65e28e", license: "UPL-1.0" },
-	{ name: "roc-parser", owner: "lukewilliamboswell", release: "6.0.0-rc.5", revision: "5683b36cfd959e617855719b41db29fdb5f414a1", license: "UPL-1.0" },
+	{ name: "roc-cbor", owner: "lukewilliamboswell", release: "0.6.4-rc.1", revision: "fbf9e95248caeccea11136286d9abe50c5603ec1", license: "UPL-1.0" },
+	{ name: "roc-parser", owner: "lukewilliamboswell", release: "8.0.0", revision: "75257b2d3e74931fc372def112544a6fb197f1c0", license: "UPL-1.0" },
 	{ name: "unicode", owner: "roc-lang", release: "4.3.3", revision: "6a230bf2a9a8d327e2160e000e84651363a923ce", license: "UPL-1.0" },
 ]
 

@@ -23,7 +23,7 @@ pub(crate) enum Status {
 }
 
 struct Entry {
-    id: u32,
+    id: u64,
     time: u64,
     kind: Kind,
     status: Status,
@@ -34,12 +34,12 @@ pub(crate) struct Simulated {
     pub(crate) now: i64,
     pub(crate) mono: u64,
     effects: Vec<Entry>,
-    random: Vec<(u32, u64, Status)>,
+    random: Vec<(u64, u64, Status)>,
     staged: Option<(String, Vec<u8>)>,
 }
 
 impl Simulated {
-    pub(crate) fn hold(&mut self, id: u32, kind: Kind) {
+    pub(crate) fn hold(&mut self, id: u64, kind: Kind) {
         self.effects.push(Entry {
             id,
             time: self.mono,
@@ -48,7 +48,7 @@ impl Simulated {
         });
     }
 
-    pub(crate) fn cancel(&mut self, id: u32) {
+    pub(crate) fn cancel(&mut self, id: u64) {
         if let Some((_, _, status)) = self
             .random
             .iter_mut()
@@ -67,7 +67,7 @@ impl Simulated {
         }
     }
 
-    pub(crate) fn hold_random(&mut self, id: u32, count: u64) {
+    pub(crate) fn hold_random(&mut self, id: u64, count: u64) {
         self.random.push((id, count, Status::Pending));
     }
 
@@ -75,7 +75,7 @@ impl Simulated {
         &mut self,
         number: usize,
         reply: std::result::Result<Vec<u8>, u8>,
-    ) -> Result<(u32, Vec<u8>)> {
+    ) -> Result<(u64, Vec<u8>)> {
         let (id, count, status) = self
             .random
             .get_mut(index(number)?)
@@ -109,7 +109,7 @@ impl Simulated {
         Ok(())
     }
 
-    pub(crate) fn run(&mut self, number: usize) -> Result<(u32, Vec<u8>)> {
+    pub(crate) fn run(&mut self, number: usize) -> Result<(u64, Vec<u8>)> {
         let entry = self
             .effects
             .get_mut(index(number)?)
@@ -151,7 +151,7 @@ impl Simulated {
 
     /// Collect one pump turn's completions before delivering any of them.
     /// Timers created by those deliveries belong to a later turn.
-    pub(crate) fn take_due_timers(&mut self) -> Vec<(u32, Vec<u8>)> {
+    pub(crate) fn take_due_timers(&mut self) -> Vec<(u64, Vec<u8>)> {
         let mut replies = Vec::new();
         for entry in &mut self.effects {
             if let Kind::Timer(delay) = entry.kind
@@ -165,7 +165,7 @@ impl Simulated {
         replies
     }
 
-    pub(crate) fn tick_interval(&self, number: usize) -> Option<(u32, Vec<u8>)> {
+    pub(crate) fn tick_interval(&self, number: usize) -> Option<(u64, Vec<u8>)> {
         let entry = self.effects.get(number.checked_sub(1)?)?;
         (entry.status == Status::Pending && matches!(entry.kind, Kind::Interval(_)))
             .then(|| (entry.id, tick(self.now, true)))
@@ -195,7 +195,7 @@ impl Simulated {
         crate::spec::io::publish_clocks(self.now, self.mono);
     }
 
-    pub(crate) fn next_timeout(&mut self) -> Option<u32> {
+    pub(crate) fn next_timeout(&mut self) -> Option<u64> {
         let entry = self.effects.iter_mut().find(|entry| {
             entry.status == Status::Pending
                 && matches!(&entry.kind, Kind::Http(req) if req.timeout != 0 &&

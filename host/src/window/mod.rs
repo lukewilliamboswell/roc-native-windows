@@ -159,6 +159,16 @@ fn decode_scene_scroll_command(body: &mut Reader<'_>) -> Result<crate::scene::Sc
     }
 }
 
+/// A posted service request held by opcode 34 (`SERVICE_WAIT`) until opcode 35
+/// (`SERVICE_SEND`) starts it or opcode 36 (`SERVICE_DROP`) forgets it.
+struct WaitingService {
+    kind: u16,
+    progress_ms: u32,
+    handles: Vec<u64>,
+    body: Vec<u8>,
+    user_gesture: bool,
+}
+
 struct App {
     executor: TurnExecutor,
     tree: Tree,
@@ -198,7 +208,10 @@ struct App {
     /// One-shot compute/export effect IDs started inside a user gesture turn
     /// (such as `Canvas.export_png` or worker jobs) whose completion turn
     /// inherits transient user-gesture authority for chained saves.
-    gesture_effect_ids: HashSet<u32>,
+    gesture_effect_ids: HashSet<u64>,
+    /// Posted service requests held by `SERVICE_WAIT` (opcode 34) awaiting
+    /// `SERVICE_SEND` (opcode 35) or `SERVICE_DROP` (opcode 36).
+    waiting_services: HashMap<u64, WaitingService>,
     pump_armed: bool,
     idle_ticks: u8,
     /// Names disproportionate syncs in a running app; see `sentry_enabled`.
@@ -288,6 +301,7 @@ impl App {
             unsynced: false,
             user_gesture_depth: 0,
             gesture_effect_ids: HashSet::new(),
+            waiting_services: HashMap::new(),
             pump_armed: true,
             idle_ticks: 0,
             sentry: sentry_enabled(driven).then(Sentry::default),
@@ -478,8 +492,7 @@ impl App {
         let turn_start_focus = self.dirty.focus_counter();
         let inherited_gesture = matches!(
             &queued.event,
-            Event::Turn { node, handler, .. }
-                if *node == EFFECT_NODE && self.gesture_effect_ids.remove(handler)
+            Event::Answer { id, .. } if self.gesture_effect_ids.remove(id)
         );
         let user_gesture = queued.user_gesture || inherited_gesture;
         self.pump_state = PumpState::InFlight;
@@ -796,7 +809,7 @@ impl App {
             }
             match opcode {
                 14 => {
-                    let id = reader.u32()?;
+                    let id = reader.u64()?;
                     self.gesture_effect_ids.remove(&id);
                     self.effects.cancel(id);
                     self.dialogs.retain(|dialog| dialog.ask_id() != Some(id));
@@ -834,8 +847,7 @@ impl App {
                     }
                 }
                 32 => {
-                    recording::effect_requested();
-                    let id = reader.u32()?;
+                    let id = reader.u64()?;
                     let kind = reader.u16()?;
                     let progress_ms = reader.u32()?;
                     let count = reader.u32()? as usize;
@@ -844,105 +856,70 @@ impl App {
                         handles.push(reader.u64()?);
                     }
                     let len = reader.u32()? as usize;
-                    let mut body = Reader::new(reader.raw(len)?);
-                    if matches!(kind, 59 | 60) {
-                        let owner = self
-                            .surface
-                            .handle(self.surface.selected())
-                            .or_else(|| self.surface.legacy_handle())
-                            .unwrap_or(null_mut());
-                        if let Some(dialog) = self
-                            .effects
-                            .prepare_picker(id, kind, owner, &handles, &mut body)?
-                        {
-                            self.queue_dialog(dialog)?;
-                        }
-                    } else if kind == crate::effects::SAVE_FILE_KIND {
-                        let owner = self
-                            .surface
-                            .handle(self.surface.selected())
-                            .or_else(|| self.surface.legacy_handle())
-                            .unwrap_or(null_mut());
-                        if let Some(dialog) = self.effects.prepare_save_file(
-                            id,
-                            owner,
-                            self.user_gesture_depth > 0,
-                            &handles,
-                            &mut body,
-                        )? {
-                            self.queue_dialog(dialog)?;
-                        }
-                    } else if kind == crate::effects::PICK_SAVE_TARGET_KIND {
-                        let owner = self
-                            .surface
-                            .handle(self.surface.selected())
-                            .or_else(|| self.surface.legacy_handle())
-                            .unwrap_or(null_mut());
-                        if let Some(dialog) = self.effects.prepare_pick_save_target(
-                            id,
-                            owner,
-                            self.user_gesture_depth > 0,
-                            &handles,
-                            &mut body,
-                        )? {
-                            self.queue_dialog(dialog)?;
-                        }
-                    } else if kind == crate::clipboard::KIND_WRITE_HTML {
-                        let owner = self
-                            .surface
-                            .handle(self.surface.selected())
-                            .or_else(|| self.surface.legacy_handle())
-                            .unwrap_or(null_mut());
-                        self.effects.write_clipboard_html(
-                            id,
-                            owner,
-                            self.user_gesture_depth > 0,
-                            &handles,
-                            &mut body,
-                        )?;
-                    } else if kind == crate::effects::CANVAS_EXPORT_PNG_KIND {
-                        if self.user_gesture_depth > 0 {
-                            self.gesture_effect_ids.insert(id);
-                        }
-                        self.handle_canvas_export_png(id, &handles, &mut body)?;
-                    } else if kind == crate::effects::CANVAS_COPY_IMAGE_KIND {
-                        self.handle_canvas_copy_image(id, &handles, &mut body)?;
-                    } else if crate::print::is_print_service_kind(kind) {
-                        let owner = self
-                            .surface
-                            .handle(self.surface.selected())
-                            .or_else(|| self.surface.legacy_handle())
-                            .unwrap_or(null_mut());
-                        let screen_tokens = self
-                            .surface
-                            .at(self.surface.selected())
-                            .map(|s| s.overlays().tokens().clone())
-                            .unwrap_or_else(crate::scene::tokens::SceneTokens::default_light);
-                        let viewport = (
-                            self.effects.media_snapshot().width_dip.max(320.0),
-                            self.effects.media_snapshot().height_dip.max(240.0),
-                        );
-                        if let Some(dialog) = self.effects.prepare_print(
-                            id,
-                            kind,
-                            owner,
-                            &handles,
-                            &mut body,
-                            &self.tree,
-                            &screen_tokens,
-                            viewport,
-                        )? {
-                            self.queue_dialog(dialog)?;
-                        }
-                    } else {
-                        if self.user_gesture_depth > 0 && matches!(kind, 8 | 11 | 13) {
-                            self.gesture_effect_ids.insert(id);
-                        }
-                        self.effects
-                            .start(id, kind, progress_ms, &handles, &mut body)?;
+                    let body = reader.raw(len)?;
+                    self.start_service_fx(
+                        id,
+                        kind,
+                        progress_ms,
+                        &handles,
+                        body,
+                        self.user_gesture_depth > 0,
+                    )?;
+                }
+                34 => {
+                    let ticket = reader.u64()?;
+                    let kind = reader.u16()?;
+                    let progress_ms = reader.u32()?;
+                    let count = reader.u32()? as usize;
+                    let mut handles = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        handles.push(reader.u64()?);
                     }
-                    if !body.done() {
-                        return Err(format!("trailing bytes in service request {kind}"));
+                    let len = reader.u32()? as usize;
+                    let body = reader.raw(len)?.to_vec();
+                    let waiting = WaitingService {
+                        kind,
+                        progress_ms,
+                        handles,
+                        body,
+                        user_gesture: self.user_gesture_depth > 0,
+                    };
+                    if self.waiting_services.insert(ticket, waiting).is_some() {
+                        return Err(format!("duplicate waiting service ticket {ticket}"));
+                    }
+                }
+                35 => {
+                    let ticket = reader.u64()?;
+                    let id = reader.u64()?;
+                    let waiting = self
+                        .waiting_services
+                        .remove(&ticket)
+                        .ok_or_else(|| format!("unknown waiting service ticket {ticket}"))?;
+                    self.start_service_fx(
+                        id,
+                        waiting.kind,
+                        waiting.progress_ms,
+                        &waiting.handles,
+                        &waiting.body,
+                        waiting.user_gesture || self.user_gesture_depth > 0,
+                    )?;
+                }
+                36 => {
+                    let ticket = reader.u64()?;
+                    if self.waiting_services.remove(&ticket).is_none() {
+                        return Err(format!("unknown waiting service ticket {ticket}"));
+                    }
+                }
+                37 => {
+                    let text = reader.str()?;
+                    if crate::observe::on() {
+                        crate::observe::emit(crate::observe::Record::Log {
+                            at: crate::work::ticks(),
+                            level: crate::observe::LogLevel::Notice,
+                            text,
+                        });
+                    } else {
+                        eprintln!("roc-signals notice: {text}");
                     }
                 }
                 33 => {
@@ -1664,9 +1641,114 @@ impl App {
             })
     }
 
+    fn start_service_fx(
+        &mut self,
+        id: u64,
+        kind: u16,
+        progress_ms: u32,
+        handles: &[u64],
+        raw_body: &[u8],
+        user_gesture: bool,
+    ) -> Result<()> {
+        recording::effect_requested();
+        let mut body = Reader::new(raw_body);
+        if matches!(kind, 59 | 60) {
+            let owner = self
+                .surface
+                .handle(self.surface.selected())
+                .or_else(|| self.surface.legacy_handle())
+                .unwrap_or(null_mut());
+            if let Some(dialog) = self
+                .effects
+                .prepare_picker(id, kind, owner, handles, &mut body)?
+            {
+                self.queue_dialog(dialog)?;
+            }
+        } else if kind == crate::effects::SAVE_FILE_KIND {
+            let owner = self
+                .surface
+                .handle(self.surface.selected())
+                .or_else(|| self.surface.legacy_handle())
+                .unwrap_or(null_mut());
+            if let Some(dialog) =
+                self.effects
+                    .prepare_save_file(id, owner, user_gesture, handles, &mut body)?
+            {
+                self.queue_dialog(dialog)?;
+            }
+        } else if kind == crate::effects::PICK_SAVE_TARGET_KIND {
+            let owner = self
+                .surface
+                .handle(self.surface.selected())
+                .or_else(|| self.surface.legacy_handle())
+                .unwrap_or(null_mut());
+            if let Some(dialog) = self.effects.prepare_pick_save_target(
+                id,
+                owner,
+                user_gesture,
+                handles,
+                &mut body,
+            )? {
+                self.queue_dialog(dialog)?;
+            }
+        } else if kind == crate::clipboard::KIND_WRITE_HTML {
+            let owner = self
+                .surface
+                .handle(self.surface.selected())
+                .or_else(|| self.surface.legacy_handle())
+                .unwrap_or(null_mut());
+            self.effects
+                .write_clipboard_html(id, owner, user_gesture, handles, &mut body)?;
+        } else if kind == crate::effects::CANVAS_EXPORT_PNG_KIND {
+            if user_gesture {
+                self.gesture_effect_ids.insert(id);
+            }
+            self.handle_canvas_export_png(id, handles, &mut body)?;
+        } else if kind == crate::effects::CANVAS_COPY_IMAGE_KIND {
+            self.handle_canvas_copy_image(id, handles, &mut body)?;
+        } else if crate::print::is_print_service_kind(kind) {
+            let owner = self
+                .surface
+                .handle(self.surface.selected())
+                .or_else(|| self.surface.legacy_handle())
+                .unwrap_or(null_mut());
+            let screen_tokens = self
+                .surface
+                .at(self.surface.selected())
+                .map(|s| s.overlays().tokens().clone())
+                .unwrap_or_else(crate::scene::tokens::SceneTokens::default_light);
+            let viewport = (
+                self.effects.media_snapshot().width_dip.max(320.0),
+                self.effects.media_snapshot().height_dip.max(240.0),
+            );
+            if let Some(dialog) = self.effects.prepare_print(
+                id,
+                kind,
+                owner,
+                handles,
+                &mut body,
+                &self.tree,
+                &screen_tokens,
+                viewport,
+            )? {
+                self.queue_dialog(dialog)?;
+            }
+        } else {
+            if user_gesture && matches!(kind, 8 | 11 | 13) {
+                self.gesture_effect_ids.insert(id);
+            }
+            self.effects
+                .start(id, kind, progress_ms, handles, &mut body)?;
+        }
+        if !body.done() {
+            return Err(format!("trailing bytes in service request {kind}"));
+        }
+        Ok(())
+    }
+
     fn handle_canvas_export_png(
         &mut self,
-        id: u32,
+        id: u64,
         handles: &[u64],
         body: &mut Reader<'_>,
     ) -> Result<()> {
@@ -1686,7 +1768,7 @@ impl App {
 
     fn handle_canvas_copy_image(
         &mut self,
-        id: u32,
+        id: u64,
         handles: &[u64],
         body: &mut Reader<'_>,
     ) -> Result<()> {
@@ -4155,6 +4237,7 @@ mod turn_tests {
             unsynced: false,
             user_gesture_depth: 0,
             gesture_effect_ids: HashSet::new(),
+            waiting_services: HashMap::new(),
             pump_armed: true,
             idle_ticks: 0,
             sentry: None,
@@ -5389,6 +5472,7 @@ mod turn_tests {
             unsynced: false,
             user_gesture_depth: 0,
             gesture_effect_ids: HashSet::new(),
+            waiting_services: HashMap::new(),
             pump_armed: true,
             idle_ticks: 0,
             sentry: None,
@@ -5575,9 +5659,9 @@ mod turn_tests {
         // Opcode 14 cancels both the active ask (42) and the queued ask (43).
         let mut cancel_cmd = vec![0];
         cancel_cmd.push(14);
-        cancel_cmd.extend(42u32.to_le_bytes());
+        cancel_cmd.extend(42u64.to_le_bytes());
         cancel_cmd.push(14);
-        cancel_cmd.extend(43u32.to_le_bytes());
+        cancel_cmd.extend(43u64.to_le_bytes());
         app.apply(&cancel_cmd).unwrap();
         assert!(app.dialogs.is_empty());
 
@@ -5606,9 +5690,55 @@ mod turn_tests {
             .incoming
             .try_recv()
             .expect("uncancelled picker ask should deliver");
-        assert!(matches!(event, Event::Files { handler: 44, .. }));
+        assert!(matches!(event, Event::Answer { id: 44, .. }));
         assert!(crate::effects::file_handle_live(live_tokens[0]));
         crate::effects::discard_test_file_handles(live_tokens);
+    }
+
+    #[test]
+    fn protocol_28_service_wait_send_drop_and_notice_work_with_64bit_ids() {
+        let (mut app, _send) = scripted_app();
+        let big_id: u64 = (1u64 << 33) + 7;
+        let ticket_send: u64 = 101;
+        let ticket_drop: u64 = 102;
+
+        // SERVICE_WAIT (34) queues two timer requests without starting them yet.
+        let mut wait_batch = vec![0];
+        for ticket in [ticket_send, ticket_drop] {
+            wait_batch.push(34);
+            wait_batch.extend(ticket.to_le_bytes());
+            wait_batch.extend(3u16.to_le_bytes()); // Timer kind 3
+            wait_batch.extend(0u32.to_le_bytes()); // progress_ms
+            wait_batch.extend(0u32.to_le_bytes()); // nhandles
+            wait_batch.extend(4u32.to_le_bytes()); // body len
+            wait_batch.extend(60_000u32.to_le_bytes()); // 60s timer
+        }
+        // NOTICE (37) is accepted without error.
+        wait_batch.push(37);
+        crate::wire::put_str(&mut wait_batch, "subscription cap notice");
+        app.apply(&wait_batch).unwrap();
+        assert_eq!(app.waiting_services.len(), 2);
+        assert_eq!(app.effects.pending(), 0);
+
+        // SERVICE_DROP (36) forgets ticket_drop without starting it.
+        let mut drop_batch = vec![0, 36];
+        drop_batch.extend(ticket_drop.to_le_bytes());
+        app.apply(&drop_batch).unwrap();
+        assert_eq!(app.waiting_services.len(), 1);
+        assert_eq!(app.effects.pending(), 0);
+
+        // SERVICE_SEND (35) starts ticket_send under a 64-bit id, and CANCEL (14) stops it.
+        let mut send_batch = vec![0, 35];
+        send_batch.extend(ticket_send.to_le_bytes());
+        send_batch.extend(big_id.to_le_bytes());
+        app.apply(&send_batch).unwrap();
+        assert!(app.waiting_services.is_empty());
+        assert_eq!(app.effects.pending(), 1);
+
+        let mut cancel_batch = vec![0, 14];
+        cancel_batch.extend(big_id.to_le_bytes());
+        app.apply(&cancel_batch).unwrap();
+        assert_eq!(app.effects.pending(), 0);
     }
 
     #[test]
@@ -7233,6 +7363,7 @@ mod turn_tests {
             unsynced: false,
             user_gesture_depth: 0,
             gesture_effect_ids: HashSet::new(),
+            waiting_services: HashMap::new(),
             pump_armed: true,
             idle_ticks: 0,
             sentry: None,
@@ -7287,6 +7418,7 @@ mod turn_tests {
                             .borrow_mut()
                             .push((*handler, format!("files:{}", handles.len())));
                     }
+                    Event::Answer { .. } => {}
                 }
                 let mut out = vec![0];
                 out.extend_from_slice(cmds.bytes());

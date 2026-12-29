@@ -1007,7 +1007,7 @@ impl Writer {
                     I(c.at(k.end)),
                     I(k.node.into()),
                     I(k.handler.into()),
-                    I(k.effect_id.into()),
+                    u(k.effect_id),
                     I(k.payload_bytes.into()),
                     I(k.command_bytes.into()),
                     u(k.alloc_bytes),
@@ -1116,7 +1116,7 @@ impl Writer {
                 &mut s.effect,
                 &[
                     t,
-                    I(e.effect_id.into()),
+                    u(e.effect_id),
                     I(e.kind.into()),
                     T(e.event.name()),
                     I(c.at(e.at)),
@@ -1233,7 +1233,7 @@ impl Writer {
                 &mut s.worker_job,
                 &[
                     t,
-                    I(job.effect_id.into()),
+                    u(job.effect_id),
                     T(&job.task),
                     I(c.at(job.queued)),
                     I(c.at(job.started)),
@@ -1270,7 +1270,7 @@ impl Writer {
                 &[
                     t,
                     u(slice.job_id),
-                    I(slice.effect_id.into()),
+                    u(slice.effect_id),
                     I(c.at(slice.start)),
                     I(c.at(slice.end)),
                     T(slice.end_reason.name()),

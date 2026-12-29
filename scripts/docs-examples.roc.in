@@ -30,9 +30,9 @@ task_preview : Engine.Elem(Engine.StoreRoot(_))
 task_preview = Ui.vstack({}, [
 	# snippet platform/Engine.roc Rename task
 	,
-	# snippet platform/Engine.roc Engine.table_view(
+	# snippet platform/Engine.roc Engine.every_row
 	,
-	# snippet platform/Engine.roc Engine.table_view_counted(
+	# snippet platform/Engine.roc Counted("virtual-count")
 	,
 	# snippet platform/Engine.roc Engine.remount_on(
 ])

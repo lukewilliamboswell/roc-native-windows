@@ -5,7 +5,7 @@ mod native;
 mod pcm;
 
 use super::{Effects, FileSlice, Outcome, WorkOptions, handles};
-use crate::wire::{EFFECT_NODE, Reader, put_str, service_answer};
+use crate::wire::{Reader, put_str, service_answer};
 use host_handles::slot::{Destroy, KindSpec, Owner, Sharing};
 use host_handles::table::KindTable;
 use host_handles::token::{Kind, Token};
@@ -275,19 +275,19 @@ struct Watch {
 }
 
 #[derive(Default)]
-pub(super) struct Pump(BTreeMap<u32, Watch>);
+pub(super) struct Pump(BTreeMap<u64, Watch>);
 
 impl Pump {
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
-    pub(super) fn has(&self, id: u32) -> bool {
+    pub(super) fn has(&self, id: u64) -> bool {
         self.0.contains_key(&id)
     }
-    pub(super) fn cancel(&mut self, id: u32) -> bool {
+    pub(super) fn cancel(&mut self, id: u64) -> bool {
         self.0.remove(&id).is_some()
     }
-    pub(super) fn poll(&mut self, now: u64, simulated: bool, answers: &mut Vec<(u32, Vec<u8>)>) {
+    pub(super) fn poll(&mut self, now: u64, simulated: bool, answers: &mut Vec<(u64, Vec<u8>)>) {
         for (&id, watch) in &mut self.0 {
             let mut state = watch.output.0.state.lock().unwrap();
             if simulated {
@@ -391,7 +391,7 @@ impl Effects {
 
     pub(super) fn audio_request(
         &mut self,
-        id: u32,
+        id: u64,
         kind: u16,
         handles: &[u64],
         reader: &mut Reader<'_>,
@@ -485,14 +485,9 @@ impl Effects {
         Ok(())
     }
 
-    pub(super) fn audio_answer(&self, id: u32, lease: Lease) {
+    pub(super) fn audio_answer(&self, id: u64, lease: Lease) {
         if let Ok(token) = TABLE.mint(Owner::Page, Slot::new(lease)) {
-            let _ = self.send_files(
-                EFFECT_NODE,
-                id,
-                service_answer(true, OPEN, 1, &[]),
-                vec![token.0],
-            );
+            let _ = self.send_answer(id, service_answer(true, OPEN, 1, &[]), vec![token.0]);
         } else {
             self.answer(id, error(REFUSED));
         }

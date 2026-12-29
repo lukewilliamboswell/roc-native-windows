@@ -68,13 +68,13 @@ fn att_prev(a: usize) -> usize {
 
 fn attempt(a: usize) -> Owner {
     Owner::Attempt(AttemptKey {
-        request: RequestKey(att_req(a) as u32),
+        request: RequestKey(att_req(a) as u64),
         generation: a as u64,
     })
 }
 
 fn request(r: usize) -> Owner {
-    Owner::Request(RequestKey(r as u32))
+    Owner::Request(RequestKey(r as u64))
 }
 
 struct World {

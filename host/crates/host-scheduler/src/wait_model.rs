@@ -13,19 +13,19 @@ use proptest::prelude::*;
 
 use crate::scheduler::*;
 
-const JOBS: u32 = 8;
+const JOBS: u64 = 8;
 const THREADS: usize = 2;
 
 #[derive(Clone, Debug)]
 enum Action {
-    Submit { j: u32, ask_mib: u32, finish: bool },
-    Gate { j: u32, mib: u32 },
-    MarkRun { j: u32 },
-    EnterWait { j: u32 },
-    Woken { j: u32 },
-    Finish { j: u32 },
-    Cancel { j: u32 },
-    Timeout { j: u32 },
+    Submit { j: u64, ask_mib: u32, finish: bool },
+    Gate { j: u64, mib: u32 },
+    MarkRun { j: u64 },
+    EnterWait { j: u64 },
+    Woken { j: u64 },
+    Finish { j: u64 },
+    Cancel { j: u64 },
+    Timeout { j: u64 },
     SetBudget { mib: u32 },
     Reaped,
     Slice { thread: usize },
@@ -53,10 +53,10 @@ struct World {
     s: Scheduler,
     now: Instant,
     /// Jobs the scheduler has asked to stop: `true` to abandon.
-    stopping: HashMap<u32, bool>,
+    stopping: HashMap<u64, bool>,
     /// Jobs that ran a waiting effect in their current attempt.
-    marked: HashSet<u32>,
-    submitted: HashSet<u32>,
+    marked: HashSet<u64>,
+    submitted: HashSet<u64>,
 }
 
 const MIB: u64 = 1024 * 1024;
@@ -99,11 +99,11 @@ impl World {
         }
     }
 
-    fn state(&self, j: u32) -> Option<JobState> {
+    fn state(&self, j: u64) -> Option<JobState> {
         self.s.job_state(j)
     }
 
-    fn live(&self, j: u32) -> bool {
+    fn live(&self, j: u64) -> bool {
         !self.stopping.contains_key(&j)
     }
 
@@ -279,7 +279,7 @@ fn small_waiters_at_minimum_budget() {
     let mut limits = Limits::for_threads(4);
     limits.max_admitted = 4;
     let mut s = Scheduler::new(MIN_BUDGET, limits);
-    let request = |id: u32| JobRequest {
+    let request = |id: u64| JobRequest {
         id,
         task: "w".into(),
         input_bytes: MIB,
@@ -341,7 +341,7 @@ fn small_waiters_at_minimum_budget() {
 fn large_cpu_job_beside_waiters() {
     let now = Instant::now();
     let mut s = Scheduler::new(MIN_BUDGET, Limits::for_threads(2));
-    let request = |id: u32, mib: u32| JobRequest {
+    let request = |id: u64, mib: u32| JobRequest {
         id,
         task: format!("t{id}"),
         input_bytes: MIB,
@@ -387,7 +387,7 @@ fn eviction_prefers_the_rerunnable() {
     let mut limits = Limits::for_threads(4);
     limits.max_admitted = 4;
     let mut s = Scheduler::new(MIN_BUDGET, limits);
-    let request = |id: u32| JobRequest {
+    let request = |id: u64| JobRequest {
         id,
         task: format!("t{id}"),
         input_bytes: MIB,
@@ -406,7 +406,7 @@ fn eviction_prefers_the_rerunnable() {
     let GateDecision::Park { victims } = s.gate(1, 40 * MIB, now) else {
         panic!("no park");
     };
-    let ids: Vec<u32> = victims
+    let ids: Vec<u64> = victims
         .iter()
         .map(|v| match *v {
             EvictVictim::Claim { id, .. } | EvictVictim::Preempt { id, .. } => id,

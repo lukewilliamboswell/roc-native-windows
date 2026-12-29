@@ -2,14 +2,13 @@
 //! means a test must use a real app scenario instead.
 
 use crate::roc_platform_abi::{
-    AnonStruct7a0276c81cf30b48, AnonStructF29a1b847614096c, RocBox, RocList, RocListWith,
-    WorkerRuntimeKept,
+    AskForHost, InitForHost, RocBox, RocList, RocListWith, WorkerRuntimeKept,
 };
 
 type Bytes = RocListWith<u8, false>;
 type Files = RocList<*mut u64>;
-type Step = AnonStructF29a1b847614096c;
-type Answer = AnonStruct7a0276c81cf30b48;
+type Step = InitForHost;
+type Answer = AskForHost;
 
 macro_rules! absent_app {
     ($(fn $name:ident($($arg:ident: $kind:ty),*) $(-> $out:ty)?;)*) => {
@@ -23,6 +22,7 @@ macro_rules! absent_app {
 }
 
 absent_app! {
+    fn roc_engine_answer(_state: RocBox, _buffers: Bytes, _work: Bytes, _id: u64, _record: Bytes, _files: Files) -> Step;
     fn roc_engine_ask(_state: *mut WorkerRuntimeKept, _task: Bytes, _files: Files) -> Answer;
     fn roc_engine_drop(_state: RocBox, _buffers: Bytes, _work: Bytes);
     fn roc_engine_event(_state: RocBox, _buffers: Bytes, _work: Bytes, _node: u32, _handler: u32, _payload: Bytes) -> Step;

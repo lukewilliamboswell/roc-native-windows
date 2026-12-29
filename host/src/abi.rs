@@ -7,8 +7,8 @@ use crate::effects::{handles, preempt};
 use crate::observe::{self, AllocKind, LogLevel};
 use crate::roc_platform_abi::{
     self as glue, AskForHost as Ask, InitForHost as Step, RocListWith, WorkerRuntimeKept,
-    roc_engine_drop, roc_engine_event, roc_engine_files, roc_engine_init, roc_engine_keys,
-    roc_engine_version,
+    roc_engine_answer, roc_engine_drop, roc_engine_event, roc_engine_files, roc_engine_init,
+    roc_engine_keys, roc_engine_version,
 };
 use crate::{Event, Result};
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error, realloc};
@@ -373,6 +373,21 @@ impl Engine {
                         work,
                         node,
                         handler,
+                        RocList::owned_bytes(&record),
+                        handles(RocList::owned_handles(&tokens)),
+                    )
+                }
+                Event::Answer {
+                    id,
+                    record,
+                    handles: tokens,
+                } => {
+                    let tokens = tokens.take();
+                    roc_engine_answer(
+                        state,
+                        cmds,
+                        work,
+                        id,
                         RocList::owned_bytes(&record),
                         handles(RocList::owned_handles(&tokens)),
                     )

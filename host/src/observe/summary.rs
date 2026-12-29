@@ -78,7 +78,13 @@ pub(crate) fn summarize(db: &Db) -> Result<String, String> {
             format!(
                 "{}  {}",
                 ms(num(&row[4])),
-                describe_turn(&text(&row[0]), num(&row[1]), num(&row[2]), effect_kind)
+                describe_turn(
+                    &text(&row[0]),
+                    num(&row[1]),
+                    num(&row[2]),
+                    num(&row[3]),
+                    effect_kind
+                )
             ),
         );
     }
@@ -329,9 +335,12 @@ fn workers(q: &Query) -> Result<Option<String>, String> {
     Ok(Some(parts.join("; ")))
 }
 
-fn describe_turn(kind: &str, node: i64, handler: i64, effect_kind: i64) -> String {
+fn describe_turn(kind: &str, node: i64, handler: i64, effect_id: i64, effect_kind: i64) -> String {
     match kind {
-        "effect-answer" => format!("answer to effect {handler} ({})", effect_name(effect_kind)),
+        "effect-answer" => format!(
+            "answer to effect {effect_id} ({})",
+            effect_name(effect_kind)
+        ),
         "event" => format!("event on node {node}, handler {handler}"),
         "files" => format!("files dropped on node {node}, handler {handler}"),
         "opportunity" => "idle opportunity".into(),
@@ -623,7 +632,7 @@ mod tests {
         assert_eq!(ms(67_050_000), "67.05 ms");
         assert_eq!(mib(1_758_000_000), "1,676 MiB");
         assert_eq!(
-            describe_turn("effect-answer", 4294967295, 10, 8),
+            describe_turn("effect-answer", 0, 0, 10, 8),
             "answer to effect 10 (Roc worker)"
         );
         assert_eq!(effect_name(99), "kind 99");

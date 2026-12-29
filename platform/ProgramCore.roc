@@ -113,6 +113,11 @@ ProgramCore := [].{
 		((driver_with_handles(held, handles)).init)(boot)
 	}
 
+	## Deliver a service answer to its waiting request after prefixing any
+	## environment snapshot answer with the program's immutable declarations.
+	deliver_answer : Program(st), EngineHost.App(st), List(U8), List(U8), { id : U64, record : List(U8), handles : List(Box(U64)) } -> (EngineHost.App(st), List(U8), List(U8))
+	deliver_answer = |Program.({ snapshot_declarations, .. }), state, cmds, work, { id, record, handles }| EngineHost.deliver_answer(state, cmds, work, id, Environment.prepare_result(snapshot_declarations, record), handles)
+
 	## The worker catalogue a worker thread uses without mounting a window.
 	workers : Program(st) -> List(WorkerRuntime.Registration)
 	workers = |Program.({ workers: catalogue, .. })| catalogue
@@ -144,8 +149,6 @@ driver_with_handles = |ProgramCore.Program.({ make_shared, snapshot_declarations
 	)
 	plain = EngineHost.driver(checked)
 	do_init = plain.init
-	do_event = plain.event
-	do_handles = plain.handles
 	{
 		..plain,
 		init: |boot| {
@@ -154,21 +157,14 @@ driver_with_handles = |ProgramCore.Program.({ make_shared, snapshot_declarations
 			}
 			do_init(boot)
 		},
-		event: |state, cmds, work, node, handler, record| do_event(
+		event: EngineHost.deliver_event,
+		handles: EngineHost.deliver_handles,
+		answer: |state, cmds, work, id, record, handles| EngineHost.deliver_answer(
 			state,
 			cmds,
 			work,
-			node,
-			handler,
-			if (node == 0xffffffff) Environment.prepare_result(snapshot_declarations, record) else record,
-		),
-		handles: |state, cmds, work, node, handler, record, handles| do_handles(
-			state,
-			cmds,
-			work,
-			node,
-			handler,
-			if (node == 0xffffffff) Environment.prepare_result(snapshot_declarations, record) else record,
+			id,
+			Environment.prepare_result(snapshot_declarations, record),
 			handles,
 		),
 	}

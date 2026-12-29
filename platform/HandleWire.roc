@@ -38,6 +38,11 @@ HandleWire := [].{
 	## handle's kind.
 	Scope :: { reach : Reach, record : List(U8) }
 
+	## A placeholder scope passed to `WireCodec.encode_with_handles` and
+	## `WireCodec.decode_with_handles` so Roc 0.1.0 fixes the open `scope` type.
+	no_scope : Scope
+	no_scope = Scope.({ reach: OnHost, record: [] })
+
 	## A handle on the worker wire with its scope.
 	Attachment : WireCodec.Attachment(Scope)
 

@@ -544,7 +544,7 @@ mod tests {
             Arc::new(NoMemory),
         );
         let mut token = table.mint(Owner::Page, Dummy).expect("mint on page");
-        for i in 1..=100u32 {
+        for i in 1..=100u64 {
             let req = Owner::Request(RequestKey(i));
             token = table
                 .send(token, &|o| o == Owner::Page, req, |_| unreachable!())
@@ -554,7 +554,7 @@ mod tests {
 
             let attempt = Owner::Attempt(AttemptKey {
                 request: RequestKey(i),
-                generation: u64::from(i),
+                generation: i,
             });
             token = table
                 .send(token, &|o| o == req, attempt, |_| unreachable!())

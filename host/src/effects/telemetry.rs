@@ -78,7 +78,7 @@ struct Request {
 
 #[derive(Default)]
 pub(super) struct Pump {
-    requests: BTreeMap<u32, Request>,
+    requests: BTreeMap<u64, Request>,
     sampler: Option<Sampler>,
     // At most one message per source can be queued, even when callers
     // repeatedly cancel and resubscribe during a slow driver call.
@@ -90,17 +90,17 @@ impl Pump {
         self.requests.is_empty()
     }
 
-    pub(super) fn has(&self, id: u32) -> bool {
+    pub(super) fn has(&self, id: u64) -> bool {
         self.requests.contains_key(&id)
     }
 
-    pub(super) fn cancel(&mut self, id: u32) -> bool {
+    pub(super) fn cancel(&mut self, id: u64) -> bool {
         self.requests.remove(&id).is_some()
     }
 
     pub(super) fn request(
         &mut self,
-        id: u32,
+        id: u64,
         kind: u16,
         interval: Option<u32>,
         simulated: bool,
@@ -131,7 +131,7 @@ impl Pump {
         Ok(())
     }
 
-    pub(super) fn poll(&mut self, now: u64, simulated: bool, answers: &mut Vec<(u32, Vec<u8>)>) {
+    pub(super) fn poll(&mut self, now: u64, simulated: bool, answers: &mut Vec<(u64, Vec<u8>)>) {
         if let Some(sampler) = &self.sampler {
             loop {
                 match sampler.done.try_recv() {
@@ -185,11 +185,11 @@ impl Pump {
     }
 
     fn deliver(
-        requests: &mut BTreeMap<u32, Request>,
+        requests: &mut BTreeMap<u64, Request>,
         source: Source,
         payload: Option<Vec<u8>>,
         now: u64,
-        answers: &mut Vec<(u32, Vec<u8>)>,
+        answers: &mut Vec<(u64, Vec<u8>)>,
     ) {
         requests.retain(|&id, request| {
             if request.source != source || !request.waiting {

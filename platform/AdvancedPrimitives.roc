@@ -931,8 +931,8 @@ AdvancedPrimitives := [].{
 			},
 		)
 
-		## Active window to pass directly to `Engine.table_view_counted` or
-		## `Engine.ordered_view_counted`.
+		## Active window to pass directly to `Engine.table_view` or
+		## `Engine.ordered_view` (with `count: Counted("virtual-count")`).
 		window : VirtualViewport -> Engine.Window
 		window = |VirtualViewport.(state)| { start: state.start, count: state.count }
 
@@ -977,16 +977,17 @@ AdvancedPrimitives := [].{
 		row_height : Signal(ctx, F32),
 
 		## Current mounted window start (matches the `Engine.Window.start` passed
-		## to `Engine.table_view_counted`).
+		## to `Engine.table_view`).
 		window_start : Signal(ctx, U64),
 
 		## Rows materialized above and below the visible band (default 6;
 		## hysteresis trigger margin = `overscan // 2`).
 		overscan : U32 ?? 6,
 
-		## Optional explicit count override when NOT using `table_view_counted`
-		## as a direct child. Default `FromCountedChild` lets `table_view_counted`
-		## write `virtual-count` directly onto this element.
+		## Optional explicit count override when NOT using a counted view
+		## (`count: Counted("virtual-count")`) as a direct child. Default
+		## `FromCountedChild` lets the counted view write `virtual-count`
+		## directly onto this element.
 		total_count : [FromCountedChild, ExplicitCount(Signal(ctx, U64))] ?? FromCountedChild,
 		layout : Layout ?? { grow: 1.0, min_h: Px(0.0), fill_w: Bool.True },
 		paint : Paint ?? {},
@@ -997,8 +998,8 @@ AdvancedPrimitives := [].{
 	}
 
 	## Mount only the rows in the current window. With `FromCountedChild`,
-	## put `Engine.table_view_counted` directly inside this viewport and
-	## pass it `"virtual-count"`. Sticky headers and footers can be siblings.
+	## put `Engine.table_view` (with `count: Counted("virtual-count")`)
+	## directly inside this viewport. Sticky headers and footers can be siblings.
 	virtual_scroll : VirtualScrollProps(ctx), List(Elem(ctx)) -> Elem(ctx)
 	virtual_scroll = |props, children| {
 		var $attrs = Primitive.static_layout_attrs(props.layout)

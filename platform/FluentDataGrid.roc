@@ -243,7 +243,8 @@ FluentDataGrid := [].{
 			},
 		)
 
-		## Current `{ start, count }` window passed to `Engine.table_view_counted`.
+		## Current `{ start, count }` window passed to `Engine.table_view`
+		## with `count: Counted("virtual-count")`.
 		window : GridController -> Engine.Window
 		window = |GridController.(s)| s.viewport.window()
 
@@ -702,7 +703,7 @@ FluentDataGrid := [].{
 	## Off-screen row lookup result returned to UIA `IItemContainerProvider::FindItemByProperty`.
 	FindRowMatch : { row_index : U64, row_key : Str, name : Str }
 
-	## Keyed table source backed by `Engine.table_view_counted`.
+	## Keyed table source backed by `Engine.table_view` (counted when virtualized).
 	TableSourceProps(st, ctx, q, k, v, s) := {
 		table : Engine.Cell(st, Engine.Table(k, v)),
 		query : Signal(ctx, q),
@@ -713,7 +714,7 @@ FluentDataGrid := [].{
 		find_row : [NoFind, FindRow((q, Str, Str -> Try(FindRowMatch, [NotFound])))] ?? NoFind,
 	}
 
-	## User-ordered table source backed by `Engine.ordered_view_where_counted`,
+	## User-ordered table source backed by `Engine.ordered_view_where` (counted when virtualized),
 	## with optional row drag-and-drop reorder support.
 	OrderedSourceProps(st, ctx, q, k, v) := {
 		table : Engine.Cell(st, Engine.OrderedTable(k, v)),
@@ -1418,10 +1419,9 @@ FluentDataGrid := [].{
 			TableSource(src) =>
 				match src.window_override {
 					VirtualWindow =>
-						Engine.table_view_counted(
+						Engine.table_view(
 							src.table,
-							{ query: src.query, plan: src.plan, window: ctrl_sig.map(|ctrl| ctrl.window()) },
-							"virtual-count",
+							{ query: src.query, plan: src.plan, window: ctrl_sig.map(|ctrl| ctrl.window()), count: Counted("virtual-count") },
 							row_builder({ row_key_fn: src.row_key, row_name_opt: src.row_name, on_row_reorder_opt: Ignore }),
 						)
 					FixedWindow(sig) =>
@@ -1434,10 +1434,9 @@ FluentDataGrid := [].{
 			OrderedSource(src) =>
 				match src.window_override {
 					VirtualWindow =>
-						Engine.ordered_view_where_counted(
+						Engine.ordered_view_where(
 							src.table,
-							{ query: src.query, keep: src.keep, window: ctrl_sig.map(|ctrl| ctrl.window()) },
-							"virtual-count",
+							{ query: src.query, keep: src.keep, window: ctrl_sig.map(|ctrl| ctrl.window()), count: Counted("virtual-count") },
 							row_builder({ row_key_fn: src.row_key, row_name_opt: src.row_name, on_row_reorder_opt: src.on_row_reorder }),
 						)
 					FixedWindow(sig) =>

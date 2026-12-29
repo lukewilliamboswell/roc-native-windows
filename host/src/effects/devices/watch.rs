@@ -47,7 +47,7 @@ impl Drop for Listener {
 }
 
 struct Watch {
-    subscribers: BTreeSet<u32>,
+    subscribers: BTreeSet<u64>,
     _listener: Option<Listener>,
     baseline: Option<BTreeSet<String>>,
     result: Option<mpsc::Receiver<Result<BTreeSet<String>>>>,
@@ -73,7 +73,7 @@ impl Watch {
         self.dirty = false;
         Ok(())
     }
-    fn notify(&self, arrived: bool, path: &str, answers: &mut Vec<(u32, Vec<u8>)>) {
+    fn notify(&self, arrived: bool, path: &str, answers: &mut Vec<(u64, Vec<u8>)>) {
         let mut payload = vec![u8::from(arrived)];
         put_str(&mut payload, path);
         for &id in &self.subscribers {
@@ -90,7 +90,7 @@ pub(in crate::effects) struct Watches(BTreeMap<Class, Watch>);
 impl Watches {
     pub(in crate::effects) fn subscribe(
         &mut self,
-        id: u32,
+        id: u64,
         kind: u16,
         hwnd: HWND,
         simulated: bool,
@@ -118,7 +118,7 @@ impl Watches {
         self.0.get_mut(&class).unwrap().subscribers.insert(id);
         Ok(())
     }
-    pub(in crate::effects) fn cancel(&mut self, id: u32) -> bool {
+    pub(in crate::effects) fn cancel(&mut self, id: u64) -> bool {
         let mut removed = false;
         self.0.retain(|_, watch| {
             removed |= watch.subscribers.remove(&id);
@@ -136,7 +136,7 @@ impl Watches {
             watch.dirty = true;
         }
     }
-    pub(in crate::effects) fn poll(&mut self, answers: &mut Vec<(u32, Vec<u8>)>) {
+    pub(in crate::effects) fn poll(&mut self, answers: &mut Vec<(u64, Vec<u8>)>) {
         self.0.retain(|class, watch| {
             if let Some(receive) = &watch.result {
                 match receive.try_recv() {

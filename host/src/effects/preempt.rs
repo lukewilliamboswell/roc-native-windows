@@ -3037,7 +3037,7 @@ impl JobHandle {
 type CompleteCallback = Box<dyn FnOnce(JobFinishStats) + Send>;
 
 struct JobSlot {
-    effect_id: u32,
+    effect_id: u64,
     phase: JobPhase,
     owner_slot: Option<usize>,
     fiber: usize,
@@ -3196,7 +3196,7 @@ impl WorkerPool {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn submit_with_callback<S, B, F>(
         &self,
-        effect_id: u32,
+        effect_id: u64,
         target_worker: Option<usize>,
         state: S,
         body: B,
@@ -3224,7 +3224,7 @@ impl WorkerPool {
     #[allow(clippy::too_many_arguments)]
     fn submit_internal<S, B>(
         &self,
-        effect_id: u32,
+        effect_id: u64,
         target_worker: Option<usize>,
         state: S,
         body: B,

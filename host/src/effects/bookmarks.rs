@@ -710,16 +710,15 @@ mod tests {
         let mut reader = Reader::new(&req);
         fx.start(1, 51, 0, &[], &mut reader).unwrap();
         assert!(reader.done());
-        let Event::Files {
-            handler,
+        let Event::Answer {
+            id,
             record,
             handles,
-            ..
         } = next_event(&mut fx, &receive)
         else {
             panic!("expected open_folder_at handle answer");
         };
-        assert_eq!(handler, 1);
+        assert_eq!(id, 1);
         assert_eq!(handles.len(), 1);
         assert_eq!(u16::from_le_bytes([record[2], record[3]]), 59);
         let folder_handle = handles.take()[0];
@@ -727,25 +726,29 @@ mod tests {
         // Kind 48: Folder.path
         let mut empty = Reader::new(&[]);
         fx.start(2, 48, 0, &[folder_handle], &mut empty).unwrap();
-        let Event::Turn {
-            handler, payload, ..
+        let Event::Answer {
+            id,
+            record: payload,
+            ..
         } = next_event(&mut fx, &receive)
         else {
             panic!("expected path answer");
         };
-        assert_eq!(handler, 2);
+        assert_eq!(id, 2);
         assert_eq!(payload, path_ok(data_dir.to_str().unwrap()));
 
         // Kind 49: Folder.bookmark
         let mut empty = Reader::new(&[]);
         fx.start(3, 49, 0, &[folder_handle], &mut empty).unwrap();
-        let Event::Turn {
-            handler, payload, ..
+        let Event::Answer {
+            id,
+            record: payload,
+            ..
         } = next_event(&mut fx, &receive)
         else {
             panic!("expected bookmark answer");
         };
-        assert_eq!(handler, 3);
+        assert_eq!(id, 3);
         assert_eq!(u16::from_le_bytes([payload[2], payload[3]]), 55);
         let token = std::str::from_utf8(&payload[12..]).unwrap().to_owned();
         assert!(token.starts_with("bm-"));
@@ -756,16 +759,15 @@ mod tests {
         let mut reader = Reader::new(&req);
         fx.start(4, 50, 0, &[], &mut reader).unwrap();
         assert!(reader.done());
-        let Event::Files {
-            handler,
+        let Event::Answer {
+            id,
             record,
             handles,
-            ..
         } = next_event(&mut fx, &receive)
         else {
             panic!("expected open_bookmark handle answer");
         };
-        assert_eq!(handler, 4);
+        assert_eq!(id, 4);
         assert_eq!(handles.len(), 1);
         assert_eq!(u16::from_le_bytes([record[2], record[3]]), 57);
         let reopened_folder = handles.take()[0];
@@ -775,7 +777,10 @@ mod tests {
         put_str(&mut req, "bm-missing");
         let mut reader = Reader::new(&req);
         fx.start(5, 50, 0, &[], &mut reader).unwrap();
-        let Event::Turn { payload, .. } = next_event(&mut fx, &receive) else {
+        let Event::Answer {
+            record: payload, ..
+        } = next_event(&mut fx, &receive)
+        else {
             panic!("expected open_bookmark error");
         };
         assert_eq!(payload, open_bookmark_err(BOOKMARK_NOT_FOUND));
@@ -785,16 +790,15 @@ mod tests {
         put_str(&mut req, note_path.to_str().unwrap());
         let mut reader = Reader::new(&req);
         fx.start(6, 52, 0, &[], &mut reader).unwrap();
-        let Event::Files {
-            handler,
+        let Event::Answer {
+            id,
             record,
             handles,
-            ..
         } = next_event(&mut fx, &receive)
         else {
             panic!("expected open_file_at handle answer");
         };
-        assert_eq!(handler, 6);
+        assert_eq!(id, 6);
         assert_eq!(handles.len(), 1);
         assert_eq!(u16::from_le_bytes([record[2], record[3]]), 61);
         let file_handle = handles.take()[0];
@@ -802,7 +806,10 @@ mod tests {
         // Kind 48: Files.file_path on opened file
         let mut empty = Reader::new(&[]);
         fx.start(7, 48, 0, &[file_handle], &mut empty).unwrap();
-        let Event::Turn { payload, .. } = next_event(&mut fx, &receive) else {
+        let Event::Answer {
+            record: payload, ..
+        } = next_event(&mut fx, &receive)
+        else {
             panic!("expected file path answer");
         };
         assert_eq!(payload, path_ok(note_path.to_str().unwrap()));
@@ -810,7 +817,10 @@ mod tests {
         // Kind 49 on a regular file (not a folder) returns error tag 56.
         let mut empty = Reader::new(&[]);
         fx.start(8, 49, 0, &[file_handle], &mut empty).unwrap();
-        let Event::Turn { payload, .. } = next_event(&mut fx, &receive) else {
+        let Event::Answer {
+            record: payload, ..
+        } = next_event(&mut fx, &receive)
+        else {
             panic!("expected bookmark error for file handle");
         };
         assert_eq!(payload, bookmark_err());
@@ -820,7 +830,10 @@ mod tests {
         put_str(&mut req, r"\\.\PhysicalDrive0");
         let mut reader = Reader::new(&req);
         fx.start(9, 51, 0, &[], &mut reader).unwrap();
-        let Event::Turn { payload, .. } = next_event(&mut fx, &receive) else {
+        let Event::Answer {
+            record: payload, ..
+        } = next_event(&mut fx, &receive)
+        else {
             panic!("expected invalid path error");
         };
         assert_eq!(payload, open_folder_err(PATH_INVALID));
@@ -830,7 +843,10 @@ mod tests {
         put_str(&mut req, data_dir.to_str().unwrap());
         let mut reader = Reader::new(&req);
         fx.start(10, 52, 0, &[], &mut reader).unwrap();
-        let Event::Turn { payload, .. } = next_event(&mut fx, &receive) else {
+        let Event::Answer {
+            record: payload, ..
+        } = next_event(&mut fx, &receive)
+        else {
             panic!("expected NotAFile error");
         };
         assert_eq!(payload, open_file_err(PATH_WRONG_KIND));
@@ -842,7 +858,10 @@ mod tests {
         put_str(&mut req, &token);
         let mut reader = Reader::new(&req);
         fx.start(11, 50, 0, &[], &mut reader).unwrap();
-        let Event::Turn { payload, .. } = next_event(&mut fx, &receive) else {
+        let Event::Answer {
+            record: payload, ..
+        } = next_event(&mut fx, &receive)
+        else {
             panic!("expected NotFound error for deleted bookmarked folder");
         };
         assert_eq!(payload, open_bookmark_err(BOOKMARK_NOT_FOUND));
@@ -862,7 +881,10 @@ mod tests {
         let mut reader = Reader::new(&req);
         fx.start(1, 51, 0, &[], &mut reader).unwrap();
         assert!(reader.done());
-        let Event::Turn { payload, .. } = next_event(&mut fx, &receive) else {
+        let Event::Answer {
+            record: payload, ..
+        } = next_event(&mut fx, &receive)
+        else {
             panic!("expected NotGranted error when files feature is unregistered");
         };
         assert_eq!(payload, open_folder_err(PATH_NOT_GRANTED));
@@ -872,7 +894,10 @@ mod tests {
         let mut reader = Reader::new(&req);
         fx.start(2, 50, 0, &[], &mut reader).unwrap();
         assert!(reader.done());
-        let Event::Turn { payload, .. } = next_event(&mut fx, &receive) else {
+        let Event::Answer {
+            record: payload, ..
+        } = next_event(&mut fx, &receive)
+        else {
             panic!("expected NotGranted error for open_bookmark when unregistered");
         };
         assert_eq!(payload, open_bookmark_err(BOOKMARK_NOT_GRANTED));

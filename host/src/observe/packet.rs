@@ -261,7 +261,7 @@ pub(crate) struct Turn {
     pub(crate) end: u64,
     pub(crate) node: u32,
     pub(crate) handler: u32,
-    pub(crate) effect_id: u32,
+    pub(crate) effect_id: u64,
     pub(crate) payload_bytes: u32,
     pub(crate) command_bytes: u32,
     pub(crate) alloc_bytes: u64,
@@ -290,7 +290,7 @@ pub(crate) struct Sync {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Effect {
-    pub(crate) effect_id: u32,
+    pub(crate) effect_id: u64,
     pub(crate) kind: u16,
     pub(crate) event: EffectEvent,
     pub(crate) at: u64,
@@ -355,7 +355,7 @@ pub(crate) enum SliceEndReason {
 /// One Roc worker job run, written when it finishes, is evicted, or is abandoned.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WorkerJob {
-    pub(crate) effect_id: u32,
+    pub(crate) effect_id: u64,
     /// The task's name, which identifies the worker function.
     pub(crate) task: String,
     pub(crate) queued: u64,
@@ -400,7 +400,7 @@ pub(crate) struct WorkerJob {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WorkerSlice {
     pub(crate) job_id: u64,
-    pub(crate) effect_id: u32,
+    pub(crate) effect_id: u64,
     pub(crate) start: u64,
     pub(crate) end: u64,
     pub(crate) end_reason: SliceEndReason,
@@ -747,7 +747,7 @@ pub(crate) fn encode_into(record: &Record, out: &mut [u8]) -> Option<usize> {
             w.u64(turn.end);
             w.u32(turn.node);
             w.u32(turn.handler);
-            w.u32(turn.effect_id);
+            w.u64(turn.effect_id);
             w.u32(turn.payload_bytes);
             w.u32(turn.command_bytes);
             w.u64(turn.alloc_bytes);
@@ -811,7 +811,7 @@ pub(crate) fn encode_into(record: &Record, out: &mut [u8]) -> Option<usize> {
             w.bool(step.passed);
         }
         Record::Effect(effect) => {
-            w.u32(effect.effect_id);
+            w.u64(effect.effect_id);
             w.u16(effect.kind);
             w.u8(effect.event as u8);
             w.u64(effect.at);
@@ -906,7 +906,7 @@ pub(crate) fn encode_into(record: &Record, out: &mut [u8]) -> Option<usize> {
             }
         }
         Record::WorkerJob(job) => {
-            w.u32(job.effect_id);
+            w.u64(job.effect_id);
             w.str(&job.task);
             w.u64(job.queued);
             w.u64(job.started);
@@ -939,7 +939,7 @@ pub(crate) fn encode_into(record: &Record, out: &mut [u8]) -> Option<usize> {
         }
         Record::WorkerSlice(slice) => {
             w.u64(slice.job_id);
-            w.u32(slice.effect_id);
+            w.u64(slice.effect_id);
             w.u64(slice.start);
             w.u64(slice.end);
             w.u8(slice.end_reason as u8);
@@ -1034,7 +1034,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<(Record, usize)> {
             end: r.u64()?,
             node: r.u32()?,
             handler: r.u32()?,
-            effect_id: r.u32()?,
+            effect_id: r.u64()?,
             payload_bytes: r.u32()?,
             command_bytes: r.u32()?,
             alloc_bytes: r.u64()?,
@@ -1122,7 +1122,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<(Record, usize)> {
             }))
         }
         Family::Effect => Record::Effect(Effect {
-            effect_id: r.u32()?,
+            effect_id: r.u64()?,
             kind: r.u16()?,
             event: EffectEvent::from_code(r.u8()?)?,
             at: r.u64()?,
@@ -1190,7 +1190,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<(Record, usize)> {
             classes: [r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?],
         }),
         Family::WorkerJob => Record::WorkerJob(Box::new(WorkerJob {
-            effect_id: r.u32()?,
+            effect_id: r.u64()?,
             task: r.string()?,
             queued: r.u64()?,
             started: r.u64()?,
@@ -1223,7 +1223,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<(Record, usize)> {
         })),
         Family::WorkerSlice => Record::WorkerSlice(WorkerSlice {
             job_id: r.u64()?,
-            effect_id: r.u32()?,
+            effect_id: r.u64()?,
             start: r.u64()?,
             end: r.u64()?,
             end_reason: SliceEndReason::from_code(r.u8()?)?,

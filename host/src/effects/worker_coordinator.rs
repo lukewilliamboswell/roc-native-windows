@@ -77,7 +77,7 @@ impl BodyMaker {
 
 /// Completed worker job outcome ready for `Effects::poll` to deliver to Roc.
 pub(super) struct CompletedWork {
-    pub(super) effect_id: u32,
+    pub(super) effect_id: u64,
     pub(super) outcome: Outcome,
 }
 
@@ -110,7 +110,7 @@ struct LiveRequest {
 }
 
 struct PendingSubmit {
-    effect_id: u32,
+    effect_id: u64,
     attempt_gen: u64,
     owner_thread: usize,
     request: Arc<JobRequest>,
@@ -131,7 +131,7 @@ struct DispatchPlan {
 
 struct CoordInner {
     scheduler: Scheduler,
-    requests: HashMap<u32, LiveRequest>,
+    requests: HashMap<u64, LiveRequest>,
     next_attempt_gen: u64,
     shutting_down: bool,
 }
@@ -141,7 +141,7 @@ impl CoordInner {
         mutex.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn record_stop(&mut self, effect_id: u32, cause: StopCause, plan: &mut DispatchPlan) {
+    fn record_stop(&mut self, effect_id: u64, cause: StopCause, plan: &mut DispatchPlan) {
         let Some(live) = self.requests.get_mut(&effect_id) else {
             return;
         };
@@ -227,7 +227,7 @@ impl CoordInner {
         }
     }
 
-    fn record_resume(&mut self, effect_id: u32, plan: &mut DispatchPlan) {
+    fn record_resume(&mut self, effect_id: u64, plan: &mut DispatchPlan) {
         if let Some(live) = self.requests.get(&effect_id)
             && let AttemptState::Dispatched { pool_job_id } = live.attempt
         {
@@ -276,7 +276,7 @@ impl CoordinatorState {
 /// Scheduler-backed memory gate attached to each dispatched worker attempt.
 struct SchedulerGateHook {
     state: Arc<CoordinatorState>,
-    effect_id: u32,
+    effect_id: u64,
     attempt_gen: u64,
 }
 
@@ -536,7 +536,7 @@ fn dispatch_one(state: &Arc<CoordinatorState>, submit: PendingSubmit) {
 
 fn handle_attempt_complete(
     state: &Arc<CoordinatorState>,
-    effect_id: u32,
+    effect_id: u64,
     attempt_gen: u64,
     result_slot: &Mutex<Option<JobCallResult>>,
     stats: JobFinishStats,
@@ -837,7 +837,7 @@ fn handle_attempt_complete(
 }
 
 fn build_worker_job_row(
-    effect_id: u32,
+    effect_id: u64,
     live: &LiveRequest,
     ended: u64,
     outcome: WorkerOutcome,
@@ -1010,7 +1010,7 @@ impl WorkerCoordinator {
     /// queued-request backstop (never on an empty queue).
     pub(super) fn submit(
         &mut self,
-        effect_id: u32,
+        effect_id: u64,
         request: JobRequest,
         body_maker: BodyMaker,
     ) -> bool {
@@ -1076,7 +1076,7 @@ impl WorkerCoordinator {
 
     /// Cancel worker job `effect_id`. Returns `true` if the coordinator knew
     /// about `effect_id`.
-    pub(super) fn cancel(&mut self, effect_id: u32) -> bool {
+    pub(super) fn cancel(&mut self, effect_id: u64) -> bool {
         let now = Instant::now();
         let cancel_tick = work::ticks();
         let mut plan = DispatchPlan::default();
@@ -1263,7 +1263,7 @@ impl WorkerCoordinator {
             .queued_count()
     }
 
-    pub(super) fn has_live(&self, effect_id: u32) -> bool {
+    pub(super) fn has_live(&self, effect_id: u64) -> bool {
         CoordInner::lock_err_recover(&self.state.inner)
             .requests
             .contains_key(&effect_id)
@@ -1383,13 +1383,15 @@ mod tests {
         );
 
         // Immediate non-final snapshot arrives right away (tag 85, 37 bytes).
-        let Event::Turn {
-            handler, payload, ..
+        let Event::Answer {
+            id,
+            record: payload,
+            ..
         } = receive.try_recv().expect("immediate capacity snapshot")
         else {
-            panic!("expected Turn event");
+            panic!("expected Answer event");
         };
-        assert_eq!(handler, 10);
+        assert_eq!(id, 10);
         let (ends, tag, cap) = decode_capacity_frame(&payload);
         assert!(!ends, "capacity frame must be non-final");
         assert_eq!(tag, scheduler::CAPACITY_ANSWER_TAG);
@@ -1427,13 +1429,15 @@ mod tests {
         // After 260 ms, polling delivers the updated snapshot showing `running == 1`.
         std::thread::sleep(Duration::from_millis(260));
         effects.poll();
-        let Event::Turn {
-            handler, payload, ..
+        let Event::Answer {
+            id,
+            record: payload,
+            ..
         } = receive.try_recv().expect("updated capacity snapshot")
         else {
-            panic!("expected Turn event");
+            panic!("expected Answer event");
         };
-        assert_eq!(handler, 10);
+        assert_eq!(id, 10);
         let (ends, tag, cap) = decode_capacity_frame(&payload);
         assert!(!ends);
         assert_eq!(tag, scheduler::CAPACITY_ANSWER_TAG);
@@ -1448,12 +1452,9 @@ mod tests {
         while Instant::now() < deadline {
             effects.poll();
             while let Ok(ev) = receive.try_recv() {
-                if let Event::Turn { handler, .. } = ev {
-                    assert_ne!(
-                        handler, 10,
-                        "cancelled capacity subscription still delivered"
-                    );
-                    if handler == 20 {
+                if let Event::Answer { id, .. } = ev {
+                    assert_ne!(id, 10, "cancelled capacity subscription still delivered");
+                    if id == 20 {
                         saw_job_answer = true;
                     }
                 }
@@ -1617,7 +1618,7 @@ mod tests {
         while Instant::now() < deadline {
             effects.poll();
             while let Ok(ev) = receive.try_recv() {
-                if let Event::Turn { handler: 2, .. } = ev {
+                if let Event::Answer { id: 2, .. } = ev {
                     worker_answered = true;
                 }
             }
@@ -1715,7 +1716,7 @@ mod tests {
         assert!(coord.submit(2, make_request("evict/victim", &[42], 3, 0), j2_maker));
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut results: HashMap<u32, Vec<u8>> = HashMap::new();
+        let mut results: HashMap<u64, Vec<u8>> = HashMap::new();
         while results.len() < 2 && Instant::now() < deadline {
             coord.check_invariants().unwrap();
             for item in coord.poll() {

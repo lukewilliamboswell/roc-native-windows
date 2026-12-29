@@ -158,7 +158,7 @@ pub(super) struct TurnScope {
     start: u64,
     node: u32,
     handler: u32,
-    effect_id: u32,
+    effect_id: u64,
     /// The answered effect's kind, when `Effects` still knows it.
     effect_kind: u16,
     payload_bytes: u32,
@@ -186,8 +186,8 @@ pub(super) fn turn_remote(event: Option<&Event>, coalesced: bool) -> Option<Turn
 
 #[cold]
 fn open_turn(event: Option<&Event>, coalesced: bool, local: bool) -> TurnScope {
-    let (kind, node, handler, payload): (TurnKind, u32, u32, &[u8]) = match event {
-        None => (TurnKind::Mount, 0, 0, &[]),
+    let (kind, node, handler, effect_id, payload): (TurnKind, u32, u32, u64, &[u8]) = match event {
+        None => (TurnKind::Mount, 0, 0, 0, &[]),
         Some(Event::Turn {
             node,
             handler,
@@ -202,21 +202,20 @@ fn open_turn(event: Option<&Event>, coalesced: bool, local: bool) -> TurnScope {
             } else {
                 TurnKind::EffectAnswer
             };
-            (kind, *node, *handler, payload)
+            let effect_id = if kind == TurnKind::EffectAnswer {
+                u64::from(*handler)
+            } else {
+                0
+            };
+            (kind, *node, *handler, effect_id, payload)
         }
         Some(Event::Files {
             node,
             handler,
             record,
             ..
-        }) => {
-            let kind = if *node == EFFECT_NODE {
-                TurnKind::EffectAnswer
-            } else {
-                TurnKind::Files
-            };
-            (kind, *node, *handler, record)
-        }
+        }) => (TurnKind::Files, *node, *handler, 0, record),
+        Some(Event::Answer { id, record, .. }) => (TurnKind::EffectAnswer, 0, 0, *id, record),
     };
     let answer = kind == TurnKind::EffectAnswer;
     let id = observe::next_id();
@@ -227,7 +226,7 @@ fn open_turn(event: Option<&Event>, coalesced: bool, local: bool) -> TurnScope {
         start: ticks(),
         node,
         handler,
-        effect_id: if answer { handler } else { 0 },
+        effect_id,
         effect_kind: 0,
         payload_bytes: payload.len() as u32,
         // A service answer is [32, ends, ...]; anything else answers once.
@@ -250,7 +249,7 @@ impl TurnScope {
     }
 
     /// The id of the effect this turn answers, if it answers one.
-    pub(super) fn effect_id(&self) -> Option<u32> {
+    pub(super) fn effect_id(&self) -> Option<u64> {
         (self.kind == TurnKind::EffectAnswer).then_some(self.effect_id)
     }
 

@@ -192,7 +192,7 @@ fn observed<T>(
     bytes: impl Fn(&T) -> u64,
     f: impl FnOnce() -> Result<T, Failure>,
 ) -> Result<T, Failure> {
-    let id = crate::observe::next_id() as u32;
+    let id = crate::observe::next_id();
     super::note(id, kind, EffectEvent::Started, 0, "");
     let result = f();
     let (event, outcome, size) = match &result {

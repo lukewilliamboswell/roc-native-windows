@@ -14,7 +14,14 @@ import pf.Ui
 main : Engine.Program(_)
 main = Engine.program_store(
 	{ launch_files: AcceptLaunchFiles },
-	|boot| store_with_boot(boot),
+	|boot| store_with_boot(boot).sending([
+		cells.preview_focus.sent_by(
+			Engine.on_post(
+				|_| [Engine.command(Focus("comparison-divider"))],
+				Engine.react(|_, _| []),
+			),
+		),
+	]),
 	|_boot| view(),
 )
 
@@ -94,7 +101,7 @@ store_with_boot = |boot| {
 			photo_mode: Engine.cell("original"),
 			contrast: Engine.cell(50.I32),
 			divider: Engine.cell(50.I32),
-			preview_focus: Engine.cell(Engine.outbox({})),
+			preview_focus: Engine.outbox_cell({}),
 			format: Engine.cell("text"),
 			detail: Engine.cell("preview"),
 			grouped: Engine.cell(Bool.False),
@@ -124,7 +131,7 @@ store = Engine.store(
 		photo_mode: Engine.cell("original"),
 		contrast: Engine.cell(50.I32),
 		divider: Engine.cell(50.I32),
-		preview_focus: Engine.cell(Engine.outbox({})),
+		preview_focus: Engine.outbox_cell({}),
 		format: Engine.cell("text"),
 		detail: Engine.cell("preview"),
 		grouped: Engine.cell(Bool.False),
@@ -664,11 +671,6 @@ main_inspector = || {
 				photo_requests,
 				Engine.react(|_, answer| [cells.photo.set(photo_result(answer))]),
 			),
-			Engine.on_post(
-				cells.preview_focus.signal(),
-				|_| [Engine.command(Focus("comparison-divider"))],
-				Engine.react(|_, _| []),
-			),
 			Engine.watch_latest(
 				selection,
 				digest_requests,
@@ -925,7 +927,7 @@ compare_photo = |photo| Engine.state(
 		on_press = Engine.handle(
 			|pointer| {
 				if pointer.button == Main {
-					[cells.preview_focus.update(|outbox| outbox.post({}))].concat(divider_position(pointer))
+					[cells.preview_focus.post({})].concat(divider_position(pointer))
 				} else {
 					[]
 				}

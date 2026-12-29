@@ -217,7 +217,7 @@ impl Default for Limits {
 /// Parameters for submitting a new worker request.
 #[derive(Clone, Debug)]
 pub struct JobRequest {
-    pub id: u32,
+    pub id: u64,
     pub task: String,
     pub input_bytes: u64,
     pub memory_expect: MemoryExpect,
@@ -242,7 +242,7 @@ pub enum RequestDecision {
 /// Information about a job that has just been admitted to a worker thread.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdmittedJob {
-    pub id: u32,
+    pub id: u64,
     pub owner_thread: usize,
     pub ask: u64,
     pub wait: WaitReason,
@@ -260,21 +260,21 @@ pub enum EvictVictim {
     /// lock, then call `complete_evict` (if `!abandon`) or `complete_abandon`
     /// (if `abandon`), and signal `owner_thread` for fiber upkeep.
     Claim {
-        id: u32,
+        id: u64,
         owner_thread: usize,
         abandon: bool,
     },
     /// `Running` victim whose thread must be preempted (`want` + ticker) to
     /// stop it and call `complete_evict` / `complete_abandon`.
     Preempt {
-        id: u32,
+        id: u64,
         owner_thread: usize,
         abandon: bool,
     },
 }
 
 impl EvictVictim {
-    pub fn id(self) -> u32 {
+    pub fn id(self) -> u64 {
         match self {
             Self::Claim { id, .. } | Self::Preempt { id, .. } => id,
         }
@@ -339,7 +339,7 @@ pub struct ReleaseActions {
     /// Previously `Parked` jobs whose gate requests were just granted.
     pub woken: Vec<WokenJob>,
     /// Previously `Parked` jobs that hit `memory_limit` when retried.
-    pub out_of_memory: Vec<u32>,
+    pub out_of_memory: Vec<u64>,
     /// Previously `Queued` jobs newly admitted in step 3.
     pub admitted: Vec<AdmittedJob>,
     /// Threads currently running a `Background` job that should yield to a
@@ -353,14 +353,14 @@ pub struct ReleaseActions {
 /// A waiting job given back a slot (`Directive::Resume`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResumedJob {
-    pub id: u32,
+    pub id: u64,
     pub owner_thread: usize,
 }
 
 /// A parked job woken by the release procedure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WokenJob {
-    pub id: u32,
+    pub id: u64,
     pub owner_thread: usize,
     pub granted: u64,
     pub new_charged: u64,
@@ -372,16 +372,16 @@ pub struct WokenJob {
 pub enum CancelAction {
     NotFound,
     DroppedQueued {
-        id: u32,
+        id: u64,
     },
     /// Non-running job claimed immediately for abandonment.
     ClaimAbandon {
-        id: u32,
+        id: u64,
         owner_thread: usize,
     },
     /// Running job marked to stop; preempt its thread.
     PreemptAbandon {
-        id: u32,
+        id: u64,
         owner_thread: usize,
     },
     /// `on_cancel: Finish` job left running at `Background` priority (with
@@ -413,9 +413,9 @@ pub enum EvictOutcome {
 /// Action emitted for each job whose deadline expired.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeadlineAction {
-    DroppedQueued { id: u32 },
-    ClaimAbandon { id: u32, owner_thread: usize },
-    PreemptAbandon { id: u32, owner_thread: usize },
+    DroppedQueued { id: u64 },
+    ClaimAbandon { id: u64, owner_thread: usize },
+    PreemptAbandon { id: u64, owner_thread: usize },
 }
 
 /// Pool capacity snapshot (§3.3), matching `Worker.Capacity`.
@@ -562,7 +562,7 @@ impl TaskHistory {
 /// A queued worker request waiting for admission.
 #[derive(Clone, Debug)]
 struct QueuedJob {
-    id: u32,
+    id: u64,
     task: String,
     age: u64,
     input_bytes: u64,
@@ -598,7 +598,7 @@ impl QueuedJob {
 /// An admitted worker job (state is `Running`, `Paused`, or `Parked`).
 #[derive(Clone, Debug)]
 struct Admitted {
-    id: u32,
+    id: u64,
     task: String,
     age: u64,
     owner_thread: usize,
@@ -686,9 +686,9 @@ pub struct Scheduler {
     /// hold no slot and count only what they have charged (the waiting
     /// pool). `admitted` holds the active set, so the scans over it stay
     /// bounded by the admission limit however many jobs wait.
-    waiting: HashMap<u32, Admitted>,
+    waiting: HashMap<u64, Admitted>,
     /// The ready jobs by age, oldest first.
-    ready: BTreeMap<u64, u32>,
+    ready: BTreeMap<u64, u64>,
     /// Sum of `charged` over `waiting`.
     wait_pool: u64,
     /// A budget shrink left the waiting pool over its cap.
@@ -779,7 +779,7 @@ impl Scheduler {
     /// paused or parked at the gate) that is neither a cancelled `Finish`
     /// job nor already stopping/claimed (§5.3). Waiters are never protected
     /// and never victims.
-    pub fn protected_id(&self) -> Option<u32> {
+    pub fn protected_id(&self) -> Option<u64> {
         self.admitted
             .iter()
             .filter(|job| {
@@ -794,7 +794,7 @@ impl Scheduler {
 
     /// Current state of job `id`, if still known (queued or admitted).
     #[cfg(any(test, feature = "test-support"))]
-    pub fn job_state(&self, id: u32) -> Option<JobState> {
+    pub fn job_state(&self, id: u64) -> Option<JobState> {
         if let Some(job) = self.find(id) {
             return Some(job.state);
         }
@@ -805,22 +805,22 @@ impl Scheduler {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn job_owner_thread(&self, id: u32) -> Option<usize> {
+    pub fn job_owner_thread(&self, id: u64) -> Option<usize> {
         self.find(id).map(|job| job.owner_thread)
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn job_charged(&self, id: u32) -> Option<u64> {
+    pub fn job_charged(&self, id: u64) -> Option<u64> {
         self.find(id).map(|job| job.charged)
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn job_hold(&self, id: u32) -> Option<u64> {
+    pub fn job_hold(&self, id: u64) -> Option<u64> {
         self.find(id).map(Admitted::hold)
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn job_restarts(&self, id: u32) -> Option<u32> {
+    pub fn job_restarts(&self, id: u64) -> Option<u32> {
         if let Some(job) = self.find(id) {
             return Some(job.restarts);
         }
@@ -833,7 +833,7 @@ impl Scheduler {
     /// Return `(memory_limit, charged, others_holds)` for admitted job `id` so a
     /// gate caller can choose a credit quantum that does not falsely overshoot
     /// the job's limit or remaining pool budget headroom.
-    pub fn job_gate_headroom(&self, id: u32) -> Option<(Option<u64>, u64, u64)> {
+    pub fn job_gate_headroom(&self, id: u64) -> Option<(Option<u64>, u64, u64)> {
         let index = self.admitted.iter().position(|job| job.id == id)?;
         let job = &self.admitted[index];
         let others_holds: u64 = self
@@ -847,7 +847,7 @@ impl Scheduler {
     }
 
     /// An admitted job, active or waiting.
-    fn find(&self, id: u32) -> Option<&Admitted> {
+    fn find(&self, id: u64) -> Option<&Admitted> {
         self.admitted
             .iter()
             .find(|job| job.id == id)
@@ -855,7 +855,7 @@ impl Scheduler {
     }
 
     /// Whether attempt `id` has called a waiting effect (D7).
-    pub fn is_marked(&self, id: u32) -> bool {
+    pub fn is_marked(&self, id: u64) -> bool {
         self.find(id).is_some_and(|job| job.marked)
     }
 
@@ -978,7 +978,7 @@ impl Scheduler {
 
     /// Memory gate procedure (§5.3): admitted job `id` asks for `additional`
     /// more bytes beyond its current `charged`.
-    pub fn gate(&mut self, id: u32, additional: u64, now: Instant) -> GateDecision {
+    pub fn gate(&mut self, id: u64, additional: u64, now: Instant) -> GateDecision {
         let Some(index) = self.admitted.iter().position(|job| job.id == id) else {
             return GateDecision::Abandon;
         };
@@ -1062,7 +1062,7 @@ impl Scheduler {
 
     /// Complete a normal (or task-error) finish of admitted job `id` (§5.3).
     /// Records `peak_charged` in the task's 8-job `Auto` window and runs release.
-    pub fn complete_finish(&mut self, id: u32, now: Instant) -> Option<ReleaseActions> {
+    pub fn complete_finish(&mut self, id: u64, now: Instant) -> Option<ReleaseActions> {
         let job = self.take(id)?;
         if !job.cancelled {
             let peak = job.peak_charged.max(job.charged);
@@ -1087,7 +1087,7 @@ impl Scheduler {
     /// or evicted cancelled `Finish` job) and run the release procedure.
     pub fn complete_abandon(
         &mut self,
-        id: u32,
+        id: u64,
         hit_own_limit: bool,
         now: Instant,
     ) -> Option<ReleaseActions> {
@@ -1114,7 +1114,7 @@ impl Scheduler {
     /// released: keep its request part, preserve its original `age`, increment
     /// `restarts`, raise `ask` to what it held when evicted, and re-queue it
     /// already aged (§5.3). If cancelled or expired while exiting, abandon it.
-    pub fn complete_evict(&mut self, id: u32, now: Instant) -> Option<EvictOutcome> {
+    pub fn complete_evict(&mut self, id: u64, now: Instant) -> Option<EvictOutcome> {
         let job = self.take(id)?;
         let held = job.hold();
         let observed = job.peak_charged.max(job.charged);
@@ -1178,7 +1178,7 @@ impl Scheduler {
 
     /// Remove admitted job `id`, active or waiting, keeping the waiting
     /// pool's total and the ready set exact.
-    fn take(&mut self, id: u32) -> Option<Admitted> {
+    fn take(&mut self, id: u64) -> Option<Admitted> {
         if let Some(index) = self.admitted.iter().position(|job| job.id == id) {
             return Some(self.admitted.swap_remove(index));
         }
@@ -1193,7 +1193,7 @@ impl Scheduler {
     /// Finalise a decommit or arena purge under the scheduler lock (§4.5, §5.3).
     /// Lowers `charged` (never below `input_bytes`, never recycled into credit)
     /// and runs the release procedure.
-    pub fn finalize_decommit(&mut self, id: u32, freed_bytes: u64, now: Instant) -> ReleaseActions {
+    pub fn finalize_decommit(&mut self, id: u64, freed_bytes: u64, now: Instant) -> ReleaseActions {
         if let Some(job) = self.admitted.iter_mut().find(|job| job.id == id) {
             job.charged = job.charged.saturating_sub(freed_bytes).max(job.input_bytes);
         } else if let Some(job) = self.waiting.get_mut(&id) {
@@ -1255,7 +1255,7 @@ impl Scheduler {
     }
 
     /// Cancel job `id` (§3.5, §5.3).
-    pub fn cancel(&mut self, id: u32, now: Instant) -> CancelAction {
+    pub fn cancel(&mut self, id: u64, now: Instant) -> CancelAction {
         if let Some(pos) = self.queue.iter().position(|job| job.id == id) {
             let removed = self.queue.remove(pos).unwrap();
             self.queued_bytes = self.queued_bytes.saturating_sub(removed.input_bytes);
@@ -1487,7 +1487,7 @@ impl Scheduler {
 
     /// Resume the SAME job after upkeep finishes, keeping its remaining slice.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn end_upkeep(&mut self, thread: usize, now: Instant) -> Option<u32> {
+    pub fn end_upkeep(&mut self, thread: usize, now: Instant) -> Option<u64> {
         let running = self
             .admitted
             .iter_mut()
@@ -1499,7 +1499,7 @@ impl Scheduler {
     /// End the current slice on `thread`, moving its `Running` job to `Paused`
     /// and selecting the next runnable job on `thread` by priority + aging.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn yield_slice(&mut self, thread: usize, now: Instant) -> Option<u32> {
+    pub fn yield_slice(&mut self, thread: usize, now: Instant) -> Option<u64> {
         if let Some(running) = self
             .admitted
             .iter_mut()
@@ -1516,7 +1516,7 @@ impl Scheduler {
 
     /// If `thread` currently has no `Running` job, pick its highest-priority
     /// runnable (`Paused`) job and transition it to `Running`.
-    pub fn dispatch_thread(&mut self, thread: usize, now: Instant) -> Option<u32> {
+    pub fn dispatch_thread(&mut self, thread: usize, now: Instant) -> Option<u64> {
         if self
             .admitted
             .iter()
@@ -1565,7 +1565,7 @@ impl Scheduler {
     /// youngest first.
     fn select_victims_for(
         &mut self,
-        protected: Option<u32>,
+        protected: Option<u64>,
         protected_hold: u128,
     ) -> Vec<EvictVictim> {
         let mut candidates: Vec<usize> = self
@@ -1687,7 +1687,7 @@ impl Scheduler {
         }
 
         // Step 2: retry other parked jobs, oldest first, steps 1–2 only.
-        let mut other_parked: Vec<(u64, u32, u64)> = self
+        let mut other_parked: Vec<(u64, u64, u64)> = self
             .admitted
             .iter()
             .filter(|job| {
@@ -1769,7 +1769,7 @@ impl Scheduler {
 
     fn activate_woken(
         &mut self,
-        id: u32,
+        id: u64,
         granted: u64,
         new_charged: u64,
         now: Instant,
@@ -1859,7 +1859,7 @@ impl Scheduler {
 
     /// `markRun`: the attempt called a waiting effect (D7). From now on it
     /// is never run again from the start.
-    pub fn mark_run(&mut self, id: u32) {
+    pub fn mark_run(&mut self, id: u64) {
         if let Some(job) = self.admitted.iter_mut().find(|job| job.id == id) {
             job.marked = true;
         } else if let Some(job) = self.waiting.get_mut(&id) {
@@ -1873,7 +1873,7 @@ impl Scheduler {
     /// slot when the waiting set has room by count and by memory and no
     /// budget shrink is pending; otherwise it waits in its slot. Either
     /// way its reservation drops to what it has charged.
-    pub fn enter_wait(&mut self, id: u32, now: Instant) -> Option<WaitPlacement> {
+    pub fn enter_wait(&mut self, id: u64, now: Instant) -> Option<WaitPlacement> {
         let index = self.admitted.iter().position(|job| {
             job.id == id
                 && matches!(job.state, JobState::Running | JobState::Paused)
@@ -1912,7 +1912,7 @@ impl Scheduler {
     /// `woken`: the wait of job `id` fired. A job that waited in its slot
     /// resumes at once; a detached one is re-admitted if a slot is free,
     /// and otherwise joins the ready set.
-    pub fn woken(&mut self, id: u32, now: Instant) -> WokenWait {
+    pub fn woken(&mut self, id: u64, now: Instant) -> WokenWait {
         if let Some(job) = self
             .admitted
             .iter_mut()
@@ -2308,7 +2308,7 @@ impl SharedScheduler {
 mod tests {
     use super::*;
 
-    fn req(id: u32, task: &str, expect: MemoryExpect) -> JobRequest {
+    fn req(id: u64, task: &str, expect: MemoryExpect) -> JobRequest {
         JobRequest {
             id,
             task: task.to_owned(),
@@ -2506,7 +2506,7 @@ mod tests {
 
         // Once job 1 finishes, job 2 (older) is admitted BEFORE job 3.
         let rel = s.complete_finish(1, now).unwrap();
-        let ids: Vec<u32> = rel.admitted.iter().map(|a| a.id).collect();
+        let ids: Vec<u64> = rel.admitted.iter().map(|a| a.id).collect();
         assert_eq!(ids, vec![2, 3]);
         assert_eq!(s.protected_id(), Some(2));
         s.check_invariants().unwrap();
@@ -2774,7 +2774,7 @@ mod tests {
 
         // Shrink budget to 100 -> must evict youngest (3, then 2) until <= 100.
         let actions = s.set_budget(100, true, now);
-        let victim_ids: Vec<u32> = actions.victims.iter().map(|v| v.id()).collect();
+        let victim_ids: Vec<u64> = actions.victims.iter().map(|v| v.id()).collect();
         assert_eq!(victim_ids, vec![3, 2]);
         assert!(s.low_memory());
         s.check_invariants().unwrap();
@@ -2962,7 +2962,7 @@ mod tests {
 
         let tasks = ["parse", "search", "render", "index", "compress"];
         // Pending victim exits: (id, abandon, hit_limit)
-        let mut pending_exits: VecDeque<(u32, bool, bool)> = VecDeque::new();
+        let mut pending_exits: VecDeque<(u64, bool, bool)> = VecDeque::new();
         let mut submitted = 0u32;
         let mut accepted = 0u32;
         let mut refused = 0u32;
@@ -2971,7 +2971,7 @@ mod tests {
         let mut total_shrinks = 0u32;
 
         let handle_release =
-            |rel: ReleaseActions, pending_exits: &mut VecDeque<(u32, bool, bool)>| {
+            |rel: ReleaseActions, pending_exits: &mut VecDeque<(u64, bool, bool)>| {
                 for victim in rel.victims {
                     pending_exits.push_back((victim.id(), victim.is_abandon(), false));
                 }
@@ -3039,7 +3039,7 @@ mod tests {
                 let deadline =
                     (rng.range(5) == 0).then(|| now + Duration::from_millis(20 + rng.range(200)));
                 let req = JobRequest {
-                    id,
+                    id: u64::from(id),
                     task: task.to_owned(),
                     input_bytes,
                     memory_expect: expect,
@@ -3063,7 +3063,7 @@ mod tests {
             let action = rng.range(100);
             if action < 35 {
                 // Gate growth on a random Running job.
-                let running_ids: Vec<u32> = s
+                let running_ids: Vec<u64> = s
                     .admitted
                     .iter()
                     .filter(|j| j.state == JobState::Running && j.stopping.is_none() && !j.claimed)
@@ -3089,7 +3089,7 @@ mod tests {
                 }
             } else if action < 68 {
                 // Finish a random Running (or Paused) job that is not stopping.
-                let live_ids: Vec<u32> = s
+                let live_ids: Vec<u64> = s
                     .admitted
                     .iter()
                     .filter(|j| {
@@ -3108,7 +3108,7 @@ mod tests {
                 }
             } else if action < 76 {
                 // Decommit some memory on a random admitted job.
-                let ids: Vec<u32> = s.admitted.iter().map(|j| j.id).collect();
+                let ids: Vec<u64> = s.admitted.iter().map(|j| j.id).collect();
                 if !ids.is_empty() {
                     let id = ids[rng.range(ids.len() as u64) as usize];
                     let rel = s.finalize_decommit(id, (1 + rng.range(16)) * MIB, now);
@@ -3116,7 +3116,7 @@ mod tests {
                 }
             } else if action < 84 {
                 // Cancel a random queued or admitted job.
-                let all_ids: Vec<u32> = s
+                let all_ids: Vec<u64> = s
                     .queue
                     .iter()
                     .map(|j| j.id)

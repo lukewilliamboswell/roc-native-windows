@@ -2079,10 +2079,10 @@ Ui := [].{
 	## Off-screen row match returned to UIA `IItemContainerProvider::FindItemByProperty`.
 	FindRowMatch : FluentDataGrid.FindRowMatch
 
-	## Keyed incremental table source (`Engine.table_view_counted`) for `Ui.data_grid`.
+	## Keyed incremental table source (`Engine.table_view`) for `Ui.data_grid`.
 	TableSourceProps(st, ctx, q, k, v, s) : FluentDataGrid.TableSourceProps(st, ctx, q, k, v, s)
 
-	## User-ordered incremental table source (`Engine.ordered_view_where_counted`) for `Ui.data_grid`.
+	## User-ordered incremental table source (`Engine.ordered_view_where`) for `Ui.data_grid`.
 	OrderedSourceProps(st, ctx, q, k, v) : FluentDataGrid.OrderedSourceProps(st, ctx, q, k, v)
 
 	## Incremental data source (`TableSource` or `OrderedSource`) for `Ui.data_grid`.

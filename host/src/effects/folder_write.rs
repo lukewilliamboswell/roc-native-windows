@@ -1129,6 +1129,7 @@ mod tests {
                 Event::Files {
                     handler, record, ..
                 } => format!("Files for handler {handler}: {record:?}"),
+                Event::Answer { id, record, .. } => format!("Answer for id {id}: {record:?}"),
             }
         }
 
@@ -1158,19 +1159,18 @@ mod tests {
             .start(1, 53, 0, &[root_token], &mut Reader::new(&req))
             .unwrap();
         let event = next_event(&mut effects, &rx);
-        let Event::Files {
-            handler,
+        let Event::Answer {
+            id,
             record,
             handles,
-            ..
         } = event
         else {
             panic!(
-                "expected Files event for create_dir, got {}",
+                "expected Answer event for create_dir, got {}",
                 describe(&event)
             );
         };
-        assert_eq!(handler, 1);
+        assert_eq!(id, 1);
         let (tag, count, body) = parse_answer(&record);
         assert_eq!((tag, count, handles.len()), (63, 1, 1));
         let mut snap = Reader::new(body);
@@ -1192,12 +1192,12 @@ mod tests {
             .start(2, 54, 0, &[subdir_token], &mut Reader::new(&req))
             .unwrap();
         let event = next_event(&mut effects, &rx);
-        let Event::Files {
+        let Event::Answer {
             record, handles, ..
         } = event
         else {
             panic!(
-                "expected Files event for write_bytes, got {}",
+                "expected Answer event for write_bytes, got {}",
                 describe(&event)
             );
         };
@@ -1221,12 +1221,12 @@ mod tests {
             .start(3, 55, 0, &[root_token, file_token], &mut Reader::new(&req))
             .unwrap();
         let event = next_event(&mut effects, &rx);
-        let Event::Files {
+        let Event::Answer {
             record, handles, ..
         } = event
         else {
             panic!(
-                "expected Files event for write_file, got {}",
+                "expected Answer event for write_file, got {}",
                 describe(&event)
             );
         };
@@ -1255,12 +1255,12 @@ mod tests {
             .start(4, 56, 0, &[root_token], &mut Reader::new(&req))
             .unwrap();
         let event = next_event(&mut effects, &rx);
-        let Event::Files {
+        let Event::Answer {
             record, handles, ..
         } = event
         else {
             panic!(
-                "expected Files event for copy_file, got {}",
+                "expected Answer event for copy_file, got {}",
                 describe(&event)
             );
         };
@@ -1279,12 +1279,12 @@ mod tests {
             .start(5, 57, 0, &[root_token], &mut Reader::new(&req))
             .unwrap();
         let event = next_event(&mut effects, &rx);
-        let Event::Files {
+        let Event::Answer {
             record, handles, ..
         } = event
         else {
             panic!(
-                "expected Files event for rename_file, got {}",
+                "expected Answer event for rename_file, got {}",
                 describe(&event)
             );
         };
@@ -1301,9 +1301,12 @@ mod tests {
             .start(6, 58, 0, &[root_token], &mut Reader::new(&req))
             .unwrap();
         let event = next_event(&mut effects, &rx);
-        let Event::Turn { payload, .. } = event else {
+        let Event::Answer {
+            record: payload, ..
+        } = event
+        else {
             panic!(
-                "expected Turn event for delete_file, got {}",
+                "expected Answer event for delete_file, got {}",
                 describe(&event)
             );
         };
@@ -1313,9 +1316,12 @@ mod tests {
             .start(7, 58, 0, &[root_token], &mut Reader::new(&req))
             .unwrap();
         let event = next_event(&mut effects, &rx);
-        let Event::Turn { payload, .. } = event else {
+        let Event::Answer {
+            record: payload, ..
+        } = event
+        else {
             panic!(
-                "expected Turn event for missing delete_file, got {}",
+                "expected Answer event for missing delete_file, got {}",
                 describe(&event)
             );
         };

@@ -58,7 +58,7 @@ HostEffects := [].{
 	storage_remove = |store, key| text_command(if (store == Local) 104 else 106, key)
 }
 
-ask : U16, List(U8), { disposal : [Cancel, Keep], delivery : [OneShot, Subscription, OneShotWithProgress] }, (EngineHost.ServiceOutcome -> Try(output, error)) -> Engine.Ask(output, error)
+ask : U16, List(U8), { disposal : [Cancel, Keep], delivery : [OneShot, Parts, Subscription, OneShotWithProgress] }, (EngineHost.ServiceOutcome -> Try(output, error)) -> Engine.Ask(output, error)
 ask = |kind, payload, { disposal, delivery }, read| EngineHost.service_ask(
 	{
 		kind,
@@ -73,7 +73,7 @@ ask = |kind, payload, { disposal, delivery }, read| EngineHost.service_ask(
 text_command : U16, Str -> Engine.Command
 text_command = |kind, value| EngineHost.service_command({ kind, payload: ServiceWire.put_str([], value), handles: [] })
 
-clock : U16, U32, [OneShot, Subscription, OneShotWithProgress] -> Engine.Ask(I64, [Refused, Unavailable])
+clock : U16, U32, [OneShot, Parts, Subscription, OneShotWithProgress] -> Engine.Ask(I64, [Refused, Unavailable])
 clock = |kind, delay, delivery| {
 	if delivery == Subscription and delay == 0 {
 		crash "contract: Interval(0) has no period"

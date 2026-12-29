@@ -1216,6 +1216,35 @@ unsafe impl<T> RocRelease<*mut T> for RocBoxSpineRelease<T> {
     }
 }
 
+/// Element type for __AnonStruct_53cd6a0d412acc58
+#[cfg(target_pointer_width = "32")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AnonStruct53cd6a0d412acc58 {
+    pub cmds: RocListWith<u8, false>,
+    pub state: RocBox,
+    pub work: RocListWith<u8, false>,
+}
+
+/// Element type for __AnonStruct_53cd6a0d412acc58
+#[cfg(not(target_pointer_width = "32"))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AnonStruct53cd6a0d412acc58 {
+    pub cmds: RocListWith<u8, false>,
+    pub state: RocBox,
+    pub work: RocListWith<u8, false>,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<AnonStruct53cd6a0d412acc58>() == 56, "AnonStruct53cd6a0d412acc58 size mismatch");
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::align_of::<AnonStruct53cd6a0d412acc58>() == 8, "AnonStruct53cd6a0d412acc58 alignment mismatch");
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(core::mem::size_of::<AnonStruct53cd6a0d412acc58>() == 28, "AnonStruct53cd6a0d412acc58 size mismatch");
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(core::mem::align_of::<AnonStruct53cd6a0d412acc58>() == 4, "AnonStruct53cd6a0d412acc58 alignment mismatch");
+
 /// Element type for __AnonStruct_7a0276c81cf30b48
 #[cfg(target_pointer_width = "32")]
 #[repr(C)]
@@ -1269,35 +1298,6 @@ const _: () = assert!(core::mem::align_of::<WorkerRuntimeKept>() == 8, "WorkerRu
 const _: () = assert!(core::mem::size_of::<WorkerRuntimeKept>() == 16, "WorkerRuntimeKept size mismatch");
 #[cfg(target_pointer_width = "32")]
 const _: () = assert!(core::mem::align_of::<WorkerRuntimeKept>() == 4, "WorkerRuntimeKept alignment mismatch");
-
-/// Element type for __AnonStruct_f29a1b847614096c
-#[cfg(target_pointer_width = "32")]
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct AnonStructF29a1b847614096c {
-    pub cmds: RocListWith<u8, false>,
-    pub state: RocBox,
-    pub work: RocListWith<u8, false>,
-}
-
-/// Element type for __AnonStruct_f29a1b847614096c
-#[cfg(not(target_pointer_width = "32"))]
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct AnonStructF29a1b847614096c {
-    pub cmds: RocListWith<u8, false>,
-    pub state: RocBox,
-    pub work: RocListWith<u8, false>,
-}
-
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(core::mem::size_of::<AnonStructF29a1b847614096c>() == 56, "AnonStructF29a1b847614096c size mismatch");
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(core::mem::align_of::<AnonStructF29a1b847614096c>() == 8, "AnonStructF29a1b847614096c alignment mismatch");
-#[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<AnonStructF29a1b847614096c>() == 28, "AnonStructF29a1b847614096c size mismatch");
-#[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::align_of::<AnonStructF29a1b847614096c>() == 4, "AnonStructF29a1b847614096c alignment mismatch");
 
 /// Arguments for AudioHost.boxed!
 /// Roc signature: U64 => Box(U64)
@@ -1743,16 +1743,35 @@ pub struct GrantHostTcpArgs {
 
 // Platform Type Aliases
 
+pub type AnswerForHost = AnonStruct53cd6a0d412acc58;
 pub type AskForHostArg0 = WorkerRuntimeKept;
 pub type AskForHost = AnonStruct7a0276c81cf30b48;
 pub type AskForHostHeld = WorkerRuntimeKept;
-pub type EventForHost = AnonStructF29a1b847614096c;
-pub type FilesForHost = AnonStructF29a1b847614096c;
+pub type EventForHost = AnonStruct53cd6a0d412acc58;
+pub type FilesForHost = AnonStruct53cd6a0d412acc58;
 pub type ForgetForHostArg0 = WorkerRuntimeKept;
-pub type InitForHost = AnonStructF29a1b847614096c;
+pub type InitForHost = AnonStruct53cd6a0d412acc58;
 pub type PrepareForHost = WorkerRuntimeKept;
 
 // Generated Refcount Helpers
+
+impl AnonStruct53cd6a0d412acc58 {
+    // No `decref`: this value holds an opaque Roc value, which only Roc can
+    // release. Release its other parts one at a time and pass the opaque value
+    // to a Roc function that takes ownership of it.
+
+    /// Increment Roc-owned fields.
+    ///
+    /// # Safety
+    /// `self` must point at live Roc allocations. The retained references must
+    /// be balanced by later decrefs.
+    pub unsafe fn incref(self, amount: isize) {
+        let value = self;
+        unsafe { value.cmds.incref(amount); }
+        unsafe { incref_box(value.state as RocBox, amount); }
+        unsafe { value.work.incref(amount); }
+    }
+}
 
 impl AnonStruct7a0276c81cf30b48 {
     /// Recursively decrement Roc-owned fields.
@@ -1761,7 +1780,7 @@ impl AnonStruct7a0276c81cf30b48 {
     /// `self` must own one live Roc reference for each refcounted field.
     pub unsafe fn decref(self, roc_host: &RocHost) {
         let value = self;
-        unsafe { decref_box_with(value.held as RocBox, core::mem::align_of::<WorkerRuntimeKept>(), true, Some(decref_box_payload_type43), roc_host); }
+        unsafe { decref_box_with(value.held as RocBox, core::mem::align_of::<WorkerRuntimeKept>(), true, Some(decref_box_payload_type53), roc_host); }
         unsafe { value.out.decref(roc_host); }
     }
 
@@ -1816,24 +1835,6 @@ unsafe impl RocRelease<WorkerRuntimeKept> for WorkerRuntimeKeptRelease {
     }
 }
 
-impl AnonStructF29a1b847614096c {
-    // No `decref`: this value holds an opaque Roc value, which only Roc can
-    // release. Release its other parts one at a time and pass the opaque value
-    // to a Roc function that takes ownership of it.
-
-    /// Increment Roc-owned fields.
-    ///
-    /// # Safety
-    /// `self` must point at live Roc allocations. The retained references must
-    /// be balanced by later decrefs.
-    pub unsafe fn incref(self, amount: isize) {
-        let value = self;
-        unsafe { value.cmds.incref(amount); }
-        unsafe { incref_box(value.state as RocBox, amount); }
-        unsafe { value.work.incref(amount); }
-    }
-}
-
 /// Release one owned reference to a `RocList<*mut u64>`.
 ///
 /// The allocation's final reference is claimed atomically before any element
@@ -1841,7 +1842,7 @@ impl AnonStructF29a1b847614096c {
 ///
 /// # Safety
 /// `value` must own one live Roc list reference.
-pub unsafe fn decref_list_of_box_of_type51(value: RocList<*mut u64>, roc_host: &RocHost) {
+pub unsafe fn decref_list_of_box_of_type48(value: RocList<*mut u64>, roc_host: &RocHost) {
     unsafe { value.release_with::<RocBoxSpineRelease<u64>>(roc_host); }
 }
 
@@ -1852,11 +1853,11 @@ pub unsafe fn decref_list_of_box_of_type51(value: RocList<*mut u64>, roc_host: &
 ///
 /// # Safety
 /// `value` must own one live Roc list reference.
-pub unsafe fn decref_list_of_box_of_type56(value: RocList<*mut u64>, roc_host: &RocHost) {
+pub unsafe fn decref_list_of_box_of_type61(value: RocList<*mut u64>, roc_host: &RocHost) {
     unsafe { value.release_with::<RocBoxSpineRelease<u64>>(roc_host); }
 }
 
-extern "C" fn decref_box_payload_type43(data_ptr: *mut c_void, roc_host: *mut RocHost) {
+extern "C" fn decref_box_payload_type53(data_ptr: *mut c_void, roc_host: *mut RocHost) {
     if data_ptr.is_null() || roc_host.is_null() {
         return;
     }
@@ -2440,6 +2441,9 @@ pub fn make_roc_host(env: *mut c_void) -> RocHost {
 
 #[allow(improper_ctypes)]
 unsafe extern "C" {
+    /// Entrypoint: answer_for_host
+    pub fn roc_engine_answer(arg0: RocBox, arg1: RocListWith<u8, false>, arg2: RocListWith<u8, false>, arg3: u64, arg4: RocListWith<u8, false>, arg5: RocList<*mut u64>) -> AnonStruct53cd6a0d412acc58;
+
     /// Entrypoint: ask_for_host!
     pub fn roc_engine_ask(arg0: *mut WorkerRuntimeKept, arg1: RocListWith<u8, false>, arg2: RocList<*mut u64>) -> AnonStruct7a0276c81cf30b48;
 
@@ -2447,16 +2451,16 @@ unsafe extern "C" {
     pub fn roc_engine_drop(arg0: RocBox, arg1: RocListWith<u8, false>, arg2: RocListWith<u8, false>);
 
     /// Entrypoint: event_for_host
-    pub fn roc_engine_event(arg0: RocBox, arg1: RocListWith<u8, false>, arg2: RocListWith<u8, false>, arg3: u32, arg4: u32, arg5: RocListWith<u8, false>) -> AnonStructF29a1b847614096c;
+    pub fn roc_engine_event(arg0: RocBox, arg1: RocListWith<u8, false>, arg2: RocListWith<u8, false>, arg3: u32, arg4: u32, arg5: RocListWith<u8, false>) -> AnonStruct53cd6a0d412acc58;
 
     /// Entrypoint: files_for_host
-    pub fn roc_engine_files(arg0: RocBox, arg1: RocListWith<u8, false>, arg2: RocListWith<u8, false>, arg3: u32, arg4: u32, arg5: RocListWith<u8, false>, arg6: RocList<*mut u64>) -> AnonStructF29a1b847614096c;
+    pub fn roc_engine_files(arg0: RocBox, arg1: RocListWith<u8, false>, arg2: RocListWith<u8, false>, arg3: u32, arg4: u32, arg5: RocListWith<u8, false>, arg6: RocList<*mut u64>) -> AnonStruct53cd6a0d412acc58;
 
     /// Entrypoint: forget_for_host
     pub fn roc_engine_forget(arg0: *mut WorkerRuntimeKept);
 
     /// Entrypoint: init_for_host!
-    pub fn roc_engine_init(arg0: RocListWith<u8, false>, arg1: RocList<*mut u64>) -> AnonStructF29a1b847614096c;
+    pub fn roc_engine_init(arg0: RocListWith<u8, false>, arg1: RocList<*mut u64>) -> AnonStruct53cd6a0d412acc58;
 
     /// Entrypoint: keys_for_host
     pub fn roc_engine_keys() -> RocListWith<u8, false>;
