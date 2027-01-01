@@ -318,7 +318,7 @@ Evaluator := [].{
 			_ => Bool.False
 		}
 		path_tool = if (is_windows) "quint_evaluator.exe" else "quint_evaluator"
-		if Cmd.new(OsStr.from_str(path_tool)).args(["--version"]).stdout(Null).stderr(Null).run!().map_ok(|r| r.status == Exited(0)) ?? Bool.False {
+		if Cmd.new(OsStr.from_str(path_tool)).args(["--help"]).stdout(Null).stderr(Null).run!().map_ok(|r| r.status == Exited(0)) ?? Bool.False {
 			return Ok(path_tool)
 		}
 		if is_windows {

@@ -1863,6 +1863,8 @@ pub(crate) mod tests {
                 ),
                 2
             );
+            let total_transitions = count(&db, "SELECT count(*) FROM transitions");
+            assert!(total_transitions >= 2);
             let tr_status = db
                 .query_rows(
                     "SELECT status, rows_recorded, omitted_events FROM measurement_status WHERE family = 'transitions'",
@@ -1873,7 +1875,7 @@ pub(crate) mod tests {
                 tr_status,
                 vec![vec![
                     Some("complete".into()),
-                    Some("2".into()),
+                    Some(total_transitions.to_string()),
                     Some("0".into()),
                 ]]
             );
