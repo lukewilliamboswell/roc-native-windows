@@ -1763,7 +1763,14 @@ SignalsUi := [].{
 		)
 		Primitive.static_box(
 			{
-				layout: Primitive.Layout.{ dir: Column, align: Stretch, w: Pct(100.0), min_w: Px(0.0), min_h: Px(0.0) },
+				layout: Primitive.Layout.{
+					dir: Column,
+					align: Stretch,
+					gap: if (props.style == Document) 0.0 else 8.0,
+					w: Pct(100.0),
+					min_w: Px(0.0),
+					min_h: Px(0.0),
+				},
 				extra_attrs: [
 					Signals.attr("spec-kind", "tabs"),
 					Signals.attr_s("spec-label", props.label),

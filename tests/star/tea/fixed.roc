@@ -6,6 +6,7 @@ app [target] {
 import star.Fuzz
 import star.Star
 import TeaBuilderCost
+import UiParity
 
 target = Star.suite([
 	Fuzz.target_with!({
@@ -22,6 +23,24 @@ target = Star.suite([
 		},
 		show: Str.inspect,
 		examples: [0.U64, 1].map(|part| Fuzz.example({ name: "part ${part.to_str()}", revision: "1", make: || part })),
+	}),
+	Fuzz.target_with!({
+		name: "ui-parity",
+		generator: Fuzz.u64_in(0, 0),
+		test!: |_| {
+			missing = UiParity.missing(UiParity.cases)
+			if !missing.is_empty() {
+				crash "Add parity cases to UiParity.cases for ${Str.join_with(missing, ", ")}."
+			}
+			single = UiParity.single_case(UiParity.cases)
+			if !single.is_empty() {
+				crash "Add at least two parity cases (default + customized) to UiParity.cases for ${Str.join_with(single, ", ")}."
+			}
+			diffs = UiParity.mismatches(UiParity.cases)
+			if (diffs.is_empty()) Fuzz.keep else crash "TeaUi and SignalsUi mount parity drift:\n${Str.join_with(diffs, "\n\n")}"
+		},
+		show: Str.inspect,
+		examples: [Fuzz.example({ name: "all-builders", revision: "1", make: || 0.U64 })],
 	}),
 ])
 

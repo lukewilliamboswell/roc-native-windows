@@ -7,6 +7,7 @@ import Primitive
 import Program
 import Signals exposing [Attr, Elem, HandlerOf, Signal]
 import SystemFacts
+import UiAttrs
 
 ## Pure-Roc Fluent 2 virtualized collection controls: report-style `list_view`,
 ## hierarchical `tree_view`, and multi-column `tree_grid`, built directly on
@@ -396,7 +397,7 @@ FluentCollections := [].{
 	## `on_row_hover`, `on_activate`, and keyboard navigation.
 	list_view : ListViewProps(ctx), Signal(ctx, List(ListItem)) -> Elem(ctx)
 	list_view = |props, items| {
-		row_h = row_height_dip(props.density)
+		row_h = UiAttrs.collection_row_height(props.density)
 		tracks = encode_column_tracks(props.columns)
 		total_min_w = columns_min_width_dip(props.columns, Bool.False)
 		is_multi = match props.selection {
@@ -424,7 +425,7 @@ FluentCollections := [].{
 			MultiSelect({ on_select, .. }) =>
 				Signals.on("spec-select-clear", on_select.from_payload_by(Signals.const({}), |_, _| Set.empty()))
 		}
-		root_layout = collection_root_layout(props.height)
+		root_layout = UiAttrs.collection_root_layout(props.height)
 
 		viewport = Signals.state(
 			AdvancedPrimitives.VirtualViewport.init({ initial_count: 48 }),
@@ -588,7 +589,7 @@ FluentCollections := [].{
 												Signals.attr("cursor", "pointer"),
 												Signals.attr("a11y-role", if (is_table) "row" else "list-item"),
 												Signals.attr_s("a11y-name", r_name),
-												Signals.attr_s("a11y-selected", r_selected.map(bool_word)),
+												Signals.attr_s("a11y-selected", r_selected.map(UiAttrs.bool_word)),
 												Signals.attr("a11y-actions", "select,click"),
 												Signals.on_click(make_sel_handler()),
 												Signals.on("a11y-select", make_sel_handler()),
@@ -673,8 +674,8 @@ FluentCollections := [].{
 					[nav_attr].concat(act_attrs)
 				}
 
-				header_h = if (props.columns.is_empty()) 0.0 else header_height
-				scroll_layout = collection_scroll_layout(props.height, props.visible_rows, row_h, header_h + horizontal_scrollbar_gutter_dip)
+				header_h = if (props.columns.is_empty()) 0.0 else UiAttrs.collection_header_height
+				scroll_layout = UiAttrs.collection_scroll_layout(props.height, props.visible_rows, row_h, header_h + UiAttrs.collection_horizontal_gutter)
 
 				AdvancedPrimitives.virtual_scroll(
 					{
@@ -712,12 +713,12 @@ FluentCollections := [].{
 		var $root_attrs = Primitive.static_layout_attrs(root_layout)
 		$root_attrs = $root_attrs.concat([
 			Signals.attr("spec-kind", "list-view"),
-			Signals.attr("density", collection_density_word(props.density)),
+			Signals.attr("density", UiAttrs.collection_density_word(props.density)),
 			Signals.attr_s("spec-label", props.label),
 			Signals.attr_s("spec-selected", spec_selected_sig),
 			Signals.attr_s("spec-sort", props.sort.map(FluentCollections.sort_word)),
 			Signals.attr("a11y-role", if (is_table) "table" else "list"),
-			Signals.attr_presence("a11y-name", props.label.map(non_empty_presence)),
+			Signals.attr_presence("a11y-name", props.label.map(UiAttrs.optional_str)),
 			Signals.attr_presence("a11y-disabled", props.enabled.map(disabled_presence)),
 			Signals.attr_s("a11y-row-count", row_keys_sig.map(|keys| keys.len().to_str())),
 			Signals.attr("a11y-col-count", props.columns.len().max(1).to_str()),
@@ -740,7 +741,7 @@ FluentCollections := [].{
 	## keyboard navigation (`step_tree_key`).
 	tree_view : TreeViewProps(ctx), Signal(ctx, List(TreeItem)) -> Elem(ctx)
 	tree_view = |props, items| {
-		row_h = row_height_dip(props.density)
+		row_h = UiAttrs.collection_row_height(props.density)
 		flat_sig = items.map(flatten_tree_items)
 		visible_rows_sig = flat_sig.map(|f| f.visible)
 		spec_expanded_keys_sig = flat_sig.map(|f| f.expanded_keys)
@@ -751,7 +752,7 @@ FluentCollections := [].{
 				_ => ""
 			},
 		)
-		root_layout = collection_root_layout(props.height)
+		root_layout = UiAttrs.collection_root_layout(props.height)
 		clear_attr = Signals.on(
 			"spec-select-clear",
 			props.on_select.from_payload_by(Signals.const({}), |_, _| NoSelection),
@@ -908,7 +909,7 @@ FluentCollections := [].{
 							"prim-text",
 							[
 								Signals.attr("text-style", "body"),
-								Signals.attr_s("color", entry_sig.map(|e| tone_token(e.tone))),
+								Signals.attr_s("color", entry_sig.map(|e| UiAttrs.semantic_text_token(e.tone))),
 								Signals.attr("text-wrap", "ellipsis"),
 								Signals.attr("layout-grow", "1"),
 								Signals.attr("layout-min-w", "0"),
@@ -1027,7 +1028,7 @@ FluentCollections := [].{
 								Signals.attr_s("fill", r_selected.map(|on| if (on) "@grid.row.selected" else "@grid.row.bg")),
 								Signals.attr("hover-fill", "@grid.row.hover"),
 								Signals.attr("cursor", "pointer"),
-								Signals.attr_presence("tooltip", entry_sig.map(|e| non_empty_presence(e.tooltip))),
+								Signals.attr_presence("tooltip", entry_sig.map(|e| UiAttrs.optional_str(e.tooltip))),
 								Signals.attr("a11y-role", "tree-item"),
 								Signals.attr_s("a11y-name", a11y_name_sig),
 								Signals.attr_s("a11y-level", entry_sig.map(|e| (e.row.depth + 1).to_str())),
@@ -1035,9 +1036,9 @@ FluentCollections := [].{
 								Signals.attr_s("a11y-set-size", entry_sig.map(|e| e.row.set_size.to_str())),
 								Signals.attr_presence(
 									"a11y-expanded",
-									entry_sig.map(|e| if (e.row.has_children) Present(bool_word(e.row.is_expanded)) else Absent),
+									entry_sig.map(|e| if (e.row.has_children) Present(UiAttrs.bool_word(e.row.is_expanded)) else Absent),
 								),
-								Signals.attr_s("a11y-selected", r_selected.map(bool_word)),
+								Signals.attr_s("a11y-selected", r_selected.map(UiAttrs.bool_word)),
 								Signals.attr_s(
 									"a11y-actions",
 									entry_sig.map(|e| if (e.row.has_children) "select,click,expand,collapse" else "select,click"),
@@ -1103,7 +1104,7 @@ FluentCollections := [].{
 					},
 				)
 
-				scroll_layout = collection_scroll_layout(props.height, props.visible_rows, row_h, 0.0)
+				scroll_layout = UiAttrs.collection_scroll_layout(props.height, props.visible_rows, row_h, 0.0)
 
 				AdvancedPrimitives.virtual_scroll(
 					{
@@ -1143,13 +1144,13 @@ FluentCollections := [].{
 		root_attrs = Primitive.static_layout_attrs(root_layout)
 			.concat([
 				Signals.attr("spec-kind", "tree-view"),
-				Signals.attr("density", collection_density_word(props.density)),
+				Signals.attr("density", UiAttrs.collection_density_word(props.density)),
 				Signals.attr_s("spec-label", props.label),
 				Signals.attr_s("spec-selected", spec_selected_sig),
 				Signals.attr_s("spec-expanded-keys", spec_expanded_keys_sig),
 				Signals.attr_s("spec-all-keys", spec_all_keys_sig),
 				Signals.attr("a11y-role", "tree"),
-				Signals.attr_presence("a11y-name", props.label.map(non_empty_presence)),
+				Signals.attr_presence("a11y-name", props.label.map(UiAttrs.optional_str)),
 				Signals.attr_presence("a11y-disabled", props.enabled.map(disabled_presence)),
 				clear_attr,
 			])
@@ -1165,7 +1166,7 @@ FluentCollections := [].{
 	## in the leading column, and typed `ListCell` presentation in every column.
 	tree_grid : TreeGridProps(ctx), Signal(ctx, List(TreeGridNode)) -> Elem(ctx)
 	tree_grid = |props, nodes| {
-		row_h = row_height_dip(props.density)
+		row_h = UiAttrs.collection_row_height(props.density)
 		tracks = encode_column_tracks_with(props.columns, Bool.True)
 		total_min_w = columns_min_width_dip(props.columns, Bool.True)
 		flat_sig = nodes.map(flatten_tree_grid_nodes)
@@ -1178,7 +1179,7 @@ FluentCollections := [].{
 				_ => ""
 			},
 		)
-		root_layout = collection_root_layout(props.height)
+		root_layout = UiAttrs.collection_root_layout(props.height)
 		clear_attr = Signals.on(
 			"spec-select-clear",
 			props.on_select.from_payload_by(Signals.const({}), |_, _| NoSelection),
@@ -1284,9 +1285,9 @@ FluentCollections := [].{
 								Signals.attr_s("a11y-set-size", entry_sig.map(|e| e.row.set_size.to_str())),
 								Signals.attr_presence(
 									"a11y-expanded",
-									entry_sig.map(|e| if (e.row.has_children) Present(bool_word(e.row.is_expanded)) else Absent),
+									entry_sig.map(|e| if (e.row.has_children) Present(UiAttrs.bool_word(e.row.is_expanded)) else Absent),
 								),
-								Signals.attr_s("a11y-selected", r_selected.map(bool_word)),
+								Signals.attr_s("a11y-selected", r_selected.map(UiAttrs.bool_word)),
 								Signals.attr_s(
 									"a11y-actions",
 									entry_sig.map(|e| if (e.row.has_children) "select,click,expand,collapse" else "select,click"),
@@ -1330,8 +1331,8 @@ FluentCollections := [].{
 					]
 				}
 
-				header_h = if (props.columns.is_empty()) 0.0 else header_height
-				scroll_layout = collection_scroll_layout(props.height, props.visible_rows, row_h, header_h + horizontal_scrollbar_gutter_dip)
+				header_h = if (props.columns.is_empty()) 0.0 else UiAttrs.collection_header_height
+				scroll_layout = UiAttrs.collection_scroll_layout(props.height, props.visible_rows, row_h, header_h + UiAttrs.collection_horizontal_gutter)
 
 				AdvancedPrimitives.virtual_scroll(
 					{
@@ -1370,14 +1371,14 @@ FluentCollections := [].{
 		root_attrs = Primitive.static_layout_attrs(root_layout)
 			.concat([
 				Signals.attr("spec-kind", "tree-grid"),
-				Signals.attr("density", collection_density_word(props.density)),
+				Signals.attr("density", UiAttrs.collection_density_word(props.density)),
 				Signals.attr_s("spec-label", props.label),
 				Signals.attr_s("spec-selected", spec_selected_sig),
 				Signals.attr_s("spec-sort", props.sort.map(FluentCollections.sort_word)),
 				Signals.attr_s("spec-expanded-keys", spec_expanded_keys_sig),
 				Signals.attr_s("spec-all-keys", spec_all_keys_sig),
 				Signals.attr("a11y-role", "tree-grid"),
-				Signals.attr_presence("a11y-name", props.label.map(non_empty_presence)),
+				Signals.attr_presence("a11y-name", props.label.map(UiAttrs.optional_str)),
 				Signals.attr_presence("a11y-disabled", props.enabled.map(disabled_presence)),
 				Signals.attr_s("a11y-row-count", visible_rows_sig.map(|rows| rows.len().to_str())),
 				Signals.attr("a11y-col-count", props.columns.len().max(1).to_str()),
@@ -1666,25 +1667,11 @@ FluentCollections := [].{
 
 	## Subtle pill fill token for a tree item badge (`@subtle.secondary` for `Secondary`).
 	tree_badge_fill_token : SemanticTone -> Str
-	tree_badge_fill_token = |tone| match tone {
-		Primary => "@badge.primary.fill"
-		Secondary => "@subtle.secondary"
-		Accent => "@badge.accent.fill"
-		Positive => "@badge.success.fill"
-		Warning => "@badge.warning.fill"
-		Critical => "@badge.critical.fill"
-	}
+	tree_badge_fill_token = UiAttrs.tree_badge_fill_token
 
 	## Readable text token for a tree item badge (`@text.secondary` for `Secondary`).
 	tree_badge_text_token : SemanticTone -> Str
-	tree_badge_text_token = |tone| match tone {
-		Primary => "@badge.primary.text"
-		Secondary => "@text.secondary"
-		Accent => "@badge.accent.text"
-		Positive => "@badge.success.text"
-		Warning => "@badge.warning.text"
-		Critical => "@badge.critical.text"
-	}
+	tree_badge_text_token = UiAttrs.tree_badge_text_token
 
 	## Sort indicator string (`""`, `+key`, `-key`).
 	sort_word : ColumnSort -> Str
@@ -1705,8 +1692,8 @@ FluentCollections := [].{
 						escape_field(column.key),
 						column_width_word(column.width),
 						column.min_width.to_str(),
-						align_word(column.align),
-						numerals_word(column.numerals),
+						UiAttrs.cell_align_word(column.align),
+						UiAttrs.cell_numerals_word(column.numerals),
 						escape_field(column.heading),
 					],
 					",",
@@ -1740,26 +1727,6 @@ default_column_width = 120
 max_u32 : U64
 max_u32 = 4294967295
 
-header_height : F32
-header_height = 32.0
-
-## Height (DIPs) reserved for the horizontal scrollbar gutter when `axis: Both, scrollbar: Gutter`.
-horizontal_scrollbar_gutter_dip : F32
-horizontal_scrollbar_gutter_dip = 12.0
-
-row_height_dip : FluentCollections.Density -> F32
-row_height_dip = |density| match density {
-	Compact => 28.0
-	Standard => 32.0
-	Comfortable => 40.0
-}
-
-bool_word : Bool -> Str
-bool_word = |value| if (value) "true" else "false"
-
-non_empty_presence : Str -> [Absent, Present(Str)]
-non_empty_presence = |s| if (s.is_empty()) Absent else Present(s)
-
 disabled_presence : Bool -> [Absent, Present(Str)]
 disabled_presence = |on| if (on) Absent else Present("true")
 
@@ -1769,73 +1736,24 @@ fresh_map = |items, make| items.fold(List.with_capacity(items.len()), |built, it
 is_activation_key : Str -> Bool
 is_activation_key = |key| key == "Enter" or key == " " or key == "Space"
 
-collection_root_layout : FluentCollections.ControlHeight -> Primitive.Layout
-collection_root_layout = |height| match height {
-	Fill => Primitive.Layout.{ dir: Column, w: Pct(100.0), grow: 1.0, min_w: Px(0.0), min_h: Px(0.0) }
-	AutoRows | Fixed(_) => Primitive.Layout.{ dir: Column, w: Pct(100.0), min_w: Px(0.0) }
-}
-
-collection_scroll_layout : FluentCollections.ControlHeight, U32, F32, F32 -> Primitive.Layout
-collection_scroll_layout = |height, visible_rows, row_h, extra_h| match height {
-	Fill => Primitive.Layout.{ grow: 1.0, min_h: Px(0.0), w: Pct(100.0) }
-	Fixed(px) => Primitive.Layout.{ h: Px(px.max(48).to_f32()), w: Pct(100.0) }
-	AutoRows => Primitive.Layout.{ h: Px(visible_rows.max(1).to_f32() * row_h + extra_h + 2.0), w: Pct(100.0) }
-}
-
-tree_grid_first_col_min_dip : F32
-tree_grid_first_col_min_dip = 100.0
-
-column_min_width_dip : FluentCollections.Column, F32 -> F32
-column_min_width_dip = |col, floor_dip| {
-	min_w = col.min_width.max(20).to_f32().max(floor_dip)
-	match col.width {
-		Fixed(dip) => dip.to_f32().max(min_w)
-		Auto => min_w.max(80.0)
-		FitContent => min_w
-		Fill => min_w
-		Weighted(_) => min_w
-	}
-}
-
 columns_min_width_dip : List(FluentCollections.Column), Bool -> F32
 columns_min_width_dip = |columns, is_tree_grid| {
 	var $sum = 0.0.F32
 	var $idx = 0.U64
 	for col in columns {
-		floor_dip = if (is_tree_grid and $idx == 0) tree_grid_first_col_min_dip else 20.0
-		$sum = $sum + column_min_width_dip(col, floor_dip)
+		floor_dip = if (is_tree_grid and $idx == 0) UiAttrs.tree_grid_first_col_min_dip else 20.0
+		$sum = $sum + UiAttrs.column_min_width({ width: col.width, min_width: col.min_width }, floor_dip)
 		$idx = $idx + 1
 	}
 	$sum
 }
 
 encode_column_tracks_with : List(FluentCollections.Column), Bool -> Str
-encode_column_tracks_with = |columns, is_tree_grid| {
-	if columns.is_empty() {
-		return "minmax(0,1fr)"
-	}
-	var $tracks = List.with_capacity(columns.len())
-	var $idx = 0.U64
-	for col in columns {
-		floor_dip = if (is_tree_grid and $idx == 0) tree_grid_first_col_min_dip else 20.0
-		min_w = col.min_width.max(20).to_f32().max(floor_dip)
-		track = match col.width {
-			Fixed(dip) => Px(dip.to_f32().max(min_w))
-			Auto => MinMax(MinPx(min_w.max(80.0)), MaxFr(1.0))
-			FitContent =>
-				if col.max_width > 0 {
-					MinMax(MinPx(min_w), FitContentPx(col.max_width.to_f32().max(min_w)))
-				} else {
-					MinMax(MinPx(min_w), MaxContent)
-				}
-			Fill => MinMax(MinPx(min_w), MaxFr(1.0))
-			Weighted(w) => MinMax(MinPx(min_w), MaxFr(w.max(1).to_f32()))
-		}
-		$tracks = $tracks.append(track)
-		$idx = $idx + 1
-	}
-	Primitive.encode_grid_tracks($tracks)
-}
+encode_column_tracks_with = |columns, is_tree_grid|
+	UiAttrs.encode_column_tracks(
+		columns.map(|c| { width: c.width, min_width: c.min_width, max_width: c.max_width }),
+		is_tree_grid,
+	)
 
 encode_column_tracks : List(FluentCollections.Column) -> Str
 encode_column_tracks = |columns| encode_column_tracks_with(columns, Bool.False)
@@ -1882,8 +1800,8 @@ build_column_header_bar = |columns, tracks, total_min_w, sort_l, on_sort, enable
 				Signals.attr("spec-col-key", col_key),
 				Signals.attr("layout-dir", "row"),
 				Signals.attr("layout-align", "center"),
-				Signals.attr("layout-justify", align_word(col.align)),
-				Signals.attr("layout-pad", if (col_idx == 0) "0,8" else "0,4"),
+				Signals.attr("layout-justify", UiAttrs.cell_align_word(col.align)),
+				Signals.attr("layout-pad", UiAttrs.collection_header_pad(col_idx, columns.len())),
 				Signals.attr("layout-h", "100%"),
 				Signals.attr("layout-min-w", "0"),
 				Signals.attr("clip", "true"),
@@ -1899,8 +1817,8 @@ build_column_header_bar = |columns, tracks, total_min_w, sort_l, on_sort, enable
 					[
 						Signals.attr("text-style", "caption-strong"),
 						Signals.attr("color", "@grid.header.text"),
-						Signals.attr("text-align", align_word(col.align)),
-						Signals.attr("text-numerals", numerals_word(col.numerals)),
+						Signals.attr("text-align", UiAttrs.cell_align_word(col.align)),
+						Signals.attr("text-numerals", UiAttrs.cell_numerals_word(col.numerals)),
 						Signals.attr("text-wrap", "ellipsis"),
 						Signals.attr(if (is_start_align) "layout-grow" else "layout-shrink", "1"),
 						Signals.attr("layout-min-w", "0"),
@@ -1940,7 +1858,7 @@ build_column_header_bar = |columns, tracks, total_min_w, sort_l, on_sort, enable
 		[
 			Signals.attr("layout-display", "grid"),
 			Signals.attr("layout-grid-tracks", tracks),
-			Signals.attr("layout-h", header_height.to_str()),
+			Signals.attr("layout-h", UiAttrs.collection_header_height.to_str()),
 			Signals.attr("layout-w", "100%"),
 			Signals.attr("layout-min-w", total_min_w.to_str()),
 			Signals.attr("layout-sticky", "top"),
@@ -1994,6 +1912,7 @@ build_list_row_cells = |columns, table_font, item_sig, selected_sig, is_table| {
 					[
 						Signals.attr("layout-w", "3"),
 						Signals.attr("layout-h", "16"),
+						Signals.attr("layout-margin", "0,6,0,0"),
 						Signals.attr("radius", "1.5"),
 						Signals.attr("layout-shrink", "0"),
 						Signals.attr_s("fill", selected_sig.map(|on| if (on) "@accent.default" else "#00000000")),
@@ -2006,7 +1925,7 @@ build_list_row_cells = |columns, table_font, item_sig, selected_sig, is_table| {
 						ListGroup(_) => ""
 					},
 				)
-				[pill, render_optional_icon(icon_sig)]
+				[pill, render_optional_icon(icon_sig, "0,6,0,0")]
 			} else {
 				[]
 			}
@@ -2027,17 +1946,16 @@ build_list_row_cells = |columns, table_font, item_sig, selected_sig, is_table| {
 				[
 					Signals.attr("layout-dir", "row"),
 					Signals.attr("layout-align", "center"),
-					Signals.attr("layout-pad", if (c_idx == 0) "0,8,0,4" else "0,4"),
-					Signals.attr("layout-gap", "6"),
+					Signals.attr("layout-pad", UiAttrs.collection_cell_pad(c_idx, col_list.len())),
 					Signals.attr("layout-w", "100%"),
 					Signals.attr("layout-h", "100%"),
 					Signals.attr("layout-min-w", "0"),
 					Signals.attr("clip", "true"),
-					Signals.attr_s("fill", cell_sig.map(|c| cell_bg_fill_token(c.presentation))),
+					Signals.attr_s("fill", cell_sig.map(|c| UiAttrs.cell_bg_fill_token(c.presentation))),
 					Signals.attr("border-color", "@grid.line"),
-					Signals.attr_s("border-width", cell_sig.map(|c| if (is_heat_presentation(c.presentation)) "0" else "0,0,1,0")),
-					Signals.attr_presence("tooltip", cell_sig.map(|c| non_empty_presence(c.tooltip))),
-					Signals.attr_presence("a11y-description", cell_sig.map(|c| non_empty_presence(c.tooltip))),
+					Signals.attr_s("border-width", cell_sig.map(|c| if (UiAttrs.is_heat_presentation(c.presentation)) "0" else "0,0,1,0")),
+					Signals.attr_presence("tooltip", cell_sig.map(|c| UiAttrs.optional_str(c.tooltip))),
+					Signals.attr_presence("a11y-description", cell_sig.map(|c| UiAttrs.optional_str(c.tooltip))),
 				].concat(a11y_attrs),
 				leading_elems.append(cell_text_elem),
 			),
@@ -2117,7 +2035,7 @@ build_tree_grid_cells = |columns, table_font, entry_sig, selected_sig, toggle_cl
 						[],
 					),
 				)
-				[pill, indent, chevron, render_optional_icon(entry_sig.map(|e| e.icon))]
+				[pill, indent, chevron, render_optional_icon(entry_sig.map(|e| e.icon), "")]
 			} else {
 				[]
 			}
@@ -2127,17 +2045,17 @@ build_tree_grid_cells = |columns, table_font, entry_sig, selected_sig, toggle_cl
 				[
 					Signals.attr("layout-dir", "row"),
 					Signals.attr("layout-align", "center"),
-					Signals.attr("layout-pad", if (c_idx == 0) "0,8,0,4" else "0,4"),
+					Signals.attr("layout-pad", UiAttrs.collection_cell_pad(c_idx, col_list.len())),
 					Signals.attr("layout-gap", "4"),
 					Signals.attr("layout-w", "100%"),
 					Signals.attr("layout-h", "100%"),
 					Signals.attr("layout-min-w", "0"),
 					Signals.attr("clip", "true"),
-					Signals.attr_s("fill", cell_sig.map(|c| cell_bg_fill_token(c.presentation))),
+					Signals.attr_s("fill", cell_sig.map(|c| UiAttrs.cell_bg_fill_token(c.presentation))),
 					Signals.attr("border-color", "@grid.line"),
-					Signals.attr_s("border-width", cell_sig.map(|c| if (is_heat_presentation(c.presentation)) "0" else "0,0,1,0")),
-					Signals.attr_presence("tooltip", cell_sig.map(|c| non_empty_presence(c.tooltip))),
-					Signals.attr_presence("a11y-description", cell_sig.map(|c| non_empty_presence(c.tooltip))),
+					Signals.attr_s("border-width", cell_sig.map(|c| if (UiAttrs.is_heat_presentation(c.presentation)) "0" else "0,0,1,0")),
+					Signals.attr_presence("tooltip", cell_sig.map(|c| UiAttrs.optional_str(c.tooltip))),
+					Signals.attr_presence("a11y-description", cell_sig.map(|c| UiAttrs.optional_str(c.tooltip))),
 					Signals.attr("a11y-role", "cell"),
 					Signals.attr("a11y-col-index", c_idx.to_str()),
 					Signals.attr_s("a11y-value-text", cell_sig.map(|c| c.text)),
@@ -2150,8 +2068,9 @@ build_tree_grid_cells = |columns, table_font, entry_sig, selected_sig, toggle_cl
 	$cells
 }
 
-render_optional_icon : Signal(ctx, Str) -> Elem(ctx)
-render_optional_icon = |icon_sig|
+render_optional_icon : Signal(ctx, Str), Str -> Elem(ctx)
+render_optional_icon = |icon_sig, margin_str| {
+	margin_attrs = if (margin_str.is_empty()) [] else [Signals.attr("layout-margin", margin_str)]
 	Signals.when(
 		icon_sig.map(|s| !s.is_empty()),
 		|| Signals.when(
@@ -2163,7 +2082,7 @@ render_optional_icon = |icon_sig|
 					Signals.attr("font-size", "14"),
 					Signals.attr("color", "@text.secondary"),
 					Signals.attr("a11y-hidden", "true"),
-				],
+				].concat(margin_attrs),
 				[Signals.text_s(icon_sig.map(|s| s.drop_prefix("glyph:")))],
 			),
 			|| Signals.element(
@@ -2174,12 +2093,13 @@ render_optional_icon = |icon_sig|
 					Signals.attr("layout-h", "16"),
 					Signals.attr("layout-shrink", "0"),
 					Signals.attr("a11y-hidden", "true"),
-				],
+				].concat(margin_attrs),
 				[],
 			),
 		),
 		|| Signals.element("prim-box", [Signals.attr("layout-w", "0"), Signals.attr("layout-h", "0")], []),
 	)
+}
 
 resolve_cell_font : FluentCollections.ColumnFont, FluentCollections.CellFont -> FluentCollections.CellFont
 resolve_cell_font = |col_font, table_font| match col_font {
@@ -2189,50 +2109,25 @@ resolve_cell_font = |col_font, table_font| match col_font {
 	PackagedFont(pf) => PackagedFont(pf)
 }
 
-collection_density_word : FluentCollections.Density -> Str
-collection_density_word = |density| match density {
-	Compact => "compact"
-	Standard => "standard"
-	Comfortable => "comfortable"
-}
-
 cell_font_attrs : FluentCollections.CellFont -> List(Attr(ctx))
-cell_font_attrs = |font| match font {
-	Default => [Signals.attr("text-style", "body")]
-	Monospace => [Signals.attr("text-style", "monospace")]
-	PackagedFont(pf) => {
-		var $attrs = [Signals.attr("text-style", "body")]
-		if !pf.asset.is_empty() {
-			$attrs = $attrs.append(Signals.attr("font-asset", pf.asset))
-		}
-		if !pf.family.is_empty() {
-			$attrs = $attrs.append(Signals.attr("font-family", pf.family))
-		}
-		if pf.size_scale_pct != 100 {
-			$attrs = $attrs.append(Signals.attr("font-size-scale", FluentLayout.format_size_scale_pct(pf.size_scale_pct)))
-		}
-		match pf.face {
-			Regular => $attrs
-			Bold => $attrs.append(Signals.attr("font-weight", "700"))
-			Italic => $attrs.append(Signals.attr("text-italic", "true"))
-			BoldItalic => $attrs.append(Signals.attr("font-weight", "700")).append(Signals.attr("text-italic", "true"))
-		}
+cell_font_attrs = |font| {
+	f = match font {
+		Default => Default
+		Monospace => Monospace
+		PackagedFont(pf) => PackagedFont({ asset: pf.asset, family: pf.family, face: pf.face, size_scale_pct: pf.size_scale_pct })
 	}
+	UiAttrs.cell_font_attrs_with([], Signals.attr, f)
 }
 
 render_styled_cell : Signal(ctx, FluentCollections.ListCell), [Start, Center, End], [Proportional, Tabular], FluentCollections.CellFont -> Elem(ctx)
 render_styled_cell = |cell_sig, align, numerals, font| {
-	justify = match align {
-		Start => "start"
-		Center => "center"
-		End => "end"
-	}
+	align_str = UiAttrs.cell_align_word(align)
 	Signals.element(
 		"prim-box",
 		[
 			Signals.attr("layout-dir", "row"),
 			Signals.attr("layout-align", "center"),
-			Signals.attr("layout-justify", justify),
+			Signals.attr("layout-justify", align_str),
 			Signals.attr("layout-grow", "1"),
 			Signals.attr("layout-min-w", "0"),
 		],
@@ -2240,7 +2135,7 @@ render_styled_cell = |cell_sig, align, numerals, font| {
 			Signals.element(
 				"prim-box",
 				[
-					Signals.attr_s("fill", cell_sig.map(|c| pill_fill_token(c.tone, c.presentation))),
+					Signals.attr_s("fill", cell_sig.map(|c| UiAttrs.cell_pill_fill_token(c.tone, c.presentation))),
 					Signals.attr_s("layout-pad", cell_sig.map(|c| if (c.presentation == Pill) "2,8" else "0")),
 					Signals.attr_s("radius", cell_sig.map(|c| if (c.presentation == Pill) "10" else "0")),
 					Signals.attr("layout-min-w", "0"),
@@ -2249,9 +2144,9 @@ render_styled_cell = |cell_sig, align, numerals, font| {
 					Signals.element(
 						"prim-text",
 						cell_font_attrs(font).concat([
-							Signals.attr_s("color", cell_sig.map(|c| tone_token(c.tone))),
-							Signals.attr("text-align", align_word(align)),
-							Signals.attr("text-numerals", numerals_word(numerals)),
+							Signals.attr_s("color", cell_sig.map(|c| UiAttrs.semantic_text_token(c.tone))),
+							Signals.attr("text-align", align_str),
+							Signals.attr("text-numerals", UiAttrs.cell_numerals_word(numerals)),
 							Signals.attr("text-wrap", "ellipsis"),
 							Signals.attr("layout-min-w", "0"),
 						]),
@@ -2263,45 +2158,6 @@ render_styled_cell = |cell_sig, align, numerals, font| {
 	)
 }
 
-tone_token : FluentCollections.SemanticTone -> Str
-tone_token = |tone| match tone {
-	Primary => "@text.primary"
-	Secondary => "@text.secondary"
-	Accent => "@text.accent"
-	Positive => "@text.success"
-	Warning => "@text.warning"
-	Critical => "@text.critical"
-}
-
-is_heat_presentation : FluentCollections.CellPresentation -> Bool
-is_heat_presentation = |pres| match pres {
-	Heat1 | Heat2 | Heat3 | Heat4 | Heat5 | Heat6 => Bool.True
-	Plain | Pill => Bool.False
-}
-
-cell_bg_fill_token : FluentCollections.CellPresentation -> Str
-cell_bg_fill_token = |pres| match pres {
-	Heat1 => "#0078D414"
-	Heat2 => "#0078D426"
-	Heat3 => "#0078D43D"
-	Heat4 => "#0078D459"
-	Heat5 => "#0078D475"
-	Heat6 => "#0078D494"
-	Plain | Pill => "#00000000"
-}
-
-pill_fill_token : FluentCollections.SemanticTone, FluentCollections.CellPresentation -> Str
-pill_fill_token = |tone, pres| match pres {
-	Pill =>
-		match tone {
-			Positive => "@badge.success.fill"
-			Warning => "@badge.warning.fill"
-			Critical => "@badge.critical.fill"
-			Accent | Primary | Secondary => "@subtle.secondary"
-		}
-	Plain | Heat1 | Heat2 | Heat3 | Heat4 | Heat5 | Heat6 => "#00000000"
-}
-
 TreeLeadingSlot : [GlyphIcon({ text : Str, color : Str }), AssetIcon(Str)]
 
 tree_leading_slots : FlatTreeRow -> List(TreeLeadingSlot)
@@ -2309,7 +2165,7 @@ tree_leading_slots = |e|
 	if e.icon.is_empty() {
 		[]
 	} else if e.icon.starts_with("glyph:") {
-		[GlyphIcon({ text: e.icon.drop_prefix("glyph:"), color: tone_token(e.icon_tone) })]
+		[GlyphIcon({ text: e.icon.drop_prefix("glyph:"), color: UiAttrs.semantic_text_token(e.icon_tone) })]
 	} else {
 		[AssetIcon(e.icon)]
 	}
@@ -2411,7 +2267,7 @@ trailing_badge_text_color = |slot| match slot {
 
 trailing_status_color : TreeTrailingSlot -> Str
 trailing_status_color = |slot| match slot {
-	StatusSlot({ tone, .. }) => tone_token(tone)
+	StatusSlot({ tone, .. }) => UiAttrs.semantic_text_token(tone)
 	BadgeSlot(_) | MetadataSlot(_) => "@text.secondary"
 }
 
@@ -2423,7 +2279,7 @@ trailing_status_glyph = |slot| match slot {
 
 trailing_status_tooltip : TreeTrailingSlot -> [Absent, Present(Str)]
 trailing_status_tooltip = |slot| match slot {
-	StatusSlot({ tooltip, .. }) => non_empty_presence(tooltip)
+	StatusSlot({ tooltip, .. }) => UiAttrs.optional_str(tooltip)
 	BadgeSlot(_) | MetadataSlot(_) => Absent
 }
 
@@ -2662,19 +2518,6 @@ column_width_word = |width| match width {
 	Fixed(dip) => dip.to_str()
 	Fill => "fill"
 	Weighted(weight) => "fill:${weight.max(1).to_str()}"
-}
-
-align_word : [Start, Center, End] -> Str
-align_word = |align| match align {
-	Start => "start"
-	Center => "center"
-	End => "end"
-}
-
-numerals_word : [Proportional, Tabular] -> Str
-numerals_word = |numerals| match numerals {
-	Proportional => "proportional"
-	Tabular => "tabular"
 }
 
 escape_field : Str -> Str
@@ -2991,14 +2834,14 @@ expect {
 	)
 	heat_wire_text = Str.from_utf8_lossy(heat_only_wire)
 
-	is_heat_presentation(Heat1)
-		and is_heat_presentation(Heat6)
-		and !is_heat_presentation(Plain)
-		and !is_heat_presentation(Pill)
-		and cell_bg_fill_token(Heat4) == "#0078D459"
-		and cell_bg_fill_token(Pill) == "#00000000"
-		and pill_fill_token(Accent, Pill) == "@subtle.secondary"
-		and pill_fill_token(Primary, Heat4) == "#00000000"
+	UiAttrs.is_heat_presentation(Heat1)
+		and UiAttrs.is_heat_presentation(Heat6)
+		and !UiAttrs.is_heat_presentation(Plain)
+		and !UiAttrs.is_heat_presentation(Pill)
+		and UiAttrs.cell_bg_fill_token(Heat4) == "#0078D459"
+		and UiAttrs.cell_bg_fill_token(Pill) == "#00000000"
+		and UiAttrs.cell_pill_fill_token(Accent, Pill) == "@subtle.secondary"
+		and UiAttrs.cell_pill_fill_token(Primary, Heat4) == "#00000000"
 		and heat_wire_text.contains("#0078D459")
 		and heat_wire_text.contains("SYD -> SYD · 3 kg: $1,432.10")
 		and !heat_wire_text.contains("2,8")
@@ -3057,7 +2900,7 @@ expect {
 		),
 	)
 	tg_text = Str.from_utf8_lossy(tg_wire)
-	expected_auto_h = collection_scroll_layout(AutoRows, 4, row_height_dip(Standard), header_height + horizontal_scrollbar_gutter_dip)
+	expected_auto_h = UiAttrs.collection_scroll_layout(AutoRows, 4, UiAttrs.collection_row_height(Standard), UiAttrs.collection_header_height + UiAttrs.collection_horizontal_gutter)
 	tracks == "minmax(120px,1fr) minmax(48px,max-content) minmax(40px,fit-content(220px))"
 		and column_width_word(FitContent) == "fit-content"
 		and lv_text.contains("layout-grid-sync")

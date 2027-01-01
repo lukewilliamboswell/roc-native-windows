@@ -20,6 +20,7 @@ import SystemFacts
 import Tea
 import TeaRuntime
 import Tray
+import UiAttrs
 import UiWords
 
 ## Native Fluent 2 Windows controls, layout containers, dialogs, and packaged assets
@@ -135,85 +136,45 @@ TeaUi := [].{
 	## Configure the app's outermost window or declare a member of `TeaUi.windows`.
 	window : WindowProps(msg), View(msg) -> View(msg)
 	window = |props, content| {
-		scroll_body = TeaRuntime.elem({
-			tag: "prim-scroll",
-			key: NoKey,
-			attrs: [
-				attr("scroll-axis", "y"),
-				attr("layout-dir", "column"),
-				attr("layout-align", "stretch"),
-				attr("layout-w", "100%"),
-				attr("layout-grow", "1"),
-				attr("layout-shrink", "1"),
-				attr("layout-min-h", "0"),
-				attr("spec-kind", "window-scroll"),
-				attr("layout-viewport-fit", "true"),
-			],
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: [content],
-		})
+		scroll_body = tea_scroll(
+			{
+				axis: Y,
+				layout: UiAttrs.window_scroll_layout,
+				extra_attrs: [
+					attr("spec-kind", "window-scroll"),
+					attr("layout-viewport-fit", "true"),
+				],
+			},
+			[content],
+		)
 		column_children = match props.status_bar {
 			NoStatusBar => [scroll_body]
 			StatusBar(bar) => [scroll_body, bar]
 		}
-		main_column = TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [
-				attr("layout-dir", "column"),
-				attr("layout-align", "stretch"),
-				attr("layout-w", "100%"),
-				attr("layout-h", "100%"),
-				attr("layout-min-w", "0"),
-				attr("layout-min-h", "0"),
-			],
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: column_children,
-		})
+		main_column = tea_box({ layout: UiAttrs.window_main_column_layout }, column_children)
 		frame_children = match props.toast_layer {
 			NoToastLayer => [main_column]
 			ToastLayer(layer) => [
 				main_column,
-				TeaRuntime.elem({
-					tag: "prim-box",
-					key: NoKey,
-					attrs: [
-						attr("layout-dir", "stack"),
-						attr("layout-pos", "absolute"),
-						attr("layout-inset", "0,0,0,0"),
-						attr("layout-align", "stretch"),
-						attr("layout-justify", "start"),
-						attr("pick", "not-pickable"),
-						attr("spec-kind", "toast-layer"),
-					],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [layer],
-				}),
+				tea_box(
+					{
+						layout: UiAttrs.window_toast_layer_layout,
+						extra_attrs: [
+							attr("pick", "none"),
+							attr("spec-kind", "toast-layer"),
+						],
+					},
+					[layer],
+				),
 			]
 		}
-		root = TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [
-				attr("layout-dir", "stack"),
-				attr("layout-align", "stretch"),
-				attr("layout-w", "100%"),
-				attr("layout-h", "100%"),
-				attr("layout-min-w", "0"),
-				attr("layout-min-h", "0"),
-				attr("spec-kind", "window-frame"),
-			],
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: frame_children,
-		})
+		root = tea_box(
+			{
+				layout: UiAttrs.window_frame_layout,
+				extra_attrs: [attr("spec-kind", "window-frame")],
+			},
+			frame_children,
+		)
 		body = TeaRuntime.elem({
 			tag: "ui-window-content",
 			key: NoKey,
@@ -237,20 +198,19 @@ TeaUi := [].{
 							listeners: [],
 							focus_name: Unnamed,
 							children: [
-								TeaRuntime.elem({
-									tag: "prim-box",
-									key: NoKey,
-									attrs: [
-										attr("overlay-kind", "menu"),
-										attr("overlay-open", Look.bool_word(menu_props.open)),
-										attr("overlay-placement", "cursor"),
-										attr("a11y-name", menu_props.label),
-									],
-									props: [],
-									listeners: [] |> add_tap_listener("overlay-dismiss", menu_props.on_dismiss),
-									focus_name: Unnamed,
-									children: menu_props.items.map(tea_menu_item),
-								}),
+								tea_box(
+									{
+										layout: UiAttrs.menu_surface_layout(Cursor),
+										paint: UiAttrs.menu_surface_paint,
+										a11y: Primitive.A11y.{ role: Role(Menu) },
+										extra_attrs: []
+											|> UiAttrs.overlay_root_attrs(attr, Menu, menu_props.open, Cursor)
+											.append(attr("spec-kind", "menu"))
+											.append(attr("a11y-name", menu_props.label)),
+										listeners: [] |> add_tap_listener("overlay-dismiss", menu_props.on_dismiss),
+									},
+									if (menu_props.open) menu_props.items.map(tea_menu_item) else [tea_overlay_empty()],
+								),
 							],
 						}),
 					]
@@ -275,18 +235,19 @@ TeaUi := [].{
 				]
 			}
 		}
-		attrs = [
-			attr("appearance", Look.appearance_word(props.appearance)),
-			attr("backdrop", Look.backdrop_word(props.appearance.backdrop)),
-			attr("taskbar-progress", Look.win_progress_word(props.taskbar_progress)),
-			attr("window-title", Look.win_window_title_word(props.title)),
-			attr("window-visibility", Look.win_window_visibility_word(props.visibility)),
-			attr("min-size", Look.win_window_bounds_word(props.min_size)),
-			attr("max-size", Look.win_window_bounds_word(props.max_size)),
-			attr("startup-position", Look.win_startup_position_word(props.startup.position)),
-			attr("startup-state", Look.win_startup_state_word(props.startup.state)),
-			attr("startup-size", Look.win_startup_size_word(props.startup.size)),
-		]
+		attrs = UiAttrs.window_attrs(
+			[],
+			attr,
+			{
+				appearance: props.appearance,
+				taskbar_progress: props.taskbar_progress,
+				title: props.title,
+				visibility: props.visibility,
+				min_size: props.min_size,
+				max_size: props.max_size,
+				startup: props.startup,
+			},
+		)
 		var $listeners = []
 		match props.close {
 			UseDefaultClose => {}
@@ -361,28 +322,24 @@ TeaUi := [].{
 	## Lay out children vertically.
 	vstack : StackProps, List(View(msg)) -> View(msg)
 	vstack = |props, children|
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: Look.stack_attrs("column", props).map(|(k, v)| attr(k, v)),
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
+		tea_box(
+			{
+				layout: UiAttrs.stack_layout_props(Column, props),
+				extra_attrs: UiAttrs.test_id_attrs([], attr, props.test_id),
+			},
 			children,
-		})
+		)
 
 	## Lay out children horizontally, or vertically below a configured width in DIP.
 	hstack : StackProps, List(View(msg)) -> View(msg)
 	hstack = |props, children|
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: Look.stack_attrs("row", props).map(|(k, v)| attr(k, v)),
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
+		tea_box(
+			{
+				layout: UiAttrs.stack_layout_props(Row, props),
+				extra_attrs: UiAttrs.test_id_attrs([], attr, props.test_id),
+			},
 			children,
-		})
+		)
 
 	## Attach a `data-testid` locator for `Spec` / UI automation queries.
 	## Returns `child` unchanged when `id` is empty; otherwise wraps `child`
@@ -392,19 +349,13 @@ TeaUi := [].{
 		if id.is_empty() {
 			child
 		} else {
-			TeaRuntime.elem({
-				tag: "prim-box",
-				key: NoKey,
-				attrs: [
-					attr("layout-dir", "column"),
-					attr("layout-align", "stretch"),
-					attr("data-testid", id),
-				],
-				props: [],
-				listeners: [],
-				focus_name: Unnamed,
-				children: [child],
-			})
+			tea_box(
+				{
+					layout: UiAttrs.test_id_layout,
+					extra_attrs: [attr("data-testid", id)],
+				},
+				[child],
+			)
 		}
 
 	## A label whose text is rendered as body Fluent 2 text.
@@ -467,88 +418,42 @@ TeaUi := [].{
 			AccessibleOnly => Bool.False
 			Visible => !props.label.is_empty()
 		}
-		label_id = FluentControls.text_field_a11y_id(props.label, "label")
-		feedback_id = FluentControls.text_field_a11y_id(props.label, "feedback")
-		has_fb = FluentControls.has_feedback(props.feedback)
-		is_invalid = FluentControls.is_feedback_invalid(props.feedback)
-		box_fill =
-			if !props.enabled {
-				"@field.disabled.fill"
-			} else {
-				"@field.rest.fill"
-			}
-		box_hover_fill = if (props.enabled) "@field.hover.fill" else "@field.disabled.fill"
-		box_border =
-			if !props.enabled {
-				"@field.disabled.border"
-			} else {
-				match FluentControls.feedback_border_token(props.feedback) {
-					OverrideBorder(tok) => tok
-					DefaultBorder => "@field.rest.border"
-				}
-			}
-		bottom_h = if (FluentControls.feedback_border_token(props.feedback) != DefaultBorder) "2" else "1"
-		bottom_fill =
-			if !props.enabled {
-				"@field.disabled.border"
-			} else {
-				match FluentControls.feedback_border_token(props.feedback) {
-					OverrideBorder(tok) => tok
-					DefaultBorder => "@field.rest.bottom"
-				}
-			}
+		label_id = UiAttrs.text_field_a11y_id(props.label, "label")
+		feedback_id = UiAttrs.text_field_a11y_id(props.label, "feedback")
+		has_fb = UiAttrs.has_feedback(props.feedback)
+		is_invalid = UiAttrs.is_feedback_invalid(props.feedback)
+		edit_mode : Primitive.TextEditMode
 		edit_mode = match (props.input_mode, props.password_reveal) {
-			(Password, Never) | (Password, ToggleReveal) | (Password, HoldToReveal) => "password"
-			(PlainText, _) => "plain"
+			(Password, Never) => Password
+			_ => Plain
 		}
-		var $edit_attrs = [
-			attr("edit-value", value),
-			attr("placeholder", props.placeholder),
-			attr("input-mode", edit_mode),
-			attr("edit-multiline", "false"),
-			attr("edit-enabled", Look.bool_word(props.enabled)),
-			attr("edit-read-only", Look.bool_word(props.read_only)),
-			attr("text-align", Look.fluent_text_align_word(props.text_align)),
-			attr("text-tabular", Look.numeral_style_word(props.numerals)),
-			attr("color", if (props.enabled) "@text.primary" else "@text.disabled"),
-			attr("placeholder-color", if (props.enabled) "@field.placeholder" else "@text.disabled"),
-			attr("selection-color", "@field.selection"),
-			attr("caret-color", if (props.enabled) "@field.caret" else "@text.disabled"),
-			attr("layout-pad", "5,6,6,10"),
-			attr("layout-grow", "1"),
-			attr("layout-shrink", "1"),
-			attr("layout-min-h", "30"),
-			attr("a11y-role", "text-input"),
-			attr("a11y-required", Look.bool_word(props.required)),
-		]
-		if !props.label.is_empty() {
-			$edit_attrs = $edit_attrs
-				.append(attr("a11y-name", props.label))
-				.append(attr("a11y-labelled-by", label_id))
-		}
-		if !props.tooltip.is_empty() {
-			$edit_attrs = $edit_attrs.append(attr("a11y-description", props.tooltip)).append(attr("tooltip", props.tooltip))
-		}
-		if !props.enabled {
-			$edit_attrs = $edit_attrs.append(attr("a11y-disabled", "true"))
-		}
-		if is_invalid {
-			$edit_attrs = $edit_attrs.append(attr("a11y-invalid", "true"))
-		}
-		if has_fb {
-			$edit_attrs = $edit_attrs.append(attr("a11y-described-by", feedback_id))
-		}
-		match props.max_length {
-			Unlimited => {}
-			MaxChars(n) => {
-				$edit_attrs = $edit_attrs.append(attr("edit-max-len", n.to_str()))
+		var $edit_extra = []
+			|> UiAttrs.add_non_empty(attr, "a11y-name", props.label)
+			|> UiAttrs.add_non_empty(attr, "a11y-description", props.tooltip)
+			|> UiAttrs.add_if(attr, !props.enabled, "a11y-disabled", "true")
+			|> UiAttrs.add_if(attr, is_invalid, "a11y-invalid", "true")
+			|> UiAttrs.add_if(attr, !props.label.is_empty(), "a11y-labelled-by", label_id)
+			|> UiAttrs.add_if(attr, has_fb, "a11y-described-by", feedback_id)
+		match (props.input_mode, props.password_reveal) {
+			(Password, ToggleReveal) | (Password, HoldToReveal) => {
+				$edit_extra = $edit_extra.append(attr("input-mode", "password"))
 			}
+			_ => {}
 		}
-		var $listeners = [] |> add_text_listener("input", props.on_input)
-		match props.on_submit {
+		var $listeners = match props.on_input {
+			Ignored => [{ event: "input", kind: 1, policies: 0, handler: Filter(|_| Err(Ignore)) }]
+			Handled(fn) => [{ event: "input", kind: 1, policies: 0, handler: Text(fn) }]
+		}
+		$listeners = $listeners.append(
+			match props.on_focus_change {
+				Ignore => { event: "focus-change", kind: 1, policies: 0, handler: Filter(|_| Err(Ignore)) }
+				Handle(fn) => { event: "focus-change", kind: 1, policies: 0, handler: Text(|raw| fn(raw == "true")) }
+			},
+		)
+		match props.on_focus {
 			Ignore => {}
-			Handle(fn) => {
-				$listeners = $listeners.append({ event: "submit", kind: 1, policies: 0, handler: Text(fn) })
+			Handle(m) => {
+				$listeners = $listeners.append({ event: "focus", kind: 1, policies: 0, handler: Tap(m) })
 			}
 		}
 		match props.on_blur {
@@ -557,213 +462,143 @@ TeaUi := [].{
 				$listeners = $listeners.append({ event: "blur", kind: 1, policies: 0, handler: Tap(m) })
 			}
 		}
-		match props.on_focus {
-			Ignore => {}
-			Handle(m) => {
-				$listeners = $listeners.append({ event: "focus", kind: 1, policies: 0, handler: Tap(m) })
-			}
-		}
-		match props.on_focus_change {
+		match props.on_submit {
 			Ignore => {}
 			Handle(fn) => {
-				$listeners = $listeners.append({ event: "focus-change", kind: 5, policies: 0, handler: Bool(fn) })
+				$listeners = $listeners.append({ event: "edit-submit", kind: 1, policies: 0, handler: Tap(fn(value)) })
 			}
 		}
-		edit_node = TeaRuntime.elem({
-			tag: "prim-text-edit",
-			key: NoKey,
-			attrs: $edit_attrs,
-			props: [],
+		edit_node = tea_text_edit({
+			value,
+			placeholder: props.placeholder,
+			input_mode: edit_mode,
+			multiline: Bool.False,
+			read_only: props.read_only,
+			max_length: props.max_length,
+			enabled: props.enabled,
+			layout: UiAttrs.field_edit_layout,
+			style: UiAttrs.field_edit_style(props.enabled, props.text_align, props.numerals),
+			a11y: Primitive.A11y.{ role: Role(TextInput), required: props.required },
+			extra_attrs: $edit_extra,
 			listeners: $listeners,
-			focus_name: if (props.reference.is_empty()) Unnamed else Named(props.reference),
-			children: [],
 		})
-		clear_btn =
-			if props.clearable and props.input_mode == PlainText and !props.read_only and props.enabled and !value.is_empty() {
-				clear_listeners = match props.on_input {
-					Ignored => []
-					Handled(fn) => [{ event: "click", kind: 1, policies: 0, handler: Tap(fn("")) }]
-				}
-				TeaRuntime.elem({
-					tag: "prim-box",
-					key: NoKey,
-					attrs: [
-						attr("layout-dir", "stack"),
-						attr("layout-align", "center"),
-						attr("layout-justify", "center"),
-						attr("layout-w", "28"),
-						attr("layout-h", "24"),
-						attr("layout-margin", "0,3,0,0"),
-						attr("layout-shrink", "0"),
-						attr("fill", "@subtle.transparent"),
-						attr("hover-fill", "@subtle.secondary"),
-						attr("pressed-fill", "@subtle.tertiary"),
-						attr("radius", "4"),
-						attr("cursor", "pointer"),
-						attr("a11y-role", "button"),
-						attr("a11y-name", "Clear text"),
-					],
-					props: [],
-					listeners: clear_listeners,
-					focus_name: Unnamed,
-					children: [
-						TeaRuntime.elem({
-							tag: "prim-text",
-							key: NoKey,
-							attrs: [
-								attr("font-family", "Segoe Fluent Icons"),
-								attr("font-size", "12"),
-								attr("color", "@text.secondary"),
-								attr("text-align", "center"),
-								attr("text-wrap", "nowrap"),
-							],
-							props: [],
-							listeners: [],
-							focus_name: Unnamed,
-							children: [TeaRuntime.text("\u(E894)")],
-						}),
-					],
-				})
-			} else {
-				empty()
+		var $row_kids = []
+		match tea_adornment_inline(props.leading, Bool.True) {
+			Ok(node) => {
+				$row_kids = $row_kids.append(node)
 			}
-		leading_inline = tea_adornment_inline(props.leading, Bool.True, props.enabled)
-		trailing_inline = tea_adornment_inline(props.trailing, Bool.False, props.enabled)
-		field_box = TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [
-				attr("layout-dir", "stack"),
-				attr("layout-w", "100%"),
-				attr("layout-min-w", "64"),
-				attr("layout-h", "32"),
-				attr("layout-min-h", "32"),
-				attr("fill", box_fill),
-				attr("hover-fill", box_hover_fill),
-				attr("focus-fill", "@field.focused.fill"),
-				attr("disabled-fill", "@field.disabled.fill"),
-				attr("border-color", box_border),
-				attr("hover-border-color", "@field.hover.border"),
-				attr("focus-border-color", "@field.focused.border"),
-				attr("disabled-border-color", "@field.disabled.border"),
-				attr("border-width", "1"),
-				attr("radius", "4"),
-				attr("clip", "true"),
-			],
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: [
-				TeaRuntime.elem({
-					tag: "prim-box",
-					key: NoKey,
-					attrs: [
-						attr("layout-dir", "row"),
-						attr("layout-align", "center"),
-						attr("layout-w", "100%"),
-						attr("layout-h", "100%"),
-					],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [leading_inline, edit_node, clear_btn, trailing_inline],
-				}),
-				TeaRuntime.elem({
-					tag: "prim-box",
-					key: NoKey,
-					attrs: [
-						attr("layout-pos", "absolute"),
-						attr("layout-inset", ",0,0,0"),
-						attr("layout-h", bottom_h),
-						attr("fill", bottom_fill),
-					],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [],
-				}),
-			],
-		})
-		counter_elem =
-			if props.show_counter {
-				counter_text = match props.max_length {
-					Unlimited => "${value.count_utf8_bytes().to_str()}"
-					MaxChars(n) => "${value.count_utf8_bytes().to_str()} / ${n.to_str()}"
-				}
-				TeaRuntime.elem({
-					tag: "prim-text",
-					key: NoKey,
-					attrs: [
-						attr("text-style", "caption"),
-						attr("color", "@text.secondary"),
-						attr("text-align", "end"),
-						attr("layout-w", "100%"),
-						attr("layout-margin", "4,0,0,0"),
-					],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [TeaRuntime.text(counter_text)],
-				})
-			} else {
-				empty()
+			Err(_) => {}
+		}
+		$row_kids = $row_kids.append(edit_node)
+		match tea_adornment_inline(props.trailing, Bool.False) {
+			Ok(node) => {
+				$row_kids = $row_kids.append(node)
 			}
+			Err(_) => {}
+		}
+		field_box = tea_box(
+			{
+				layout: UiAttrs.field_box_layout,
+				paint: UiAttrs.field_box_paint(Bool.False, props.enabled, props.feedback),
+			},
+			[
+				tea_box(
+					{
+						layout: Primitive.Layout.{
+							dir: Row,
+							align: Center,
+							w: Pct(100.0),
+							h: Pct(100.0),
+						},
+					},
+					$row_kids,
+				),
+				tea_box(
+					{
+						layout: UiAttrs.field_bottom_bar_layout(Bool.False, props.feedback),
+						paint: UiAttrs.field_bottom_bar_paint(Bool.False, props.enabled, props.feedback),
+					},
+					[],
+				),
+			],
+		)
 		var $col_kids = []
 		if has_visible_label {
 			$col_kids = $col_kids.append(
-				TeaRuntime.elem({
-					tag: "prim-text",
-					key: NoKey,
-					attrs: [
-						attr("text-style", "body"),
-						attr("color", if (props.enabled) "@text.primary" else "@text.disabled"),
-						attr("layout-margin", "0,0,4,0"),
-						attr("a11y-id", label_id),
-					],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [TeaRuntime.text(props.label)],
-				}),
+				tea_text(
+					props.label,
+					{
+						layout: UiAttrs.field_label_layout,
+						style: UiAttrs.field_label_text_paint(props.enabled),
+						a11y: Primitive.A11y.{ id: label_id },
+					},
+				),
 			)
 		}
 		$col_kids = $col_kids.append(field_box)
-		if has_fb {
-			$col_kids = $col_kids.append(tea_feedback_row(props.feedback, feedback_id))
-		}
 		if props.show_counter {
-			$col_kids = $col_kids.append(counter_elem)
+			n_chars = UiAttrs.count_unicode_scalars(value)
+			(counter_text, counter_color) = match props.max_length {
+				MaxChars(limit) if limit > 0 => {
+					lim_u64 = limit.to_u64()
+					c_tok =
+						if n_chars >= lim_u64 {
+							"@text.critical"
+						} else if n_chars * 10 >= lim_u64 * 9 {
+							"@text.warning"
+						} else {
+							"@text.secondary"
+						}
+					("${n_chars.to_str()} / ${lim_u64.to_str()}", c_tok)
+				}
+				_ => (n_chars.to_str(), "@text.secondary")
+			}
+			counter_elem = tea_text(
+				counter_text,
+				{
+					layout: Primitive.Layout.{ layout_margin: Primitive.Edges.{ top: 4.0, left: 8.0 }, shrink: 0.0 },
+					style: Primitive.TextPaint.{
+						text_style: "caption",
+						color_token: counter_color,
+						align: End,
+						wrap: NoWrap,
+						numerals: Tabular,
+					},
+				},
+			)
+			footer_kids =
+				if has_fb {
+					[tea_feedback_text(props.label, props.feedback, feedback_id, Bool.True), counter_elem]
+				} else {
+					[counter_elem]
+				}
+			$col_kids = $col_kids.append(
+				tea_box(
+					{ layout: Primitive.Layout.{ dir: Row, justify: Between, align: Start, w: Pct(100.0) } },
+					footer_kids,
+				),
+			)
+		} else if has_fb {
+			$col_kids = $col_kids.append(tea_feedback_text(props.label, props.feedback, feedback_id, Bool.True))
 		}
-		var $outer_attrs = [
-			attr("spec-kind", "text-field"),
-			attr("layout-dir", "column"),
-			attr("a11y-read-only", Look.bool_word(props.read_only)),
-			attr("a11y-required", Look.bool_word(props.required)),
-		]
-		if props.width != Natural {
-			$outer_attrs = $outer_attrs.append(attr("layout-w", Look.size_spec_word(props.width)))
+		body_width : Primitive.Dim
+		body_width = match props.width {
+			Natural => Auto
+			Fixed(_) | Fill => Pct(100.0)
 		}
-		if props.width != Natural and props.width != Fill {
-			$outer_attrs = $outer_attrs.append(attr("layout-shrink", "0"))
-		}
-		if !props.label.is_empty() {
-			$outer_attrs = $outer_attrs.append(attr("a11y-name", props.label))
-		}
-		if !props.enabled {
-			$outer_attrs = $outer_attrs.append(attr("a11y-disabled", "true"))
-		}
-		if is_invalid {
-			$outer_attrs = $outer_attrs.append(attr("a11y-invalid", "true"))
-		}
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: $outer_attrs,
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: $col_kids,
-		})
+		inner_body = tea_box({ layout: Primitive.Layout.{ dir: Column, w: body_width } }, $col_kids)
+		tea_box(
+			{
+				layout: UiAttrs.control_width_layout(props.width),
+				a11y: Primitive.A11y.{ read_only: props.read_only, required: props.required },
+				extra_attrs: [attr("spec-kind", "text-field")]
+					|> UiAttrs.add_non_empty(attr, "a11y-name", props.label)
+					|> UiAttrs.add_if(attr, !props.enabled, "a11y-disabled", "true")
+					|> UiAttrs.add_if(attr, is_invalid, "a11y-invalid", "true"),
+				focus_name: if (props.reference.is_empty()) Unnamed else Named(props.reference),
+			},
+			[inner_body],
+		)
 	}
 
 	## Background surface role for `panel` containers.
@@ -777,16 +612,23 @@ TeaUi := [].{
 
 	## Group related content on a single Fluent 2 surface.
 	panel : PanelProps, View(msg) -> View(msg)
-	panel = |props, content|
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: Look.panel_attrs(props).map(|(k, v)| attr(k, v)),
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: [content],
-		})
+	panel = |props, content| {
+		surface = match props.surface {
+			Inset => Inset
+			Elevated => Elevated
+			AccentTint => AccentTint
+			Transparent => Transparent
+			ShaderSurface(s) => ShaderSurface(s)
+		}
+		tea_box(
+			{
+				layout: UiAttrs.panel_layout_props(props),
+				paint: UiAttrs.panel_paint(surface, props.border, props.radius),
+				extra_attrs: UiAttrs.panel_extra_attrs_props([], attr, props),
+			},
+			[content],
+		)
+	}
 
 	## Allowed scroll directions for `scroll_view`.
 	ScrollAxis : Look.ScrollAxis
@@ -797,28 +639,18 @@ TeaUi := [].{
 	## Mount content inside an independently scrollable viewport container.
 	scroll_view : ScrollViewProps, View(msg) -> View(msg)
 	scroll_view = |props, content|
-		TeaRuntime.elem({
-			tag: "prim-scroll",
-			key: NoKey,
-			attrs: Look.win_scroll_attrs(props).map(|(k, v)| attr(k, v)),
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: [content],
-		})
+		tea_scroll(
+			{
+				axis: UiAttrs.scroll_axis(props.axis),
+				layout: UiAttrs.scroll_view_layout_props(props),
+				extra_attrs: UiAttrs.scroll_view_extra_attrs([], attr),
+			},
+			[content],
+		)
 
 	## Transparent flexible spacer that absorbs leftover space along a stack's main axis.
 	spacer : () -> View(msg)
-	spacer = ||
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [attr("layout-grow", "1")],
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: [],
-		})
+	spacer = || tea_box({ layout: UiAttrs.spacer_layout }, [])
 
 	## Empty zero-footprint placeholder element suited to conditional view branches.
 	empty : () -> View(msg)
@@ -832,57 +664,26 @@ TeaUi := [].{
 
 	## Subtle 1px hairline separator drawn in the resolved palette divider color.
 	divider : DividerProps -> View(msg)
-	divider = |props| {
-		attrs = match props.orientation {
-			Horizontal => [attr("layout-w", "100%"), attr("layout-h", "1"), attr("fill", "@stroke.divider")]
-			Vertical => [attr("layout-w", "1"), attr("layout-h", "100%"), attr("fill", "@stroke.divider")]
-		}
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs,
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: [],
-		})
-	}
+	divider = |props|
+		tea_box(
+			{
+				layout: UiAttrs.divider_layout(props.orientation),
+				paint: UiAttrs.divider_paint,
+				extra_attrs: [attr("spec-kind", "divider")],
+			},
+			[],
+		)
 
 	## Give a child a weighted share of leftover space along its parent stack's main axis.
 	flex : U32, View(msg) -> View(msg)
-	flex = |weight, child|
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [attr("layout-grow", weight.to_str())],
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: [child],
-		})
+	flex = |weight, child| tea_box({ layout: UiAttrs.flex_layout(weight) }, [child])
 
 	## Spacing and padding for `wrap` containers.
 	WrapProps : Look.WinWrapProps
 
 	## Lay out children left-to-right, wrapping onto the next line.
 	wrap : WrapProps, List(View(msg)) -> View(msg)
-	wrap = |props, children|
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [
-				attr("layout-dir", "row"),
-				attr("layout-wrap", "wrap"),
-				attr("layout-col-gap", props.spacing_x.to_str()),
-				attr("layout-row-gap", props.spacing_y.to_str()),
-				attr("layout-pad", Look.padding_word(props.padding)),
-				attr("layout-w", "100%"),
-			],
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children,
-		})
+	wrap = |props, children| tea_box({ layout: UiAttrs.wrap_layout_props(props) }, children)
 
 	## Automatic or fixed column count rule for `grid`.
 	GridColumns : Look.GridColumns
@@ -892,28 +693,14 @@ TeaUi := [].{
 
 	## Lay out children in equal-width column tracks with equalized row heights.
 	grid : GridProps, List(View(msg)) -> View(msg)
-	grid = |props, children| {
-		tracks = match props.columns {
-			FixedColumns(count) => "repeat(${count.max(1).min(128).to_str()},minmax(0px,1fr))"
-			AutoFill({ min_width }) => "repeat(auto-fill,minmax(${min_width.max(1).to_str()}px,1fr))"
-		}
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [
-				attr("layout-dir", "grid"),
-				attr("layout-grid-tracks", tracks),
-				attr("layout-col-gap", props.column_gap.to_str()),
-				attr("layout-row-gap", props.row_gap.to_str()),
-				attr("layout-pad", Look.padding_word(props.padding)),
-				attr("layout-w", "100%"),
-			],
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
+	grid = |props, children|
+		tea_box(
+			{
+				layout: UiAttrs.grid_layout_props(props),
+				extra_attrs: UiAttrs.grid_extra_attrs([], attr),
+			},
 			children,
-		})
-	}
+		)
 
 	## Horizontal or vertical axis dividing `split_pane`.
 	SplitOrientation : Look.SplitOrientation
@@ -924,26 +711,25 @@ TeaUi := [].{
 	## Mount two resizable panes separated by an interactive splitter bar.
 	split_pane : SplitPaneProps, View(msg), View(msg) -> View(msg)
 	split_pane = |props, primary, secondary| {
-		dir = if (props.orientation == Horizontal) "row" else "column"
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [
-				attr("spec-kind", "split-pane"),
-				attr("split-orientation", if (props.orientation == Horizontal) "horizontal" else "vertical"),
-				attr("layout-dir", dir),
-				attr("layout-align", "stretch"),
-				attr("layout-w", "100%"),
-				attr("layout-h", Look.size_spec_word(props.height)),
-				attr("split-extent", props.initial_primary.to_str()),
-				attr("min-first", props.min_primary.to_str()),
-				attr("min-second", props.min_secondary.to_str()),
+		orientation = props.orientation
+		initial = UiAttrs.clamp_split_value(
+			UiAttrs.split_value(Primary(props.initial_primary)),
+			props.min_primary,
+			props.min_secondary,
+		)
+		layouts = UiAttrs.split_pane_child_layout(initial, Expanded, orientation, props.min_primary, props.min_secondary)
+		pane = |layout, content| tea_box({ layout, paint: Primitive.Paint.{ clip: Bool.True } }, [content])
+		tea_box(
+			{
+				layout: UiAttrs.split_pane_layout(orientation, props.height),
+				paint: Primitive.Paint.{ clip: Bool.True },
+				extra_attrs: UiAttrs.split_pane_extra_attrs_props([], attr, props),
+			},
+			[
+				pane(layouts.first, primary),
+				pane(layouts.second, secondary),
 			],
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: [primary, secondary],
-		})
+		)
 	}
 
 	## Pane split position expressed in DIPs or percentage.
@@ -974,146 +760,216 @@ TeaUi := [].{
 	## Mount two resizable panes with controlled position and collapse state.
 	controlled_split_pane : ControlledSplitPaneProps(msg), View(msg), View(msg) -> View(msg)
 	controlled_split_pane = |props, primary, secondary| {
-		is_h = props.orientation == Horizontal
-		dir = if (is_h) "row" else "column"
-		ratio_pct = ((if (props.value.ratio > 0.0) props.value.ratio else 0.5).max(0.05).min(0.95) * 100.0)
-		(pane1_attrs, pane2_attrs) = match props.collapsed {
-			FirstCollapsed => (
-				[attr("layout-w", "0"), attr("layout-h", "0"), attr("clip", "true")],
-				[attr("layout-grow", "1"), attr("layout-shrink", "1"), attr("layout-min-w", props.min_secondary.to_str()), attr("clip", "true")],
-			)
-			SecondCollapsed => (
-				[attr("layout-grow", "1"), attr("layout-shrink", "1"), attr("layout-min-w", props.min_primary.to_str()), attr("clip", "true")],
-				[attr("layout-w", "0"), attr("layout-h", "0"), attr("clip", "true")],
-			)
-			Expanded =>
-				if is_h {
-					(
-						[attr("layout-w", "${ratio_pct.to_str()}%"), attr("layout-min-w", props.min_primary.to_str()), attr("layout-h", "100%"), attr("clip", "true")],
-						[attr("layout-grow", "1"), attr("layout-shrink", "1"), attr("layout-min-w", props.min_secondary.to_str()), attr("layout-h", "100%"), attr("clip", "true")],
-					)
-				} else {
-					(
-						[attr("layout-h", "${ratio_pct.to_str()}%"), attr("layout-min-h", props.min_primary.to_str()), attr("layout-w", "100%"), attr("clip", "true")],
-						[attr("layout-grow", "1"), attr("layout-shrink", "1"), attr("layout-min-h", props.min_secondary.to_str()), attr("layout-w", "100%"), attr("clip", "true")],
-					)
-				}
-		}
-		var $bar_listeners = []
-		match props.on_change {
-			Ignored => {}
+		orientation = props.orientation
+		is_h = orientation == Horizontal
+		layouts = UiAttrs.split_pane_child_layout(props.value, props.collapsed, orientation, props.min_primary, props.min_secondary)
+		pane = |layout, content| tea_box({ layout, paint: Primitive.Paint.{ clip: Bool.True } }, [content])
+		empty_slot = || tea_box({ layout: Primitive.Layout.{ w: Px(0.0), h: Px(0.0) } }, [])
+		size_listeners = match props.on_change {
+			Ignored => []
 			Handled(fn) => {
-				if props.enabled {
-					cur = props.value
-					$bar_listeners = $bar_listeners
-						.append({
-							event: "key-down",
-							kind: 1,
-							policies: 0,
-							handler: Filter(
-								|raw| {
-									step = 0.05
-									match Primitive.decode_key(raw) {
-										Ok({ key, .. }) if (is_h and key == "ArrowLeft") or (!is_h and key == "ArrowUp") =>
-											Ok(fn({ ..cur, ratio: (cur.ratio - step).max(0.05) }))
-										Ok({ key, .. }) if (is_h and key == "ArrowRight") or (!is_h and key == "ArrowDown") =>
-											Ok(fn({ ..cur, ratio: (cur.ratio + step).min(0.95) }))
-										Ok({ key: "Home", .. }) => Ok(fn({ ..cur, ratio: 0.1 }))
-										Ok({ key: "End", .. }) => Ok(fn({ ..cur, ratio: 0.9 }))
-										_ => Err(Ignore)
-									}
-								},
-							),
-						})
-						.append({
-							event: "a11y-action",
-							kind: 1,
-							policies: 0,
-							handler: Filter(
-								|raw| match Primitive.decode_a11y_action(raw) {
-									Ok(Decrement) => Ok(fn({ ..cur, ratio: (cur.ratio - 0.05).max(0.05) }))
-									Ok(Increment) => Ok(fn({ ..cur, ratio: (cur.ratio + 0.05).min(0.95) }))
-									Ok(SetValue(v)) => Ok(fn({ ..cur, ratio: (v / 100.0).max(0.05).min(0.95) }))
-									_ => Err(Ignore)
-								},
-							),
-						})
-				}
+				cur = props.value
+				[
+					{
+						event: "size",
+						kind: 7,
+						policies: 8,
+						handler: Size(|sz| fn(FluentLayout.measure_split_extent(cur, sz, orientation))),
+					},
+				]
 			}
 		}
-		grip = TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [
-				attr("layout-w", if (is_h) "4" else "24"),
-				attr("layout-h", if (is_h) "24" else "4"),
-				attr("fill", "@stroke.control.strong"),
-				attr("radius", "2"),
-				attr("state-inherit", "parent"),
-			],
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: [],
-		})
-		splitter = TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [
-				attr("spec-kind", "splitter"),
-				attr("layout-dir", "stack"),
-				attr("layout-align", "center"),
-				attr("layout-justify", "center"),
-				attr("layout-w", if (is_h) "16" else "100%"),
-				attr("layout-h", if (is_h) "100%" else "16"),
-				attr("layout-shrink", "0"),
-				attr("fill", "@subtle.transparent"),
-				attr("hover-fill", "@control.alt.secondary"),
-				attr("pressed-fill", "@control.alt.tertiary"),
-				attr("focus-border-color", "@stroke.focus.outer"),
-				attr("border-width", "1"),
-				attr("cursor", if (!props.enabled) "default" else if (is_h) "ew-resize" else "ns-resize"),
-				attr("focusable", Look.bool_word(props.enabled)),
-				attr("a11y-role", "separator"),
-				attr("a11y-name", props.label),
-				attr("a11y-value-min", "0"),
-				attr("a11y-value-max", "100"),
-				attr("a11y-value-now", ratio_pct.to_str()),
-				attr("a11y-actions", if (props.enabled) "increment,decrement,set-value,focus" else ""),
-			],
-			props: [],
-			listeners: $bar_listeners,
-			focus_name: Unnamed,
-			children: [grip],
-		})
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [
-				attr("spec-kind", "split-pane"),
-				attr("split-orientation", if (is_h) "horizontal" else "vertical"),
-				attr("layout-dir", dir),
-				attr("layout-align", "stretch"),
-				attr("layout-w", "100%"),
-				attr("layout-h", Look.size_spec_word(props.height)),
-			],
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: [
-				TeaRuntime.elem({ tag: "prim-box", key: NoKey, attrs: pane1_attrs, props: [], listeners: [], focus_name: Unnamed, children: [primary] }),
-				splitter,
-				TeaRuntime.elem({ tag: "prim-box", key: NoKey, attrs: pane2_attrs, props: [], listeners: [], focus_name: Unnamed, children: [secondary] }),
-			],
-		})
+		splitter_slot = match props.collapsed {
+			FirstCollapsed | SecondCollapsed => empty_slot()
+			Expanded => {
+				strip = UiAttrs.splitter_strip_dip.to_f32_wrap()
+				strip_layout =
+					if is_h {
+						Primitive.Layout.{ dir: Column, align: Stretch, w: Px(strip), min_w: Px(strip), shrink: 0.0 }
+					} else {
+						Primitive.Layout.{ dir: Column, align: Stretch, h: Px(strip), min_h: Px(strip), shrink: 0.0 }
+					}
+				grip_layout =
+					if is_h {
+						Primitive.Layout.{ w: Px(4.0), h: Px(24.0) }
+					} else {
+						Primitive.Layout.{ w: Px(24.0), h: Px(4.0) }
+					}
+				grip = tea_box(
+					{
+						layout: grip_layout,
+						paint: Primitive.Paint.{
+							fill_token: "@stroke.control.strong",
+							radius: 2.0,
+							opacity: if (props.enabled) 1.0 else FluentLayout.splitter_disabled_grip_opacity,
+						},
+					},
+					[],
+				)
+				ring_wrapper = tea_box(
+					{
+						layout: Primitive.Layout.{
+							dir: Column,
+							align: Center,
+							justify: Center,
+							grow: 1.0,
+							layout_margin: Primitive.edges_all(2.0),
+						},
+					},
+					[grip],
+				)
+				bar_listeners = match props.on_change {
+					Ignored => []
+					Handled(fn) => {
+						cur = props.value
+						enabled = props.enabled
+						min_first = props.min_primary
+						min_second = props.min_secondary
+						[
+							{
+								event: "pointer-down",
+								kind: 1,
+								policies: 0,
+								handler: Filter(|_| Err(Ignore)),
+							},
+							{
+								event: "pointer-move",
+								kind: 1,
+								policies: 0,
+								handler: Filter(
+									|raw| {
+										if !enabled {
+											return Err(Ignore)
+										}
+										match Primitive.decode_pointer(raw) {
+											Ok(ptr) if ptr.button == 0 => {
+												axis = if (is_h) ptr.x_dip else ptr.y_dip
+												Ok(fn(FluentLayout.split_drag_value(cur, UiAttrs.splitter_strip_dip / 2.0, axis, min_first, min_second)))
+											}
+											_ => Err(Ignore)
+										}
+									},
+								),
+							},
+							{
+								event: "pointer-up",
+								kind: 1,
+								policies: 0,
+								handler: Filter(|_| Err(Ignore)),
+							},
+							{
+								event: "hover-change",
+								kind: 1,
+								policies: 0,
+								handler: Filter(|_| Err(Ignore)),
+							},
+							{
+								event: "focus-change",
+								kind: 1,
+								policies: 0,
+								handler: Filter(|_| Err(Ignore)),
+							},
+							{
+								event: "key-down",
+								kind: 1,
+								policies: 0,
+								handler: Filter(
+									|raw| {
+										if !enabled {
+											return Err(Ignore)
+										}
+										match Primitive.decode_key(raw) {
+											Ok(key_ev) =>
+												match FluentLayout.step_split_key(cur, key_ev, orientation, min_first, min_second) {
+													Ok(next) => Ok(fn(next))
+													Err(_) => Err(Ignore)
+												}
+											Err(_) => Err(Ignore)
+										}
+									},
+								),
+							},
+							{
+								event: "a11y-action",
+								kind: 1,
+								policies: 0,
+								handler: Filter(
+									|raw| {
+										if !enabled {
+											return Err(Ignore)
+										}
+										match Primitive.decode_a11y_action(raw) {
+											Ok(action) =>
+												match FluentLayout.apply_split_a11y_action(cur, action, min_first, min_second) {
+													Ok(next) => Ok(fn(next))
+													Err(_) => Err(Ignore)
+												}
+											Err(_) => Err(Ignore)
+										}
+									},
+								),
+							},
+						]
+					}
+				}
+				resize_cursor = if (is_h) "ew-resize" else "ns-resize"
+				overlay_hit = tea_box(
+					{
+						layout: FluentLayout.fill_layer_layout,
+						a11y: Primitive.A11y.{
+							role: Role(Splitter),
+							name: props.label,
+							disabled: !props.enabled,
+							value_min: Val(props.min_primary.to_f64()),
+							value_now: match FluentLayout.split_first_length(props.value) {
+								Length(length) => Val(length)
+								Unknown => Unset
+							},
+							value_max: match FluentLayout.split_max_length(props.value, props.min_primary, props.min_secondary) {
+								Bounded(max) => Val(max)
+								Unbounded => Unset
+							},
+							value_step: Val(FluentLayout.splitter_step_dip),
+							actions: if (props.enabled) [Focus, SetValue, Increment, Decrement] else [],
+						},
+						extra_attrs: [attr("capture-pointer", "on-press")]
+							|> UiAttrs.add_if(attr, props.enabled, "focusable", "true")
+							|> UiAttrs.add_if(attr, props.enabled, "cursor", resize_cursor),
+						listeners: bar_listeners,
+					},
+					[],
+				)
+				tea_box(
+					{
+						layout: strip_layout,
+						paint: Primitive.Paint.{
+							transitions: [{ prop: "fill", duration_ms: FluentTokens.brush_transition_ms, ease: EaseOut }],
+						},
+						extra_attrs: [attr("spec-kind", "splitter")],
+					},
+					[ring_wrapper, overlay_hit],
+				)
+			}
+		}
+		first_slot = if (props.collapsed == FirstCollapsed) empty_slot() else pane(layouts.first, primary)
+		second_slot = if (props.collapsed == SecondCollapsed) empty_slot() else pane(layouts.second, secondary)
+		tea_box(
+			{
+				layout: UiAttrs.split_pane_layout(orientation, props.height),
+				paint: Primitive.Paint.{ clip: Bool.True },
+				extra_attrs: [
+					attr("spec-kind", "split-pane"),
+					attr("split-orientation", if (is_h) "horizontal" else "vertical"),
+				],
+				listeners: size_listeners,
+			},
+			[first_slot, splitter_slot, second_slot],
+		)
 	}
 
 	## Build an initial controlled split position. Ratios clamp to `0..=1`.
 	split_value : SplitInitial -> SplitValue
-	split_value = |initial| match initial {
-		Ratio(r) => { ratio: if (r < 0.0) 0.0 else if (r > 1.0) 1.0 else r, offset: 0.0, extent: Unmeasured }
-		Primary(px) => { ratio: 0.0, offset: px.to_f64(), extent: Unmeasured }
-	}
+	split_value = UiAttrs.split_value
 
 	## Mount a keyed collection of independent Windows windows.
 	windows : View(msg) -> View(msg)
@@ -1158,15 +1014,14 @@ TeaUi := [].{
 	## Styled Fluent 2 text node over `prim-text`.
 	text_with : Str, TextProps -> View(msg)
 	text_with = |value, props|
-		TeaRuntime.elem({
-			tag: "prim-text",
-			key: NoKey,
-			attrs: [attr("spec-kind", "text")].concat(Look.fluent_text_attrs(props).map(|(k, v)| attr(k, v))),
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: [TeaRuntime.text(value)],
-		})
+		tea_text(
+			value,
+			{
+				layout: UiAttrs.text_layout(props.width),
+				style: UiAttrs.text_paint(props),
+				extra_attrs: UiAttrs.text_extra_attrs([], attr, props),
+			},
+		)
 
 	## Props for a standalone Segoe Fluent Icons vector icon.
 	IconProps := {
@@ -1179,32 +1034,30 @@ TeaUi := [].{
 	## Render a crisp vector glyph tinted with the palette's semantic tone.
 	icon : IconProps -> View(msg)
 	icon = |props| {
-		sz = props.size.max(8).min(256)
-		var $attrs = [
-			attr("spec-kind", "icon"),
-			attr("font-family", "Segoe Fluent Icons"),
-			attr("font-size", sz.to_str()),
-			attr("color", semantic_text_color_token(props.tone)),
-			attr("text-align", "center"),
-			attr("text-wrap", "nowrap"),
-		]
-		match props.description {
-			Decorative => {
-				$attrs = $attrs.append(attr("a11y-hidden", "true"))
-			}
-			Described(d) => {
-				$attrs = $attrs.append(attr("a11y-role", "image")).append(attr("a11y-name", d.label))
+		a11y = match props.description {
+			Decorative => Primitive.A11y.{}
+			Described(d) => Primitive.A11y.{
+				role: Role(Image),
+				name: d.label,
+				description: match d.details {
+					NoDetails => ""
+					Details(s) => s
+				},
 			}
 		}
-		TeaRuntime.elem({
-			tag: "prim-text",
-			key: NoKey,
-			attrs: $attrs,
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: [TeaRuntime.text(FluentControls.glyph_to_str(props.glyph))],
-		})
+		tea_box(
+			{
+				layout: UiAttrs.icon_layout(props.size),
+				a11y,
+				extra_attrs: [attr("spec-kind", "icon")],
+			},
+			[
+				tea_text(
+					UiAttrs.glyph_to_str(props.glyph),
+					{ style: UiAttrs.icon_text_paint(props.size, props.tone) },
+				),
+			],
+		)
 	}
 
 	## Severity level and color treatment for `info_bar`.
@@ -1225,78 +1078,60 @@ TeaUi := [].{
 	## Fluent inline notification banner with severity styling, optional action and dismiss button.
 	info_bar : InfoBarProps(msg) -> View(msg)
 	info_bar = |props| {
-		(bg_tok, border_tok, icon_bg_tok, icon_fg_tok, title_tok, msg_tok) = infobar_tokens(props.severity)
-		icon_badge = TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [
-				attr("layout-dir", "stack"),
-				attr("layout-align", "center"),
-				attr("layout-justify", "center"),
-				attr("layout-w", "16"),
-				attr("layout-h", "16"),
-				attr("layout-shrink", "0"),
-				attr("fill", icon_bg_tok),
-				attr("radius", "8"),
-			],
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: [
-				TeaRuntime.elem({
-					tag: "prim-shape",
-					key: NoKey,
-					attrs: [
-						attr("layout-w", "12"),
-						attr("layout-h", "12"),
-						attr("shape-kind", "path"),
-						attr("shape-path", FluentControls.info_bar_glyph_path(props.severity)),
-						attr("stroke-color", icon_fg_tok),
-						attr("stroke-width", "1.5"),
-					],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [],
+		tok = UiAttrs.infobar_tokens(props.severity)
+		icon_badge = tea_box(
+			{
+				layout: UiAttrs.infobar_icon_badge_layout,
+				paint: Primitive.Paint.{ fill_token: tok.icon_bg, radius: 8.0 },
+			},
+			[
+				tea_shape({
+					layout: Primitive.Layout.{ w: Px(12.0), h: Px(12.0) },
+					shape: Primitive.ShapePaint.{
+						kind: Path(tok.glyph_path),
+						stroke_token: tok.icon_fg,
+						stroke_width: 1.5,
+					},
 				}),
 			],
-		})
+		)
 		var $copy_kids = []
 		if !props.title.is_empty() {
 			$copy_kids = $copy_kids.append(
-				TeaRuntime.elem({
-					tag: "prim-text",
-					key: NoKey,
-					attrs: [attr("text-style", "body-strong"), attr("color", title_tok), attr("text-align", "start"), attr("text-wrap", "wrap")],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [TeaRuntime.text(props.title)],
-				}),
+				tea_text(
+					props.title,
+					{
+						style: Primitive.TextPaint.{
+							text_style: "body-strong",
+							color_token: tok.title,
+							align: Start,
+							wrap: Wrap,
+						},
+					},
+				),
 			)
 		}
 		if !props.message.is_empty() {
 			$copy_kids = $copy_kids.append(
-				TeaRuntime.elem({
-					tag: "prim-text",
-					key: NoKey,
-					attrs: [attr("text-style", "body"), attr("color", msg_tok), attr("text-align", "start"), attr("text-wrap", "wrap")],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [TeaRuntime.text(props.message)],
-				}),
+				tea_text(
+					props.message,
+					{
+						style: Primitive.TextPaint.{
+							text_style: "body",
+							color_token: tok.message,
+							align: Start,
+							wrap: Wrap,
+						},
+					},
+				),
 			)
 		}
-		copy_block = TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [attr("layout-dir", "column"), attr("layout-gap", "2"), attr("layout-grow", "1"), attr("layout-shrink", "1")],
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: $copy_kids,
-		})
+		copy_block = tea_box(
+			{
+				layout: Primitive.Layout.{ dir: Column, gap: 2.0, grow: 1.0, shrink: 1.0 },
+			},
+			$copy_kids,
+		)
 		var $row_kids = [icon_badge, copy_block]
 		match props.action {
 			NoAction => {}
@@ -1304,78 +1139,62 @@ TeaUi := [].{
 				$row_kids = $row_kids.append(tea_button_view(act.label, Press(act.on_press), Bool.True, Standard, NoIcon, Standard, "", "button", []))
 			}
 		}
-		var $root_listeners = []
 		match props.dismiss {
 			NonDismissible => {}
 			Dismissible(m) => {
-				$root_listeners = $root_listeners.append({ event: "close", kind: 1, policies: 0, handler: Tap(m) })
 				$row_kids = $row_kids.append(
-					TeaRuntime.elem({
-						tag: "prim-box",
-						key: NoKey,
-						attrs: [
-							attr("spec-kind", "info-bar-close"),
-							attr("layout-dir", "row"),
-							attr("layout-align", "center"),
-							attr("layout-justify", "center"),
-							attr("layout-w", "28"),
-							attr("layout-h", "28"),
-							attr("layout-shrink", "0"),
-							attr("fill", "@subtle.transparent"),
-							attr("hover-fill", "@subtle.secondary"),
-							attr("pressed-fill", "@subtle.tertiary"),
-							attr("focus-border-color", "@stroke.focus.outer"),
-							attr("border-width", "1"),
-							attr("radius", "4"),
-							attr("cursor", "pointer"),
-							attr("focusable", "true"),
-							attr("a11y-role", "button"),
-							attr("a11y-name", "Dismiss"),
-							attr("a11y-actions", "click,focus"),
-						],
-						props: [],
-						listeners: [{ event: "click", kind: 1, policies: 0, handler: Tap(m) }],
-						focus_name: Unnamed,
-						children: [
-							TeaRuntime.elem({
-								tag: "prim-text",
-								key: NoKey,
-								attrs: [attr("font-family", "Segoe Fluent Icons"), attr("font-size", "12"), attr("color", "@text.primary"), attr("text-align", "center"), attr("text-wrap", "nowrap")],
-								props: [],
-								listeners: [],
-								focus_name: Unnamed,
-								children: [TeaRuntime.text("\u(E711)")],
+					tea_box(
+						{
+							layout: UiAttrs.infobar_dismiss_layout,
+							paint: UiAttrs.infobar_dismiss_paint,
+							a11y: Primitive.A11y.{
+								role: Role(Button),
+								name: "Close",
+								actions: [Click, Focus],
+							},
+							extra_attrs: [
+								attr("focusable", "true"),
+								attr("capture-pointer", "on-press"),
+							],
+							listeners: [{ event: "click", kind: 1, policies: 0, handler: Tap(m) }],
+						},
+						[
+							tea_shape({
+								layout: Primitive.Layout.{ w: Px(16.0), h: Px(16.0) },
+								shape: Primitive.ShapePaint.{
+									kind: Path("M2 2 L14 14 M14 2 L2 14"),
+									stroke_token: "@text.primary",
+									stroke_width: 1.5,
+								},
 							}),
 						],
-					}),
+					),
 				)
 			}
 		}
-		a11y_name = if (props.title.is_empty()) props.message else if (props.message.is_empty()) props.title else "${props.title}: ${props.message}"
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [
-				attr("spec-kind", "info-bar"),
-				attr("severity", Look.info_bar_severity_word(props.severity)),
-				attr("layout-dir", "row"),
-				attr("layout-gap", "12"),
-				attr("layout-pad", "12,14,12,14"),
-				attr("layout-align", "start"),
-				attr("layout-w", "100%"),
-				attr("fill", bg_tok),
-				attr("border-color", border_tok),
-				attr("border-width", "1"),
-				attr("radius", "4"),
-				attr("a11y-role", "status"),
-				attr("a11y-live", "polite"),
-				attr("a11y-name", a11y_name),
-			],
-			props: [],
-			listeners: $root_listeners,
-			focus_name: Unnamed,
-			children: $row_kids,
-		})
+		announce_in = FluentControls.info_bar_announcement_input(props.severity, props.title, props.message)
+		announce_str = FluentLayout.encode_a11y_announce(
+			FluentLayout.step_announcement_tracker(FluentLayout.initial_announcement_tracker, announce_in).current,
+		)
+		$row_kids = $row_kids.append(
+			tea_box(
+				{
+					layout: Primitive.Layout.{ pos: Absolute, w: Px(0.0), h: Px(0.0), shrink: 0.0 },
+					extra_attrs: [attr("spec-kind", "announce")]
+						|> UiAttrs.add_non_empty(attr, "a11y-announce", announce_str),
+				},
+				[],
+			),
+		)
+		tea_box(
+			{
+				layout: UiAttrs.infobar_layout,
+				paint: UiAttrs.infobar_paint(props.severity),
+				a11y: UiAttrs.infobar_a11y(props.severity, props.title, props.message),
+				extra_attrs: [attr("spec-kind", "info-bar")],
+			},
+			$row_kids,
+		)
 	}
 
 	## Determinate percentage or indeterminate state for progress indicators.
@@ -1389,24 +1208,16 @@ TeaUi := [].{
 
 	## Persistent feedback that announces a changed message without moving focus.
 	status_text : Str, StatusTextProps -> View(msg)
-	status_text = |message, props| {
-		politeness = match props.announcement {
-			Quiet => "off"
-			Polite => "polite"
-			Assertive => "assertive"
-		}
-		attrs = [attr("spec-kind", "status-text"), attr("a11y-role", "status"), attr("a11y-live", politeness)]
-			.concat(Look.fluent_text_attrs(props.text).map(|(k, v)| attr(k, v)))
+	status_text = |message, props|
 		TeaRuntime.elem({
 			tag: "prim-text",
 			key: NoKey,
-			attrs,
+			attrs: UiAttrs.status_text_attrs([], attr, props),
 			props: [],
 			listeners: [],
 			focus_name: Unnamed,
 			children: [TeaRuntime.text(message)],
 		})
-	}
 
 	## UIA interruption priority for `announce`.
 	AnnouncementPoliteness : Look.AnnouncementPoliteness
@@ -1436,179 +1247,145 @@ TeaUi := [].{
 	## Present an owned modal Fluent 2 ContentDialog while `open` is true.
 	dialog : DialogProps(msg), View(msg) -> View(msg)
 	dialog = |props, content| {
-		bounds = FluentOverlays.dialog_size_bounds(props.size)
 		close_listeners = []
 			|> add_tap_listener("overlay-dismiss", props.on_close_request)
 			|> add_tap_listener("close-request", props.on_close_request)
-		title_elem = TeaRuntime.elem({
-			tag: "prim-text",
-			key: NoKey,
-			attrs: [attr("layout-grow", "1"), attr("layout-min-w", "0"), attr("text-style", "subtitle"), attr("text-tone", "primary")],
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: [TeaRuntime.text(props.title)],
-		})
-		close_btn =
-			if props.dismiss_on_outside {
-				TeaRuntime.elem({
-					tag: "prim-box",
-					key: NoKey,
-					attrs: [
-						attr("spec-kind", "dialog-close"),
-						attr("layout-dir", "row"),
-						attr("layout-w", "32"),
-						attr("layout-h", "32"),
-						attr("layout-align", "center"),
-						attr("layout-justify", "center"),
-						attr("layout-shrink", "0"),
-						attr("fill", "@subtle.transparent"),
-						attr("hover-fill", "@subtle.secondary"),
-						attr("pressed-fill", "@subtle.tertiary"),
-						attr("focus-border-color", "@stroke.focus.outer"),
-						attr("radius", "4"),
-						attr("focusable", "true"),
-						attr("a11y-role", "button"),
-						attr("a11y-name", "Close dialog"),
-						attr("a11y-actions", "click,focus"),
-					],
-					props: [],
-					listeners: [] |> add_tap_listener("click", props.on_close_request),
-					focus_name: Unnamed,
-					children: [
-						TeaRuntime.elem({
-							tag: "prim-text",
-							key: NoKey,
-							attrs: [attr("font-family", "Segoe Fluent Icons"), attr("font-size", "12"), attr("color", "@text.primary"), attr("text-align", "center"), attr("text-wrap", "nowrap")],
-							props: [],
-							listeners: [],
-							focus_name: Unnamed,
-							children: [TeaRuntime.text("\u(E8BB)")],
-						}),
-					],
-				})
-			} else {
-				empty()
-			}
-		title_row = TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [attr("layout-dir", "row"), attr("layout-justify", "space-between"), attr("layout-align", "start"), attr("layout-gap", "12")],
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: [title_elem, close_btn],
-		})
-		var $header_kids = [title_row]
-		if !props.subtitle.is_empty() {
-			$header_kids = $header_kids.append(
-				TeaRuntime.elem({
-					tag: "prim-text",
-					key: NoKey,
-					attrs: [attr("text-style", "body"), attr("text-tone", "secondary")],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [TeaRuntime.text(props.subtitle)],
-				}),
-			)
-		}
-		header = TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [
-				attr("spec-kind", "dialog-header"),
-				attr("layout-dir", "column"),
-				attr("layout-gap", "4"),
-				attr("layout-shrink", "0"),
-				attr("layout-pad", "24,24,12,24"),
-				attr("fill", "@dialog.content"),
-			],
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: $header_kids,
-		})
-		scroll_body = TeaRuntime.elem({
-			tag: "prim-scroll",
-			key: NoKey,
-			attrs: [
-				attr("spec-kind", "dialog-body"),
-				attr("scroll-axis", "vertical"),
-				attr("layout-dir", "column"),
-				attr("layout-grow", "1"),
-				attr("layout-min-h", "0"),
-				attr("layout-pad", "0,24,24,24"),
-				attr("fill", "@dialog.content"),
-			],
-			props: [],
-			listeners: [],
-			focus_name: if (props.initial_focus.is_empty()) Unnamed else Named(props.initial_focus),
-			children: [content],
-		})
-		areas = match props.footer {
-			NoFooter => [header, scroll_body]
-			Footer(footer_view) => [
-				header,
-				scroll_body,
-				TeaRuntime.elem({
-					tag: "prim-box",
-					key: NoKey,
-					attrs: [
-						attr("spec-kind", "dialog-footer"),
-						attr("layout-dir", "row"),
-						attr("layout-gap", "8"),
-						attr("layout-shrink", "0"),
-						attr("layout-pad", "24"),
-						attr("layout-align", "center"),
-						attr("layout-justify", "end"),
-						attr("fill", "@dialog.footer"),
-						attr("border-color", "@dialog.separator"),
-						attr("border-width", "1,0,0,0"),
-					],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [footer_view],
-				}),
-			]
-		}
 		body =
 			if props.open {
-				[TeaRuntime.elem({ tag: "prim-box", key: NoKey, attrs: [attr("layout-dir", "column"), attr("layout-grow", "1"), attr("layout-min-h", "0")], props: [], listeners: [], focus_name: Unnamed, children: areas })]
+				title_elem = tea_text(
+					props.title,
+					{
+						layout: Primitive.Layout.{ grow: 1.0, min_w: Px(0.0) },
+						style: Primitive.TextPaint.{ text_style: "subtitle", text_tone: "primary" },
+					},
+				)
+				close_btn =
+					if props.dismiss_on_outside {
+						tea_box(
+							{
+								layout: Primitive.Layout.{
+									dir: Row,
+									w: Px(32.0),
+									h: Px(32.0),
+									align: Center,
+									justify: Center,
+									shrink: 0.0,
+								},
+								paint: Primitive.Paint.{
+									fill_token: "@subtle.transparent",
+									hover_fill: "@subtle.secondary",
+									pressed_fill: "@subtle.tertiary",
+									focus_border: "@stroke.focus.outer",
+									radius: 4.0,
+								},
+								a11y: Primitive.A11y.{ role: Role(Button), name: "Close dialog" },
+								extra_attrs: [
+									attr("focusable", "true"),
+									attr("capture-pointer", "on-press"),
+									attr("spec-kind", "dialog-close"),
+									attr("a11y-actions", "click,focus"),
+								],
+								listeners: [] |> add_tap_listener("click", props.on_close_request),
+							},
+							[
+								tea_text(
+									"\u(E8BB)",
+									{
+										style: Primitive.TextPaint.{
+											font_family: "Segoe Fluent Icons",
+											font_size: 12.0,
+											color_token: "@text.primary",
+											align: Center,
+											wrap: NoWrap,
+										},
+									},
+								),
+							],
+						)
+					} else {
+						tea_overlay_empty()
+					}
+				title_row = tea_box(
+					{
+						layout: Primitive.Layout.{
+							dir: Row,
+							justify: Between,
+							align: Start,
+							gap: 12.0,
+						},
+					},
+					[title_elem, close_btn],
+				)
+				header_kids =
+					if props.subtitle.is_empty() {
+						[title_row, tea_overlay_empty()]
+					} else {
+						[
+							title_row,
+							tea_text(
+								props.subtitle,
+								{ style: Primitive.TextPaint.{ text_style: "body", text_tone: "secondary" } },
+							),
+						]
+					}
+				header = tea_box(
+					{
+						layout: UiAttrs.dialog_header_layout,
+						paint: UiAttrs.dialog_header_paint,
+						extra_attrs: [attr("spec-kind", "dialog-header")],
+					},
+					header_kids,
+				)
+				scroll_body = tea_scroll(
+					{
+						axis: Y,
+						layout: UiAttrs.dialog_body_layout,
+						paint: UiAttrs.dialog_body_paint,
+						extra_attrs: [attr("spec-kind", "dialog-body")],
+						focus_name: if (props.initial_focus.is_empty()) Unnamed else Named(props.initial_focus),
+					},
+					[content],
+				)
+				areas = match props.footer {
+					NoFooter => [header, scroll_body]
+					Footer(footer_view) => [
+						header,
+						scroll_body,
+						tea_box(
+							{
+								layout: UiAttrs.dialog_footer_layout,
+								paint: UiAttrs.dialog_footer_paint,
+								extra_attrs: [attr("spec-kind", "dialog-footer")],
+							},
+							[footer_view],
+						),
+					]
+				}
+				[tea_box({ layout: Primitive.Layout.{ dir: Column, grow: 1.0, min_h: Px(0.0) } }, areas)]
 			} else {
-				[]
+				[tea_overlay_empty()]
 			}
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [
-				attr("overlay-kind", "dialog"),
-				attr("overlay-open", Look.bool_word(props.open)),
-				attr("overlay-placement", "center"),
-				attr("overlay-backdrop", "smoke"),
-				attr("overlay-dismiss-on-outside", Look.bool_word(props.dismiss_on_outside)),
-				attr("overlay-modal", "true"),
-				attr("overlay-min-w", bounds.min_w.to_str()),
-				attr("overlay-max-w", bounds.max_w.to_str()),
-				attr("overlay-smoke", "@smoke"),
-				attr("spec-kind", "dialog"),
-				attr("a11y-role", "dialog"),
-				attr("a11y-modal", "true"),
-				attr("a11y-name", props.title),
-				attr("dialog-title", props.title),
-				attr("dialog-subtitle", props.subtitle),
-				attr("fill", "@dialog.fill"),
-				attr("border-color", "@dialog.border"),
-				attr("border-width", "1"),
-				attr("radius", "8"),
-				attr("clip", "true"),
-			],
-			props: [],
-			listeners: close_listeners,
-			focus_name: if (props.return_focus.is_empty()) Unnamed else Named(props.return_focus),
-			children: body,
-		})
+		tea_box(
+			{
+				layout: UiAttrs.dialog_layout(props.size),
+				paint: UiAttrs.dialog_paint,
+				a11y: Primitive.A11y.{ role: Role(Dialog) },
+				extra_attrs: UiAttrs.dialog_extra_attrs(
+					[],
+					attr,
+					{
+						open: props.open,
+						size: props.size,
+						dismiss_on_outside: props.dismiss_on_outside,
+						title: props.title,
+						subtitle: props.subtitle,
+					},
+				),
+				listeners: close_listeners,
+				focus_name: if (props.return_focus.is_empty()) Unnamed else Named(props.return_focus),
+			},
+			body,
+		)
 	}
 
 	## Preferred placement edge for flyouts and tooltips.
@@ -1627,36 +1404,23 @@ TeaUi := [].{
 	## Mount a trigger view with a Fluent 2 flyout popup anchored to it.
 	flyout : FlyoutProps(msg) -> View(msg)
 	flyout = |props| {
-		surface = TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [
-				attr("spec-kind", "flyout"),
-				attr("overlay-kind", "flyout"),
-				attr("overlay-open", Look.bool_word(props.open)),
-				attr("overlay-placement", Look.overlay_placement_word(props.placement)),
-				attr("a11y-name", props.label),
-				attr("fill", "@menu.fill"),
-				attr("border-color", "@menu.border"),
-				attr("radius", "8"),
-			],
-			props: [],
-			listeners: match props.on_open_change {
-				Ignored => []
-				Handled(fn) => [{ event: "overlay-dismiss", kind: 1, policies: 0, handler: Tap(fn(Bool.False)) }]
+		surface = tea_box(
+			{
+				layout: UiAttrs.flyout_layout(props.placement),
+				paint: UiAttrs.flyout_paint,
+				a11y: Primitive.A11y.{ role: Role(Group) },
+				extra_attrs: []
+					|> UiAttrs.overlay_root_attrs(attr, Flyout, props.open, props.placement)
+					.append(attr("spec-kind", "flyout"))
+					.append(attr("a11y-name", props.label)),
+				listeners: match props.on_open_change {
+					Ignored => []
+					Handled(fn) => [{ event: "overlay-dismiss", kind: 1, policies: 0, handler: Tap(fn(Bool.False)) }]
+				},
 			},
-			focus_name: Unnamed,
-			children: if (props.open) [props.content] else [],
-		})
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [attr("spec-kind", "flyout-anchor")],
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: [props.trigger, surface],
-		})
+			if (props.open) [props.content] else [tea_overlay_empty()],
+		)
+		tea_box({ extra_attrs: [attr("spec-kind", "flyout-anchor")] }, [props.trigger, surface])
 	}
 
 	## Configuration for a standalone Fluent 2 tooltip attached to any view.
@@ -1673,56 +1437,23 @@ TeaUi := [].{
 	tooltip = |props, owner| {
 		surface =
 			if props.text.is_empty() {
-				empty()
+				tea_overlay_empty()
 			} else {
-				TeaRuntime.elem({
-					tag: "prim-box",
-					key: NoKey,
-					attrs: [
-						attr("spec-kind", "tooltip"),
-						attr("overlay-kind", "tooltip"),
-						attr("overlay-open", Look.bool_word(props.open)),
-						attr("overlay-placement", Look.overlay_placement_word(props.placement)),
-						attr("tooltip-trigger", if (props.open) "controlled" else "automatic"),
-						attr("tooltip-delay-ms", props.show_delay_ms.to_str()),
-						attr("tooltip-reshow-ms", props.reshow_delay_ms.to_str()),
-						attr("tooltip-hide-ms", FluentTokens.control_faster_ms.to_str()),
-						attr("layout-dir", "column"),
-						attr("layout-pos", "absolute"),
-						attr("layout-pad", "6,9,8,9"),
-						attr("layout-max-w", "320"),
-						attr("fill", "@tooltip.fill"),
-						attr("border-color", "@tooltip.border"),
-						attr("border-width", "1"),
-						attr("radius", "4"),
-						attr("a11y-role", "tooltip"),
-						attr("a11y-name", props.text),
-					],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [
-						TeaRuntime.elem({
-							tag: "prim-text",
-							key: NoKey,
-							attrs: [attr("text-style", "caption"), attr("color", "@tooltip.text")],
-							props: [],
-							listeners: [],
-							focus_name: Unnamed,
-							children: [TeaRuntime.text(props.text)],
-						}),
-					],
-				})
+				trigger_mode = if (props.open) Controlled else Automatic
+				tea_box(
+					{
+						layout: UiAttrs.tooltip_layout(props.placement),
+						paint: UiAttrs.tooltip_paint,
+						a11y: Primitive.A11y.{ role: Role(Tooltip) },
+						extra_attrs: []
+							|> UiAttrs.overlay_root_attrs(attr, Tooltip, props.open, props.placement)
+							|> UiAttrs.tooltip_extra_attrs(attr, trigger_mode, props.show_delay_ms, props.reshow_delay_ms)
+							.append(attr("a11y-name", props.text)),
+					},
+					[tea_text(props.text, { style: UiAttrs.tooltip_text_paint })],
+				)
 			}
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [attr("spec-kind", "tooltip-owner")],
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: [owner, surface],
-		})
+		tea_box({ extra_attrs: [attr("spec-kind", "tooltip-owner")] }, [owner, surface])
 	}
 
 	## Bounding rectangle in DIPs for anchored overlays.
@@ -1744,24 +1475,20 @@ TeaUi := [].{
 	## Mount a click-through Fluent 2 tooltip anchored to a coordinate rectangle.
 	anchored_tooltip : AnchoredTooltipProps, View(msg) -> View(msg)
 	anchored_tooltip = |props, content|
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [
-				attr("spec-kind", "tooltip"),
-				attr("overlay-kind", "tooltip"),
-				attr("overlay-open", Look.bool_word(props.open)),
-				attr("overlay-anchor-rect", Look.anchor_rect_word(props.anchor)),
-				attr("overlay-anchor-space", Look.anchor_space_word(props.space)),
-				attr("overlay-placement", Look.overlay_placement_word(props.placement)),
-				attr("overlay-gap-dip", props.gap_dip.to_str()),
-				attr("a11y-name", props.label),
-			],
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: if (props.open) [content] else [],
-		})
+		tea_box(
+			{
+				layout: UiAttrs.tooltip_layout(props.placement),
+				paint: UiAttrs.tooltip_paint,
+				a11y: Primitive.A11y.{ role: Role(Tooltip) },
+				extra_attrs: []
+					|> UiAttrs.overlay_root_attrs(attr, Tooltip, props.open, props.placement)
+					.append(attr("spec-kind", "tooltip"))
+					.append(attr("tooltip-trigger", "controlled"))
+					|> UiAttrs.anchored_overlay_extra_attrs(attr, props.anchor, props.space, props.gap_dip)
+					.append(attr("a11y-name", props.label)),
+			},
+			if (props.open) [content] else [tea_overlay_empty()],
+		)
 
 	## Configuration for a focusable, light-dismissing Fluent 2 flyout anchored to a coordinate `AnchorRect`.
 	AnchoredFlyoutProps(msg) := {
@@ -1777,27 +1504,20 @@ TeaUi := [].{
 	## Mount a focusable, light-dismissing Fluent 2 flyout anchored to a coordinate rectangle.
 	anchored_flyout : AnchoredFlyoutProps(msg), View(msg) -> View(msg)
 	anchored_flyout = |props, content|
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [
-				attr("spec-kind", "flyout"),
-				attr("overlay-kind", "flyout"),
-				attr("overlay-open", Look.bool_word(props.open)),
-				attr("overlay-anchor-rect", Look.anchor_rect_word(props.anchor)),
-				attr("overlay-anchor-space", Look.anchor_space_word(props.space)),
-				attr("overlay-placement", Look.overlay_placement_word(props.placement)),
-				attr("overlay-gap-dip", props.gap_dip.to_str()),
-				attr("a11y-name", props.label),
-				attr("fill", "@menu.fill"),
-				attr("border-color", "@menu.border"),
-				attr("radius", "8"),
-			],
-			props: [],
-			listeners: [] |> add_tap_listener("overlay-dismiss", props.on_dismiss),
-			focus_name: Unnamed,
-			children: if (props.open) [content] else [],
-		})
+		tea_box(
+			{
+				layout: UiAttrs.flyout_layout(props.placement),
+				paint: UiAttrs.flyout_paint,
+				a11y: Primitive.A11y.{ role: Role(Group) },
+				extra_attrs: []
+					|> UiAttrs.overlay_root_attrs(attr, Flyout, props.open, props.placement)
+					.append(attr("spec-kind", "flyout"))
+					|> UiAttrs.anchored_overlay_extra_attrs(attr, props.anchor, props.space, props.gap_dip)
+					.append(attr("a11y-name", props.label)),
+				listeners: [] |> add_tap_listener("overlay-dismiss", props.on_dismiss),
+			},
+			if (props.open) [content] else [tea_overlay_empty()],
+		)
 
 	## One selectable action inside a dropdown or context menu.
 	MenuActionProps(msg) := {
@@ -1847,8 +1567,8 @@ TeaUi := [].{
 	## Push button with a trailing chevron that opens a Fluent 2 popup menu.
 	menu_button : Str, MenuButtonProps, List(MenuItem(msg)) -> View(msg)
 	menu_button = |title, props, items|
-		TeaRuntime.island({
-			key: "tea-menu-button:${title}",
+		TeaRuntime.island_carrier({
+			key: "tea-menu-button:${title}:${button_emphasis_u8(props.emphasis).to_str()}",
 			props: {
 				title,
 				enabled: props.enabled,
@@ -1856,7 +1576,7 @@ TeaUi := [].{
 				tooltip: props.tooltip,
 				items: flatten_menu_items(items),
 			},
-			mount: tea_menu_button_island,
+			mount: menu_button_island_for(props.emphasis),
 			on_emit: |ev| find_menu_msg(items, ev),
 		})
 
@@ -1876,15 +1596,7 @@ TeaUi := [].{
 			mount: tea_context_menu_island,
 			on_emit: |ev| find_menu_msg(items, ev),
 		})
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [attr("spec-kind", "context-menu"), attr("layout-dir", "column")],
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: [content, menu_carrier],
-		})
+		tea_box({ extra_attrs: [attr("spec-kind", "context-menu")] }, [content, menu_carrier])
 	}
 
 	## Accessible label configuration for `toolbar`.
@@ -1908,31 +1620,27 @@ TeaUi := [].{
 	## A Fluent 2 command toolbar.
 	toolbar : ToolbarProps, List(ToolbarItem(msg)) -> View(msg)
 	toolbar = |props, items|
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [
-				attr("spec-kind", "toolbar"),
-				attr("layout-dir", "row"),
-				attr("layout-align", "center"),
-				attr("layout-gap", "4"),
-				attr("a11y-role", "toolbar"),
-				attr("a11y-name", props.label),
-			],
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: items.map(
+		tea_box(
+			{
+				layout: UiAttrs.toolbar_layout,
+				a11y: Primitive.A11y.{ role: Role(Toolbar) },
+				extra_attrs: [attr("spec-kind", "toolbar")]
+					|> UiAttrs.add_non_empty(attr, "a11y-name", props.label),
+			},
+			items.map(
 				|item| match item {
-					ToolbarSeparator => divider({ orientation: Vertical })
-					ToolbarCommand(btn) =>
-						TeaUi.keyed(
-							btn.key,
-							tea_button_view(btn.title, Press(btn.on_press), btn.enabled, Standard, btn.icon, Subtle, btn.tooltip, "button", []),
+					ToolbarSeparator =>
+						tea_box(
+							{
+								layout: UiAttrs.toolbar_separator_layout,
+								paint: UiAttrs.toolbar_separator_paint,
+							},
+							[],
 						)
+					ToolbarCommand(btn) => tea_toolbar_button_view(btn)
 				},
 			),
-		})
+		)
 
 	## A text-bearing command inside a toolbar.
 	toolbar_button : Str, ToolbarButtonProps(msg) -> ToolbarItem(msg)
@@ -2034,40 +1742,34 @@ TeaUi := [].{
 	## Fluent 2 dual-handle `I64` range slider.
 	range_slider : RangeValue, RangeSliderProps(msg) -> View(msg)
 	range_slider = |value, props| {
-		domain = normalize_i64_domain(props.range, props.step)
-		low = value.low.max(domain.min).min(domain.max)
-		high = value.high.max(low).min(domain.max)
-		span = (domain.max - domain.min).max(1).to_f64()
-		low_pct = ((low - domain.min).to_f64() / span * 100.0).max(0.0).min(100.0)
-		high_pct = ((high - domain.min).to_f64() / span * 100.0).max(low_pct).min(100.0)
-		large_delta = match props.large_step {
-			AutoTenPercent => ((domain.max - domain.min) // 10).max(domain.step)
-			LargeStep(s) => s.max(domain.step)
-		}
+		domain = UiAttrs.normalize_i64_domain(props.range, props.step, props.large_step)
+		clamped = UiAttrs.clamp_i64_range({ low: value.low, high: value.high }, domain)
+		low_frac = UiAttrs.frac_from_i64(clamped.low, domain)
+		high_frac = UiAttrs.frac_from_i64(clamped.high, domain)
+		make_range = |r| Look.RangeValue.{ low: r.low, high: r.high }
 		tea_range_slider_view({
 			label: props.label,
-			low_pct,
-			high_pct,
-			low_now: low.to_str(),
-			high_now: high.to_str(),
-			low_text: (props.format_value)(low),
-			high_text: (props.format_value)(high),
+			low_frac,
+			high_frac,
+			low_now: clamped.low.to_str(),
+			high_now: clamped.high.to_str(),
+			low_text: (props.format_value)(clamped.low),
+			high_text: (props.format_value)(clamped.high),
 			min_text: domain.min.to_str(),
 			max_text: domain.max.to_str(),
-			step_text: domain.step.to_str(),
+			step_f64: domain.step.to_f64(),
 			bins: props.bins,
 			ticks: props.ticks,
-			tick_count: if (props.tick_frequency > 0) ((domain.max - domain.min) // props.tick_frequency).max(0).min(24).to_u64_wrap() else 0,
-			show_value_tooltip: props.show_value_tooltip,
+			tick_path: UiAttrs.build_tick_path(domain.min.to_f64(), domain.max.to_f64(), props.tick_frequency.to_f64()),
 			enabled: props.enabled,
 			reference: props.reference,
 			on_live: match props.on_change {
 				Ignored => Ignored
 				Handled(fn) => Handled(
 					|frac| {
-						steps = (frac * span / domain.step.to_f64()).round_to_i64_try() ?? 0
-						picked = domain.min + steps * domain.step
-						fn(apply_i64_range({ low, high }, picked.max(domain.min).min(domain.max), domain))
+						thumb = UiAttrs.choose_i64_drag_thumb(frac, clamped, domain)
+						picked = UiAttrs.i64_from_frac(frac, domain)
+						fn(make_range(UiAttrs.apply_i64_range(clamped, thumb, picked, domain)))
 					},
 				)
 			},
@@ -2076,23 +1778,31 @@ TeaUi := [].{
 					Ignored => Ignored
 					Handled(fn) => Handled(
 						|frac| {
-							steps = (frac * span / domain.step.to_f64()).round_to_i64_try() ?? 0
-							picked = domain.min + steps * domain.step
-							fn(apply_i64_range({ low, high }, picked.max(domain.min).min(domain.max), domain))
+							thumb = UiAttrs.choose_i64_drag_thumb(frac, clamped, domain)
+							picked = UiAttrs.i64_from_frac(frac, domain)
+							fn(make_range(UiAttrs.apply_i64_range(clamped, thumb, picked, domain)))
 						},
 					)
 				}
 				Handle(c) => Handled(
 					|frac| {
-						steps = (frac * span / domain.step.to_f64()).round_to_i64_try() ?? 0
-						picked = domain.min + steps * domain.step
-						c(apply_i64_range({ low, high }, picked.max(domain.min).min(domain.max), domain))
+						thumb = UiAttrs.choose_i64_drag_thumb(frac, clamped, domain)
+						picked = UiAttrs.i64_from_frac(frac, domain)
+						c(make_range(UiAttrs.apply_i64_range(clamped, thumb, picked, domain)))
 					},
 				)
 			},
-			on_step: match props.on_change {
+			on_thumb_key: match props.on_change {
 				Ignored => Ignored
-				Handled(fn) => Handled(|dir| fn(step_i64_range({ low, high }, dir, domain.step, large_delta, domain)))
+				Handled(fn) => Handled(
+					|thumb, key_ev| UiAttrs.step_i64_range(clamped, thumb, key_ev, domain).map_ok(|next| fn(make_range(next))),
+				)
+			},
+			on_thumb_a11y: match props.on_change {
+				Ignored => Ignored
+				Handled(fn) => Handled(
+					|thumb, act| UiAttrs.apply_i64_a11y_range(clamped, thumb, act, domain).map_ok(|next| fn(make_range(next))),
+				)
 			},
 		})
 	}
@@ -2109,7 +1819,7 @@ TeaUi := [].{
 		ticks : TickPlacement ?? NoTicks,
 		tick_frequency : F64 ?? 0.0,
 		show_value_tooltip : Bool ?? Bool.False,
-		format_value : (F64 -> Str) ?? |v| v.to_str(),
+		format_value : (F64 -> Str) ?? |v| UiAttrs.format_fixed_f64(v, 2),
 		enabled : Bool ?? Bool.True,
 		on_change : [Ignored, Handled(RangeF64 -> msg)] ?? Ignored,
 		on_change_committed : [Ignore, Handle(RangeF64 -> msg)] ?? Ignore,
@@ -2118,43 +1828,34 @@ TeaUi := [].{
 	## Fluent 2 dual-handle `F64` range slider.
 	range_slider_f64 : RangeF64, RangeSliderF64Props(msg) -> View(msg)
 	range_slider_f64 = |value, props| {
-		min_v = props.range.min
-		max_v = if (props.range.max > min_v) props.range.max else min_v + 1.0
-		step_v = if (props.step > 0.0) props.step else 1.0
-		low = value.low.max(min_v).min(max_v)
-		high = value.high.max(low).min(max_v)
-		span = max_v - min_v
-		low_pct = ((low - min_v) / span * 100.0).max(0.0).min(100.0)
-		high_pct = ((high - min_v) / span * 100.0).max(low_pct).min(100.0)
-		large_delta = match props.large_step {
-			AutoTenPercent => (span / 10.0).max(step_v)
-			LargeStep(s) => if (s > step_v) s else step_v
-		}
-		_ = props.precision
+		domain = UiAttrs.normalize_f64_domain(props.range, props.step, props.large_step, props.precision)
+		clamped = UiAttrs.clamp_f64_range({ low: value.low, high: value.high }, domain)
+		low_frac = UiAttrs.frac_from_f64(clamped.low, domain)
+		high_frac = UiAttrs.frac_from_f64(clamped.high, domain)
+		make_range = |r| Look.RangeF64.{ low: r.low, high: r.high }
 		tea_range_slider_view({
 			label: props.label,
-			low_pct,
-			high_pct,
-			low_now: low.to_str(),
-			high_now: high.to_str(),
-			low_text: (props.format_value)(low),
-			high_text: (props.format_value)(high),
-			min_text: min_v.to_str(),
-			max_text: max_v.to_str(),
-			step_text: step_v.to_str(),
+			low_frac,
+			high_frac,
+			low_now: clamped.low.to_str(),
+			high_now: clamped.high.to_str(),
+			low_text: (props.format_value)(clamped.low),
+			high_text: (props.format_value)(clamped.high),
+			min_text: domain.min.to_str(),
+			max_text: domain.max.to_str(),
+			step_f64: domain.step,
 			bins: props.bins,
 			ticks: props.ticks,
-			tick_count: if (props.tick_frequency > 0.0) ((span / props.tick_frequency).floor_to_i64_try() ?? 0).max(0).min(24).to_u64_wrap() else 0,
-			show_value_tooltip: props.show_value_tooltip,
+			tick_path: UiAttrs.build_tick_path(domain.min, domain.max, props.tick_frequency),
 			enabled: props.enabled,
 			reference: props.reference,
 			on_live: match props.on_change {
 				Ignored => Ignored
 				Handled(fn) => Handled(
 					|frac| {
-						steps = (frac * span / step_v).round_to_i64_try() ?? 0
-						picked = (min_v + steps.to_f64() * step_v).max(min_v).min(max_v)
-						fn(apply_f64_range({ low, high }, picked))
+						thumb = UiAttrs.choose_f64_drag_thumb(frac, clamped, domain)
+						picked = UiAttrs.f64_from_frac(frac, domain)
+						fn(make_range(UiAttrs.apply_f64_range(clamped, thumb, picked, domain)))
 					},
 				)
 			},
@@ -2163,23 +1864,31 @@ TeaUi := [].{
 					Ignored => Ignored
 					Handled(fn) => Handled(
 						|frac| {
-							steps = (frac * span / step_v).round_to_i64_try() ?? 0
-							picked = (min_v + steps.to_f64() * step_v).max(min_v).min(max_v)
-							fn(apply_f64_range({ low, high }, picked))
+							thumb = UiAttrs.choose_f64_drag_thumb(frac, clamped, domain)
+							picked = UiAttrs.f64_from_frac(frac, domain)
+							fn(make_range(UiAttrs.apply_f64_range(clamped, thumb, picked, domain)))
 						},
 					)
 				}
 				Handle(c) => Handled(
 					|frac| {
-						steps = (frac * span / step_v).round_to_i64_try() ?? 0
-						picked = (min_v + steps.to_f64() * step_v).max(min_v).min(max_v)
-						c(apply_f64_range({ low, high }, picked))
+						thumb = UiAttrs.choose_f64_drag_thumb(frac, clamped, domain)
+						picked = UiAttrs.f64_from_frac(frac, domain)
+						c(make_range(UiAttrs.apply_f64_range(clamped, thumb, picked, domain)))
 					},
 				)
 			},
-			on_step: match props.on_change {
+			on_thumb_key: match props.on_change {
 				Ignored => Ignored
-				Handled(fn) => Handled(|dir| fn(step_f64_range({ low, high }, dir, step_v, large_delta, min_v, max_v)))
+				Handled(fn) => Handled(
+					|thumb, key_ev| UiAttrs.step_f64_range(clamped, thumb, key_ev, domain).map_ok(|next| fn(make_range(next))),
+				)
+			},
+			on_thumb_a11y: match props.on_change {
+				Ignored => Ignored
+				Handled(fn) => Handled(
+					|thumb, act| UiAttrs.apply_f64_a11y_range(clamped, thumb, act, domain).map_ok(|next| fn(make_range(next))),
+				)
 			},
 		})
 	}
@@ -2209,64 +1918,34 @@ TeaUi := [].{
 	## Select one of a short list of options with a Fluent 2 dropdown.
 	combo_box : ComboBoxProps(msg), View(msg) -> View(msg)
 	combo_box = |props, choices| {
-		has_fb = FluentControls.has_feedback(props.feedback)
-		is_invalid = FluentControls.is_feedback_invalid(props.feedback)
-		feedback_id = FluentControls.text_field_a11y_id(props.label, "combo-feedback")
-		var $attrs = [
-			attr("spec-kind", "combo-box"),
-			attr("spec-selected", selection_word(props.selected)),
-			attr("a11y-role", "combo-box"),
-			attr("label-visibility", label_visibility_word(props.label_visibility)),
-		]
-		if !props.label.is_empty() {
-			$attrs = $attrs.append(attr("a11y-name", props.label))
-		}
-		if !props.enabled {
-			$attrs = $attrs.append(attr("a11y-disabled", "true"))
-		}
-		if is_invalid {
-			$attrs = $attrs.append(attr("a11y-invalid", "true"))
-		}
-		if !props.tooltip.is_empty() {
-			$attrs = $attrs.append(attr("a11y-description", props.tooltip)).append(attr("tooltip", props.tooltip))
-		}
-		if !props.placeholder.is_empty() {
-			$attrs = $attrs.append(attr("placeholder", props.placeholder))
-		}
-		if has_fb {
-			$attrs = $attrs.append(attr("feedback", FluentControls.feedback_message(props.feedback))).append(attr("a11y-described-by", feedback_id))
-		}
-		combo_node = TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: $attrs,
-			props: [],
-			listeners: [] |> add_selection_listener("select", props.on_select),
-			focus_name: Unnamed,
-			children: [choices],
-		})
-		var $outer_attrs = [attr("layout-dir", "column")]
-		if props.width != Natural {
-			$outer_attrs = $outer_attrs.append(attr("layout-w", Look.size_spec_word(props.width)))
-		}
-		if props.width != Natural and props.width != Fill {
-			$outer_attrs = $outer_attrs.append(attr("layout-shrink", "0"))
-		}
+		has_fb = UiAttrs.has_feedback(props.feedback)
+		feedback_id = UiAttrs.text_field_a11y_id(props.label, "combo-feedback")
+		combo_node = tea_box(
+			{
+				extra_attrs: UiAttrs.combo_box_extra_attrs(
+					[],
+					attr,
+					{
+						selected: props.selected,
+						label: props.label,
+						enabled: props.enabled,
+						placeholder: props.placeholder,
+						tooltip: props.tooltip,
+						feedback: props.feedback,
+						label_visibility: props.label_visibility,
+					},
+				),
+				listeners: [] |> add_selection_listener("select", props.on_select),
+			},
+			[choices],
+		)
 		kids =
 			if has_fb {
-				[combo_node, tea_feedback_row(props.feedback, feedback_id)]
+				[combo_node, tea_feedback_text(props.label, props.feedback, feedback_id, Bool.False)]
 			} else {
 				[combo_node]
 			}
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: $outer_attrs,
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: kids,
-		})
+		tea_box({ layout: UiAttrs.combo_box_layout(props.width) }, kids)
 	}
 
 	## Props for `list_box`.
@@ -2281,32 +1960,25 @@ TeaUi := [].{
 
 	## Select one option from a visible scrollable Fluent 2 list of child options.
 	list_box : ListBoxProps(msg), View(msg) -> View(msg)
-	list_box = |props, choices| {
-		var $attrs = [
-			attr("spec-kind", "list-box"),
-			attr("spec-selected", selection_word(props.selected)),
-			attr("visible-rows", props.visible_rows.to_str()),
-			attr("height", FluentControls.control_height_word(props.height)),
-			attr("layout-dir", "column"),
-			attr("layout-w", "100%"),
-			attr("a11y-role", "list-box"),
-		]
-		if !props.label.is_empty() {
-			$attrs = $attrs.append(attr("a11y-name", props.label))
-		}
-		if !props.enabled {
-			$attrs = $attrs.append(attr("a11y-disabled", "true"))
-		}
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: $attrs,
-			props: [],
-			listeners: [] |> add_selection_listener("select", props.on_select),
-			focus_name: Unnamed,
-			children: [choices],
-		})
-	}
+	list_box = |props, choices|
+		tea_box(
+			{
+				layout: UiAttrs.list_box_layout,
+				extra_attrs: UiAttrs.list_box_extra_attrs(
+					[],
+					attr,
+					{
+						selected: props.selected,
+						visible_rows: props.visible_rows,
+						height: props.height,
+						label: props.label,
+						enabled: props.enabled,
+					},
+				),
+				listeners: [] |> add_selection_listener("select", props.on_select),
+			},
+			[choices],
+		)
 
 	## One radio button for `radio_group`.
 	Radio(msg) := { key : Str, label : Str, enabled : Bool, msg_phantom : List(msg) }
@@ -2329,194 +2001,110 @@ TeaUi := [].{
 		var $kids = []
 		if !props.label.is_empty() {
 			$kids = $kids.append(
-				TeaRuntime.elem({
-					tag: "prim-text",
-					key: NoKey,
-					attrs: [attr("text-style", "body"), attr("color", if (props.enabled) "@text.primary" else "@text.disabled")],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [TeaRuntime.text(props.label)],
-				}),
+				tea_text(props.label, { style: UiAttrs.control_label_text_paint }),
 			)
 		}
 		for Radio.({ key, label, enabled, .. }) in items {
 			item_enabled = props.enabled and enabled
 			is_selected = props.selected == key
-			circle =
+			circle_kids =
 				if is_selected {
-					TeaRuntime.elem({
-						tag: "prim-box",
-						key: NoKey,
-						attrs: [
-							attr("layout-dir", "stack"),
-							attr("layout-align", "center"),
-							attr("layout-justify", "center"),
-							attr("layout-w", "20"),
-							attr("layout-h", "20"),
-							attr("layout-shrink", "0"),
-							attr("fill", "@accent.default"),
-							attr("hover-fill", "@accent.secondary"),
-							attr("pressed-fill", "@accent.tertiary"),
-							attr("disabled-fill", "@accent.disabled"),
-							attr("border-color", "@accent.default"),
-							attr("hover-border-color", "@accent.secondary"),
-							attr("pressed-border-color", "@accent.tertiary"),
-							attr("disabled-border-color", "@accent.disabled"),
-							attr("border-width", "1"),
-							attr("radius", "10"),
-							attr("state-inherit", "parent"),
-						],
-						props: [],
-						listeners: [],
-						focus_name: Unnamed,
-						children: [
-							TeaRuntime.elem({
-								tag: "prim-box",
-								key: NoKey,
-								attrs: [
-									attr("layout-w", "10"),
-									attr("layout-h", "10"),
-									attr("layout-shrink", "0"),
-									attr("fill", "@text.on-accent"),
-									attr("border-color", "@stroke.control.secondary"),
-									attr("disabled-border-color", "@stroke.control.default"),
-									attr("border-width", "1"),
-									attr("radius", "5"),
-									attr("state-inherit", "parent"),
-								],
-								props: [],
-								listeners: [],
-								focus_name: Unnamed,
-								children: [],
-							}),
-						],
-					})
+					[
+						tea_box(
+							{
+								layout: UiAttrs.radio_dot_layout,
+								paint: UiAttrs.radio_dot_paint,
+								extra_attrs: [attr("state-inherit", "parent")],
+							},
+							[],
+						),
+					]
 				} else {
-					TeaRuntime.elem({
-						tag: "prim-box",
-						key: NoKey,
-						attrs: [
-							attr("layout-dir", "stack"),
-							attr("layout-align", "center"),
-							attr("layout-justify", "center"),
-							attr("layout-w", "20"),
-							attr("layout-h", "20"),
-							attr("layout-shrink", "0"),
-							attr("fill", "@control.alt.secondary"),
-							attr("hover-fill", "@control.alt.tertiary"),
-							attr("pressed-fill", "@control.alt.quaternary"),
-							attr("disabled-fill", "@subtle.disabled"),
-							attr("border-color", "@stroke.control.strong"),
-							attr("hover-border-color", "@stroke.control.strong"),
-							attr("pressed-border-color", "@stroke.control.strong.disabled"),
-							attr("disabled-border-color", "@stroke.control.strong.disabled"),
-							attr("border-width", "1"),
-							attr("radius", "10"),
-							attr("state-inherit", "parent"),
-						],
-						props: [],
-						listeners: [],
-						focus_name: Unnamed,
-						children: [],
-					})
+					[]
 				}
-			var $item_listeners = []
-			match props.on_select {
-				Ignored => {}
-				Handled(fn) => {
-					if item_enabled {
-						$item_listeners = $item_listeners.append({ event: "click", kind: 1, policies: 0, handler: Tap(fn(key)) })
-					}
-					if props.enabled {
-						$item_listeners = $item_listeners.append({
-							event: "key-down",
-							kind: 1,
-							policies: 0,
-							handler: Filter(
-								|raw| match Primitive.decode_key(raw) {
+			circle = tea_box(
+				{
+					layout: UiAttrs.radio_circle_layout,
+					paint: UiAttrs.radio_circle_paint(is_selected),
+					extra_attrs: [attr("state-inherit", "parent")],
+				},
+				circle_kids,
+			)
+			item_listeners = match props.on_select {
+				Ignored => []
+				Handled(fn) => [
+					{
+						event: "click",
+						kind: 1,
+						policies: 0,
+						handler: Filter(|_| if (item_enabled) Ok(fn(key)) else Err(Ignore)),
+					},
+					{
+						event: "key-down",
+						kind: 1,
+						policies: 0,
+						handler: Filter(
+							|raw| {
+								if !props.enabled {
+									return Err(Ignore)
+								}
+								match Primitive.decode_key(raw) {
 									Ok(key_ev) => match FluentControls.step_radio_selection(enabled_entries, props.selected, key_ev) {
 										Ok(next_key) => Ok(fn(next_key))
 										Err(_) => Err(Ignore)
 									}
 									Err(_) => Err(Ignore)
-								},
-							),
-						})
-					}
-				}
-			}
-			var $item_attrs = [
-				attr("spec-choice-key", key),
-				attr("layout-dir", "row"),
-				attr("layout-gap", "8"),
-				attr("layout-pad", "0,6,0,6"),
-				attr("layout-align", "center"),
-				attr("layout-min-h", "32"),
-				attr("border-color", "@subtle.transparent"),
-				attr("focus-border-color", "@stroke.focus.outer"),
-				attr("border-width", "1"),
-				attr("radius", "7"),
-				attr("a11y-role", "radio"),
-				attr("a11y-checked", Look.bool_word(is_selected)),
-				attr("focusable", Look.bool_word(item_enabled)),
-				attr("cursor", if (item_enabled) "pointer" else "default"),
-			]
-			if !label.is_empty() {
-				$item_attrs = $item_attrs.append(attr("a11y-name", label))
-			}
-			if !item_enabled {
-				$item_attrs = $item_attrs.append(attr("a11y-disabled", "true"))
-			}
-			if item_enabled {
-				$item_attrs = $item_attrs.append(attr("a11y-actions", "click,focus"))
+								}
+							},
+						),
+					},
+				]
 			}
 			$kids = $kids.append(
-				TeaRuntime.elem({
-					tag: "prim-box",
-					key: Key(key),
-					attrs: $item_attrs,
-					props: [],
-					listeners: $item_listeners,
-					focus_name: Unnamed,
-					children: [
+				tea_box(
+					{
+						key: Key(key),
+						layout: UiAttrs.radio_item_layout,
+						paint: UiAttrs.radio_item_paint,
+						a11y: Primitive.A11y.{ role: Role(Radio) },
+						extra_attrs: [
+							attr("spec-choice-key", key),
+							attr("capture-pointer", "on-press"),
+							attr("a11y-checked", UiAttrs.bool_word(is_selected)),
+							attr("cursor", if (item_enabled) "pointer" else "default"),
+						]
+							|> UiAttrs.add_if(attr, item_enabled, "focusable", "true")
+							|> UiAttrs.add_non_empty(attr, "a11y-name", label)
+							|> UiAttrs.add_if(attr, !item_enabled, "a11y-disabled", "true")
+							|> UiAttrs.add_if(attr, item_enabled, "a11y-actions", "click,focus"),
+						listeners: item_listeners,
+					},
+					[
 						circle,
-						TeaRuntime.elem({
-							tag: "prim-text",
-							key: NoKey,
-							attrs: [attr("text-style", "body"), attr("color", if (item_enabled) "@text.primary" else "@text.disabled"), attr("state-inherit", "parent")],
-							props: [],
-							listeners: [],
-							focus_name: Unnamed,
-							children: [TeaRuntime.text(label)],
-						}),
+						tea_text(
+							label,
+							{
+								layout: Primitive.Layout.{ shrink: 1.0 },
+								style: UiAttrs.control_label_text_paint,
+							},
+						),
 					],
-				}),
+				),
 			)
 		}
-		var $group_attrs = [
-			attr("spec-kind", "radio-group"),
-			attr("spec-selected", props.selected),
-			attr("layout-dir", "column"),
-			attr("layout-gap", "8"),
-			attr("layout-w", "100%"),
-			attr("a11y-role", "group"),
-		]
-		if !props.label.is_empty() {
-			$group_attrs = $group_attrs.append(attr("a11y-name", props.label))
-		}
-		if !props.enabled {
-			$group_attrs = $group_attrs.append(attr("a11y-disabled", "true"))
-		}
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: $group_attrs,
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: $kids,
-		})
+		tea_box(
+			{
+				layout: UiAttrs.radio_group_layout,
+				a11y: Primitive.A11y.{ role: Role(Group) },
+				extra_attrs: [
+					attr("spec-kind", "radio-group"),
+					attr("spec-selected", props.selected),
+				]
+					|> UiAttrs.add_non_empty(attr, "a11y-name", props.label)
+					|> UiAttrs.add_if(attr, !props.enabled, "a11y-disabled", "true"),
+			},
+			$kids,
+		)
 	}
 
 	## Gregorian calendar date (year, month, day).
@@ -2570,7 +2158,7 @@ TeaUi := [].{
 			Handled(_) => Bool.True
 		}
 		base_key = if (props.reference.is_empty()) "tea-date-picker:${props.label}" else "tea-date-picker:${props.reference}"
-		TeaRuntime.island({
+		TeaRuntime.island_carrier({
 			key: "${base_key}|${weekday_word(props.first_day_of_week)}|${Look.bool_word(props.show_today)}|${Look.bool_word(props.show_clear)}|${props.placeholder}|${props.reference}",
 			props: {
 				value_iso: Look.date_selection_word(value),
@@ -2641,7 +2229,7 @@ TeaUi := [].{
 		}
 		base_key = if (props.reference.is_empty()) "tea-time-picker:${props.label}" else "tea-time-picker:${props.reference}"
 		prec_word = if (props.precision == Seconds) "s" else "m"
-		TeaRuntime.island({
+		TeaRuntime.island_carrier({
 			key: "${base_key}|${props.minute_increment.to_str()}|${props.second_increment.to_str()}|${prec_word}|${Look.bool_word(props.use_24_hour)}|${props.placeholder}|${props.reference}",
 			props: {
 				value_iso: Look.time_selection_word(value),
@@ -2748,15 +2336,18 @@ TeaUi := [].{
 			Visible => {
 				if !props.label.is_empty() {
 					$header_nodes = $header_nodes.append(
-						TeaRuntime.elem({
-							tag: "prim-text",
-							key: NoKey,
-							attrs: [attr("layout-margin", "0,0,4,0"), attr("text-style", "body"), attr("text-tone", "primary"), attr("text-align", "start"), attr("text-wrap", "wrap")],
-							props: [],
-							listeners: [],
-							focus_name: Unnamed,
-							children: [TeaRuntime.text(props.label)],
-						}),
+						tea_text(
+							props.label,
+							{
+								layout: UiAttrs.field_label_layout,
+								style: Primitive.TextPaint.{
+									text_style: "body",
+									text_tone: "primary",
+									align: Start,
+									wrap: Wrap,
+								},
+							},
+						),
 					)
 				}
 			}
@@ -2764,198 +2355,190 @@ TeaUi := [].{
 		tab_nodes = items.map(
 			|Tab.({ key, label, badge: b, icon: ic, closable, on_close, dirty })| {
 				is_selected = props.selected == key
-				fg_rest = if (is_selected) "@tab.selected.text" else "@tab.text"
-				fg_hover = if (is_selected) "@tab.selected.text" else "@text.primary"
-				fg_pressed = match props.style {
-					Segmented | Document => if (is_selected) "@tab.selected.text" else "@text.tertiary"
-					Underline => if (is_selected) "@text.secondary" else "@text.tertiary"
-				}
+				text_paint = UiAttrs.tab_item_text_paint(props.style, is_selected)
 				var $row_kids = []
 				glyph_str = match ic {
-					IconGlyph(g) => FluentControls.glyph_to_str(g)
+					IconGlyph(g) => UiAttrs.glyph_to_str(g)
 					_ => ""
 				}
 				if !glyph_str.is_empty() {
 					$row_kids = $row_kids.append(
-						TeaRuntime.elem({
-							tag: "prim-text",
-							key: NoKey,
-							attrs: [
-								attr("layout-margin", "0,8,0,0"),
-								attr("layout-shrink", "0"),
-								attr("font-family", "Segoe Fluent Icons"),
-								attr("font-size", "16"),
-								attr("color", fg_rest),
-								attr("hover-color", fg_hover),
-								attr("pressed-color", fg_pressed),
-								attr("text-align", "center"),
-								attr("text-wrap", "nowrap"),
-							],
-							props: [],
-							listeners: [],
-							focus_name: Unnamed,
-							children: [TeaRuntime.text(glyph_str)],
-						}),
+						tea_text(
+							glyph_str,
+							{
+								layout: Primitive.Layout.{
+									layout_margin: Primitive.Edges.{ top: 0.0, right: 8.0, bottom: 0.0, left: 0.0 },
+									shrink: 0.0,
+								},
+								style: Primitive.TextPaint.{
+									font_family: "Segoe Fluent Icons",
+									font_size: 16.0,
+									color_token: text_paint.color_token,
+									hover_color: text_paint.hover_color,
+									pressed_color: text_paint.pressed_color,
+									align: Center,
+									wrap: NoWrap,
+								},
+							},
+						),
 					)
 				}
 				$row_kids = $row_kids.append(
-					TeaRuntime.elem({
-						tag: "prim-text",
-						key: NoKey,
-						attrs: [
-							attr("layout-shrink", "0"),
-							attr("text-style", if (is_selected) "body-strong" else "body"),
-							attr("color", fg_rest),
-							attr("hover-color", fg_hover),
-							attr("pressed-color", fg_pressed),
-							attr("text-align", "center"),
-							attr("text-wrap", "nowrap"),
-						],
-						props: [],
-						listeners: [],
-						focus_name: Unnamed,
-						children: [TeaRuntime.text(label)],
-					}),
+					tea_text(
+						label,
+						{
+							layout: if (props.style == Document) Primitive.Layout.{ grow: 1.0, shrink: 1.0, min_w: Px(0.0) } else Primitive.Layout.{},
+							style: text_paint,
+						},
+					),
 				)
-				if props.style == Document and dirty {
-					$row_kids = $row_kids.append(
-						TeaRuntime.elem({
-							tag: "prim-box",
-							key: NoKey,
-							attrs: [attr("layout-w", "6"), attr("layout-h", "6"), attr("layout-margin", "0,0,0,6"), attr("layout-shrink", "0"), attr("fill", "@accent.default"), attr("radius", "3")],
-							props: [],
-							listeners: [],
-							focus_name: Unnamed,
-							children: [],
-						}),
-					)
-				}
 				match b {
 					NoBadge => {}
 					Badge(badge_t) if !badge_t.is_empty() => {
 						$row_kids = $row_kids.append(
-							TeaRuntime.elem({
-								tag: "prim-box",
-								key: NoKey,
-								attrs: [
-									attr("layout-dir", "row"),
-									attr("layout-pad", "1,6,1,6"),
-									attr("layout-margin", "0,0,0,6"),
-									attr("layout-align", "center"),
-									attr("layout-justify", "center"),
-									attr("layout-min-w", "18"),
-									attr("layout-min-h", "18"),
-									attr("layout-shrink", "0"),
-									attr("fill", if (is_selected) "@badge.accent.fill" else "@badge.secondary.fill"),
-									attr("border-color", if (is_selected) "@badge.accent.border" else "@badge.secondary.border"),
-									attr("border-width", "1"),
-									attr("radius", "999"),
+							tea_box(
+								{
+									layout: Primitive.Layout.{
+										dir: Row,
+										pad: Primitive.Edges.{ top: 1.0, right: 6.0, bottom: 1.0, left: 6.0 },
+										layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 0.0, left: 6.0 },
+										align: Center,
+										justify: Center,
+										min_w: Px(18.0),
+										min_h: Px(18.0),
+										shrink: 0.0,
+									},
+									paint: Primitive.Paint.{
+										fill_token: if (is_selected) "@badge.accent.fill" else "@badge.secondary.fill",
+										border_token: if (is_selected) "@badge.accent.border" else "@badge.secondary.border",
+										border_width: Uniform(1.0),
+										radius: 999.0,
+									},
+								},
+								[
+									tea_text(
+										badge_t,
+										{
+											style: Primitive.TextPaint.{
+												text_style: "badge",
+												color_token: if (is_selected) "@badge.accent.text" else "@badge.secondary.text",
+												align: Center,
+												wrap: NoWrap,
+											},
+										},
+									),
 								],
-								props: [],
-								listeners: [],
-								focus_name: Unnamed,
-								children: [
-									TeaRuntime.elem({
-										tag: "prim-text",
-										key: NoKey,
-										attrs: [attr("text-style", "badge"), attr("color", if (is_selected) "@badge.accent.text" else "@badge.secondary.text"), attr("text-align", "center"), attr("text-wrap", "nowrap")],
-										props: [],
-										listeners: [],
-										focus_name: Unnamed,
-										children: [TeaRuntime.text(badge_t)],
-									}),
-								],
-							}),
+							),
 						)
 					}
 					Badge(_) => {}
 				}
-				if closable {
-					close_ls = match on_close {
-						NotClosable => []
-						OnClose(m) => [{ event: "click", kind: 1, policies: 0, handler: Tap(m) }]
-					}
+				if props.style == Document and dirty {
 					$row_kids = $row_kids.append(
-						TeaRuntime.elem({
-							tag: "prim-box",
-							key: NoKey,
-							attrs: [
-								attr("spec-kind", "tab-close"),
-								attr("layout-dir", "row"),
-								attr("layout-align", "center"),
-								attr("layout-justify", "center"),
-								attr("layout-w", "22"),
-								attr("layout-h", "22"),
-								attr("layout-margin", "0,0,0,6"),
-								attr("layout-shrink", "0"),
-								attr("fill", "@subtle.transparent"),
-								attr("hover-fill", "@subtle.secondary"),
-								attr("pressed-fill", "@subtle.tertiary"),
-								attr("focus-border-color", "@stroke.focus.outer"),
-								attr("border-width", "1"),
-								attr("radius", "4"),
-								attr("cursor", "pointer"),
-								attr("focusable", "true"),
-								attr("a11y-role", "button"),
-								attr("a11y-name", "Close ${label}"),
-								attr("a11y-actions", "click,focus"),
-							],
-							props: [],
-							listeners: close_ls,
-							focus_name: Unnamed,
-							children: [
-								TeaRuntime.elem({
-									tag: "prim-text",
-									key: NoKey,
-									attrs: [attr("font-family", "Segoe Fluent Icons"), attr("font-size", "10"), attr("color", "@text.secondary"), attr("text-align", "center"), attr("text-wrap", "nowrap")],
-									props: [],
-									listeners: [],
-									focus_name: Unnamed,
-									children: [TeaRuntime.text("\u(E711)")],
-								}),
-							],
-						}),
+						tea_box(
+							{
+								layout: Primitive.Layout.{
+									w: Px(6.0),
+									h: Px(6.0),
+									shrink: 0.0,
+									layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 0.0, left: 6.0 },
+								},
+								paint: Primitive.Paint.{ fill_token: "@accent.default", radius: 3.0 },
+								extra_attrs: [attr("spec-kind", "tab-dirty")],
+							},
+							[],
+						),
 					)
 				}
-				content_pad = match props.style {
+				match (props.style, closable, on_close) {
+					(Document, Bool.True, OnClose(m)) => {
+						$row_kids = $row_kids.append(
+							tea_box(
+								{
+									layout: Primitive.Layout.{
+										dir: Row,
+										w: Px(22.0),
+										h: Px(22.0),
+										align: Center,
+										justify: Center,
+										shrink: 0.0,
+										layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 0.0, left: 4.0 },
+									},
+									paint: Primitive.Paint.{
+										fill_token: "@subtle.transparent",
+										hover_fill: "@subtle.secondary",
+										pressed_fill: "@subtle.tertiary",
+										border_token: "@subtle.transparent",
+										focus_border: "@stroke.focus.outer",
+										border_width: Uniform(1.0),
+										radius: 4.0,
+										cursor: Pointer,
+										transitions: UiAttrs.faster_fill_transitions,
+									},
+									a11y: Primitive.A11y.{ role: Role(Button), name: "Close ${label}", actions: [Click, Focus] },
+									extra_attrs: [
+										attr("focusable", "true"),
+										attr("capture-pointer", "on-press"),
+										attr("spec-kind", "tab-close"),
+										attr("tooltip", "Close ${label}"),
+									],
+									listeners: [
+										{ event: "click", kind: 1, policies: 0, handler: Tap(m) },
+										{ event: "key-down", kind: 1, policies: 0, handler: Filter(|_| Err(Ignore)) },
+									],
+								},
+								[
+									tea_text(
+										"\u(E711)",
+										{
+											style: Primitive.TextPaint.{
+												font_family: "Segoe Fluent Icons",
+												font_size: 10.0,
+												color_token: "@text.secondary",
+												hover_color: "@text.primary",
+												align: Center,
+												wrap: NoWrap,
+											},
+										},
+									),
+								],
+							),
+						)
+					}
+					_ => {}
+				}
+				content_pad_token = match props.style {
 					Underline | Segmented => "@space.pad-y,@space.pad-x"
 					Document => "4,@space.pad-x,4,@space.pad-x"
 				}
-				indicator = match props.style {
-					Underline => [
-						TeaRuntime.elem({
-							tag: "prim-box",
-							key: NoKey,
-							attrs: [
-								attr("layout-w", "100%"),
-								attr("layout-h", "3"),
-								attr("fill", if (is_selected) "@tab.selected.indicator" else "@subtle.transparent"),
-								attr("radius", "1.5"),
-							],
-							props: [],
-							listeners: [],
-							focus_name: Unnamed,
-							children: [],
-						}),
-					]
+				content_row = tea_box(
+					{
+						layout: Primitive.Layout.{
+							dir: Row,
+							pad_token: content_pad_token,
+							align: Center,
+							justify: if (props.style == Document) Start else Center,
+							w: if (props.style == Document) Pct(100.0) else Auto,
+						},
+						extra_attrs: [attr("state-inherit", "parent")],
+					},
+					$row_kids,
+				)
+				indicator_nodes = match props.style {
 					Segmented | Document => []
+					Underline => [
+						tea_box(
+							{
+								layout: UiAttrs.tab_underline_indicator_layout,
+								paint: UiAttrs.tab_underline_indicator_paint(Bool.True),
+								extra_attrs: [attr("opacity", if (is_selected) "1" else "0")],
+							},
+							[],
+						),
+					]
 				}
-				(tab_fill, tab_hover, tab_pressed, tab_border, tab_radius) = match props.style {
-					Underline => ("@subtle.transparent", "@subtle.secondary", "@subtle.tertiary", "@subtle.transparent", "4")
-					Segmented =>
-						if is_selected {
-							("@tab.selected.fill", "@tab.selected.fill", "@tab.selected.fill", "@stroke.control.default", "4")
-						} else {
-							("@subtle.transparent", "@subtle.secondary", "@subtle.tertiary", "@subtle.transparent", "4")
-						}
-					Document =>
-						if is_selected {
-							("@card.default", "@card.default", "@card.default", "@stroke.divider", "6")
-						} else {
-							("@subtle.transparent", "@subtle.secondary", "@subtle.tertiary", "@subtle.transparent", "6")
-						}
-				}
-				tab_listeners = match props.on_select {
+				var $tab_props = []
+				var $tab_listeners = match props.on_select {
 					Ignored => []
 					Handled(fn) => [
 						{ event: "click", kind: 1, policies: 0, handler: Tap(fn(key)) },
@@ -2973,149 +2556,193 @@ TeaUi := [].{
 								},
 							),
 						},
-						{ event: "a11y-action", kind: 1, policies: 0, handler: Tap(fn(key)) },
+						{
+							event: "a11y-action",
+							kind: 1,
+							policies: 0,
+							handler: Filter(
+								|raw| match Primitive.decode_a11y_action(raw) {
+									Ok(Click) => Ok(fn(key))
+									_ => Err(Ignore)
+								},
+							),
+						},
 					]
 				}
-				TeaRuntime.elem({
-					tag: "prim-box",
-					key: Key(key),
-					attrs: [
-						attr("spec-choice-key", key),
-						attr("layout-dir", "column"),
-						attr("layout-align", "center"),
-						attr("layout-shrink", "0"),
-						attr("fill", tab_fill),
-						attr("hover-fill", tab_hover),
-						attr("pressed-fill", tab_pressed),
-						attr("border-color", tab_border),
-						attr("focus-border-color", "@stroke.focus.outer"),
-						attr("border-width", "1"),
-						attr("radius", tab_radius),
-						attr("cursor", "pointer"),
-						attr("focusable", "true"),
-						attr("a11y-role", "tab"),
-						attr("a11y-name", label),
-						attr("a11y-selected", Look.bool_word(is_selected)),
-						attr("a11y-actions", "click,select,focus"),
-					],
-					props: [],
-					listeners: tab_listeners,
-					focus_name: Unnamed,
-					children: [
-						TeaRuntime.elem({
-							tag: "prim-box",
-							key: NoKey,
-							attrs: [attr("layout-dir", "row"), attr("layout-align", "center"), attr("layout-justify", "center"), attr("layout-pad", content_pad), attr("layout-min-h", "30")],
-							props: [],
-							listeners: [],
-							focus_name: Unnamed,
-							children: $row_kids,
-						}),
-					].concat(indicator),
-				})
+				match (closable, on_close) {
+					(Bool.True, OnClose(m)) => {
+						$tab_props = $tab_props.append({ id: 4, value: Look.Chord.keymap_word([Look.control("F4")]) })
+						$tab_listeners = $tab_listeners
+							.append({ event: "middle-click", kind: 1, policies: 0, handler: Tap(m) })
+							.append({ event: "keydown", kind: 4, policies: 0, handler: Key(|_| m) })
+					}
+					_ => {}
+				}
+				var $tab_extra = [
+					attr("focusable", "true"),
+					attr("capture-pointer", "on-press"),
+					attr("spec-choice-key", key),
+					attr("a11y-selected", UiAttrs.bool_word(is_selected)),
+				]
+					|> UiAttrs.add_non_empty(attr, "a11y-name", label)
+				match ic {
+					IconAsset(path) if !path.is_empty() => {
+						$tab_extra = $tab_extra.append(attr("command-icon", path))
+					}
+					_ => {}
+				}
+				tea_box(
+					{
+						key: Key(key),
+						layout: UiAttrs.tab_item_layout(props.style),
+						paint: UiAttrs.tab_item_paint(props.style, is_selected),
+						a11y: Primitive.A11y.{ role: Role(Tab), actions: [Click, Focus] },
+						extra_attrs: $tab_extra,
+						props: $tab_props,
+						listeners: $tab_listeners,
+					},
+					[content_row].concat(indicator_nodes),
+				)
 			},
 		)
-		add_btn = match props.on_add {
-			NoAdd => empty()
-			OnAdd(m) =>
-				TeaRuntime.elem({
-					tag: "prim-box",
-					key: NoKey,
-					attrs: [
-						attr("spec-kind", "tab-add"),
-						attr("layout-dir", "row"),
-						attr("layout-align", "center"),
-						attr("layout-justify", "center"),
-						attr("layout-w", "32"),
-						attr("layout-h", "28"),
-						attr("layout-margin", "0,0,0,4"),
-						attr("layout-shrink", "0"),
-						attr("fill", "@subtle.transparent"),
-						attr("hover-fill", "@subtle.secondary"),
-						attr("pressed-fill", "@subtle.tertiary"),
-						attr("focus-border-color", "@stroke.focus.outer"),
-						attr("border-width", "1"),
-						attr("radius", "4"),
-						attr("cursor", "pointer"),
-						attr("focusable", "true"),
-						attr("a11y-role", "button"),
-						attr("a11y-name", props.add_tooltip),
-						attr("a11y-actions", "click,focus"),
-						attr("tooltip", props.add_tooltip),
+		row_paint = UiAttrs.tab_strip_row_paint(props.style)
+		tab_row = match props.style {
+			Document => {
+				add_btn = match props.on_add {
+					NoAdd => empty()
+					OnAdd(m) =>
+						tea_box(
+							{
+								layout: Primitive.Layout.{
+									dir: Row,
+									align: Center,
+									justify: Center,
+									w: Px(32.0),
+									h: Px(28.0),
+									shrink: 0.0,
+									layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 0.0, left: 4.0 },
+								},
+								paint: Primitive.Paint.{
+									fill_token: "@subtle.transparent",
+									hover_fill: "@subtle.secondary",
+									pressed_fill: "@subtle.tertiary",
+									focus_border: "@stroke.focus.outer",
+									border_width: Uniform(1.0),
+									radius: 4.0,
+									cursor: Pointer,
+									transitions: UiAttrs.faster_fill_transitions,
+								},
+								a11y: Primitive.A11y.{ role: Role(Button), name: props.add_tooltip, actions: [Click, Focus] },
+								extra_attrs: [
+									attr("focusable", "true"),
+									attr("capture-pointer", "on-press"),
+									attr("spec-kind", "tab-add"),
+									attr("tooltip", props.add_tooltip),
+								],
+								listeners: [{ event: "click", kind: 1, policies: 0, handler: Tap(m) }],
+							},
+							[
+								tea_text(
+									"\u(E710)",
+									{
+										style: Primitive.TextPaint.{
+											font_family: "Segoe Fluent Icons",
+											font_size: 12.0,
+											color_token: "@text.primary",
+											align: Center,
+											wrap: NoWrap,
+										},
+									},
+								),
+							],
+						)
+				}
+				overflow_btn =
+					if props.overflow_picker {
+						menu_items = items.map(
+							|Tab.({ key, label, dirty, .. })| MenuAction(
+								MenuActionProps.{
+									key,
+									label: if (dirty) "● ${label}" else label,
+									on_select: match props.on_select {
+										Ignored => Ignored
+										Handled(fn) => Handled(fn(key))
+									},
+								},
+							),
+						)
+						TeaUi.menu_button("", { emphasis: Subtle, tooltip: "All tabs" }, menu_items)
+					} else {
+						empty()
+					}
+				tea_box(
+					{
+						layout: UiAttrs.tab_strip_row_layout(Document),
+						paint: row_paint,
+					},
+					[
+						tea_scroll(
+							{
+								axis: X,
+								layout: Primitive.Layout.{
+									dir: Row,
+									gap: 2.0,
+									align: End,
+									grow: 1.0,
+									shrink: 1.0,
+									min_w: Px(0.0),
+								},
+							},
+							tab_nodes.append(add_btn),
+						),
+						overflow_btn,
+						props.trailing,
 					],
-					props: [],
-					listeners: [{ event: "click", kind: 1, policies: 0, handler: Tap(m) }],
-					focus_name: Unnamed,
-					children: [
-						TeaRuntime.elem({
-							tag: "prim-text",
-							key: NoKey,
-							attrs: [attr("font-family", "Segoe Fluent Icons"), attr("font-size", "12"), attr("color", "@text.primary"), attr("text-align", "center"), attr("text-wrap", "nowrap")],
-							props: [],
-							listeners: [],
-							focus_name: Unnamed,
-							children: [TeaRuntime.text("\u(E710)")],
-						}),
-					],
-				})
+				)
+			}
+			Underline | Segmented =>
+				tea_box(
+					{
+						layout: UiAttrs.tab_strip_row_layout(props.style),
+						paint: row_paint,
+					},
+					tab_nodes,
+				)
 		}
-		row_paint_attrs = match props.style {
-			Underline => []
-			Segmented => [attr("fill", "@tab.track.fill"), attr("border-color", "@tab.track.border"), attr("border-width", "1"), attr("radius", "6"), attr("layout-pad", "2")]
-			Document => [attr("border-color", "@stroke.divider"), attr("border-width", "0,0,1,0")]
-		}
-		tab_row = TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [attr("layout-dir", "row"), attr("layout-align", "center"), attr("layout-gap", "2"), attr("layout-w", "100%")].concat(row_paint_attrs),
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: tab_nodes.append(add_btn).append(props.trailing),
-		})
-		strip = TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [
-				attr("spec-kind", "tabs-strip"),
-				attr("layout-dir", "column"),
-				attr("layout-w", "100%"),
-				attr("tab-style", Look.tab_style_word(props.style)),
-				attr("overflow-picker", Look.bool_word(props.overflow_picker)),
-				attr("spec-selected", props.selected),
-				attr("a11y-role", "tab-list"),
-				attr("a11y-name", props.label),
-			],
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: $header_nodes.append(tab_row),
-		})
-		tab_panel = TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [attr("layout-dir", "column"), attr("layout-align", "stretch"), attr("layout-w", "100%"), attr("a11y-role", "tab-panel")],
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: [page],
-		})
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [
-				attr("layout-dir", "column"),
-				attr("layout-align", "stretch"),
-				attr("layout-w", "100%"),
-				attr("spec-kind", "tabs"),
-				attr("spec-label", props.label),
-				attr("spec-selected", props.selected),
-			],
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: [strip, tab_panel],
-		})
+		strip = tea_box(
+			{
+				layout: UiAttrs.tab_strip_root_layout(props.style),
+				a11y: Primitive.A11y.{ role: Role(TabList) },
+				extra_attrs: [attr("spec-kind", "tabs-strip")]
+					|> UiAttrs.add_non_empty(attr, "a11y-name", props.label),
+			},
+			$header_nodes.append(tab_row),
+		)
+		tab_panel = tea_box(
+			{
+				layout: Primitive.Layout.{ dir: Column, align: Stretch, w: Pct(100.0), min_w: Px(0.0), min_h: Px(0.0) },
+				a11y: Primitive.A11y.{ role: Role(TabPanel) },
+			},
+			[page],
+		)
+		tea_box(
+			{
+				layout: Primitive.Layout.{
+					dir: Column,
+					align: Stretch,
+					gap: if (props.style == Document) 0.0 else 8.0,
+					w: Pct(100.0),
+					min_w: Px(0.0),
+					min_h: Px(0.0),
+				},
+				extra_attrs: [
+					attr("spec-kind", "tabs"),
+					attr("spec-label", props.label),
+					attr("spec-selected", props.selected),
+				],
+			},
+			[strip, tab_panel],
+		)
 	}
 
 	## A tab for `tabs`.
@@ -3199,9 +2826,9 @@ TeaUi := [].{
 	## Multi-column Fluent 2 list view.
 	list_view : ListViewProps(msg), List(ListItem) -> View(msg)
 	list_view = |props, items| {
-		row_h = collection_row_height(props.density)
-		tracks = encode_column_tracks(props.columns, Bool.False)
-		total_min_w = columns_min_width(props.columns, Bool.False)
+		row_h = UiAttrs.collection_row_height(props.density)
+		tracks = UiAttrs.encode_win_column_tracks(props.columns, Bool.False)
+		total_min_w = UiAttrs.win_columns_min_width(props.columns, Bool.False)
 		is_table = props.columns.len() > 1
 		is_multi = match props.multi_selection {
 			MultiMode(_) => Bool.True
@@ -3233,39 +2860,38 @@ TeaUi := [].{
 			match item {
 				ListGroup({ key, label }) => {
 					$scroll_kids = $scroll_kids.append(
-						TeaRuntime.elem({
-							tag: "prim-box",
-							key: Key("group:${key}"),
-							attrs: [
-								attr("spec-kind", "list-group"),
-								attr("spec-row-key", key),
-								attr("layout-dir", "row"),
-								attr("layout-align", "center"),
-								attr("layout-pad", "0,12"),
-								attr("layout-h", row_h.to_str()),
-								attr("layout-w", "100%"),
-								attr("layout-min-w", total_min_w.to_str()),
-								attr("fill", "@grid.header.bg"),
-								attr("border-color", "@grid.line"),
-								attr("border-width", "0,0,1,0"),
-								attr("a11y-role", "group"),
-								attr("a11y-name", label),
+						tea_box(
+							{
+								key: Key("group:${key}"),
+								extra_attrs: [
+									attr("spec-kind", "list-group"),
+									attr("spec-row-key", "group:${key}"),
+									attr("layout-dir", "row"),
+									attr("layout-align", "center"),
+									attr("layout-pad", "0,12"),
+									attr("layout-h", row_h.to_str()),
+									attr("layout-w", "100%"),
+									attr("layout-min-w", total_min_w.to_str()),
+									attr("fill", "@grid.header.bg"),
+									attr("border-color", "@grid.line"),
+									attr("border-width", "0,0,1,0"),
+									attr("a11y-role", "group"),
+									attr("a11y-name", label),
+								],
+							},
+							[
+								tea_text(
+									label,
+									{
+										extra_attrs: [
+											attr("text-style", "caption-strong"),
+											attr("color", "@grid.header.text"),
+											attr("text-wrap", "ellipsis"),
+										],
+									},
+								),
 							],
-							props: [],
-							listeners: [],
-							focus_name: Unnamed,
-							children: [
-								TeaRuntime.elem({
-									tag: "prim-text",
-									key: NoKey,
-									attrs: [attr("text-style", "caption-strong"), attr("color", "@grid.header.text"), attr("text-wrap", "ellipsis")],
-									props: [],
-									listeners: [],
-									focus_name: Unnamed,
-									children: [TeaRuntime.text(label)],
-								}),
-							],
-						}),
+						),
 					)
 				}
 				ListRow({ key, icon: row_icon, cells }) => {
@@ -3298,7 +2924,7 @@ TeaUi := [].{
 					match sel_msg_opt {
 						Ok(m) => {
 							$row_listeners = $row_listeners
-								.append({ event: "click", kind: 1, policies: 0, handler: Tap(m) })
+								.append({ event: "click", kind: 10, policies: 0, handler: Click(|_| m) })
 								.append({ event: "a11y-select", kind: 1, policies: 0, handler: Tap(m) })
 						}
 						Err(_) => {}
@@ -3314,66 +2940,76 @@ TeaUi := [].{
 						Handle(fn) => {
 							$row_listeners = $row_listeners.append({
 								event: "hover-change",
-								kind: 5,
+								kind: 1,
 								policies: 0,
-								handler: Bool(|b| fn(if (b) Hovered(key) else NoHover)),
+								handler: Text(|raw| fn(if (raw == "true") Hovered(key) else NoHover)),
 							})
 						}
 					}
 					row_cells = tea_list_row_cells(props.columns, props.cell_font, cells, row_icon, is_sel, is_table)
 					$scroll_kids = $scroll_kids.append(
-						TeaRuntime.elem({
-							tag: "prim-box",
-							key: Key("row:${key}"),
-							attrs: [
-								attr("spec-kind", "list-row"),
-								attr("spec-row-key", key),
-								attr("layout-display", "grid"),
-								attr("layout-grid-tracks", tracks),
-								attr("layout-h", row_h.to_str()),
-								attr("layout-w", "100%"),
-								attr("layout-min-w", total_min_w.to_str()),
-								attr("fill", if (is_sel) "@grid.row.selected" else "@grid.row.bg"),
-								attr("hover-fill", "@grid.row.hover"),
-								attr("cursor", "pointer"),
-								attr("a11y-role", if (is_table) "row" else "list-item"),
-								attr("a11y-name", row_name),
-								attr("a11y-selected", Look.bool_word(is_sel)),
-								attr("a11y-actions", "select,click"),
-							],
-							props: [],
-							listeners: $row_listeners,
-							focus_name: Unnamed,
-							children: row_cells,
-						}),
+						tea_box(
+							{
+								key: Key("row:${key}"),
+								extra_attrs: [
+									attr("spec-kind", "list-row"),
+									attr("spec-row-key", key),
+									attr("layout-display", "grid"),
+									attr("layout-grid-tracks", tracks),
+									attr("layout-h", row_h.to_str()),
+									attr("layout-w", "100%"),
+									attr("layout-min-w", total_min_w.to_str()),
+									attr("fill", if (is_sel) "@grid.row.selected" else "@grid.row.bg"),
+									attr("hover-fill", "@grid.row.hover"),
+									attr("cursor", "pointer"),
+									attr("a11y-role", if (is_table) "row" else "list-item"),
+									attr("a11y-name", row_name),
+									attr("a11y-selected", UiAttrs.bool_word(is_sel)),
+									attr("a11y-actions", "select,click"),
+								],
+								listeners: $row_listeners,
+							},
+							row_cells,
+						),
 					)
 				}
 			}
 		}
-		var $vp_listeners = []
+		var $root_listeners = []
+		var $vp_listeners = [
+			{ event: "viewport-window", kind: 1, policies: 0, handler: Filter(|_| Err(Ignore)) },
+		]
 		match props.multi_selection {
 			MultiMode({ selected, on_select }) => {
 				match on_select {
 					Ignored => {}
 					Handled(fn) => {
-						$vp_listeners = $vp_listeners.append({ event: "spec-select-clear", kind: 1, policies: 0, handler: Tap(fn(Set.empty())) })
-						if props.enabled {
-							cur_sel = { focus: Nowhere, anchor: Nowhere, selected: selected.to_list() }
-							$vp_listeners = $vp_listeners.append({
-								event: "key-down",
-								kind: 1,
-								policies: 0,
-								handler: Filter(
-									|raw| match Primitive.decode_key(raw) {
-										Ok(key_ev) => match FluentCollections.step_list_selection(row_keys, cur_sel, Extended, 4, key_ev) {
+						$root_listeners = $root_listeners.append({ event: "spec-select-clear", kind: 1, policies: 0, handler: Tap(fn(Set.empty())) })
+						cur_list = row_keys.keep_if(|k| selected.contains(k))
+						cur_focus = match cur_list.first() {
+							Ok(k) => At(k)
+							Err(_) => Nowhere
+						}
+						cur_sel = { focus: cur_focus, anchor: cur_focus, selected: cur_list }
+						$vp_listeners = $vp_listeners.append({
+							event: "key-down",
+							kind: 1,
+							policies: 0,
+							handler: Filter(
+								|raw| {
+									if !props.enabled {
+										return Err(Ignore)
+									}
+									match Primitive.decode_key(raw) {
+										Ok(key_ev) => match FluentCollections.step_list_selection(row_keys, cur_sel, Extended, props.visible_rows.max(1).to_u64(), key_ev) {
 											Ok(next) => Ok(fn(Set.from_list(next.selected)))
 											Err(_) => Err(Ignore)
 										}
 										Err(_) => Err(Ignore)
-									},
-								),
-							})
-						}
+									}
+								},
+							),
+						})
 					}
 				}
 			}
@@ -3381,20 +3017,23 @@ TeaUi := [].{
 				match props.on_select {
 					Ignored => {}
 					Handled(fn) => {
-						$vp_listeners = $vp_listeners.append({ event: "spec-select-clear", kind: 1, policies: 0, handler: Tap(fn(NoSelection)) })
-						if props.enabled {
-							cur_key = match props.selected {
-								Selected(k) => k
-								NoSelection => ""
-							}
-							cur_sel = if (cur_key.is_empty()) { focus: Nowhere, anchor: Nowhere, selected: [] } else { focus: At(cur_key), anchor: At(cur_key), selected: [cur_key] }
-							$vp_listeners = $vp_listeners.append({
-								event: "key-down",
-								kind: 1,
-								policies: 0,
-								handler: Filter(
-									|raw| match Primitive.decode_key(raw) {
-										Ok(key_ev) => match FluentCollections.step_list_selection(row_keys, cur_sel, Single, 4, key_ev) {
+						$root_listeners = $root_listeners.append({ event: "spec-select-clear", kind: 1, policies: 0, handler: Tap(fn(NoSelection)) })
+						cur_key = match props.selected {
+							Selected(k) => k
+							NoSelection => ""
+						}
+						cur_sel = if (cur_key.is_empty()) { focus: Nowhere, anchor: Nowhere, selected: [] } else { focus: At(cur_key), anchor: At(cur_key), selected: [cur_key] }
+						$vp_listeners = $vp_listeners.append({
+							event: "key-down",
+							kind: 1,
+							policies: 0,
+							handler: Filter(
+								|raw| {
+									if !props.enabled {
+										return Err(Ignore)
+									}
+									match Primitive.decode_key(raw) {
+										Ok(key_ev) => match FluentCollections.step_list_selection(row_keys, cur_sel, Single, props.visible_rows.max(1).to_u64(), key_ev) {
 											Ok(next) => match next.selected.first() {
 												Ok(k) => Ok(fn(Selected(k)))
 												Err(_) => Err(Ignore)
@@ -3402,62 +3041,66 @@ TeaUi := [].{
 											Err(_) => Err(Ignore)
 										}
 										Err(_) => Err(Ignore)
-									},
-								),
-							})
-						}
+									}
+								},
+							),
+						})
 					}
 				}
 			}
 		}
-		viewport = TeaRuntime.elem({
-			tag: "prim-scroll",
-			key: NoKey,
-			attrs: [
-				attr("spec-kind", "collection-viewport"),
-				attr("scroll-axis", "both"),
-				attr("layout-dir", "column"),
-				attr("layout-w", "100%"),
-				attr("layout-h", "100%"),
-				attr("focusable", Look.bool_word(props.enabled)),
-			],
-			props: [],
-			listeners: $vp_listeners,
-			focus_name: Unnamed,
-			children: $scroll_kids,
-		})
-		(root_h_attrs, root_wrap_attrs) = collection_root_attrs(props.height, props.visible_rows, row_h, !props.columns.is_empty())
-		var $root_attrs = [
-			attr("spec-kind", "list-view"),
-			attr("spec-selected", spec_selected),
-			attr("label-visibility", label_visibility_word(props.label_visibility)),
-			attr("layout-dir", "column"),
-			attr("layout-w", "100%"),
-			attr("fill", "@grid.bg"),
-			attr("border-color", "@grid.border"),
-			attr("border-width", "1"),
-			attr("radius", "4"),
-			attr("clip", "true"),
-			attr("a11y-role", if (is_table) "table" else "list"),
-			attr("a11y-multi-select", Look.bool_word(is_multi)),
-		]
-			.concat(root_h_attrs)
-			.concat(root_wrap_attrs)
-		if !props.label.is_empty() {
-			$root_attrs = $root_attrs.append(attr("a11y-name", props.label))
+		match props.on_activate {
+			Ignore => {}
+			Handle(fn) => {
+				$vp_listeners = $vp_listeners.append({ event: "collection-activate", kind: 1, policies: 0, handler: Tap(fn(spec_selected)) })
+			}
 		}
-		if !props.enabled {
-			$root_attrs = $root_attrs.append(attr("a11y-disabled", "true"))
-		}
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: $root_attrs,
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: [viewport],
-		})
+		header_h = if (props.columns.is_empty()) 0.0 else UiAttrs.collection_header_height
+		viewport = tea_scroll(
+			{
+				axis: Both,
+				layout: UiAttrs.collection_scroll_layout(props.height, props.visible_rows, row_h, header_h + UiAttrs.collection_horizontal_gutter),
+				paint: Primitive.Paint.{
+					fill_token: "@grid.bg",
+					border_token: "@grid.border",
+					border_width: Uniform(1.0),
+					radius: 6.0,
+					clip: Bool.True,
+				},
+				extra_attrs: [
+					attr("scrollbar-mode", "gutter"),
+					attr("virtual-row-height", row_h.to_str()),
+					attr("virtual-window-start", "0"),
+					attr("virtual-count", items.len().to_str()),
+					attr("spec-kind", "collection-viewport"),
+					attr("focusable", "true"),
+					attr("layout-grid-sync", "true"),
+				],
+				listeners: $vp_listeners,
+			},
+			$scroll_kids,
+		)
+		tea_box(
+			{
+				layout: UiAttrs.collection_root_layout(props.height),
+				extra_attrs: [
+					attr("spec-kind", "list-view"),
+					attr("density", UiAttrs.collection_density_word(props.density)),
+					attr("spec-label", props.label),
+					attr("spec-selected", spec_selected),
+					attr("spec-sort", FluentCollections.sort_word(props.sort)),
+					attr("a11y-role", if (is_table) "table" else "list"),
+					attr("a11y-row-count", row_keys.len().to_str()),
+					attr("a11y-col-count", props.columns.len().max(1).to_str()),
+					attr("label-visibility", label_visibility_word(props.label_visibility)),
+				]
+					|> UiAttrs.add_non_empty(attr, "a11y-name", props.label)
+					|> UiAttrs.add_if(attr, !props.enabled, "a11y-disabled", "true")
+					|> UiAttrs.add_if(attr, is_multi, "a11y-multiselectable", "true"),
+				listeners: $root_listeners,
+			},
+			[viewport],
+		)
 	}
 
 	## Key and icon properties for `list_row`.
@@ -3472,7 +3115,7 @@ TeaUi := [].{
 
 	## Selectable row inside a `list_view` with optional leading icon.
 	list_row : ListRowProps, List(ListCell) -> ListItem
-	list_row = |props, cells| ListRow({ key: props.key, icon: IconInternal.command_icon_wire(props.icon), cells })
+	list_row = |props, cells| ListRow({ key: props.key, icon: command_icon_display(props.icon), cells })
 
 	## One cell in a `list_view` row or `tree_grid` node.
 	list_cell : Str, ListCellProps -> ListCell
@@ -3524,16 +3167,32 @@ TeaUi := [].{
 	## Display a hierarchy with a selection and a set of expanded branches.
 	tree_view : TreeViewProps(msg), List(TreeItem) -> View(msg)
 	tree_view = |props, items| {
-		row_h = collection_row_height(props.density)
-		entries = items.map(|it| { key: it.key, parent: it.parent, expanded: it.expanded })
-		visible_rows = FluentCollections.flatten_tree_visible(entries) ?? []
+		row_h = UiAttrs.collection_row_height(props.density)
+		var $entries = List.with_capacity(items.len())
 		var $by_key = Dict.empty()
+		var $all_keys = List.with_capacity(items.len())
+		var $has_child = Set.empty()
 		for it in items {
+			$entries = $entries.append({ key: it.key, parent: it.parent, expanded: it.expanded })
 			$by_key = $by_key.insert(it.key, it)
+			$all_keys = $all_keys.append(it.key)
+			match it.parent {
+				ChildOf(p) => {
+					$has_child = $has_child.insert(p)
+				}
+				Root => {}
+			}
+		}
+		var $expanded_keys = []
+		for it in items {
+			if it.expanded and $has_child.contains(it.key) {
+				$expanded_keys = $expanded_keys.append(it.key)
+			}
 		}
 		item_map = $by_key
-		spec_expanded = Str.join_with(visible_rows.keep_if(|r| r.has_children and r.is_expanded).map(|r| r.key), ",")
-		spec_all = Str.join_with(visible_rows.map(|r| r.key), ",")
+		visible_rows = FluentCollections.flatten_tree_visible($entries) ?? []
+		spec_expanded = Str.join_with($expanded_keys, "\u(001F)")
+		spec_all = Str.join_with($all_keys, "\u(001F)")
 		spec_selected = match props.selected {
 			Selected(k) if visible_rows.any(|r| r.key == k) => k
 			_ => ""
@@ -3542,72 +3201,71 @@ TeaUi := [].{
 			|vrow| {
 				item = item_map.get(vrow.key) ?? FluentCollections.TreeItem.{ key: vrow.key, label: vrow.key, parent: vrow.parent, expanded: vrow.is_expanded, icon: "", icon_tone: Secondary, tone: Primary, metadata: "", badge: NoBadge, status: NoStatus, tooltip: "" }
 				is_sel = props.selected == Selected(vrow.key)
-				pill = TeaRuntime.elem({
-					tag: "prim-box",
-					key: NoKey,
-					attrs: [
-						attr("layout-w", "3"),
-						attr("layout-h", "16"),
-						attr("radius", "1.5"),
-						attr("layout-shrink", "0"),
-						attr("fill", if (is_sel) "@accent.default" else "#00000000"),
-					],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [],
-				})
-				indent = TeaRuntime.elem({ tag: "prim-box", key: NoKey, attrs: [attr("layout-w", (vrow.depth * 24).to_str()), attr("layout-shrink", "0")], props: [], listeners: [], focus_name: Unnamed, children: [] })
+				pill = tea_box(
+					{
+						extra_attrs: [
+							attr("layout-w", "3"),
+							attr("layout-h", "16"),
+							attr("radius", "1.5"),
+							attr("layout-shrink", "0"),
+							attr("fill", if (is_sel) "@accent.default" else "#00000000"),
+						],
+					},
+					[],
+				)
+				indent = tea_box({ extra_attrs: [attr("layout-w", (vrow.depth * 24).to_str()), attr("layout-shrink", "0")] }, [])
 				chevron =
 					if vrow.has_children {
 						chev_ls = match props.on_expand {
 							Ignored => []
-							Handled(fn) => [{ event: "click", kind: 1, policies: 0, handler: Tap(fn({ key: vrow.key, expansion: if (vrow.is_expanded) Collapsed else Expanded })) }]
+							Handled(fn) => [{ event: "click", kind: 10, policies: 0, handler: Click(|_| fn({ key: vrow.key, expansion: if (vrow.is_expanded) Collapsed else Expanded })) }]
 						}
-						TeaRuntime.elem({
-							tag: "prim-box",
-							key: NoKey,
-							attrs: [
-								attr("layout-w", "24"),
-								attr("layout-h", "24"),
-								attr("layout-align", "center"),
-								attr("layout-justify", "center"),
-								attr("layout-shrink", "0"),
-								attr("radius", "4"),
-								attr("hover-fill", "@subtle.secondary"),
-								attr("cursor", "pointer"),
-								attr("a11y-hidden", "true"),
+						tea_box(
+							{
+								extra_attrs: [
+									attr("layout-w", "24"),
+									attr("layout-h", "24"),
+									attr("layout-align", "center"),
+									attr("layout-justify", "center"),
+									attr("layout-shrink", "0"),
+									attr("radius", "4"),
+									attr("hover-fill", "@subtle.secondary"),
+									attr("cursor", "pointer"),
+									attr("a11y-hidden", "true"),
+								],
+								listeners: chev_ls,
+							},
+							[
+								tea_text(
+									FluentCollections.tree_chevron_glyph(vrow),
+									{
+										extra_attrs: [
+											attr("font-family", "Segoe Fluent Icons"),
+											attr("font-size", "12"),
+											attr("color", "@text.secondary"),
+										],
+									},
+								),
 							],
-							props: [],
-							listeners: chev_ls,
-							focus_name: Unnamed,
-							children: [
-								TeaRuntime.elem({
-									tag: "prim-text",
-									key: NoKey,
-									attrs: [attr("font-family", "Segoe Fluent Icons"), attr("font-size", "12"), attr("color", "@text.secondary")],
-									props: [],
-									listeners: [],
-									focus_name: Unnamed,
-									children: [TeaRuntime.text(FluentCollections.tree_chevron_glyph(vrow))],
-								}),
-							],
-						})
+						)
 					} else {
-						TeaRuntime.elem({ tag: "prim-box", key: NoKey, attrs: [attr("layout-w", "24"), attr("layout-h", "24"), attr("layout-shrink", "0"), attr("pick", "none"), attr("a11y-hidden", "true")], props: [], listeners: [], focus_name: Unnamed, children: [] })
+						tea_box({ extra_attrs: [attr("layout-w", "24"), attr("layout-h", "24"), attr("layout-shrink", "0"), attr("pick", "none"), attr("a11y-hidden", "true")] }, [])
 					}
 				var $row_kids = [pill, indent, chevron]
 				if item.icon.starts_with("glyph:") {
 					$row_kids = $row_kids.append(
-						TeaRuntime.elem({
-							tag: "prim-text",
-							key: NoKey,
-							attrs: [attr("font-family", "Segoe Fluent Icons"), attr("font-size", "16"), attr("color", semantic_text_color_token(item.icon_tone)), attr("layout-shrink", "0"), attr("a11y-hidden", "true")],
-							props: [],
-							listeners: [],
-							focus_name: Unnamed,
-							children: [TeaRuntime.text(item.icon.drop_prefix("glyph:"))],
-						}),
+						tea_text(
+							item.icon.drop_prefix("glyph:"),
+							{
+								extra_attrs: [
+									attr("font-family", "Segoe Fluent Icons"),
+									attr("font-size", "16"),
+									attr("color", UiAttrs.semantic_text_token(item.icon_tone)),
+									attr("layout-shrink", "0"),
+									attr("a11y-hidden", "true"),
+								],
+							},
+						),
 					)
 				} else if !item.icon.is_empty() {
 					$row_kids = $row_kids.append(
@@ -3623,91 +3281,89 @@ TeaUi := [].{
 					)
 				}
 				$row_kids = $row_kids.append(
-					TeaRuntime.elem({
-						tag: "prim-text",
-						key: NoKey,
-						attrs: [attr("text-style", "body"), attr("color", semantic_text_color_token(item.tone)), attr("text-wrap", "ellipsis"), attr("layout-grow", "1"), attr("layout-min-w", "0")],
-						props: [],
-						listeners: [],
-						focus_name: Unnamed,
-						children: [TeaRuntime.text(item.label)],
-					}),
+					tea_text(
+						item.label,
+						{
+							extra_attrs: [
+								attr("text-style", "body"),
+								attr("color", UiAttrs.semantic_text_token(item.tone)),
+								attr("text-wrap", "ellipsis"),
+								attr("layout-grow", "1"),
+								attr("layout-min-w", "0"),
+							],
+						},
+					),
 				)
 				match item.badge {
 					Badge({ label: badge_label, tone: badge_tone }) if !badge_label.is_empty() => {
 						$row_kids = $row_kids.append(
-							TeaRuntime.elem({
-								tag: "prim-box",
-								key: NoKey,
-								attrs: [
-									attr("layout-dir", "row"),
-									attr("layout-align", "center"),
-									attr("layout-justify", "center"),
-									attr("layout-h", "19"),
-									attr("layout-pad", "0,6"),
-									attr("radius", "4"),
-									attr("layout-shrink", "0"),
-									attr("fill", FluentCollections.tree_badge_fill_token(badge_tone)),
+							tea_box(
+								{
+									extra_attrs: [
+										attr("layout-dir", "row"),
+										attr("layout-align", "center"),
+										attr("layout-justify", "center"),
+										attr("layout-h", "19"),
+										attr("layout-pad", "0,6"),
+										attr("radius", "4"),
+										attr("layout-shrink", "0"),
+										attr("fill", UiAttrs.tree_badge_fill_token(badge_tone)),
+									],
+								},
+								[
+									tea_text(
+										badge_label,
+										{
+											extra_attrs: [
+												attr("text-style", "caption"),
+												attr("color", UiAttrs.tree_badge_text_token(badge_tone)),
+											],
+										},
+									),
 								],
-								props: [],
-								listeners: [],
-								focus_name: Unnamed,
-								children: [
-									TeaRuntime.elem({
-										tag: "prim-text",
-										key: NoKey,
-										attrs: [attr("text-style", "caption"), attr("color", FluentCollections.tree_badge_text_token(badge_tone))],
-										props: [],
-										listeners: [],
-										focus_name: Unnamed,
-										children: [TeaRuntime.text(badge_label)],
-									}),
-								],
-							}),
+							),
 						)
 					}
 					_ => {}
 				}
 				if !item.metadata.is_empty() {
 					$row_kids = $row_kids.append(
-						TeaRuntime.elem({
-							tag: "prim-text",
-							key: NoKey,
-							attrs: [attr("text-style", "caption"), attr("color", "@text.secondary"), attr("text-tabular", "true"), attr("layout-shrink", "0")],
-							props: [],
-							listeners: [],
-							focus_name: Unnamed,
-							children: [TeaRuntime.text(item.metadata)],
-						}),
+						tea_text(
+							item.metadata,
+							{
+								extra_attrs: [
+									attr("text-style", "caption"),
+									attr("color", "@text.secondary"),
+									attr("text-tabular", "true"),
+									attr("layout-shrink", "0"),
+								],
+							},
+						),
 					)
 				}
 				match item.status {
 					Status({ icon: status_icon, tone: status_tone, tooltip: status_tooltip }) if !status_icon.is_empty() => {
-						var $status_attrs = [
-							attr("layout-shrink", "0"),
-							attr("a11y-hidden", "true"),
-						]
-						if !status_tooltip.is_empty() {
-							$status_attrs = $status_attrs.append(attr("tooltip", status_tooltip))
-						}
+						status_attrs = [attr("layout-shrink", "0"), attr("a11y-hidden", "true")]
+							|> UiAttrs.add_non_empty(attr, "tooltip", status_tooltip)
 						if status_icon.starts_with("glyph:") {
 							$row_kids = $row_kids.append(
-								TeaRuntime.elem({
-									tag: "prim-text",
-									key: NoKey,
-									attrs: [attr("font-family", "Segoe Fluent Icons"), attr("font-size", "14"), attr("color", semantic_text_color_token(status_tone))].concat($status_attrs),
-									props: [],
-									listeners: [],
-									focus_name: Unnamed,
-									children: [TeaRuntime.text(status_icon.drop_prefix("glyph:"))],
-								}),
+								tea_text(
+									status_icon.drop_prefix("glyph:"),
+									{
+										extra_attrs: [
+											attr("font-family", "Segoe Fluent Icons"),
+											attr("font-size", "14"),
+											attr("color", UiAttrs.semantic_text_token(status_tone)),
+										].concat(status_attrs),
+									},
+								),
 							)
 						} else {
 							$row_kids = $row_kids.append(
 								TeaRuntime.elem({
 									tag: "prim-image",
 									key: NoKey,
-									attrs: [attr("src", status_icon), attr("layout-w", "14"), attr("layout-h", "14")].concat($status_attrs),
+									attrs: [attr("src", status_icon), attr("layout-w", "14"), attr("layout-h", "14")].concat(status_attrs),
 									props: [],
 									listeners: [],
 									focus_name: Unnamed,
@@ -3724,7 +3380,7 @@ TeaUi := [].{
 					Handled(fn) => {
 						m = fn(if (props.enabled) Selected(vrow.key) else NoSelection)
 						$row_listeners = $row_listeners
-							.append({ event: "click", kind: 1, policies: 0, handler: Tap(m) })
+							.append({ event: "click", kind: 10, policies: 0, handler: Click(|_| m) })
 							.append({ event: "a11y-select", kind: 1, policies: 0, handler: Tap(m) })
 					}
 				}
@@ -3736,7 +3392,7 @@ TeaUi := [].{
 							.append({ event: "a11y-collapse", kind: 1, policies: 0, handler: Tap(fn({ key: vrow.key, expansion: Collapsed })) })
 					}
 				}
-				var $row_attrs = [
+				row_attrs = [
 					attr("spec-kind", "tree-item"),
 					attr("spec-row-key", vrow.key),
 					attr("spec-expanded", if (!vrow.has_children) "leaf" else if (vrow.is_expanded) "true" else "false"),
@@ -3755,102 +3411,114 @@ TeaUi := [].{
 					attr("a11y-level", (vrow.depth + 1).to_str()),
 					attr("a11y-pos-in-set", vrow.position.to_str()),
 					attr("a11y-set-size", vrow.set_size.to_str()),
-					attr("a11y-selected", Look.bool_word(is_sel)),
+					attr("a11y-selected", UiAttrs.bool_word(is_sel)),
 					attr("a11y-actions", if (vrow.has_children) "select,click,expand,collapse" else "select,click"),
 				]
-				if !item.tooltip.is_empty() {
-					$row_attrs = $row_attrs.append(attr("tooltip", item.tooltip))
-				}
-				if vrow.has_children {
-					$row_attrs = $row_attrs.append(attr("a11y-expanded", Look.bool_word(vrow.is_expanded)))
-				}
-				TeaRuntime.elem({
-					tag: "prim-box",
-					key: Key(vrow.key),
-					attrs: $row_attrs,
-					props: [],
-					listeners: $row_listeners,
-					focus_name: Unnamed,
-					children: $row_kids,
-				})
+					|> UiAttrs.add_non_empty(attr, "tooltip", item.tooltip)
+					|> UiAttrs.add_if(attr, vrow.has_children, "a11y-expanded", UiAttrs.bool_word(vrow.is_expanded))
+				tea_box(
+					{
+						key: Key(vrow.key),
+						extra_attrs: row_attrs,
+						listeners: $row_listeners,
+					},
+					$row_kids,
+				)
 			},
 		)
-		var $vp_listeners = []
+		var $root_listeners = []
+		var $vp_listeners = [
+			{ event: "viewport-window", kind: 1, policies: 0, handler: Filter(|_| Err(Ignore)) },
+		]
+		cur_k = match props.selected {
+			Selected(k) => k
+			NoSelection => ""
+		}
 		match props.on_select {
 			Ignored => {}
 			Handled(fn) => {
-				$vp_listeners = $vp_listeners.append({ event: "spec-select-clear", kind: 1, policies: 0, handler: Tap(fn(NoSelection)) })
-				if props.enabled {
-					cur_k = match props.selected {
-						Selected(k) => k
-						NoSelection => ""
-					}
-					$vp_listeners = $vp_listeners.append({
-						event: "key-down",
-						kind: 1,
-						policies: 0,
-						handler: Filter(
-							|raw| match Primitive.decode_key(raw) {
+				$root_listeners = $root_listeners.append({ event: "spec-select-clear", kind: 1, policies: 0, handler: Tap(fn(NoSelection)) })
+				$vp_listeners = $vp_listeners.append({
+					event: "key-down",
+					kind: 1,
+					policies: 0,
+					handler: Filter(
+						|raw| {
+							if !props.enabled {
+								return Err(Ignore)
+							}
+							match Primitive.decode_key(raw) {
 								Ok(key_ev) => match FluentCollections.step_tree_key(visible_rows, cur_k, key_ev) {
 									Ok(Select(next_k)) | Ok(Focus(next_k)) => Ok(fn(Selected(next_k)))
 									_ => Err(Ignore)
 								}
 								Err(_) => Err(Ignore)
-							},
-						),
-					})
-				}
+							}
+						},
+					),
+				})
 			}
 		}
-		viewport = TeaRuntime.elem({
-			tag: "prim-scroll",
-			key: NoKey,
-			attrs: [
-				attr("spec-kind", "collection-viewport"),
-				attr("scroll-axis", "both"),
-				attr("layout-dir", "column"),
-				attr("layout-w", "100%"),
-				attr("layout-h", "100%"),
-				attr("focusable", Look.bool_word(props.enabled)),
-			],
-			props: [],
-			listeners: $vp_listeners,
-			focus_name: Unnamed,
-			children: row_elems,
-		})
-		(root_h_attrs, root_wrap_attrs) = collection_root_attrs(props.height, props.visible_rows, row_h, Bool.False)
-		var $root_attrs = [
-			attr("spec-kind", "tree-view"),
-			attr("spec-selected", spec_selected),
-			attr("spec-expanded-keys", spec_expanded),
-			attr("spec-all-keys", spec_all),
-			attr("label-visibility", label_visibility_word(props.label_visibility)),
-			attr("layout-dir", "column"),
-			attr("layout-w", "100%"),
-			attr("fill", "@grid.bg"),
-			attr("border-color", "@grid.border"),
-			attr("border-width", "1"),
-			attr("radius", "4"),
-			attr("clip", "true"),
-			attr("a11y-role", "tree"),
-		]
-			.concat(root_h_attrs)
-			.concat(root_wrap_attrs)
-		if !props.label.is_empty() {
-			$root_attrs = $root_attrs.append(attr("a11y-name", props.label))
+		match props.on_expand {
+			Ignored => {}
+			Handled(fn) => {
+				$vp_listeners = $vp_listeners
+					.append({
+						event: "collection-expand",
+						kind: 1,
+						policies: 0,
+						handler: Filter(|_| if (props.enabled and !cur_k.is_empty()) Ok(fn({ key: cur_k, expansion: Expanded })) else Err(Ignore)),
+					})
+					.append({
+						event: "collection-collapse",
+						kind: 1,
+						policies: 0,
+						handler: Filter(|_| if (props.enabled and !cur_k.is_empty()) Ok(fn({ key: cur_k, expansion: Collapsed })) else Err(Ignore)),
+					})
+			}
 		}
-		if !props.enabled {
-			$root_attrs = $root_attrs.append(attr("a11y-disabled", "true"))
-		}
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: $root_attrs,
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: [viewport],
-		})
+		viewport = tea_scroll(
+			{
+				axis: Y,
+				layout: UiAttrs.collection_scroll_layout(props.height, props.visible_rows, row_h, 0.0),
+				paint: Primitive.Paint.{
+					fill_token: "@grid.bg",
+					border_token: "@grid.border",
+					border_width: Uniform(1.0),
+					radius: 6.0,
+					clip: Bool.True,
+				},
+				extra_attrs: [
+					attr("scrollbar-mode", "gutter"),
+					attr("virtual-row-height", row_h.to_str()),
+					attr("virtual-window-start", "0"),
+					attr("virtual-count", visible_rows.len().to_str()),
+					attr("spec-kind", "collection-viewport"),
+					attr("focusable", "true"),
+				],
+				listeners: $vp_listeners,
+			},
+			row_elems,
+		)
+		tea_box(
+			{
+				layout: UiAttrs.collection_root_layout(props.height),
+				extra_attrs: [
+					attr("spec-kind", "tree-view"),
+					attr("density", UiAttrs.collection_density_word(props.density)),
+					attr("spec-label", props.label),
+					attr("spec-selected", spec_selected),
+					attr("spec-expanded-keys", spec_expanded),
+					attr("spec-all-keys", spec_all),
+					attr("a11y-role", "tree"),
+					attr("label-visibility", label_visibility_word(props.label_visibility)),
+				]
+					|> UiAttrs.add_non_empty(attr, "a11y-name", props.label)
+					|> UiAttrs.add_if(attr, !props.enabled, "a11y-disabled", "true"),
+				listeners: $root_listeners,
+			},
+			[viewport],
+		)
 	}
 
 	## Tree items combining a node list and an expanded-key set for `tree_view`.
@@ -3897,18 +3565,34 @@ TeaUi := [].{
 	## Show a hierarchy with multiple columns.
 	tree_grid : TreeGridProps(msg), List(TreeGridNode) -> View(msg)
 	tree_grid = |props, nodes| {
-		row_h = collection_row_height(props.density)
-		tracks = encode_column_tracks(props.columns, Bool.True)
-		total_min_w = columns_min_width(props.columns, Bool.True)
-		entries = nodes.map(|n| { key: n.key, parent: n.parent, expanded: n.expanded })
-		visible_rows = FluentCollections.flatten_tree_visible(entries) ?? []
+		row_h = UiAttrs.collection_row_height(props.density)
+		tracks = UiAttrs.encode_win_column_tracks(props.columns, Bool.True)
+		total_min_w = UiAttrs.win_columns_min_width(props.columns, Bool.True)
+		var $entries = List.with_capacity(nodes.len())
 		var $by_key = Dict.empty()
+		var $all_keys = List.with_capacity(nodes.len())
+		var $has_child = Set.empty()
 		for n in nodes {
+			$entries = $entries.append({ key: n.key, parent: n.parent, expanded: n.expanded })
 			$by_key = $by_key.insert(n.key, n)
+			$all_keys = $all_keys.append(n.key)
+			match n.parent {
+				ChildOf(p) => {
+					$has_child = $has_child.insert(p)
+				}
+				Root => {}
+			}
+		}
+		var $expanded_keys = []
+		for n in nodes {
+			if n.expanded and $has_child.contains(n.key) {
+				$expanded_keys = $expanded_keys.append(n.key)
+			}
 		}
 		node_map = $by_key
-		spec_expanded = Str.join_with(visible_rows.keep_if(|r| r.has_children and r.is_expanded).map(|r| r.key), ",")
-		spec_all = Str.join_with(visible_rows.map(|r| r.key), ",")
+		visible_rows = FluentCollections.flatten_tree_visible($entries) ?? []
+		spec_expanded = Str.join_with($expanded_keys, "\u(001F)")
+		spec_all = Str.join_with($all_keys, "\u(001F)")
 		spec_selected = match props.selected {
 			Selected(k) if visible_rows.any(|r| r.key == k) => k
 			_ => ""
@@ -3930,7 +3614,7 @@ TeaUi := [].{
 				Handled(fn) => {
 					m = fn(if (props.enabled) Selected(vrow.key) else NoSelection)
 					$row_listeners = $row_listeners
-						.append({ event: "click", kind: 1, policies: 0, handler: Tap(m) })
+						.append({ event: "click", kind: 10, policies: 0, handler: Click(|_| m) })
 						.append({ event: "a11y-select", kind: 1, policies: 0, handler: Tap(m) })
 				}
 			}
@@ -3950,10 +3634,10 @@ TeaUi := [].{
 			}
 			chev_listeners = match props.on_expand {
 				Ignored => []
-				Handled(fn) => [{ event: "click", kind: 1, policies: 0, handler: Tap(fn({ key: vrow.key, expansion: if (vrow.is_expanded) Collapsed else Expanded })) }]
+				Handled(fn) => [{ event: "click", kind: 10, policies: 0, handler: Click(|_| fn({ key: vrow.key, expansion: if (vrow.is_expanded) Collapsed else Expanded })) }]
 			}
 			row_cells = tea_tree_grid_cells(props.columns, props.cell_font, vrow, node, is_sel, chev_listeners)
-			var $row_attrs = [
+			row_attrs = [
 				attr("spec-kind", "tree-item"),
 				attr("spec-row-key", vrow.key),
 				attr("spec-expanded", if (!vrow.has_children) "leaf" else if (vrow.is_expanded) "true" else "false"),
@@ -3965,105 +3649,112 @@ TeaUi := [].{
 				attr("fill", if (is_sel) "@grid.row.selected" else "@grid.row.bg"),
 				attr("hover-fill", "@grid.row.hover"),
 				attr("cursor", "pointer"),
-				attr("a11y-role", "tree-item"),
+				attr("a11y-role", "row"),
 				attr("a11y-name", row_name),
 				attr("a11y-level", (vrow.depth + 1).to_str()),
 				attr("a11y-pos-in-set", vrow.position.to_str()),
 				attr("a11y-set-size", vrow.set_size.to_str()),
-				attr("a11y-selected", Look.bool_word(is_sel)),
+				attr("a11y-selected", UiAttrs.bool_word(is_sel)),
 				attr("a11y-actions", if (vrow.has_children) "select,click,expand,collapse" else "select,click"),
 			]
-			if vrow.has_children {
-				$row_attrs = $row_attrs.append(attr("a11y-expanded", Look.bool_word(vrow.is_expanded)))
-			}
+				|> UiAttrs.add_if(attr, vrow.has_children, "a11y-expanded", UiAttrs.bool_word(vrow.is_expanded))
 			$scroll_kids = $scroll_kids.append(
-				TeaRuntime.elem({
-					tag: "prim-box",
-					key: Key(vrow.key),
-					attrs: $row_attrs,
-					props: [],
-					listeners: $row_listeners,
-					focus_name: Unnamed,
-					children: row_cells,
-				}),
+				tea_box(
+					{
+						key: Key(vrow.key),
+						extra_attrs: row_attrs,
+						listeners: $row_listeners,
+					},
+					row_cells,
+				),
 			)
 		}
-		var $vp_listeners = []
+		var $root_listeners = []
+		var $vp_listeners = [
+			{ event: "viewport-window", kind: 1, policies: 0, handler: Filter(|_| Err(Ignore)) },
+		]
 		match props.on_select {
 			Ignored => {}
 			Handled(fn) => {
-				$vp_listeners = $vp_listeners.append({ event: "spec-select-clear", kind: 1, policies: 0, handler: Tap(fn(NoSelection)) })
-				if props.enabled {
-					cur_k = match props.selected {
-						Selected(k) => k
-						NoSelection => ""
-					}
-					$vp_listeners = $vp_listeners.append({
-						event: "key-down",
-						kind: 1,
-						policies: 0,
-						handler: Filter(
-							|raw| match Primitive.decode_key(raw) {
+				$root_listeners = $root_listeners.append({ event: "spec-select-clear", kind: 1, policies: 0, handler: Tap(fn(NoSelection)) })
+				cur_k = match props.selected {
+					Selected(k) => k
+					NoSelection => ""
+				}
+				$vp_listeners = $vp_listeners.append({
+					event: "key-down",
+					kind: 1,
+					policies: 0,
+					handler: Filter(
+						|raw| {
+							if !props.enabled {
+								return Err(Ignore)
+							}
+							match Primitive.decode_key(raw) {
 								Ok(key_ev) => match FluentCollections.step_tree_key(visible_rows, cur_k, key_ev) {
 									Ok(Select(next_k)) | Ok(Focus(next_k)) => Ok(fn(Selected(next_k)))
 									_ => Err(Ignore)
 								}
 								Err(_) => Err(Ignore)
-							},
-						),
-					})
-				}
+							}
+						},
+					),
+				})
 			}
 		}
-		viewport = TeaRuntime.elem({
-			tag: "prim-scroll",
-			key: NoKey,
-			attrs: [
-				attr("spec-kind", "collection-viewport"),
-				attr("scroll-axis", "both"),
-				attr("layout-dir", "column"),
-				attr("layout-w", "100%"),
-				attr("layout-h", "100%"),
-				attr("focusable", Look.bool_word(props.enabled)),
-			],
-			props: [],
-			listeners: $vp_listeners,
-			focus_name: Unnamed,
-			children: $scroll_kids,
-		})
-		(root_h_attrs, root_wrap_attrs) = collection_root_attrs(props.height, props.visible_rows, row_h, !props.columns.is_empty())
-		var $root_attrs = [
-			attr("spec-kind", "tree-grid"),
-			attr("spec-selected", spec_selected),
-			attr("spec-expanded-keys", spec_expanded),
-			attr("spec-all-keys", spec_all),
-			attr("label-visibility", label_visibility_word(props.label_visibility)),
-			attr("layout-dir", "column"),
-			attr("layout-w", "100%"),
-			attr("fill", "@grid.bg"),
-			attr("border-color", "@grid.border"),
-			attr("border-width", "1"),
-			attr("radius", "4"),
-			attr("clip", "true"),
-			attr("a11y-role", "tree-grid"),
-		]
-			.concat(root_h_attrs)
-			.concat(root_wrap_attrs)
-		if !props.label.is_empty() {
-			$root_attrs = $root_attrs.append(attr("a11y-name", props.label))
+		match props.on_activate {
+			Ignore => {}
+			Handle(fn) => {
+				$vp_listeners = $vp_listeners.append({ event: "collection-activate", kind: 1, policies: 0, handler: Tap(fn(spec_selected)) })
+			}
 		}
-		if !props.enabled {
-			$root_attrs = $root_attrs.append(attr("a11y-disabled", "true"))
-		}
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: $root_attrs,
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: [viewport],
-		})
+		header_h = if (props.columns.is_empty()) 0.0 else UiAttrs.collection_header_height
+		viewport = tea_scroll(
+			{
+				axis: Both,
+				layout: UiAttrs.collection_scroll_layout(props.height, props.visible_rows, row_h, header_h + UiAttrs.collection_horizontal_gutter),
+				paint: Primitive.Paint.{
+					fill_token: "@grid.bg",
+					border_token: "@grid.border",
+					border_width: Uniform(1.0),
+					radius: 6.0,
+					clip: Bool.True,
+				},
+				extra_attrs: [
+					attr("scrollbar-mode", "gutter"),
+					attr("virtual-row-height", row_h.to_str()),
+					attr("virtual-window-start", "0"),
+					attr("virtual-count", visible_rows.len().to_str()),
+					attr("spec-kind", "collection-viewport"),
+					attr("focusable", "true"),
+					attr("layout-grid-sync", "true"),
+				],
+				listeners: $vp_listeners,
+			},
+			$scroll_kids,
+		)
+		tea_box(
+			{
+				layout: UiAttrs.collection_root_layout(props.height),
+				extra_attrs: [
+					attr("spec-kind", "tree-grid"),
+					attr("density", UiAttrs.collection_density_word(props.density)),
+					attr("spec-label", props.label),
+					attr("spec-selected", spec_selected),
+					attr("spec-sort", FluentCollections.sort_word(props.sort)),
+					attr("spec-expanded-keys", spec_expanded),
+					attr("spec-all-keys", spec_all),
+					attr("a11y-role", "tree-grid"),
+					attr("a11y-row-count", visible_rows.len().to_str()),
+					attr("a11y-col-count", props.columns.len().max(1).to_str()),
+					attr("label-visibility", label_visibility_word(props.label_visibility)),
+				]
+					|> UiAttrs.add_non_empty(attr, "a11y-name", props.label)
+					|> UiAttrs.add_if(attr, !props.enabled, "a11y-disabled", "true"),
+				listeners: $root_listeners,
+			},
+			[viewport],
+		)
 	}
 
 	## Receive handles for the files selected by the user.
@@ -4203,36 +3894,29 @@ TeaUi := [].{
 	## Mount content inside a native Explorer file drop target (`Grants.files`).
 	file_drop_target : FileDropTargetProps(msg), View(msg) -> View(msg)
 	file_drop_target = |props, content| {
-		base_attrs = [
-			attr("spec-kind", "file-drop-target"),
-			attr("label", props.label),
-			attr("a11y-name", props.label),
-			attr("a11y-role", "region"),
-			attr("drop-style", if (props.style == Borderless) "borderless" else "drop-zone"),
-			attr("label-visibility", label_visibility_word(props.label_visibility)),
-			attr("layout-dir", "column"),
-			attr("layout-align", "stretch"),
-			attr("layout-w", "100%"),
-			attr("radius", props.radius.to_str()),
-		]
-		styled_attrs = match props.style {
-			DropZone => base_attrs
-				.append(attr("layout-gap", "6"))
-				.append(attr("layout-pad", "12"))
-				.append(attr("fill", "@layer.default"))
-				.append(attr("border-color", "@stroke.control.default"))
-				.append(attr("border-width", "1"))
-			Borderless => base_attrs
+		children = match props.label_visibility {
+			Visible => [
+				tea_text(
+					props.label,
+					{ style: Primitive.TextPaint.{ text_style: "caption", text_tone: "secondary" } },
+				),
+				content,
+			]
+			AccessibleOnly => [content]
 		}
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: styled_attrs,
-			props: [],
-			listeners: [] |> add_files_listener("drop", props.on_files),
-			focus_name: Unnamed,
-			children: [content],
-		})
+		tea_box(
+			{
+				layout: UiAttrs.file_drop_target_layout(props.style),
+				paint: UiAttrs.file_drop_target_paint(props.style, props.radius),
+				a11y: UiAttrs.file_drop_target_a11y,
+				extra_attrs: []
+					|> UiAttrs.file_drop_target_extra_attrs(attr, props.style, props.label_visibility)
+					.append(attr("label", props.label))
+					.append(attr("a11y-name", props.label)),
+				listeners: [] |> add_files_listener("drop", props.on_files),
+			},
+			children,
+		)
 	}
 
 	## Describe an informative graphic or omit a decorative graphic from accessibility views.
@@ -4276,13 +3960,17 @@ TeaUi := [].{
 		TeaRuntime.elem({
 			tag: "prim-image",
 			key: NoKey,
-			attrs: [
-				attr("spec-kind", "asset-image"),
-				attr("asset", path),
-				attr("image-fit", if (props.fit == Contain) "contain" else "fill"),
-				attr("layout-w", props.width.to_str()),
-				attr("layout-h", props.height.to_str()),
-			].concat(graphic_attrs(props.description)),
+			attrs: UiAttrs.asset_image_attrs(
+				[],
+				attr,
+				{
+					asset: path,
+					width: props.width,
+					height: props.height,
+					fit: props.fit,
+					description: ui_graphic_description(props.description),
+				},
+			),
 			props: [],
 			listeners: [],
 			focus_name: Unnamed,
@@ -4313,7 +4001,7 @@ TeaUi := [].{
 	## Show immutable app-produced or decoded raster data over `prim-image`.
 	image : ImageSource, ImageProps(msg) -> View(msg)
 	image = |source, props| {
-		(attrs, listeners) = surface_input(props.input)
+		(in_attrs, in_props, in_listeners) = surface_input(props.input)
 		raster_child = TeaRuntime.elem({
 			tag: "ui-image-raster",
 			key: Key(raster_source_key(source)),
@@ -4333,18 +4021,20 @@ TeaUi := [].{
 		TeaRuntime.elem({
 			tag: "prim-image",
 			key: NoKey,
-			attrs: [
-				attr("spec-kind", "image"),
-				attr("width", props.width.to_str()),
-				attr("height", props.height.to_str()),
-				attr("fit", if (props.fit == Contain) "contain" else "fill"),
-				attr("graphic-present", Look.bool_word(source != NoImage)),
-				attr("image-fit", if (props.fit == Contain) "contain" else "fill"),
-				attr("layout-w", props.width.to_str()),
-				attr("layout-h", props.height.to_str()),
-			].concat(graphic_attrs(props.description)).concat(attrs),
-			props: [],
-			listeners,
+			attrs: UiAttrs.image_attrs(
+				[],
+				attr,
+				{
+					width: props.width,
+					height: props.height,
+					fit: props.fit,
+					present: source != NoImage,
+					description: ui_graphic_description(props.description),
+				},
+			)
+				|> append_attrs(in_attrs),
+			props: in_props,
+			listeners: in_listeners,
 			focus_name: Unnamed,
 			children: [raster_child],
 		})
@@ -4407,34 +4097,38 @@ TeaUi := [].{
 	## Draw a precompiled `ps_5_0` pixel shader over `prim-image` (`spec-kind="shader-view"`).
 	shader_view : ShaderViewProps(msg) -> View(msg)
 	shader_view = |props| {
-		(in_attrs, in_listeners) = surface_input(props.input)
+		(in_attrs, in_props, in_listeners) = surface_input(props.input)
 		(clk_attrs, clk_listeners) = shader_clock_parts(props)
-		width_str = match props.width {
-			Fixed(dip) => dip.to_str()
-			Fill => "100%"
-		}
-		attrs = [
-			attr("spec-kind", "shader-view"),
-			attr("shader", props.shader),
-			attr("layout-w", width_str),
-			attr("layout-h", props.height.to_str()),
-			attr("texture", shader_texture(props.texture)),
-			attr("second-texture", shader_texture(props.second_texture)),
-			attr("parameters", encode_shader_params(props.parameters)),
-			attr("sampling", if (props.sampling == Nearest) "nearest" else "linear"),
-		]
-			.concat(graphic_attrs(props.description))
-			.concat(in_attrs)
-			.concat(clk_attrs)
-		raster_children = tea_shader_raster_child("0", props.texture).concat(tea_shader_raster_child("1", props.second_texture))
+		attrs = UiAttrs.shader_view_attrs(
+			[],
+			attr,
+			{
+				shader: props.shader,
+				width: match props.width {
+					Fixed(dip) => Fixed(dip)
+					Fill => Fill
+				},
+				height: props.height,
+				texture: shader_texture(props.texture),
+				second_texture: shader_texture(props.second_texture),
+				parameters: props.parameters,
+				sampling: props.sampling,
+				description: ui_graphic_description(props.description),
+			},
+		)
+			|> append_attrs(in_attrs)
+			|> append_attrs(clk_attrs)
 		TeaRuntime.elem({
 			tag: "prim-image",
 			key: NoKey,
 			attrs,
-			props: [],
+			props: in_props,
 			listeners: in_listeners.concat(clk_listeners),
 			focus_name: Unnamed,
-			children: raster_children,
+			children: [
+				tea_shader_raster_child("0", props.texture),
+				tea_shader_raster_child("1", props.second_texture),
+			],
 		})
 	}
 
@@ -4459,150 +4153,62 @@ TeaUi := [].{
 	## A Fluent 2 on/off switch with a text label.
 	toggle_switch : Str, ToggleSwitchProps(msg) -> View(msg)
 	toggle_switch = |title, props| {
-		track =
-			if props.checked {
-				TeaRuntime.elem({
-					tag: "prim-box",
-					key: NoKey,
-					attrs: [
-						attr("layout-dir", "row"),
-						attr("layout-align", "center"),
-						attr("layout-justify", "end"),
-						attr("layout-pad", "0,4,0,4"),
-						attr("layout-w", "40"),
-						attr("layout-h", "20"),
-						attr("layout-shrink", "0"),
-						attr("fill", "@toggle.on.fill"),
-						attr("hover-fill", "@accent.secondary"),
-						attr("pressed-fill", "@accent.tertiary"),
-						attr("disabled-fill", "@accent.disabled"),
-						attr("border-color", "@toggle.on.fill"),
-						attr("hover-border-color", "@accent.secondary"),
-						attr("pressed-border-color", "@accent.tertiary"),
-						attr("disabled-border-color", "@accent.disabled"),
-						attr("border-width", "1"),
-						attr("radius", "10"),
-						attr("state-inherit", "parent"),
-					],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [
-						TeaRuntime.elem({
-							tag: "prim-box",
-							key: NoKey,
-							attrs: [attr("layout-w", "12"), attr("layout-h", "12"), attr("layout-shrink", "0"), attr("fill", "@toggle.on.knob"), attr("disabled-fill", "@text.on-accent.disabled"), attr("radius", "6"), attr("state-inherit", "parent")],
-							props: [],
-							listeners: [],
-							focus_name: Unnamed,
-							children: [],
-						}),
-					],
-				})
-			} else {
-				TeaRuntime.elem({
-					tag: "prim-box",
-					key: NoKey,
-					attrs: [
-						attr("layout-dir", "row"),
-						attr("layout-align", "center"),
-						attr("layout-justify", "start"),
-						attr("layout-pad", "0,3,0,3"),
-						attr("layout-w", "40"),
-						attr("layout-h", "20"),
-						attr("layout-shrink", "0"),
-						attr("fill", "@toggle.off.fill"),
-						attr("hover-fill", "@control.alt.tertiary"),
-						attr("pressed-fill", "@control.alt.quaternary"),
-						attr("disabled-fill", "@subtle.disabled"),
-						attr("border-color", "@toggle.off.border"),
-						attr("hover-border-color", "@toggle.off.border"),
-						attr("pressed-border-color", "@toggle.off.border"),
-						attr("disabled-border-color", "@stroke.control.strong.disabled"),
-						attr("border-width", "1"),
-						attr("radius", "10"),
-						attr("state-inherit", "parent"),
-					],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [
-						TeaRuntime.elem({
-							tag: "prim-box",
-							key: NoKey,
-							attrs: [attr("layout-w", "12"), attr("layout-h", "12"), attr("layout-shrink", "0"), attr("fill", "@toggle.off.knob"), attr("disabled-fill", "@text.disabled"), attr("radius", "6"), attr("state-inherit", "parent")],
-							props: [],
-							listeners: [],
-							focus_name: Unnamed,
-							children: [],
-						}),
-					],
-				})
-			}
-		var $listeners = []
-		match props.on_change {
-			Ignored => {}
-			Handled(fn) => {
-				next = if (props.enabled) !props.checked else props.checked
-				$listeners = $listeners
-					.append({ event: "click", kind: 1, policies: 0, handler: Tap(fn(next)) })
-					.append({
-						event: "key-down",
-						kind: 1,
-						policies: 0,
-						handler: Filter(
-							|raw| match Primitive.decode_key(raw) {
-								Ok({ key, .. }) if props.enabled and (key == " " or key == "Enter") => Ok(fn(!props.checked))
-								_ => Err(Ignore)
-							},
-						),
-					})
-			}
-		}
-		var $attrs = [
-			attr("spec-kind", "toggle-switch"),
-			attr("layout-dir", "row"),
-			attr("layout-gap", "12"),
-			attr("layout-pad", "0,6,0,6"),
-			attr("layout-align", "center"),
-			attr("layout-min-h", "32"),
-			attr("border-color", "@subtle.transparent"),
-			attr("focus-border-color", "@stroke.focus.outer"),
-			attr("border-width", "1"),
-			attr("radius", "7"),
-			attr("a11y-role", "checkbox"),
-			attr("a11y-checked", Look.bool_word(props.checked)),
-			attr("focusable", Look.bool_word(props.enabled)),
-			attr("cursor", if (props.enabled) "pointer" else "default"),
-		]
-		if !title.is_empty() {
-			$attrs = $attrs.append(attr("a11y-name", title))
-		}
-		if !props.enabled {
-			$attrs = $attrs.append(attr("a11y-disabled", "true"))
-		} else {
-			$attrs = $attrs.append(attr("a11y-actions", "click,focus"))
-		}
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: $attrs,
-			props: [],
-			listeners: $listeners,
-			focus_name: Unnamed,
-			children: [
-				track,
-				TeaRuntime.elem({
-					tag: "prim-text",
-					key: NoKey,
-					attrs: [attr("text-style", "body"), attr("color", if (props.enabled) "@text.primary" else "@text.disabled"), attr("state-inherit", "parent")],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [TeaRuntime.text(title)],
-				}),
+		track = tea_box(
+			{
+				layout: UiAttrs.toggle_track_layout(props.checked),
+				paint: UiAttrs.toggle_track_paint(props.checked),
+				extra_attrs: [attr("state-inherit", "parent")],
+			},
+			[
+				tea_box(
+					{
+						layout: UiAttrs.toggle_knob_layout,
+						paint: UiAttrs.toggle_knob_paint(props.checked),
+						extra_attrs: [attr("state-inherit", "parent")],
+					},
+					[],
+				),
 			],
-		})
+		)
+		listeners = match props.on_change {
+			Ignored => []
+			Handled(fn) => [
+				{
+					event: "click",
+					kind: 1,
+					policies: 0,
+					handler: Filter(|_| if (props.enabled) Ok(fn(!props.checked)) else Err(Ignore)),
+				},
+			]
+		}
+		tea_box(
+			{
+				layout: UiAttrs.toggle_root_layout,
+				paint: UiAttrs.toggle_root_paint,
+				a11y: Primitive.A11y.{ role: Role(CheckBox) },
+				extra_attrs: [
+					attr("spec-kind", "toggle-switch"),
+					attr("capture-pointer", "on-press"),
+					attr("a11y-checked", UiAttrs.bool_word(props.checked)),
+					attr("cursor", if (props.enabled) "pointer" else "default"),
+				]
+					|> UiAttrs.add_if(attr, props.enabled, "focusable", "true")
+					|> UiAttrs.add_non_empty(attr, "a11y-name", title)
+					|> UiAttrs.add_if(attr, !props.enabled, "a11y-disabled", "true")
+					|> UiAttrs.add_if(attr, props.enabled, "a11y-actions", "click,focus"),
+				listeners,
+			},
+			[
+				track,
+				tea_text(
+					title,
+					{
+						layout: Primitive.Layout.{ shrink: 1.0 },
+						style: UiAttrs.control_label_text_paint,
+					},
+				),
+			],
+		)
 	}
 
 	## Configuration options for `aggregate_checkbox`.
@@ -4630,231 +4236,202 @@ TeaUi := [].{
 	## A horizontal Fluent 2 integer slider.
 	slider : I32, SliderProps(msg) -> View(msg)
 	slider = |value, props| {
-		domain = normalize_i32_domain(props.range, props.step)
+		domain = UiAttrs.normalize_i32_domain(props.range, props.step)
 		clamped = value.max(domain.min).min(domain.max)
-		span = (domain.max - domain.min).max(1).to_f64()
-		pct = ((clamped - domain.min).to_f64() / span * 100.0).max(0.0).min(100.0)
-		pct_str = "${pct.to_str()}%"
+		pct_str = "${(UiAttrs.frac_from_i32(clamped, domain) * 100.0).to_str()}%"
 		thumb_inset = "0,,,${pct_str}"
 		dot_scale = if (props.enabled) "0.86" else "1.167"
-		inner_dot = TeaRuntime.elem({
-			tag: "prim-shape",
-			key: NoKey,
-			attrs: [
-				attr("layout-w", "12"),
-				attr("layout-h", "12"),
-				attr("shape-kind", "circle"),
-				attr("fill", if (props.enabled) "@slider.thumb.inner" else "@slider.disabled.fill"),
-				attr("hover-fill", "@slider.thumb.inner.hover"),
-				attr("pressed-fill", "@slider.thumb.inner.pressed"),
+		inner_dot = tea_shape({
+			layout: Primitive.Layout.{ w: Px(12.0), h: Px(12.0) },
+			shape: UiAttrs.slider_thumb_dot_paint,
+			extra_attrs: [
+				attr("state-inherit", "parent"),
 				attr("scale", dot_scale),
-				attr("state-inherit", "parent"),
 			],
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: [],
 		})
-		thumb = TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [
-				attr("layout-dir", "stack"),
-				attr("layout-align", "center"),
-				attr("layout-justify", "center"),
-				attr("layout-pos", "absolute"),
-				attr("layout-margin", "5,0,0,-11"),
-				attr("layout-w", "22"),
-				attr("layout-h", "22"),
-				attr("layout-inset", thumb_inset),
-				attr("fill", "@slider.thumb.fill"),
-				attr("border-color", if (props.enabled) "@slider.thumb.border" else "@slider.thumb.fill"),
-				attr("border-width", "1"),
-				attr("radius", "11"),
-				attr("cursor", if (props.enabled) "ew-resize" else "default"),
-				attr("state-inherit", "parent"),
-			],
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: [inner_dot],
-		})
-		var $track_listeners = []
-		var $root_listeners = []
-		match props.on_change {
-			Ignored => {}
-			Handled(fn) => {
-				if props.enabled {
-					$track_listeners = $track_listeners
-						.append({
-							event: "pointer-down",
-							kind: 1,
-							policies: 0,
-							handler: Filter(
-								|raw| match Primitive.decode_pointer(raw) {
-									Ok(ptr) if ptr.button == 0 => Ok(fn(i32_from_frac(ptr.x_frac, domain)))
+		thumb = tea_box(
+			{
+				layout: UiAttrs.slider_thumb_layout,
+				paint: { ..UiAttrs.slider_thumb_paint, focus_border: "" },
+				extra_attrs: [
+					attr("state-inherit", "parent"),
+					attr("layout-inset", thumb_inset),
+					attr("cursor", if (props.enabled) "ew-resize" else "default"),
+				],
+			},
+			[inner_dot],
+		)
+		(track_listeners, root_listeners) = match props.on_change {
+			Ignored => ([], [])
+			Handled(fn) => (
+				[
+					{
+						event: "pointer-down",
+						kind: 1,
+						policies: 0,
+						handler: Filter(
+							|raw| {
+								if !props.enabled {
+									return Err(Ignore)
+								}
+								match Primitive.decode_pointer(raw) {
+									Ok(ptr) if ptr.button == 0 => Ok(fn(UiAttrs.i32_from_frac(ptr.x_frac, domain)))
 									_ => Err(Ignore)
-								},
-							),
-						})
-						.append({
-							event: "pointer-move",
-							kind: 1,
-							policies: 0,
-							handler: Filter(
-								|raw| match Primitive.decode_pointer(raw) {
-									Ok(ptr) if ptr.button == 0 => Ok(fn(i32_from_frac(ptr.x_frac, domain)))
+								}
+							},
+						),
+					},
+					{
+						event: "pointer-move",
+						kind: 1,
+						policies: 0,
+						handler: Filter(
+							|raw| {
+								if !props.enabled {
+									return Err(Ignore)
+								}
+								match Primitive.decode_pointer(raw) {
+									Ok(ptr) if ptr.button == 0 => Ok(fn(UiAttrs.i32_from_frac(ptr.x_frac, domain)))
 									_ => Err(Ignore)
-								},
-							),
-						})
-					$root_listeners = $root_listeners
-						.append({
-							event: "key-down",
-							kind: 1,
-							policies: 0,
-							handler: Filter(
-								|raw| match Primitive.decode_key(raw) {
-									Ok(key_ev) => match FluentControls.step_slider_key(clamped, key_ev, domain) {
+								}
+							},
+						),
+					},
+					{
+						event: "pointer-up",
+						kind: 1,
+						policies: 0,
+						handler: Filter(|_| Err(Ignore)),
+					},
+				],
+				[
+					{
+						event: "key-down",
+						kind: 1,
+						policies: 0,
+						handler: Filter(
+							|raw| {
+								if !props.enabled {
+									return Err(Ignore)
+								}
+								match Primitive.decode_key(raw) {
+									Ok(key_ev) => match UiAttrs.step_i32_slider_key(clamped, key_ev, domain) {
 										Ok(next_val) => Ok(fn(next_val))
 										Err(_) => Err(Ignore)
 									}
 									Err(_) => Err(Ignore)
-								},
-							),
-						})
-						.append({
-							event: "a11y-action",
-							kind: 1,
-							policies: 0,
-							handler: Filter(
-								|raw| match Primitive.decode_a11y_action(raw) {
-									Ok(act) => match FluentControls.apply_a11y_single_slider_action(clamped, act, domain) {
+								}
+							},
+						),
+					},
+					{
+						event: "a11y-action",
+						kind: 1,
+						policies: 0,
+						handler: Filter(
+							|raw| {
+								if !props.enabled {
+									return Err(Ignore)
+								}
+								match Primitive.decode_a11y_action(raw) {
+									Ok(act) => match UiAttrs.apply_i32_a11y_slider_action(clamped, act, domain) {
 										Ok(next_val) => Ok(fn(next_val))
 										Err(_) => Err(Ignore)
 									}
 									Err(_) => Err(Ignore)
-								},
-							),
-						})
-				}
-			}
-		}
-		travel_overlay = TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [attr("layout-dir", "stack"), attr("layout-pos", "absolute"), attr("layout-inset", "0,9,0,9"), attr("state-inherit", "parent")],
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: [
-				TeaRuntime.elem({
-					tag: "prim-box",
-					key: NoKey,
-					attrs: [
-						attr("layout-pos", "absolute"),
-						attr("layout-inset", "14,,,0"),
-						attr("layout-margin", "0,0,0,-9"),
-						attr("layout-w", pct_str),
-						attr("layout-h", "4"),
-						attr("fill", if (props.enabled) "@slider.fill" else "@slider.disabled.fill"),
-						attr("hover-fill", "@slider.fill.hover"),
-						attr("pressed-fill", "@slider.fill.pressed"),
-						attr("radius", "2"),
-						attr("state-inherit", "parent"),
-					],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [],
-				}),
-				thumb,
-			],
-		})
-		track = TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [
-				attr("layout-dir", "stack"),
-				attr("layout-w", "100%"),
-				attr("layout-h", "32"),
-				attr("border-color", "@subtle.transparent"),
-				attr("focus-border-color", "@stroke.focus.outer"),
-				attr("border-width", "1"),
-				attr("radius", "4"),
-				attr("cursor", if (props.enabled) "ew-resize" else "default"),
-				attr("capture-pointer", "on-press"),
-				attr("state-inherit", "parent"),
-			],
-			props: [],
-			listeners: $track_listeners,
-			focus_name: Unnamed,
-			children: [
-				TeaRuntime.elem({
-					tag: "prim-box",
-					key: NoKey,
-					attrs: [
-						attr("layout-pos", "absolute"),
-						attr("layout-inset", "14,0,,0"),
-						attr("layout-h", "4"),
-						attr("fill", if (props.enabled) "@slider.track" else "@slider.disabled.track"),
-						attr("hover-fill", "@slider.track.hover"),
-						attr("radius", "2"),
-						attr("state-inherit", "parent"),
-					],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [],
-				}),
-				travel_overlay,
-			],
-		})
-		var $kids = []
-		if props.label_visibility == Visible and !props.label.is_empty() {
-			$kids = $kids.append(
-				TeaRuntime.elem({
-					tag: "prim-text",
-					key: NoKey,
-					attrs: [attr("text-style", "body"), attr("color", if (props.enabled) "@text.primary" else "@text.disabled")],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [TeaRuntime.text(props.label)],
-				}),
+								}
+							},
+						),
+					},
+				],
 			)
 		}
-		$kids = $kids.append(track)
-		var $root_attrs = [
-			attr("spec-kind", "slider"),
-			attr("layout-dir", "column"),
-			attr("layout-gap", "4"),
-			attr("layout-w", "100%"),
-			attr("focusable", Look.bool_word(props.enabled)),
-			attr("a11y-role", "slider"),
-			attr("a11y-value-min", domain.min.to_str()),
-			attr("a11y-value-max", domain.max.to_str()),
-			attr("a11y-value-step", domain.step.to_str()),
-			attr("a11y-value-now", clamped.to_str()),
-			attr("a11y-value-text", clamped.to_str()),
-		]
-		if !props.label.is_empty() {
-			$root_attrs = $root_attrs.append(attr("a11y-name", props.label))
-		}
-		if !props.enabled {
-			$root_attrs = $root_attrs.append(attr("a11y-disabled", "true"))
-		} else {
-			$root_attrs = $root_attrs.append(attr("a11y-actions", "increment,decrement,set-value,focus"))
-		}
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: $root_attrs,
-			props: [],
-			listeners: $root_listeners,
-			focus_name: if (props.reference.is_empty()) Unnamed else Named(props.reference),
-			children: $kids,
-		})
+		travel_overlay = tea_box(
+			{
+				layout: UiAttrs.slider_travel_layout,
+				extra_attrs: [
+					attr("capture-pointer", "on-press"),
+					attr("state-inherit", "parent"),
+				],
+				listeners: track_listeners,
+			},
+			[
+				tea_box(
+					{
+						layout: Primitive.Layout.{
+							pos: Absolute,
+							inset: Primitive.Insets.{ top: Px(14.0), left: Px(0.0) },
+							layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 0.0, left: -3.0 },
+							h: Px(4.0),
+						},
+						paint: UiAttrs.slider_fill_paint,
+						extra_attrs: [
+							attr("state-inherit", "parent"),
+							attr("layout-w", pct_str),
+						],
+					},
+					[],
+				),
+				thumb,
+			],
+		)
+		track = tea_box(
+			{
+				layout: UiAttrs.slider_track_layout,
+				paint: Primitive.Paint.{
+					border_token: "@subtle.transparent",
+					focus_border: "@stroke.focus.outer",
+					border_width: Uniform(1.0),
+					radius: 4.0,
+				},
+				extra_attrs: [
+					attr("capture-pointer", "on-press"),
+					attr("state-inherit", "parent"),
+					attr("cursor", if (props.enabled) "pointer" else "default"),
+				],
+				listeners: track_listeners,
+			},
+			[
+				tea_box(
+					{
+						layout: UiAttrs.slider_rail_layout,
+						paint: UiAttrs.slider_rail_paint,
+						extra_attrs: [attr("state-inherit", "parent")],
+					},
+					[],
+				),
+				travel_overlay,
+			],
+		)
+		kids =
+			if props.label_visibility == Visible and !props.label.is_empty() {
+				[tea_text(props.label, { style: UiAttrs.control_label_text_paint }), track]
+			} else {
+				[track]
+			}
+		tea_box(
+			{
+				layout: Primitive.Layout.{ dir: Column, gap: 4.0, w: Pct(100.0) },
+				a11y: Primitive.A11y.{
+					role: Role(Slider),
+					value_min: Val(domain.min.to_f64()),
+					value_max: Val(domain.max.to_f64()),
+					value_step: Val(domain.step.to_f64()),
+				},
+				extra_attrs: [
+					attr("spec-kind", "slider"),
+					attr("a11y-value-now", clamped.to_str()),
+					attr("a11y-value-text", clamped.to_str()),
+				]
+					|> UiAttrs.add_if(attr, props.enabled, "focusable", "true")
+					|> UiAttrs.add_non_empty(attr, "a11y-name", props.label)
+					|> UiAttrs.add_if(attr, !props.enabled, "a11y-disabled", "true")
+					|> UiAttrs.add_if(attr, props.enabled, "a11y-actions", "focus,set-value,increment,decrement"),
+				listeners: root_listeners,
+				focus_name: if (props.reference.is_empty()) Unnamed else Named(props.reference),
+			},
+			kids,
+		)
 	}
 
 	## Configuration options for `progress_bar`.
@@ -4867,92 +4444,76 @@ TeaUi := [].{
 	## A Fluent 2 horizontal progress bar indicator.
 	progress_bar : Progress, ProgressBarProps -> View(msg)
 	progress_bar = |progress, props| {
-		slot_h = props.height.max(3)
-		fill_token = progress_tone_token(props.tone)
-		frac = FluentControls.progress_fraction(progress)
-		bar_opacity = if (frac == Hidden) "0" else "1"
-		pct_str = match frac {
-			Fraction(f) => "${(f * 100.0).to_str()}%"
-			_ => "0%"
+		frac = UiAttrs.progress_fraction(progress)
+		visible = frac != Hidden
+		track_visible = match frac {
+			Fraction(_) => Bool.True
+			_ => Bool.False
 		}
-		inner_children = match frac {
-			Indeterminate => [
-				TeaRuntime.elem({
-					tag: "prim-box",
-					key: NoKey,
-					attrs: [attr("layout-pos", "absolute"), attr("layout-inset", "0,,,8%"), attr("layout-w", "40%"), attr("layout-h", "100%"), attr("fill", fill_token), attr("radius", "1.5")],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [],
-				}),
-			]
-			Fraction(_) => [
-				TeaRuntime.elem({
-					tag: "prim-box",
-					key: NoKey,
-					attrs: [
-						attr("layout-pos", "absolute"),
-						attr("layout-inset", "0,,,0"),
-						attr("layout-w", pct_str),
-						attr("layout-h", "100%"),
-						attr("fill", fill_token),
-						attr("radius", "1.5"),
-						attr("transition", "width:167:ease-out"),
-					],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [],
-				}),
-			]
-			Hidden => []
+		bar_child = match frac {
+			Indeterminate =>
+				tea_box(
+					{
+						layout: Primitive.Layout.{
+							pos: Absolute,
+							inset: Primitive.Insets.{ top: Px(0.0), right: Px(0.0), bottom: Px(0.0), left: Px(0.0) },
+							w: Pct(100.0),
+							h: Pct(100.0),
+						},
+						paint: Primitive.Paint.{
+							fill_token: UiAttrs.progress_tone_token(props.tone),
+							radius: 1.5,
+						},
+						extra_attrs: [attr("progress-sweep", "indeterminate")],
+					},
+					[],
+				)
+			Fraction(f) =>
+				tea_box(
+					{
+						layout: UiAttrs.progress_bar_fill_layout(f),
+						paint: UiAttrs.progress_bar_fill_paint(props.tone),
+					},
+					[],
+				)
+			Hidden =>
+				tea_box(
+					{
+						layout: UiAttrs.progress_bar_fill_layout(0.0),
+						paint: UiAttrs.progress_bar_fill_paint(props.tone),
+					},
+					[],
+				)
 		}
-		var $attrs = [
-			attr("spec-kind", "progress-bar"),
-			attr("spec-progress", FluentControls.progress_word(progress)),
-			attr("layout-dir", "stack"),
-			attr("layout-w", "100%"),
-			attr("layout-h", slot_h.to_str()),
-			attr("opacity", bar_opacity),
-			attr("a11y-role", "progress-bar"),
-		]
-		if !props.label.is_empty() {
-			$attrs = $attrs.append(attr("a11y-name", props.label))
-		}
-		match frac {
-			Fraction(f) => {
-				pct_int = (f.to_f64() * 100.0).round_to_i64_try() ?? 0
-				$attrs = $attrs
-					.append(attr("a11y-value-min", "0"))
-					.append(attr("a11y-value-max", "100"))
-					.append(attr("a11y-value-now", pct_int.to_str()))
-					.append(attr("a11y-value-text", "${pct_int.to_str()}%"))
-			}
-			Indeterminate => {
-				$attrs = $attrs.append(attr("a11y-value-text", "Indeterminate"))
-			}
-			Hidden => {}
-		}
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: $attrs,
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: [
-				TeaRuntime.elem({
-					tag: "prim-box",
-					key: NoKey,
-					attrs: [attr("layout-pos", "absolute"), attr("layout-inset", "0,0,,0"), attr("layout-h", "3"), attr("fill", "@progress.track"), attr("radius", "1.5")],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [],
-				}),
-			].concat(inner_children),
-		})
+		bar_box = tea_box(
+			{
+				layout: UiAttrs.progress_bar_box_layout,
+				paint: Primitive.Paint.{ radius: 1.5, clip: Bool.True },
+				extra_attrs: [attr("opacity", if (visible) "1" else "0")],
+			},
+			[
+				tea_box(
+					{
+						layout: UiAttrs.progress_bar_track_layout,
+						paint: Primitive.Paint.{ fill_token: "@progress.track", radius: 0.5 },
+						extra_attrs: [attr("opacity", if (track_visible) "1" else "0")],
+					},
+					[],
+				),
+				bar_child,
+			],
+		)
+		tea_box(
+			{
+				layout: UiAttrs.progress_bar_root_layout(props.height),
+				extra_attrs: [
+					attr("spec-kind", "progress-bar"),
+					attr("spec-progress", UiAttrs.progress_word(progress)),
+				]
+					|> UiAttrs.progress_a11y_attrs(attr, progress, props.label),
+			},
+			[bar_box],
+		)
 	}
 
 	## Configuration options for `progress_ring`.
@@ -4965,66 +4526,41 @@ TeaUi := [].{
 	## A circular Fluent 2 progress ring.
 	progress_ring : Progress, ProgressRingProps -> View(msg)
 	progress_ring = |progress, props| {
-		sz = props.size.max(16).to_f32()
-		stroke_w = (sz * 0.09375).max(3.0)
-		ring_r = (sz - stroke_w) / 2.0
-		frac = FluentControls.progress_fraction(progress)
-		var $shape_attrs = [
-			attr("layout-w", "100%"),
-			attr("layout-h", "100%"),
-			attr("shape-kind", "path"),
-			attr("stroke-color", progress_tone_token(props.tone)),
-			attr("stroke-cap", "round"),
-			attr("pick", "none"),
-		]
-		match frac {
-			Hidden => {
-				$shape_attrs = $shape_attrs.append(attr("opacity", "0"))
-			}
-			Fraction(f) => {
-				$shape_attrs = $shape_attrs
-					.append(attr("shape-path", progress_ring_arc(sz, ring_r, f)))
-					.append(attr("stroke-width", stroke_w.to_str()))
-			}
-			Indeterminate => {
-				spin_tx = Primitive.encode_transform(Primitive.Transform2D.{ rotate_deg: 720.0 })
-				spin_anim = Primitive.encode_transitions([{ prop: "transform", duration_ms: 1500, ease: Linear, repeat: Loop }])
-				$shape_attrs = $shape_attrs
-					.append(attr("shape-path", progress_ring_arc(sz, ring_r, 0.25)))
-					.append(attr("stroke-width", stroke_w.to_str()))
-					.append(attr("transform", spin_tx))
-					.append(attr("transition", spin_anim))
-			}
+		metrics = UiAttrs.progress_ring_metrics(props.size)
+		frac = UiAttrs.progress_fraction(progress)
+		shape_extra = match frac {
+			Hidden => [attr("opacity", "0")]
+			Fraction(f) =>
+				([] |> UiAttrs.add_non_empty(attr, "shape-path", UiAttrs.progress_ring_arc(metrics.size, metrics.radius, f)))
+					.append(attr("stroke-width", metrics.stroke_w.to_str()))
+			Indeterminate => [
+				attr("shape-path", UiAttrs.progress_ring_arc(metrics.size, metrics.radius, 0.25)),
+				attr("stroke-width", metrics.stroke_w.to_str()),
+				attr("transform", UiAttrs.progress_ring_spin_transform),
+				attr("transition", UiAttrs.progress_ring_spin_transition),
+			]
 		}
-		var $attrs = [
-			attr("spec-kind", "progress-ring"),
-			attr("spec-progress", FluentControls.progress_word(progress)),
-			attr("layout-w", sz.to_str()),
-			attr("layout-h", sz.to_str()),
-			attr("a11y-role", "progress-bar"),
-		]
-		if !props.label.is_empty() {
-			$attrs = $attrs.append(attr("a11y-name", props.label))
-		}
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: $attrs,
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: [
-				TeaRuntime.elem({
-					tag: "prim-shape",
-					key: NoKey,
-					attrs: $shape_attrs,
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [],
+		tea_box(
+			{
+				layout: Primitive.Layout.{ w: Px(metrics.size), h: Px(metrics.size) },
+				extra_attrs: [
+					attr("spec-kind", "progress-ring"),
+					attr("spec-progress", UiAttrs.progress_word(progress)),
+				]
+					|> UiAttrs.progress_a11y_attrs(attr, progress, props.label),
+			},
+			[
+				tea_shape({
+					layout: Primitive.Layout.{ w: Pct(100.0), h: Pct(100.0) },
+					shape: Primitive.ShapePaint.{
+						kind: Path(""),
+						stroke_token: UiAttrs.progress_tone_token(props.tone),
+						stroke_cap: Round,
+					},
+					extra_attrs: [attr("pick", "none")].concat(shape_extra),
 				}),
 			],
-		})
+		)
 	}
 
 	## Configuration options for `expander`.
@@ -5040,151 +4576,115 @@ TeaUi := [].{
 	expander : ExpanderProps(msg), View(msg) -> View(msg)
 	expander = |props, content| {
 		var $title_kids = [
-			TeaRuntime.elem({
-				tag: "prim-text",
-				key: NoKey,
-				attrs: [attr("text-style", "body"), attr("color", if (props.enabled) "@text.primary" else "@text.disabled"), attr("text-align", "start"), attr("text-wrap", "wrap")],
-				props: [],
-				listeners: [],
-				focus_name: Unnamed,
-				children: [TeaRuntime.text(props.title)],
-			}),
+			tea_text(props.title, { style: UiAttrs.control_label_text_paint }),
 		]
 		if !props.subtitle.is_empty() {
 			$title_kids = $title_kids.append(
-				TeaRuntime.elem({
-					tag: "prim-text",
-					key: NoKey,
-					attrs: [attr("text-style", "caption"), attr("color", if (props.enabled) "@text.secondary" else "@text.disabled"), attr("text-align", "start"), attr("text-wrap", "wrap")],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [TeaRuntime.text(props.subtitle)],
-				}),
+				tea_text(
+					props.subtitle,
+					{
+						style: Primitive.TextPaint.{
+							text_style: "caption",
+							color_token: "@text.secondary",
+							disabled_color: "@text.disabled",
+							align: Start,
+							wrap: Wrap,
+						},
+					},
+				),
 			)
 		}
-		chevron_btn = TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [
-				attr("layout-dir", "row"),
-				attr("layout-align", "center"),
-				attr("layout-justify", "center"),
-				attr("layout-w", "32"),
-				attr("layout-h", "32"),
-				attr("layout-shrink", "0"),
-				attr("fill", "@subtle.transparent"),
-				attr("hover-fill", "@subtle.secondary"),
-				attr("pressed-fill", "@subtle.tertiary"),
-				attr("radius", "4"),
-				attr("state-inherit", "parent"),
-			],
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: [
-				TeaRuntime.elem({
-					tag: "prim-shape",
-					key: NoKey,
-					attrs: [
-						attr("layout-w", "12"),
-						attr("layout-h", "12"),
-						attr("shape-kind", "path"),
-						attr("shape-path", FluentControls.expander_chevron_path(props.expanded)),
-						attr("stroke-color", if (props.enabled) "@text.primary" else "@text.disabled"),
-						attr("stroke-width", "1.5"),
-					],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [],
+		chevron_btn = tea_box(
+			{
+				layout: UiAttrs.expander_chevron_box_layout,
+				paint: UiAttrs.expander_chevron_box_paint,
+				extra_attrs: [attr("state-inherit", "parent")],
+			},
+			[
+				tea_shape({
+					layout: Primitive.Layout.{ w: Px(12.0), h: Px(12.0), shrink: 0.0 },
+					shape: Primitive.ShapePaint.{
+						kind: Path(UiAttrs.expander_chevron_path(props.expanded)),
+						stroke_token: if (props.enabled) "@text.primary" else "@text.disabled",
+						stroke_width: 1.5,
+					},
 				}),
 			],
-		})
-		var $header_listeners = []
-		match props.on_toggle {
-			Ignored => {}
-			Handled(fn) => {
-				if props.enabled {
-					$header_listeners = $header_listeners
-						.append({ event: "click", kind: 1, policies: 0, handler: Tap(fn(!props.expanded)) })
-						.append({
-							event: "key-down",
-							kind: 1,
-							policies: 0,
-							handler: Filter(
-								|raw| match Primitive.decode_key(raw) {
-									Ok({ key, .. }) if key == " " or key == "Enter" => Ok(fn(!props.expanded))
-									_ => Err(Ignore)
-								},
-							),
-						})
-						.append({
-							event: "a11y-action",
-							kind: 1,
-							policies: 0,
-							handler: Filter(
-								|raw| match Primitive.decode_a11y_action(raw) {
-									Ok(Click) => Ok(fn(!props.expanded))
-									Ok(Expand) => Ok(fn(Bool.True))
-									Ok(Collapse) => Ok(fn(Bool.False))
-									_ => Err(Ignore)
-								},
-							),
-						})
-				}
-			}
+		)
+		header_listeners = match props.on_toggle {
+			Ignored => []
+			Handled(fn) => [
+				{
+					event: "click",
+					kind: 1,
+					policies: 0,
+					handler: Filter(|_| if (props.enabled) Ok(fn(!props.expanded)) else Err(Ignore)),
+				},
+				{
+					event: "key-down",
+					kind: 1,
+					policies: 0,
+					handler: Filter(
+						|raw| {
+							if !props.enabled {
+								return Err(Ignore)
+							}
+							match Primitive.decode_key(raw) {
+								Ok({ key, .. }) if key == " " or key == "Space" or key == "Enter" => Ok(fn(!props.expanded))
+								_ => Err(Ignore)
+							}
+						},
+					),
+				},
+				{
+					event: "a11y-action",
+					kind: 1,
+					policies: 0,
+					handler: Filter(
+						|raw| {
+							if !props.enabled {
+								return Err(Ignore)
+							}
+							match Primitive.decode_a11y_action(raw) {
+								Ok(Click) => Ok(fn(!props.expanded))
+								Ok(Expand) => Ok(fn(Bool.True))
+								Ok(Collapse) => Ok(fn(Bool.False))
+								_ => Err(Ignore)
+							}
+						},
+					),
+				},
+			]
 		}
-		var $header_attrs = [
-			attr("spec-kind", "expander"),
-			attr("layout-dir", "row"),
-			attr("layout-gap", "20"),
-			attr("layout-pad", "5,8,5,16"),
-			attr("layout-align", "center"),
-			attr("layout-justify", "space-between"),
-			attr("layout-w", "100%"),
-			attr("layout-min-h", "42"),
-			attr("fill", "@card.default"),
-			attr("border-color", "@stroke.card.default"),
-			attr("focus-border-color", "@stroke.focus.outer"),
-			attr("border-width", "1"),
-			attr("radius", "4"),
-			attr("focusable", Look.bool_word(props.enabled)),
-			attr("cursor", if (props.enabled) "pointer" else "default"),
-			attr("a11y-role", "button"),
-			attr("a11y-expanded", Look.bool_word(props.expanded)),
-		]
-		if !props.title.is_empty() {
-			$header_attrs = $header_attrs.append(attr("a11y-name", props.title))
-		}
-		if !props.subtitle.is_empty() {
-			$header_attrs = $header_attrs.append(attr("a11y-description", props.subtitle))
-		}
-		if !props.enabled {
-			$header_attrs = $header_attrs.append(attr("a11y-disabled", "true"))
-		} else {
-			$header_attrs = $header_attrs.append(attr("a11y-actions", "click,focus"))
-		}
-		header = TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: $header_attrs,
-			props: [],
-			listeners: $header_listeners,
-			focus_name: Unnamed,
-			children: [
-				TeaRuntime.elem({
-					tag: "prim-box",
-					key: NoKey,
-					attrs: [attr("layout-dir", "column"), attr("layout-gap", "2"), attr("layout-grow", "1"), attr("layout-shrink", "1"), attr("state-inherit", "parent")],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: $title_kids,
-				}),
+		header = tea_box(
+			{
+				layout: UiAttrs.expander_header_layout,
+				paint: UiAttrs.expander_header_paint,
+				a11y: Primitive.A11y.{ role: Role(Button) },
+				extra_attrs: [
+					attr("spec-kind", "expander"),
+					attr("capture-pointer", "on-press"),
+					attr("a11y-expanded", UiAttrs.bool_word(props.expanded)),
+					attr("cursor", if (props.enabled) "pointer" else "default"),
+				]
+					|> UiAttrs.add_if(attr, props.enabled, "focusable", "true")
+					|> UiAttrs.add_non_empty(attr, "a11y-name", props.title)
+					|> UiAttrs.add_non_empty(attr, "a11y-description", props.subtitle)
+					|> UiAttrs.add_if(attr, !props.enabled, "a11y-disabled", "true")
+					|> UiAttrs.add_if(attr, props.enabled, "a11y-actions", "click,focus"),
+				listeners: header_listeners,
+			},
+			[
+				tea_box(
+					{
+						layout: Primitive.Layout.{ dir: Column, gap: 2.0, grow: 1.0, shrink: 1.0 },
+						extra_attrs: [attr("state-inherit", "parent")],
+					},
+					$title_kids,
+				),
 				chevron_btn,
 			],
-		})
+		)
 		body_section =
 			if props.expanded {
 				panel({ surface: Inset, border: Subtle, padding: 16, width: Fill, radius: 4 }, content)
@@ -5206,217 +4706,176 @@ TeaUi := [].{
 	## A Fluent search field with clear button and submit support.
 	search_box : Str, SearchBoxProps(msg) -> View(msg)
 	search_box = |value, props| {
-		label_id = FluentControls.text_field_a11y_id(props.label, "search-label")
-		query_listeners = match props.on_submit {
-			Ignored => []
-			Handled(fn) => if (props.enabled) [{ event: "click", kind: 1, policies: 0, handler: Tap(fn(value)) }] else []
-		}
-		can_submit = match props.on_submit {
-			Ignored => Bool.False
-			Handled(_) => Bool.True
-		}
-		query_btn = TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [
-				attr("layout-dir", "stack"),
-				attr("layout-align", "center"),
-				attr("layout-justify", "center"),
-				attr("layout-w", "28"),
-				attr("layout-h", "24"),
-				attr("layout-margin", "0,0,0,4"),
-				attr("layout-shrink", "0"),
-				attr("fill", "@subtle.transparent"),
-				attr("hover-fill", "@subtle.secondary"),
-				attr("pressed-fill", "@subtle.tertiary"),
-				attr("radius", "4"),
-				attr("cursor", if (props.enabled and can_submit) "pointer" else "default"),
-			],
-			props: [],
-			listeners: query_listeners,
-			focus_name: Unnamed,
-			children: [
-				TeaRuntime.elem({
-					tag: "prim-text",
-					key: NoKey,
-					attrs: [attr("font-family", "Segoe Fluent Icons"), attr("font-size", "12"), attr("color", if (props.enabled) "@text.secondary" else "@text.disabled"), attr("text-align", "center"), attr("text-wrap", "nowrap")],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [TeaRuntime.text("\u(E721)")],
-				}),
-			],
-		})
-		clear_btn =
-			if props.enabled and !value.is_empty() {
-				clear_ls = match props.on_input {
-					Ignored => []
-					Handled(fn) => [{ event: "click", kind: 1, policies: 0, handler: Tap(fn("")) }]
-				}
-				TeaRuntime.elem({
-					tag: "prim-box",
-					key: NoKey,
-					attrs: [
-						attr("layout-dir", "stack"),
-						attr("layout-align", "center"),
-						attr("layout-justify", "center"),
-						attr("layout-w", "28"),
-						attr("layout-h", "24"),
-						attr("layout-margin", "0,3,0,0"),
-						attr("layout-shrink", "0"),
-						attr("fill", "@subtle.transparent"),
-						attr("hover-fill", "@subtle.secondary"),
-						attr("pressed-fill", "@subtle.tertiary"),
-						attr("radius", "4"),
-						attr("cursor", "pointer"),
-						attr("a11y-role", "button"),
-						attr("a11y-name", "Clear search"),
-					],
-					props: [],
-					listeners: clear_ls,
-					focus_name: Unnamed,
-					children: [
-						TeaRuntime.elem({
-							tag: "prim-text",
-							key: NoKey,
-							attrs: [attr("font-family", "Segoe Fluent Icons"), attr("font-size", "12"), attr("color", "@text.secondary"), attr("text-align", "center"), attr("text-wrap", "nowrap")],
-							props: [],
-							listeners: [],
-							focus_name: Unnamed,
-							children: [TeaRuntime.text("\u(E894)")],
-						}),
-					],
-				})
-			} else {
-				empty()
-			}
-		var $edit_attrs = [
-			attr("edit-value", value),
-			attr("placeholder", props.placeholder),
-			attr("edit-multiline", "false"),
-			attr("edit-enabled", Look.bool_word(props.enabled)),
-			attr("color", if (props.enabled) "@text.primary" else "@text.disabled"),
-			attr("placeholder-color", if (props.enabled) "@field.placeholder" else "@text.disabled"),
-			attr("selection-color", "@field.selection"),
-			attr("caret-color", if (props.enabled) "@field.caret" else "@text.disabled"),
-			attr("layout-pad", "5,4,6,4"),
-			attr("layout-grow", "1"),
-			attr("layout-shrink", "1"),
-			attr("layout-min-h", "30"),
-			attr("a11y-role", "searchbox"),
-		]
-		if !props.label.is_empty() {
-			$edit_attrs = $edit_attrs.append(attr("a11y-name", props.label)).append(attr("a11y-labelled-by", label_id))
-		}
-		if !props.enabled {
-			$edit_attrs = $edit_attrs.append(attr("a11y-disabled", "true"))
-		}
-		var $edit_listeners = []
-			|> add_text_listener("input", props.on_input)
-			|> add_text_listener("submit", props.on_submit)
-		match props.on_input {
-			Ignored => {}
-			Handled(fn) => {
-				if props.enabled {
-					$edit_listeners = $edit_listeners.append({
-						event: "key-down",
+		label_id = UiAttrs.text_field_a11y_id(props.label, "search-label")
+		(can_submit, query_listeners) = match props.on_submit {
+			Ignored => (Bool.False, [])
+			Handled(fn) => (
+				Bool.True,
+				[
+					{
+						event: "click",
 						kind: 1,
 						policies: 0,
-						handler: Filter(
-							|raw| match Primitive.decode_key(raw) {
-								Ok({ key: "Escape", .. }) => Ok(fn(""))
-								_ => Err(Ignore)
-							},
-						),
-					})
+						handler: Filter(|_| if (props.enabled) Ok(fn(value)) else Err(Ignore)),
+					},
+				],
+			)
+		}
+		query_paint = if can_submit {
+			{ ..UiAttrs.adornment_button_paint, disabled_fill: "@subtle.disabled", cursor: Default }
+		} else {
+			Primitive.Paint.{ radius: 4.0 }
+		}
+		query_btn = tea_box(
+			{
+				layout: UiAttrs.field_clear_button_layout,
+				paint: query_paint,
+				extra_attrs: [attr("cursor", if (props.enabled and can_submit) "pointer" else "default")]
+					|> UiAttrs.add_if(attr, !props.enabled, "a11y-disabled", "true"),
+				listeners: query_listeners,
+			},
+			[
+				tea_text(
+					"\u(E721)",
+					{
+						style: Primitive.TextPaint.{
+							font_family: "Segoe Fluent Icons",
+							font_size: 12.0,
+							color_token: "@text.secondary",
+							hover_color: "@text.secondary",
+							pressed_color: if (can_submit) "@text.tertiary" else "@text.secondary",
+							disabled_color: "@text.disabled",
+							align: Center,
+							wrap: NoWrap,
+						},
+					},
+				),
+			],
+		)
+		var $edit_listeners = [
+			match props.on_input {
+				Ignored => { event: "input", kind: 1, policies: 0, handler: Filter(|_| Err(Ignore)) }
+				Handled(fn) => { event: "input", kind: 1, policies: 0, handler: Text(fn) }
+			},
+			{ event: "focus-change", kind: 1, policies: 0, handler: Filter(|_| Err(Ignore)) },
+			match props.on_input {
+				Ignored => { event: "edit-clear", kind: 1, policies: 0, handler: Filter(|_| Err(Ignore)) }
+				Handled(fn) => {
+					event: "edit-clear",
+					kind: 1,
+					policies: 0,
+					handler: Filter(|_| if (props.enabled) Ok(fn("")) else Err(Ignore)),
 				}
+			},
+		]
+		match props.on_submit {
+			Ignored => {}
+			Handled(fn) => {
+				$edit_listeners = $edit_listeners.append({ event: "edit-submit", kind: 1, policies: 0, handler: Tap(fn(value)) })
 			}
 		}
-		edit_node = TeaRuntime.elem({
-			tag: "prim-text-edit",
-			key: NoKey,
-			attrs: $edit_attrs,
-			props: [],
+		edit_node = tea_text_edit({
+			value,
+			placeholder: props.placeholder,
+			input_mode: Plain,
+			multiline: Bool.False,
+			enabled: props.enabled,
+			layout: UiAttrs.search_edit_layout,
+			style: UiAttrs.field_edit_style(props.enabled, Start, Proportional),
+			a11y: Primitive.A11y.{ role: Role(TextInput) },
+			extra_attrs: []
+				|> UiAttrs.add_non_empty(attr, "a11y-name", props.label)
+				|> UiAttrs.add_if(attr, !props.enabled, "a11y-disabled", "true")
+				|> UiAttrs.add_if(attr, !props.label.is_empty(), "a11y-labelled-by", label_id),
 			listeners: $edit_listeners,
-			focus_name: Unnamed,
-			children: [],
 		})
-		field_box = TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [
-				attr("layout-dir", "stack"),
-				attr("layout-w", "100%"),
-				attr("layout-h", "32"),
-				attr("layout-min-h", "32"),
-				attr("fill", if (props.enabled) "@field.rest.fill" else "@field.disabled.fill"),
-				attr("hover-fill", if (props.enabled) "@field.hover.fill" else "@field.disabled.fill"),
-				attr("focus-fill", "@field.focused.fill"),
-				attr("border-color", if (props.enabled) "@field.rest.border" else "@field.disabled.border"),
-				attr("hover-border-color", "@field.hover.border"),
-				attr("focus-border-color", "@field.focused.border"),
-				attr("border-width", "1"),
-				attr("radius", "4"),
-				attr("clip", "true"),
+		var $row_kids = [query_btn, edit_node]
+		if props.enabled and !value.is_empty() {
+			clear_ls = match props.on_input {
+				Ignored => []
+				Handled(fn) => [{ event: "click", kind: 1, policies: 0, handler: Tap(fn("")) }]
+			}
+			$row_kids = $row_kids.append(
+				tea_box(
+					{
+						layout: UiAttrs.field_clear_button_layout,
+						paint: { ..UiAttrs.adornment_button_paint, disabled_fill: "@subtle.disabled" },
+						extra_attrs: [attr("capture-pointer", "on-press")],
+						listeners: clear_ls,
+					},
+					[
+						tea_text(
+							"\u(E894)",
+							{
+								style: Primitive.TextPaint.{
+									font_family: "Segoe Fluent Icons",
+									font_size: 12.0,
+									color_token: "@text.secondary",
+									hover_color: "@text.secondary",
+									pressed_color: "@text.tertiary",
+									disabled_color: "@text.disabled",
+									align: Center,
+									wrap: NoWrap,
+								},
+							},
+						),
+					],
+				),
+			)
+		}
+		field_box = tea_box(
+			{
+				layout: UiAttrs.search_box_field_layout,
+				paint: UiAttrs.field_box_paint(Bool.False, props.enabled, Clear),
+			},
+			[
+				tea_box(
+					{
+						layout: Primitive.Layout.{
+							dir: Row,
+							align: Center,
+							pad: Primitive.Edges.{ top: 0.0, right: 4.0, bottom: 0.0, left: 4.0 },
+							w: Pct(100.0),
+							h: Pct(100.0),
+						},
+					},
+					$row_kids,
+				),
+				tea_box(
+					{
+						layout: UiAttrs.field_bottom_bar_layout(Bool.False, Clear),
+						paint: UiAttrs.field_bottom_bar_paint(Bool.False, props.enabled, Clear),
+					},
+					[],
+				),
 			],
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: [
-				TeaRuntime.elem({
-					tag: "prim-box",
-					key: NoKey,
-					attrs: [attr("layout-dir", "row"), attr("layout-align", "center"), attr("layout-w", "100%"), attr("layout-h", "100%")],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [query_btn, edit_node, clear_btn],
-				}),
-				TeaRuntime.elem({
-					tag: "prim-box",
-					key: NoKey,
-					attrs: [attr("layout-pos", "absolute"), attr("layout-inset", ",0,0,0"), attr("layout-h", "1"), attr("fill", if (props.enabled) "@field.rest.bottom" else "@field.disabled.border")],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [],
-				}),
-			],
-		})
+		)
 		var $kids = []
 		if !props.label.is_empty() {
 			$kids = $kids.append(
-				TeaRuntime.elem({
-					tag: "prim-text",
-					key: NoKey,
-					attrs: [attr("text-style", "body"), attr("color", if (props.enabled) "@text.primary" else "@text.disabled"), attr("layout-margin", "0,0,4,0"), attr("a11y-id", label_id)],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [TeaRuntime.text(props.label)],
-				}),
+				tea_text(
+					props.label,
+					{
+						layout: UiAttrs.field_label_layout,
+						style: UiAttrs.field_label_text_paint(props.enabled),
+						a11y: Primitive.A11y.{ id: label_id },
+					},
+				),
 			)
 		}
 		$kids = $kids.append(field_box)
-		var $outer_attrs = [attr("spec-kind", "search-box"), attr("layout-dir", "column"), attr("layout-w", "100%")]
-		if !props.label.is_empty() {
-			$outer_attrs = $outer_attrs.append(attr("a11y-name", props.label))
-		}
-		if !props.enabled {
-			$outer_attrs = $outer_attrs.append(attr("a11y-disabled", "true"))
-		}
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: $outer_attrs,
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: $kids,
-		})
+		inner_body = tea_box({ layout: Primitive.Layout.{ dir: Column, w: Pct(100.0) } }, $kids)
+		tea_box(
+			{
+				layout: Primitive.Layout.{ dir: Column, w: Pct(100.0) },
+				extra_attrs: [attr("spec-kind", "search-box")]
+					|> UiAttrs.add_non_empty(attr, "a11y-name", props.label)
+					|> UiAttrs.add_if(attr, !props.enabled, "a11y-disabled", "true"),
+			},
+			[inner_body],
+		)
 	}
 
-	# --- BEGIN GENERATED CONTROLS ---
 	## Configuration options for `button`.
 	ButtonProps(msg) := {
 		on_press : [Ignored, Handled(Look.Click -> msg)] ?? Ignored,
@@ -5500,7 +4959,6 @@ TeaUi := [].{
 		"button",
 		[],
 	)
-	# --- END GENERATED CONTROLS ---
 }
 
 tea_text_area_view : Str, TeaUi.TextAreaProps(msg), [PlainTextArea, CodeAreaEditor({ highlight : Str -> List(Look.CodeSpan), line_numbers : Bool })] -> TeaUi.View(msg)
@@ -5509,179 +4967,376 @@ tea_text_area_view = |value, props, style_kind| {
 		ReadOnly => Bool.True
 		Editable(_) => Bool.False
 	}
-	listeners = match props.mode {
-		ReadOnly => []
-		Editable(fn) => [{ event: "input", kind: 1, policies: 0, handler: Text(fn) }]
-	}
-	label_id = FluentControls.text_field_a11y_id(props.label, "area-label")
-	feedback_id = FluentControls.text_field_a11y_id(props.label, "area-feedback")
-	has_fb = FluentControls.has_feedback(props.feedback)
-	is_invalid = FluentControls.is_feedback_invalid(props.feedback)
-	min_h_dip = (props.rows.max(2) * 20 + 12).to_str()
-	(box_h_attrs, outer_h_attrs) = match props.height {
-		Fill => ([attr("layout-grow", "1"), attr("layout-shrink", "1"), attr("layout-min-h", "60")], [attr("layout-h", "100%"), attr("layout-grow", "1"), attr("layout-min-h", "60")])
-		Fixed(dip) => ([attr("layout-h", dip.to_str())], [])
-		AutoRows => ([attr("layout-min-h", min_h_dip)], [])
-	}
-	box_border =
-		if !props.enabled {
-			"@field.disabled.border"
-		} else {
-			match FluentControls.feedback_border_token(props.feedback) {
-				OverrideBorder(tok) => tok
-				DefaultBorder => "@field.rest.border"
-			}
-		}
-	bottom_h = if (FluentControls.feedback_border_token(props.feedback) != DefaultBorder) "2" else "1"
-	bottom_fill =
-		if !props.enabled {
-			"@field.disabled.border"
-		} else {
-			match FluentControls.feedback_border_token(props.feedback) {
-				OverrideBorder(tok) => tok
-				DefaultBorder => "@field.rest.bottom"
-			}
-		}
-	var $edit_attrs = [
-		attr("edit-value", value),
-		attr("edit-multiline", "true"),
-		attr("edit-enabled", Look.bool_word(props.enabled)),
-		attr("edit-read-only", Look.bool_word(read_only)),
-		attr("color", if (props.enabled) "@text.primary" else "@text.disabled"),
-		attr("selection-color", "@field.selection"),
-		attr("caret-color", if (props.enabled) "@field.caret" else "@text.disabled"),
-		attr("layout-pad", "6,10,6,10"),
-		attr("layout-w", "100%"),
-		attr("layout-grow", "1"),
-		attr("a11y-role", "text-input"),
-		attr("a11y-multiline", "true"),
-		attr("a11y-read-only", Look.bool_word(read_only)),
+	edit_listeners = [
+		match props.mode {
+			ReadOnly => { event: "input", kind: 1, policies: 0, handler: Filter(|_| Err(Ignore)) }
+			Editable(fn) => { event: "input", kind: 1, policies: 0, handler: Text(fn) }
+		},
+		{ event: "focus-change", kind: 1, policies: 0, handler: Filter(|_| Err(Ignore)) },
 	]
-	if !props.label.is_empty() {
-		$edit_attrs = $edit_attrs.append(attr("a11y-name", props.label)).append(attr("a11y-labelled-by", label_id))
-	}
+	label_id = UiAttrs.text_field_a11y_id(props.label, "area-label")
+	feedback_id = UiAttrs.text_field_a11y_id(props.label, "area-feedback")
+	has_fb = UiAttrs.has_feedback(props.feedback)
+	is_invalid = UiAttrs.is_feedback_invalid(props.feedback)
+	box_fb = if (is_invalid) Invalid("") else Clear
+	layouts = UiAttrs.text_area_layouts(props.height, props.rows)
+	var $edit_extra = []
+		|> UiAttrs.add_non_empty(attr, "a11y-name", props.label)
+		|> UiAttrs.add_if(attr, !props.enabled, "a11y-disabled", "true")
+		|> UiAttrs.add_if(attr, is_invalid, "a11y-invalid", "true")
+		|> UiAttrs.add_if(attr, !props.label.is_empty(), "a11y-labelled-by", label_id)
+		|> UiAttrs.add_if(attr, has_fb, "a11y-described-by", feedback_id)
 	match style_kind {
 		PlainTextArea => {}
 		CodeAreaEditor({ highlight, line_numbers }) => {
-			$edit_attrs = $edit_attrs.append(attr("font-family", Look.code_font_family))
+			$edit_extra = $edit_extra.append(attr("font-family", Look.code_font_family))
 			spans = Look.encode_code_spans(value, highlight(value), FluentTokens.default_light)
 			if !spans.is_empty() {
-				$edit_attrs = $edit_attrs.append(attr("edit-spans", spans))
+				$edit_extra = $edit_extra.append(attr("edit-spans", spans))
 			}
 			if line_numbers {
-				$edit_attrs = $edit_attrs
+				$edit_extra = $edit_extra
 					.append(attr("line-numbers", "true"))
 					.append(attr("line-number-color", "@text.secondary"))
 			}
 		}
 	}
-	if !props.enabled {
-		$edit_attrs = $edit_attrs.append(attr("a11y-disabled", "true"))
-	}
-	if is_invalid {
-		$edit_attrs = $edit_attrs.append(attr("a11y-invalid", "true"))
-	}
-	if has_fb {
-		$edit_attrs = $edit_attrs.append(attr("a11y-described-by", feedback_id))
-	}
-	edit_node = TeaRuntime.elem({
-		tag: "prim-text-edit",
-		key: NoKey,
-		attrs: $edit_attrs,
-		props: [],
-		listeners,
-		focus_name: if (props.reference.is_empty()) Unnamed else Named(props.reference),
-		children: [],
+	edit_node = tea_text_edit({
+		value,
+		input_mode: Plain,
+		multiline: Bool.True,
+		read_only,
+		enabled: props.enabled,
+		layout: layouts.edit,
+		style: UiAttrs.field_edit_style(props.enabled, Start, Proportional),
+		a11y: Primitive.A11y.{ role: Role(TextInput) },
+		extra_attrs: $edit_extra,
+		listeners: edit_listeners,
 	})
-	field_box = TeaRuntime.elem({
-		tag: "prim-box",
-		key: NoKey,
-		attrs: [
-			attr("layout-dir", "stack"),
-			attr("layout-w", "100%"),
-			attr("fill", if (props.enabled) "@field.rest.fill" else "@field.disabled.fill"),
-			attr("hover-fill", if (props.enabled) "@field.hover.fill" else "@field.disabled.fill"),
-			attr("focus-fill", "@field.focused.fill"),
-			attr("disabled-fill", "@field.disabled.fill"),
-			attr("border-color", box_border),
-			attr("hover-border-color", "@field.hover.border"),
-			attr("focus-border-color", "@field.focused.border"),
-			attr("disabled-border-color", "@field.disabled.border"),
-			attr("border-width", "1"),
-			attr("radius", "4"),
-			attr("clip", "true"),
-		].concat(box_h_attrs),
-		props: [],
-		listeners: [],
-		focus_name: Unnamed,
-		children: [
+	field_box = tea_box(
+		{
+			layout: layouts.box,
+			paint: UiAttrs.field_box_paint(Bool.False, props.enabled, box_fb),
+		},
+		[
 			edit_node,
-			TeaRuntime.elem({
-				tag: "prim-box",
-				key: NoKey,
-				attrs: [attr("layout-pos", "absolute"), attr("layout-inset", ",0,0,0"), attr("layout-h", bottom_h), attr("fill", bottom_fill)],
-				props: [],
-				listeners: [],
-				focus_name: Unnamed,
-				children: [],
-			}),
+			tea_box(
+				{
+					layout: UiAttrs.field_bottom_bar_layout(Bool.False, box_fb),
+					paint: UiAttrs.field_bottom_bar_paint(Bool.False, props.enabled, box_fb),
+				},
+				[],
+			),
 		],
-	})
+	)
 	var $kids = []
 	if !props.label.is_empty() {
 		$kids = $kids.append(
-			TeaRuntime.elem({
-				tag: "prim-text",
-				key: NoKey,
-				attrs: [attr("text-style", "body"), attr("color", if (props.enabled) "@text.primary" else "@text.disabled"), attr("layout-margin", "0,0,4,0"), attr("a11y-id", label_id)],
-				props: [],
-				listeners: [],
-				focus_name: Unnamed,
-				children: [TeaRuntime.text(props.label)],
-			}),
+			tea_text(
+				props.label,
+				{
+					layout: UiAttrs.field_label_layout,
+					style: UiAttrs.field_label_text_paint(props.enabled),
+					a11y: Primitive.A11y.{ id: label_id },
+				},
+			),
 		)
 	}
 	$kids = $kids.append(field_box)
 	if has_fb {
-		$kids = $kids.append(tea_feedback_row(props.feedback, feedback_id))
+		$kids = $kids.append(tea_feedback_text(props.label, props.feedback, feedback_id, Bool.False))
 	}
-	var $outer_attrs = [
-		attr(
-			"spec-kind",
-			match style_kind {
-				PlainTextArea => "text-area"
-				CodeAreaEditor(_) => "code-area"
-			},
-		),
-		attr("layout-dir", "column"),
-		attr("layout-w", "100%"),
-		attr("editable", Look.bool_word(!read_only)),
-		attr("height", FluentControls.control_height_word(props.height)),
-		attr("rows", props.rows.to_str()),
-		attr("a11y-read-only", Look.bool_word(read_only)),
-	].concat(outer_h_attrs)
-	if !props.label.is_empty() {
-		$outer_attrs = $outer_attrs.append(attr("a11y-name", props.label))
+	inner_body = tea_box({ layout: layouts.outer }, $kids)
+	outer_listeners = match style_kind {
+		PlainTextArea => []
+		CodeAreaEditor(_) => [{ event: "roc-system-facts", kind: 1, policies: 0, handler: Filter(|_| Err(Ignore)) }]
 	}
-	if !props.enabled {
-		$outer_attrs = $outer_attrs.append(attr("a11y-disabled", "true"))
-	}
-	if is_invalid {
-		$outer_attrs = $outer_attrs.append(attr("a11y-invalid", "true"))
-	}
-	TeaRuntime.elem({
-		tag: "prim-box",
-		key: NoKey,
-		attrs: $outer_attrs,
-		props: [],
-		listeners: [],
-		focus_name: Unnamed,
-		children: $kids,
-	})
+	tea_box(
+		{
+			layout: layouts.outer,
+			a11y: Primitive.A11y.{ read_only },
+			extra_attrs: [
+				attr(
+					"spec-kind",
+					match style_kind {
+						PlainTextArea => "text-area"
+						CodeAreaEditor(_) => "code-area"
+					},
+				),
+				attr("editable", UiAttrs.bool_word(!read_only)),
+				attr("height", UiAttrs.control_height_word(props.height)),
+				attr("rows", props.rows.to_str()),
+			]
+				|> UiAttrs.add_non_empty(attr, "a11y-name", props.label)
+				|> UiAttrs.add_if(attr, !props.enabled, "a11y-disabled", "true")
+				|> UiAttrs.add_if(attr, is_invalid, "a11y-invalid", "true"),
+			listeners: outer_listeners,
+			focus_name: if (props.reference.is_empty()) Unnamed else Named(props.reference),
+		},
+		[inner_body],
+	)
 }
 
 attr : Str, Str -> TeaRuntime.Attr
 attr = |name, value| { name, value }
+
+append_attrs : List(TeaRuntime.Attr), List(TeaRuntime.Attr) -> List(TeaRuntime.Attr)
+append_attrs = |dst, extra| {
+	if extra.is_empty() {
+		return dst
+	}
+	var $out = dst
+	for a in extra {
+		$out = $out.append(a)
+	}
+	$out
+}
+
+default_prim_layout : Primitive.Layout
+default_prim_layout = Primitive.Layout.{}
+
+default_prim_paint : Primitive.Paint
+default_prim_paint = Primitive.Paint.{}
+
+default_prim_a11y : Primitive.A11y
+default_prim_a11y = Primitive.A11y.{}
+
+default_prim_text_paint : Primitive.TextPaint
+default_prim_text_paint = Primitive.TextPaint.{}
+
+TeaBoxProps(msg) := {
+	layout : Primitive.Layout ?? {},
+	paint : Primitive.Paint ?? {},
+	a11y : Primitive.A11y ?? {},
+	extra_attrs : List(TeaRuntime.Attr) ?? [],
+	props : List(TeaRuntime.Prop) ?? [],
+	listeners : List(TeaRuntime.Listener(msg)) ?? [],
+	focus_name : TeaRuntime.FocusName ?? Unnamed,
+	key : [NoKey, Key(Str)] ?? NoKey,
+}
+
+tea_box : TeaBoxProps(msg), List(TeaUi.View(msg)) -> TeaUi.View(msg)
+tea_box = |cfg, children| {
+	has_layout = cfg.layout != default_prim_layout
+	has_paint = cfg.paint != default_prim_paint
+	has_a11y = cfg.a11y != default_prim_a11y
+	attrs =
+		if !has_layout and !has_paint and !has_a11y {
+			cfg.extra_attrs
+		} else {
+			cap = (if (has_layout) 4 else 0) + (if (has_paint) 4 else 0) + (if (has_a11y) 2 else 0) + cfg.extra_attrs.len()
+			var $out = List.with_capacity(cap)
+			if has_layout {
+				$out = Primitive.append_static_layout_attrs_with($out, cfg.layout, attr)
+			}
+			if has_paint {
+				$out = Primitive.append_static_paint_attrs_with($out, cfg.paint, attr)
+			}
+			if has_a11y {
+				$out = Primitive.append_static_a11y_attrs_with($out, cfg.a11y, attr)
+			}
+			append_attrs($out, cfg.extra_attrs)
+		}
+	TeaRuntime.elem({
+		tag: "prim-box",
+		key: cfg.key,
+		attrs,
+		props: cfg.props,
+		listeners: cfg.listeners,
+		focus_name: cfg.focus_name,
+		children,
+	})
+}
+
+TeaTextProps(msg) := {
+	layout : Primitive.Layout ?? {},
+	style : Primitive.TextPaint ?? {},
+	a11y : Primitive.A11y ?? {},
+	extra_attrs : List(TeaRuntime.Attr) ?? [],
+	listeners : List(TeaRuntime.Listener(msg)) ?? [],
+	key : [NoKey, Key(Str)] ?? NoKey,
+}
+
+tea_text : Str, TeaTextProps(msg) -> TeaUi.View(msg)
+tea_text = |value, cfg| {
+	has_layout = cfg.layout != default_prim_layout
+	has_style = cfg.style != default_prim_text_paint
+	has_a11y = cfg.a11y != default_prim_a11y
+	cap = (if (has_layout) 2 else 0) + (if (has_style) 4 else 0) + (if (has_a11y) 2 else 0) + cfg.extra_attrs.len()
+	var $out = List.with_capacity(cap)
+	if has_layout {
+		$out = Primitive.append_static_layout_attrs_with($out, cfg.layout, attr)
+	}
+	if has_style {
+		$out = Primitive.append_static_text_paint_attrs_with($out, cfg.style, attr)
+	}
+	if has_a11y {
+		$out = Primitive.append_static_a11y_attrs_with($out, cfg.a11y, attr)
+	}
+	attrs = append_attrs($out, cfg.extra_attrs)
+	TeaRuntime.elem({
+		tag: "prim-text",
+		key: cfg.key,
+		attrs,
+		props: [],
+		listeners: cfg.listeners,
+		focus_name: Unnamed,
+		children: [TeaRuntime.text(value)],
+	})
+}
+
+TeaShapeProps(msg) := {
+	layout : Primitive.Layout ?? {},
+	shape : Primitive.ShapePaint,
+	a11y : Primitive.A11y ?? {},
+	extra_attrs : List(TeaRuntime.Attr) ?? [],
+	listeners : List(TeaRuntime.Listener(msg)) ?? [],
+	key : [NoKey, Key(Str)] ?? NoKey,
+}
+
+tea_shape : TeaShapeProps(msg) -> TeaUi.View(msg)
+tea_shape = |cfg| {
+	has_layout = cfg.layout != default_prim_layout
+	has_a11y = cfg.a11y != default_prim_a11y
+	cap = (if (has_layout) 2 else 0) + 4 + (if (has_a11y) 2 else 0) + cfg.extra_attrs.len()
+	var $out = List.with_capacity(cap)
+	if has_layout {
+		$out = Primitive.append_static_layout_attrs_with($out, cfg.layout, attr)
+	}
+	$out = Primitive.append_static_shape_paint_attrs_with($out, cfg.shape, attr)
+	if has_a11y {
+		$out = Primitive.append_static_a11y_attrs_with($out, cfg.a11y, attr)
+	}
+	attrs = append_attrs($out, cfg.extra_attrs)
+	TeaRuntime.elem({
+		tag: "prim-shape",
+		key: cfg.key,
+		attrs,
+		props: [],
+		listeners: cfg.listeners,
+		focus_name: Unnamed,
+		children: [],
+	})
+}
+
+TeaScrollProps(msg) := {
+	axis : Primitive.ScrollAxis ?? Y,
+	layout : Primitive.Layout ?? {},
+	paint : Primitive.Paint ?? {},
+	a11y : Primitive.A11y ?? {},
+	extra_attrs : List(TeaRuntime.Attr) ?? [],
+	listeners : List(TeaRuntime.Listener(msg)) ?? [],
+	focus_name : TeaRuntime.FocusName ?? Unnamed,
+	key : [NoKey, Key(Str)] ?? NoKey,
+}
+
+tea_scroll : TeaScrollProps(msg), List(TeaUi.View(msg)) -> TeaUi.View(msg)
+tea_scroll = |cfg, children| {
+	has_axis = cfg.axis != Y
+	has_layout = cfg.layout != default_prim_layout
+	has_paint = cfg.paint != default_prim_paint
+	has_a11y = cfg.a11y != default_prim_a11y
+	cap = (if (has_axis) 1 else 0) + (if (has_layout) 4 else 0) + (if (has_paint) 4 else 0) + (if (has_a11y) 2 else 0) + cfg.extra_attrs.len()
+	var $attrs = List.with_capacity(cap)
+	if has_axis {
+		$attrs = $attrs.append(attr("scroll-axis", Primitive.encode_scroll_axis(cfg.axis)))
+	}
+	if has_layout {
+		$attrs = Primitive.append_static_layout_attrs_with($attrs, cfg.layout, attr)
+	}
+	if has_paint {
+		$attrs = Primitive.append_static_paint_attrs_with($attrs, cfg.paint, attr)
+	}
+	if has_a11y {
+		$attrs = Primitive.append_static_a11y_attrs_with($attrs, cfg.a11y, attr)
+	}
+	$attrs = append_attrs($attrs, cfg.extra_attrs)
+	TeaRuntime.elem({
+		tag: "prim-scroll",
+		key: cfg.key,
+		attrs: $attrs,
+		props: [],
+		listeners: cfg.listeners,
+		focus_name: cfg.focus_name,
+		children,
+	})
+}
+
+TeaTextEditProps(msg) := {
+	value : Str,
+	placeholder : Str ?? "",
+	input_mode : Primitive.TextEditMode ?? Plain,
+	multiline : Bool ?? Bool.False,
+	read_only : Bool ?? Bool.False,
+	max_length : Primitive.MaxLength ?? Unlimited,
+	enabled : Bool ?? Bool.True,
+	layout : Primitive.Layout ?? {},
+	style : Primitive.TextEditStyle ?? {},
+	a11y : Primitive.A11y ?? {},
+	extra_attrs : List(TeaRuntime.Attr) ?? [],
+	listeners : List(TeaRuntime.Listener(msg)) ?? [],
+	focus_name : TeaRuntime.FocusName ?? Unnamed,
+	key : [NoKey, Key(Str)] ?? NoKey,
+}
+
+tea_text_edit : TeaTextEditProps(msg) -> TeaUi.View(msg)
+tea_text_edit = |cfg| {
+	effective_a11y = if cfg.read_only {
+		{ ..cfg.a11y, read_only: Bool.True }
+	} else {
+		cfg.a11y
+	}
+	var $attrs = List.with_capacity(14 + cfg.extra_attrs.len())
+	if cfg.read_only {
+		$attrs = $attrs.append(attr("edit-read-only", "true"))
+	}
+	$attrs = $attrs.append(attr("value", cfg.value))
+	if !cfg.placeholder.is_empty() {
+		$attrs = $attrs.append(attr("placeholder", cfg.placeholder))
+	}
+	if cfg.input_mode != Plain {
+		$attrs = $attrs.append(attr("input-mode", "password"))
+	}
+	if cfg.multiline {
+		$attrs = $attrs.append(attr("multiline", "true"))
+	}
+	match cfg.max_length {
+		Unlimited => {}
+		MaxChars(limit) => {
+			$attrs = $attrs.append(attr("max-length", limit.to_str()))
+		}
+	}
+	$attrs = $attrs.append(attr("enabled", UiAttrs.bool_word(cfg.enabled)))
+	$attrs = $attrs
+		|> Primitive.append_static_text_edit_style_attrs_with(cfg.style, attr)
+		|> Primitive.append_static_layout_attrs_with(cfg.layout, attr)
+		|> Primitive.append_static_a11y_attrs_with(effective_a11y, attr)
+		|> append_attrs(cfg.extra_attrs)
+	TeaRuntime.elem({
+		tag: "prim-text-edit",
+		key: cfg.key,
+		attrs: $attrs,
+		props: [],
+		listeners: cfg.listeners,
+		focus_name: cfg.focus_name,
+		children: [],
+	})
+}
+
+tea_overlay_empty : () -> TeaUi.View(msg)
+tea_overlay_empty = || tea_box({ layout: Primitive.Layout.{ pos: Absolute, w: Px(0.0), h: Px(0.0) } }, [])
+
+ui_graphic_description : TeaUi.GraphicDescription -> [Decorative, Described({ label : Str, details : Str })]
+ui_graphic_description = |desc| match desc {
+	Decorative => Decorative
+	Described(d) => Described({
+		label: d.label,
+		details: match d.details {
+			NoDetails => ""
+			Details(s) => s
+		},
+	})
+}
 
 add_tap_listener : List(TeaRuntime.Listener(msg)), Str, [Ignored, Handled(msg)] -> List(TeaRuntime.Listener(msg))
 add_tap_listener = |listeners, event, choice| match choice {
@@ -5693,24 +5348,6 @@ add_click_listener : List(TeaRuntime.Listener(msg)), Str, [Ignored, Handled(Look
 add_click_listener = |listeners, event, choice| match choice {
 	Ignored => listeners
 	Handled(fn) => listeners.append({ event, kind: 10, policies: 0, handler: Click(fn) })
-}
-
-add_bool_listener : List(TeaRuntime.Listener(msg)), Str, [Ignored, Handled(Bool -> msg)] -> List(TeaRuntime.Listener(msg))
-add_bool_listener = |listeners, event, choice| match choice {
-	Ignored => listeners
-	Handled(fn) => listeners.append({ event, kind: 5, policies: 0, handler: Bool(fn) })
-}
-
-add_text_listener : List(TeaRuntime.Listener(msg)), Str, [Ignored, Handled(Str -> msg)] -> List(TeaRuntime.Listener(msg))
-add_text_listener = |listeners, event, choice| match choice {
-	Ignored => listeners
-	Handled(fn) => listeners.append({ event, kind: 1, policies: 0, handler: Text(fn) })
-}
-
-add_i32_listener : List(TeaRuntime.Listener(msg)), Str, [Ignored, Handled(I32 -> msg)] -> List(TeaRuntime.Listener(msg))
-add_i32_listener = |listeners, event, choice| match choice {
-	Ignored => listeners
-	Handled(fn) => listeners.append({ event, kind: 1, policies: 0, handler: Text(|raw| fn(I32.from_str(raw) ?? 0)) })
 }
 
 add_copy_result_listener : List(TeaRuntime.Listener(msg)), [Ignored, Handled(Look.CopyResult -> msg)] -> List(TeaRuntime.Listener(msg))
@@ -5725,18 +5362,6 @@ add_selection_listener = |listeners, event, choice| match choice {
 	Handled(fn) => listeners.append({ event, kind: 1, policies: 0, handler: Text(|raw| fn(if (raw.is_empty()) NoSelection else Selected(raw))) })
 }
 
-add_date_listener : List(TeaRuntime.Listener(msg)), Str, [Ignored, Handled(Look.DateSelection -> msg)] -> List(TeaRuntime.Listener(msg))
-add_date_listener = |listeners, event, choice| match choice {
-	Ignored => listeners
-	Handled(fn) => listeners.append({ event, kind: 1, policies: 0, handler: Text(|raw| fn(Look.parse_date_selection(raw) ?? NoDate)) })
-}
-
-add_time_listener : List(TeaRuntime.Listener(msg)), Str, [Ignored, Handled(Look.TimeSelection -> msg)] -> List(TeaRuntime.Listener(msg))
-add_time_listener = |listeners, event, choice| match choice {
-	Ignored => listeners
-	Handled(fn) => listeners.append({ event, kind: 1, policies: 0, handler: Text(|raw| fn(Look.parse_time_selection(raw) ?? NoTime)) })
-}
-
 add_files_listener : List(TeaRuntime.Listener(msg)), Str, [Ignored, Handled(FileInternal.Received -> msg)] -> List(TeaRuntime.Listener(msg))
 add_files_listener = |listeners, event, choice| match choice {
 	Ignored => listeners
@@ -5749,79 +5374,15 @@ tea_button_view = |title, action, enabled, enter_action, icon, emphasis, tooltip
 
 tea_button_view_with : Str, [Press([Ignored, Handled(Look.Click -> msg)]), HostCopy({ text : Str, on_result : [Ignored, Handled(Look.CopyResult -> msg)] }), HostCopyHtml({ html : Str, text : Str, on_result : [Ignored, Handled(Look.CopyResult -> msg)] }), HostAction], Bool, [Standard, WindowDefault], Look.CommandIcon, Look.ButtonEmphasis, Str, Str, List(TeaRuntime.Attr), List(TeaRuntime.Listener(msg)) -> TeaUi.View(msg)
 tea_button_view_with = |title, action, enabled, enter_action, icon, emphasis, tooltip, spec_kind, extra_attrs, extra_listeners| {
+	recipe = UiAttrs.button_recipe(emphasis, enter_action)
 	glyph_text = match icon {
-		IconGlyph(glyph) => FluentControls.glyph_to_str(glyph)
+		IconGlyph(glyph) => UiAttrs.glyph_to_str(glyph)
 		_ => ""
 	}
 	has_glyph = !glyph_text.is_empty()
 	has_title = !title.is_empty()
-	(bg, hover_bg, pressed_bg, dis_bg, border, hover_border, pressed_border, dis_border, fg, fg_hover, fg_pressed, fg_dis) = match emphasis {
-		Standard => {
-			rest_border = if (enter_action == WindowDefault) "@accent.default" else "@stroke.control.default"
-			(
-				"@control.default",
-				"@control.secondary",
-				"@control.tertiary",
-				"@control.disabled",
-				rest_border,
-				rest_border,
-				"@stroke.control.default",
-				"@stroke.control.disabled",
-				"@text.primary",
-				"@text.primary",
-				"@text.secondary",
-				"@text.disabled",
-			)
-		}
-		Accent => (
-			"@accent.default",
-			"@accent.secondary",
-			"@accent.tertiary",
-			"@accent.disabled",
-			"@stroke.control.on-accent.default",
-			"@stroke.control.on-accent.default",
-			"@subtle.transparent",
-			"@subtle.transparent",
-			"@text.on-accent",
-			"@text.on-accent",
-			"@text.on-accent.secondary",
-			"@text.on-accent.disabled",
-		)
-		Subtle => (
-			"@subtle.transparent",
-			"@subtle.secondary",
-			"@subtle.tertiary",
-			"@subtle.disabled",
-			"@subtle.transparent",
-			"@subtle.secondary",
-			"@subtle.tertiary",
-			"@subtle.disabled",
-			"@text.primary",
-			"@text.primary",
-			"@text.secondary",
-			"@text.disabled",
-		)
-		Critical => (
-			"@critical.default",
-			"@critical.secondary",
-			"@critical.tertiary",
-			"@critical.disabled",
-			"@stroke.control.on-accent.default",
-			"@stroke.control.on-accent.default",
-			"@subtle.transparent",
-			"@subtle.transparent",
-			"@text.on-accent",
-			"@text.on-accent",
-			"@text.on-accent.secondary",
-			"@text.on-accent.disabled",
-		)
-	}
-	pad_str = if (has_glyph and !has_title) "@space.pad-y,@space.pad-y,@space.pad-y,@space.pad-y" else "@space.pad-y,@space.pad-x,@space.pad-y,@space.pad-x"
 	(action_attrs, action_listeners) = match action {
-		Press(on_press) => (
-			[],
-			if (enabled) ([] |> add_click_listener("click", on_press)) else [],
-		)
+		Press(on_press) => ([], [] |> add_click_listener("click", on_press))
 		HostCopy({ text, on_result }) => (
 			[attr("host-copy", text)],
 			[] |> add_copy_result_listener(on_result),
@@ -5832,1006 +5393,653 @@ tea_button_view_with = |title, action, enabled, enter_action, icon, emphasis, to
 		)
 		HostAction => ([], [])
 	}
-	var $attrs = [
+	a11y_name = if (title.is_empty()) tooltip else title
+	var $extra = [
 		attr("spec-kind", spec_kind),
-		attr("layout-dir", "row"),
-		attr("layout-align", "center"),
-		attr("layout-justify", "center"),
-		attr("layout-shrink", "0"),
-		attr("layout-min-h", "@size.control-h"),
-		attr("layout-pad", pad_str),
-		attr("fill", if (enabled) bg else dis_bg),
-		attr("hover-fill", if (enabled) hover_bg else dis_bg),
-		attr("pressed-fill", if (enabled) pressed_bg else dis_bg),
-		attr("border-color", if (enabled) border else dis_border),
-		attr("hover-border-color", if (enabled) hover_border else dis_border),
-		attr("pressed-border-color", if (enabled) pressed_border else dis_border),
-		attr("focus-border-color", "@stroke.focus.outer"),
-		attr("border-width", "1"),
-		attr("radius", "4"),
-		attr("clip", "true"),
-		attr("focusable", Look.bool_word(enabled)),
+		attr("layout-pad", UiAttrs.button_pad_str(has_glyph, has_title)),
 		attr("capture-pointer", "on-press"),
 		attr("cursor", if (enabled) "pointer" else "default"),
-		attr("a11y-role", "button"),
 	]
-	if has_glyph and has_title {
-		$attrs = $attrs.append(attr("layout-gap", "@space.gap"))
-	} else if has_glyph and !has_title {
-		$attrs = $attrs.append(attr("layout-min-w", "@size.control-h"))
-	}
-	if enter_action == WindowDefault {
-		$attrs = $attrs.append(attr("window-default", "true"))
-	}
-	a11y_name = if (title.is_empty()) tooltip else title
-	if !a11y_name.is_empty() {
-		$attrs = $attrs.append(attr("a11y-name", a11y_name))
-	}
-	if !tooltip.is_empty() {
-		$attrs = $attrs.append(attr("tooltip", tooltip))
-		if !title.is_empty() and tooltip != title {
-			$attrs = $attrs.append(attr("a11y-description", tooltip))
-		}
-	}
-	if !enabled {
-		$attrs = $attrs.append(attr("a11y-disabled", "true"))
-	} else {
-		$attrs = $attrs.append(attr("a11y-actions", "click,focus"))
-	}
+		|> UiAttrs.add_if(attr, has_glyph and has_title, "layout-gap", "@space.gap")
+		|> UiAttrs.add_if(attr, has_glyph and !has_title, "layout-min-w", "@size.control-h")
+		|> UiAttrs.add_if(attr, enabled, "focusable", "true")
+		|> UiAttrs.add_non_empty(attr, "a11y-name", a11y_name)
+		|> UiAttrs.add_non_empty(attr, "a11y-description", tooltip)
+		|> UiAttrs.add_non_empty(attr, "tooltip", tooltip)
+		|> UiAttrs.add_if(attr, !enabled, "a11y-disabled", "true")
+		|> UiAttrs.add_if(attr, enabled, "a11y-actions", "click,focus")
+		|> UiAttrs.add_if(attr, enter_action == WindowDefault, "window-default", "true")
 	match icon {
 		IconAsset(asset_path) if !asset_path.is_empty() => {
-			$attrs = $attrs.append(attr("command-icon", asset_path))
+			$extra = $extra.append(attr("command-icon", asset_path))
 		}
 		_ => {}
 	}
-	$attrs = $attrs.concat(action_attrs).concat(extra_attrs)
+	$extra = $extra |> append_attrs(action_attrs) |> append_attrs(extra_attrs)
 	var $kids = []
 	if has_glyph {
 		$kids = $kids.append(
-			TeaRuntime.elem({
-				tag: "prim-text",
-				key: NoKey,
-				attrs: [
-					attr("font-family", "Segoe Fluent Icons"),
-					attr("font-size", "16"),
-					attr("color", if (enabled) fg else fg_dis),
-					attr("hover-color", if (enabled) fg_hover else fg_dis),
-					attr("pressed-color", if (enabled) fg_pressed else fg_dis),
-					attr("text-align", "center"),
-					attr("text-wrap", "nowrap"),
-					attr("layout-shrink", "0"),
-					attr("state-inherit", "parent"),
-				],
-				props: [],
-				listeners: [],
-				focus_name: Unnamed,
-				children: [TeaRuntime.text(glyph_text)],
-			}),
+			tea_text(
+				glyph_text,
+				{
+					layout: Primitive.Layout.{ shrink: 0.0 },
+					style: UiAttrs.button_glyph_text_paint(recipe),
+				},
+			),
 		)
 	}
 	if has_title {
 		$kids = $kids.append(
-			TeaRuntime.elem({
-				tag: "prim-text",
-				key: NoKey,
-				attrs: [
-					attr("text-style", "body"),
-					attr("color", if (enabled) fg else fg_dis),
-					attr("hover-color", if (enabled) fg_hover else fg_dis),
-					attr("pressed-color", if (enabled) fg_pressed else fg_dis),
-					attr("text-align", "center"),
-					attr("text-wrap", "ellipsis"),
-					attr("layout-shrink", "0"),
-					attr("state-inherit", "parent"),
-				],
-				props: [],
-				listeners: [],
-				focus_name: Unnamed,
-				children: [TeaRuntime.text(title)],
-			}),
+			tea_text(
+				title,
+				{
+					layout: Primitive.Layout.{ shrink: 0.0 },
+					style: UiAttrs.button_label_text_paint(recipe),
+				},
+			),
 		)
 	}
-	TeaRuntime.elem({
-		tag: "prim-box",
-		key: NoKey,
-		attrs: $attrs,
-		props: [],
-		listeners: action_listeners.concat(extra_listeners),
-		focus_name: Unnamed,
-		children: $kids,
-	})
+	tea_box(
+		{
+			layout: UiAttrs.button_layout,
+			paint: recipe.paint,
+			a11y: Primitive.A11y.{ role: Role(Button) },
+			extra_attrs: $extra,
+			listeners: action_listeners.concat(extra_listeners),
+		},
+		$kids,
+	)
+}
+
+tea_toolbar_button_view : { key : Str, title : Str, on_press : [Ignored, Handled(Look.Click -> msg)], enabled : Bool, icon : Look.CommandIcon, tooltip : Str } -> TeaUi.View(msg)
+tea_toolbar_button_view = |btn| {
+	recipe = UiAttrs.button_recipe(Subtle, Standard)
+	glyph_text = match btn.icon {
+		IconGlyph(glyph) => UiAttrs.glyph_to_str(glyph)
+		_ => ""
+	}
+	has_glyph = !glyph_text.is_empty()
+	has_title = !btn.title.is_empty()
+	a11y_name = if (btn.title.is_empty()) btn.tooltip else btn.title
+	var $extra = [
+		attr("spec-kind", "toolbar-button"),
+		attr("command-key", btn.key),
+		attr("layout-pad", UiAttrs.button_pad_str(has_glyph, has_title)),
+		attr("capture-pointer", "on-press"),
+		attr("cursor", if (btn.enabled) "pointer" else "default"),
+	]
+		|> UiAttrs.add_if(attr, has_glyph and has_title, "layout-gap", "@space.gap")
+		|> UiAttrs.add_if(attr, has_glyph and !has_title, "layout-min-w", "@size.control-h")
+		|> UiAttrs.add_if(attr, btn.enabled, "focusable", "true")
+		|> UiAttrs.add_non_empty(attr, "a11y-name", a11y_name)
+		|> UiAttrs.add_non_empty(attr, "a11y-description", btn.tooltip)
+		|> UiAttrs.add_non_empty(attr, "tooltip", btn.tooltip)
+		|> UiAttrs.add_if(attr, !btn.enabled, "a11y-disabled", "true")
+		|> UiAttrs.add_if(attr, btn.enabled, "a11y-actions", "click,focus")
+	match btn.icon {
+		IconAsset(asset_path) if !asset_path.is_empty() => {
+			$extra = $extra.append(attr("command-icon", asset_path))
+		}
+		_ => {}
+	}
+	var $kids = []
+	if has_glyph {
+		$kids = $kids.append(
+			tea_text(
+				glyph_text,
+				{
+					layout: Primitive.Layout.{ shrink: 0.0 },
+					style: UiAttrs.button_glyph_text_paint(recipe),
+				},
+			),
+		)
+	}
+	if has_title {
+		$kids = $kids.append(
+			tea_text(
+				btn.title,
+				{
+					layout: Primitive.Layout.{ shrink: 0.0 },
+					style: UiAttrs.button_label_text_paint(recipe),
+				},
+			),
+		)
+	}
+	tea_box(
+		{
+			key: Key(btn.key),
+			layout: UiAttrs.button_layout,
+			paint: UiAttrs.toolbar_button_paint,
+			a11y: Primitive.A11y.{ role: Role(Button) },
+			extra_attrs: $extra,
+			listeners: [] |> add_click_listener("click", btn.on_press),
+		},
+		$kids,
+	)
 }
 
 tea_link_view : Str, [Ignored, Handled(Look.Click -> msg)], Bool, Str -> TeaUi.View(msg)
-tea_link_view = |label, on_press, enabled, tooltip| {
-	var $attrs = [
-		attr("spec-kind", "link"),
-		attr("layout-dir", "row"),
-		attr("layout-align", "center"),
-		attr("layout-pad", "6,8,6,8"),
-		attr("layout-shrink", "0"),
-		attr("fill", "@subtle.transparent"),
-		attr("hover-fill", "@subtle.secondary"),
-		attr("pressed-fill", "@subtle.tertiary"),
-		attr("border-color", "@subtle.transparent"),
-		attr("focus-border-color", "@stroke.focus.outer"),
-		attr("border-width", "1"),
-		attr("radius", "4"),
-		attr("focusable", Look.bool_word(enabled)),
-		attr("capture-pointer", "on-press"),
-		attr("cursor", if (enabled) "pointer" else "default"),
-		attr("a11y-role", "link"),
-	]
-	a11y_name = if (label.is_empty()) tooltip else label
-	if !a11y_name.is_empty() {
-		$attrs = $attrs.append(attr("a11y-name", a11y_name))
-	}
-	if !tooltip.is_empty() {
-		$attrs = $attrs.append(attr("tooltip", tooltip))
-	}
-	if !enabled {
-		$attrs = $attrs.append(attr("a11y-disabled", "true"))
-	} else {
-		$attrs = $attrs.append(attr("a11y-actions", "click,focus"))
-	}
-	listeners = if (enabled) ([] |> add_click_listener("click", on_press)) else []
-	TeaRuntime.elem({
-		tag: "prim-box",
-		key: NoKey,
-		attrs: $attrs,
-		props: [],
-		listeners,
-		focus_name: Unnamed,
-		children: [
-			TeaRuntime.elem({
-				tag: "prim-text",
-				key: NoKey,
-				attrs: [
-					attr("text-style", "body"),
-					attr("color", if (enabled) "@text.accent" else "@text.disabled"),
-					attr("hover-color", if (enabled) "@text.accent.secondary" else "@text.disabled"),
-					attr("pressed-color", if (enabled) "@text.accent.tertiary" else "@text.disabled"),
-					attr("text-wrap", "ellipsis"),
-					attr("state-inherit", "parent"),
-				],
-				props: [],
-				listeners: [],
-				focus_name: Unnamed,
-				children: [TeaRuntime.text(label)],
-			}),
+tea_link_view = |label, on_press, enabled, tooltip|
+	tea_box(
+		{
+			layout: UiAttrs.link_layout,
+			paint: UiAttrs.link_paint,
+			a11y: Primitive.A11y.{ role: Role(Link) },
+			extra_attrs: [
+				attr("spec-kind", "link"),
+				attr("capture-pointer", "on-press"),
+				attr("cursor", if (enabled) "pointer" else "default"),
+			]
+				|> UiAttrs.add_if(attr, enabled, "focusable", "true")
+				|> UiAttrs.add_non_empty(attr, "a11y-name", label)
+				|> UiAttrs.add_non_empty(attr, "a11y-description", tooltip)
+				|> UiAttrs.add_non_empty(attr, "tooltip", tooltip)
+				|> UiAttrs.add_if(attr, !enabled, "a11y-disabled", "true")
+				|> UiAttrs.add_if(attr, enabled, "a11y-actions", "click,focus"),
+			listeners: [] |> add_click_listener("click", on_press),
+		},
+		[
+			tea_text(
+				label,
+				{
+					layout: Primitive.Layout.{ shrink: 0.0 },
+					style: UiAttrs.link_text_paint,
+				},
+			),
 		],
-	})
-}
+	)
 
 tea_badge_view : Str, Look.SemanticTone -> TeaUi.View(msg)
-tea_badge_view = |label, tone| {
-	(bg, border, text_tok) = match tone {
-		Accent => ("@badge.accent.fill", "@badge.accent.border", "@badge.accent.text")
-		Primary => ("@badge.primary.fill", "@badge.primary.border", "@badge.primary.text")
-		Secondary => ("@badge.secondary.fill", "@badge.secondary.border", "@badge.secondary.text")
-		Positive => ("@badge.success.fill", "@badge.success.border", "@badge.success.text")
-		Warning => ("@badge.warning.fill", "@badge.warning.border", "@badge.warning.text")
-		Critical => ("@badge.critical.fill", "@badge.critical.border", "@badge.critical.text")
-	}
-	var $attrs = [
-		attr("spec-kind", "badge"),
-		attr("layout-dir", "row"),
-		attr("layout-align", "center"),
-		attr("layout-justify", "center"),
-		attr("layout-pad", "2,8,2,8"),
-		attr("layout-min-h", "20"),
-		attr("layout-shrink", "0"),
-		attr("fill", bg),
-		attr("border-color", border),
-		attr("border-width", "1"),
-		attr("radius", "10"),
-		attr("a11y-role", "text"),
-	]
-	if !label.is_empty() {
-		$attrs = $attrs.append(attr("a11y-name", label))
-	}
-	TeaRuntime.elem({
-		tag: "prim-box",
-		key: NoKey,
-		attrs: $attrs,
-		props: [],
-		listeners: [],
-		focus_name: Unnamed,
-		children: [
-			TeaRuntime.elem({
-				tag: "prim-text",
-				key: NoKey,
-				attrs: [attr("text-style", "caption-strong"), attr("color", text_tok), attr("text-wrap", "nowrap")],
-				props: [],
-				listeners: [],
-				focus_name: Unnamed,
-				children: [TeaRuntime.text(label)],
-			}),
+tea_badge_view = |label, tone|
+	tea_box(
+		{
+			layout: UiAttrs.badge_layout,
+			paint: UiAttrs.badge_paint(tone),
+			extra_attrs: [attr("spec-kind", "badge")] |> UiAttrs.add_non_empty(attr, "a11y-name", label),
+		},
+		[
+			tea_text(label, { style: UiAttrs.badge_text_paint(tone) }),
 		],
-	})
-}
+	)
 
 tea_checkbox_view : Str, Look.CheckState, [Ignored, Handled(Bool -> msg)], Bool -> TeaUi.View(msg)
 tea_checkbox_view = |title, state, on_change, enabled| {
 	checked_or_mixed = state != Unchecked
-	box_fill =
-		if !enabled {
-			if (checked_or_mixed) "@accent.disabled" else "@subtle.transparent"
-		} else if checked_or_mixed {
-			"@checkbox.checked.fill"
-		} else {
-			"@checkbox.unchecked.fill"
-		}
-	box_border =
-		if !enabled {
-			"@stroke.control.strong.disabled"
-		} else if checked_or_mixed {
-			"@checkbox.checked.fill"
-		} else {
-			"@checkbox.unchecked.border"
-		}
-	glyph_path = FluentControls.checkbox_glyph_path(state)
-	check_box = TeaRuntime.elem({
-		tag: "prim-box",
-		key: NoKey,
-		attrs: [
-			attr("layout-dir", "row"),
-			attr("layout-align", "center"),
-			attr("layout-justify", "center"),
-			attr("layout-w", "18"),
-			attr("layout-h", "18"),
-			attr("layout-shrink", "0"),
-			attr("fill", box_fill),
-			attr("border-color", box_border),
-			attr("border-width", "1"),
-			attr("radius", "4"),
-			attr("state-inherit", "parent"),
-		],
-		props: [],
-		listeners: [],
-		focus_name: Unnamed,
-		children: if glyph_path.is_empty() {
+	glyph_path = UiAttrs.checkbox_glyph_path(state)
+	check_box = tea_box(
+		{
+			layout: UiAttrs.checkbox_box_layout,
+			paint: UiAttrs.checkbox_box_paint(checked_or_mixed),
+			extra_attrs: [attr("state-inherit", "parent")],
+		},
+		if glyph_path.is_empty() {
 			[]
 		} else {
 			[
-				TeaRuntime.elem({
-					tag: "prim-shape",
-					key: NoKey,
-					attrs: [
-						attr("layout-w", "12"),
-						attr("layout-h", "12"),
-						attr("shape-kind", "path"),
-						attr("shape-path", glyph_path),
-						attr("stroke-color", if (enabled) "@checkbox.checked.fg" else "@text.on-accent.disabled"),
-						attr("stroke-width", "1.6"),
-					],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [],
+				tea_shape({
+					layout: Primitive.Layout.{ w: Px(12.0), h: Px(12.0) },
+					shape: Primitive.ShapePaint.{
+						kind: Path(glyph_path),
+						stroke_token: if (enabled) "@checkbox.checked.fg" else "@text.on-accent.disabled",
+						stroke_width: 1.6,
+					},
 				}),
 			]
 		},
-	})
-	next_val = FluentControls.next_check_value(state)
-	var $listeners = []
-	match on_change {
-		Ignored => {}
-		Handled(fn) => {
-			if enabled {
-				$listeners = $listeners
-					.append({ event: "click", kind: 1, policies: 0, handler: Tap(fn(next_val)) })
-					.append({
-						event: "key-down",
-						kind: 1,
-						policies: 0,
-						handler: Filter(
-							|raw| match Primitive.decode_key(raw) {
-								Ok({ key, .. }) if key == " " or key == "Space" or key == "Enter" => Ok(fn(next_val))
-								_ => Err(Ignore)
-							},
-						),
-					})
-					.append({
-						event: "a11y-action",
-						kind: 1,
-						policies: 0,
-						handler: Filter(
-							|raw| match Primitive.decode_a11y_action(raw) {
-								Ok(Click) => Ok(fn(next_val))
-								_ => Err(Ignore)
-							},
-						),
-					})
-			}
-		}
-	}
-	var $attrs = [
-		attr("spec-kind", "checkbox"),
-		attr("layout-dir", "row"),
-		attr("layout-gap", "8"),
-		attr("layout-pad", "4,4,4,4"),
-		attr("layout-align", "center"),
-		attr("layout-min-h", "32"),
-		attr("border-color", "@subtle.transparent"),
-		attr("focus-border-color", "@stroke.focus.outer"),
-		attr("border-width", "1"),
-		attr("radius", "4"),
-		attr("focusable", Look.bool_word(enabled)),
-		attr("capture-pointer", "on-press"),
-		attr("cursor", if (enabled) "pointer" else "default"),
-		attr("a11y-role", "checkbox"),
-		attr(
-			"a11y-checked",
-			match state {
-				Checked => "true"
-				Unchecked => "false"
-				Mixed => "mixed"
+	)
+	next_val = UiAttrs.next_check_value(state)
+	listeners = match on_change {
+		Ignored => []
+		Handled(fn) => [
+			{
+				event: "click",
+				kind: 1,
+				policies: 0,
+				handler: Filter(|_| if (enabled) Ok(fn(next_val)) else Err(Ignore)),
 			},
-		),
-	]
-	if !title.is_empty() {
-		$attrs = $attrs.append(attr("a11y-name", title))
+		]
 	}
-	if !enabled {
-		$attrs = $attrs.append(attr("a11y-disabled", "true"))
-	} else {
-		$attrs = $attrs.append(attr("a11y-actions", "toggle,click,focus"))
-	}
-	var $kids = [check_box]
-	if !title.is_empty() {
-		$kids = $kids.append(
-			TeaRuntime.elem({
-				tag: "prim-text",
-				key: NoKey,
-				attrs: [attr("text-style", "body"), attr("color", if (enabled) "@text.primary" else "@text.disabled"), attr("text-wrap", "wrap"), attr("layout-shrink", "1")],
-				props: [],
-				listeners: [],
-				focus_name: Unnamed,
-				children: [TeaRuntime.text(title)],
-			}),
-		)
-	}
-	TeaRuntime.elem({
-		tag: "prim-box",
-		key: NoKey,
-		attrs: $attrs,
-		props: [],
-		listeners: $listeners,
-		focus_name: Unnamed,
-		children: $kids,
-	})
+	tea_box(
+		{
+			layout: UiAttrs.checkbox_root_layout,
+			paint: UiAttrs.checkbox_root_paint,
+			a11y: Primitive.A11y.{ role: Role(CheckBox) },
+			extra_attrs: [
+				attr("spec-kind", "checkbox"),
+				attr("capture-pointer", "on-press"),
+				attr("cursor", if (enabled) "pointer" else "default"),
+				attr(
+					"a11y-checked",
+					match state {
+						Checked => "true"
+						Unchecked => "false"
+						Mixed => "mixed"
+					},
+				),
+			]
+				|> UiAttrs.add_if(attr, enabled, "focusable", "true")
+				|> UiAttrs.add_non_empty(attr, "a11y-name", title)
+				|> UiAttrs.add_if(attr, !enabled, "a11y-disabled", "true")
+				|> UiAttrs.add_if(attr, enabled, "a11y-actions", "click,focus"),
+			listeners,
+		},
+		[
+			check_box,
+			tea_text(
+				title,
+				{
+					layout: Primitive.Layout.{ shrink: 1.0, min_w: Px(0.0) },
+					style: UiAttrs.control_label_text_paint,
+				},
+			),
+		],
+	)
 }
 
-tea_adornment_inline : TeaUi.TextAdornment, Bool, Bool -> TeaUi.View(msg)
-tea_adornment_inline = |adornment, is_leading, enabled| {
-	pad = if (is_leading) "0,2,0,10" else "0,10,0,2"
-	color = if (enabled) "@text.secondary" else "@text.disabled"
-	match adornment {
-		NoAdornment => TeaUi.empty()
-		TextAffix(text) =>
-			if text.is_empty() {
-				TeaUi.empty()
-			} else {
-				TeaRuntime.elem({
-					tag: "prim-box",
-					key: NoKey,
-					attrs: [attr("layout-dir", "row"), attr("layout-align", "center"), attr("layout-pad", pad), attr("layout-shrink", "0")],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [
-						TeaRuntime.elem({
-							tag: "prim-text",
-							key: NoKey,
-							attrs: [attr("text-style", "body"), attr("color", color), attr("text-wrap", "nowrap")],
-							props: [],
-							listeners: [],
-							focus_name: Unnamed,
-							children: [TeaRuntime.text(text)],
-						}),
-					],
-				})
-			}
-		IconAdornment(ic) => match ic {
-			NoIcon => TeaUi.empty()
-			IconGlyph(glyph) =>
-				TeaRuntime.elem({
-					tag: "prim-box",
-					key: NoKey,
-					attrs: [attr("layout-dir", "row"), attr("layout-align", "center"), attr("layout-pad", pad), attr("layout-shrink", "0")],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [
-						TeaRuntime.elem({
-							tag: "prim-text",
-							key: NoKey,
-							attrs: [attr("font-family", "Segoe Fluent Icons"), attr("font-size", "14"), attr("color", color), attr("text-wrap", "nowrap")],
-							props: [],
-							listeners: [],
-							focus_name: Unnamed,
-							children: [TeaRuntime.text(FluentControls.glyph_to_str(glyph))],
-						}),
-					],
-				})
-			IconAsset(asset_path) =>
-				if asset_path.is_empty() {
-					TeaUi.empty()
-				} else {
-					TeaRuntime.elem({
-						tag: "prim-box",
-						key: NoKey,
-						attrs: [attr("layout-dir", "row"), attr("layout-align", "center"), attr("layout-pad", pad), attr("layout-shrink", "0"), attr("command-icon", asset_path)],
-						props: [],
-						listeners: [],
-						focus_name: Unnamed,
-						children: [],
-					})
-				}
-		}
-	}
-}
-
-tea_feedback_row : Look.Feedback, Str -> TeaUi.View(msg)
-tea_feedback_row = |feedback, a11y_id|
-	if !FluentControls.has_feedback(feedback) {
-		TeaUi.empty()
-	} else {
-		color = FluentControls.feedback_color_token(feedback)
-		glyph = FluentControls.feedback_glyph(feedback)
-		msg = FluentControls.feedback_message(feedback)
-		role = match feedback {
-			Invalid(_) => "alert"
-			_ => "status"
-		}
-		var $kids = []
-		if !glyph.is_empty() {
-			$kids = $kids.append(
-				TeaRuntime.elem({
-					tag: "prim-text",
-					key: NoKey,
-					attrs: [attr("font-family", "Segoe Fluent Icons"), attr("font-size", "12"), attr("color", color), attr("layout-shrink", "0"), attr("a11y-hidden", "true")],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [TeaRuntime.text(glyph)],
-				}),
+tea_adornment_inline : TeaUi.TextAdornment, Bool -> Try(TeaUi.View(msg), [Empty])
+tea_adornment_inline = |adornment, is_leading| match adornment {
+	NoAdornment => Err(Empty)
+	TextAffix(text) =>
+		if text.is_empty() {
+			Err(Empty)
+		} else {
+			Ok(
+				tea_text(
+					text,
+					{
+						layout: UiAttrs.adornment_affix_layout(is_leading),
+						style: UiAttrs.adornment_text_paint,
+						a11y: Primitive.A11y.{ hidden: Bool.True },
+					},
+				),
 			)
 		}
-		$kids = $kids.append(
-			TeaRuntime.elem({
-				tag: "prim-text",
-				key: NoKey,
-				attrs: [attr("text-style", "caption"), attr("color", color), attr("text-wrap", "wrap"), attr("layout-shrink", "1")],
-				props: [],
-				listeners: [],
-				focus_name: Unnamed,
-				children: [TeaRuntime.text(msg)],
-			}),
-		)
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [
-				attr("spec-kind", "feedback"),
-				attr("layout-dir", "row"),
-				attr("layout-gap", "6"),
-				attr("layout-align", "center"),
-				attr("layout-margin", "4,0,0,0"),
-				attr("a11y-id", a11y_id),
-				attr("a11y-role", role),
-				attr("a11y-name", msg),
-			],
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: $kids,
-		})
-	}
-
-semantic_text_color_token : Look.SemanticTone -> Str
-semantic_text_color_token = |tone| match tone {
-	Accent => "@text.accent"
-	Primary => "@text.primary"
-	Secondary => "@text.secondary"
-	Positive => "@text.success"
-	Warning => "@text.warning"
-	Critical => "@text.critical"
-}
-
-infobar_tokens : Look.InfoBarSeverity -> (Str, Str, Str, Str, Str, Str)
-infobar_tokens = |severity| match severity {
-	Informational => ("@infobar.info.fill", "@infobar.info.border", "@infobar.info.icon-bg", "@infobar.info.icon-fg", "@infobar.info.title", "@infobar.info.message")
-	Positive => ("@infobar.success.fill", "@infobar.success.border", "@infobar.success.icon-bg", "@infobar.success.icon-fg", "@infobar.success.title", "@infobar.success.message")
-	Warning => ("@infobar.warning.fill", "@infobar.warning.border", "@infobar.warning.icon-bg", "@infobar.warning.icon-fg", "@infobar.warning.title", "@infobar.warning.message")
-	Critical => ("@infobar.error.fill", "@infobar.error.border", "@infobar.error.icon-bg", "@infobar.error.icon-fg", "@infobar.error.title", "@infobar.error.message")
-}
-
-progress_tone_token : Look.SemanticTone -> Str
-progress_tone_token = |tone| match tone {
-	Accent => "@progress.fill"
-	Primary => "@text.primary"
-	Secondary => "@text.secondary"
-	Positive => "@text.success"
-	Warning => "@text.warning"
-	Critical => "@text.critical"
-}
-
-progress_ring_arc : F32, F32, F32 -> Str
-progress_ring_arc = |size, radius, fraction| {
-	c = size.to_f64() / 2.0
-	r = radius.to_f64()
-	start = "M ${c.to_str()} ${(c - r).to_str()}"
-	arc = |large, x, y| "A ${r.to_str()} ${r.to_str()} 0 ${large} 1 ${x.to_str()} ${y.to_str()}"
-	if fraction <= 0.0 {
-		""
-	} else if fraction >= 1.0 {
-		"${start} ${arc("1", c, c + r)} ${arc("1", c, c - r)}"
-	} else {
-		radians = fraction.to_f64() * F64.tau
-		"${start} ${arc(if (fraction > 0.5) "1" else "0", c + r * radians.sin(), c - r * radians.cos())}"
+	IconAdornment(ic) => match ic {
+		NoIcon => Err(Empty)
+		IconGlyph(glyph) =>
+			Ok(
+				tea_text(
+					UiAttrs.glyph_to_str(glyph),
+					{
+						layout: UiAttrs.adornment_affix_layout(is_leading),
+						style: UiAttrs.adornment_glyph_paint,
+						a11y: Primitive.A11y.{ hidden: Bool.True },
+					},
+				),
+			)
+		IconAsset(asset_path) =>
+			if asset_path.is_empty() {
+				Err(Empty)
+			} else {
+				Ok(
+					tea_box(
+						{
+							layout: UiAttrs.adornment_affix_layout(is_leading),
+							extra_attrs: [attr("command-icon", asset_path)],
+						},
+						[],
+					),
+				)
+			}
 	}
 }
 
-I32Domain : { min : I32, max : I32, step : I32 }
-
-normalize_i32_domain : { min : I32, max : I32 }, I32 -> I32Domain
-normalize_i32_domain = |{ min, max }, raw_step| {
-	step = raw_step.max(1)
-	if max <= min {
-		{ min, max: min + step, step }
-	} else {
-		{ min, max, step }
-	}
-}
-
-i32_from_frac : F64, I32Domain -> I32
-i32_from_frac = |frac, domain| {
-	clamped = frac.max(0.0).min(1.0)
-	span = (domain.max - domain.min).to_f64()
-	steps = (clamped * span / domain.step.to_f64()).round_to_i64_try() ?? 0
-	(domain.min.to_i64() + steps * domain.step.to_i64()).max(domain.min.to_i64()).min(domain.max.to_i64()).to_i32_wrap()
-}
-
-I64Domain : { min : I64, max : I64, step : I64 }
-
-normalize_i64_domain : { min : I64, max : I64 }, I64 -> I64Domain
-normalize_i64_domain = |{ min, max }, raw_step| {
-	step = raw_step.max(1)
-	if max <= min {
-		{ min, max: min + step, step }
-	} else {
-		{ min, max, step }
-	}
-}
-
-apply_i64_range : { low : I64, high : I64 }, I64, I64Domain -> Look.RangeValue
-apply_i64_range = |{ low, high }, picked, domain| {
-	v = picked.max(domain.min).min(domain.max)
-	if (v - low).abs() <= (v - high).abs() {
-		Look.RangeValue.{ low: v.min(high), high }
-	} else {
-		Look.RangeValue.{ low, high: v.max(low) }
-	}
-}
-
-step_i64_range : { low : I64, high : I64 }, [StepSmall(I64), StepLarge(I64), StepHome, StepEnd], I64, I64, I64Domain -> Look.RangeValue
-step_i64_range = |{ low, high }, dir, step, large, domain| match dir {
-	StepSmall(s) => Look.RangeValue.{ low: (low + s * step).max(domain.min).min(high), high }
-	StepLarge(s) => Look.RangeValue.{ low, high: (high + s * large).max(low).min(domain.max) }
-	StepHome => Look.RangeValue.{ low: domain.min, high }
-	StepEnd => Look.RangeValue.{ low, high: domain.max }
-}
-
-apply_f64_range : Look.RangeF64, F64 -> Look.RangeF64
-apply_f64_range = |{ low, high }, v|
-	if (v - low).abs() <= (v - high).abs() {
-		{ low: v.min(high), high }
-	} else {
-		{ low, high: v.max(low) }
-	}
-
-step_f64_range : Look.RangeF64, [StepSmall(I64), StepLarge(I64), StepHome, StepEnd], F64, F64, F64, F64 -> Look.RangeF64
-step_f64_range = |{ low, high }, dir, step_v, large, min_v, max_v| match dir {
-	StepSmall(s) => { low: (low + s.to_f64() * step_v).max(min_v).min(high), high }
-	StepLarge(s) => { low, high: (high + s.to_f64() * large).max(low).min(max_v) }
-	StepHome => { low: min_v, high }
-	StepEnd => { low, high: max_v }
+tea_feedback_text : Str, Look.Feedback, Str, Bool -> TeaUi.View(msg)
+tea_feedback_text = |label, feedback, a11y_id, grow| {
+	announce_in = FluentControls.validation_announcement_input(label, feedback)
+	announce_str = FluentLayout.encode_a11y_announce(
+		FluentLayout.step_announcement_tracker(FluentLayout.initial_announcement_tracker, announce_in).current,
+	)
+	layout =
+		if grow {
+			UiAttrs.feedback_layout
+		} else {
+			Primitive.Layout.{ layout_margin: Primitive.Edges.{ top: 4.0, right: 0.0, bottom: 0.0, left: 0.0 } }
+		}
+	tea_text(
+		UiAttrs.feedback_message(feedback),
+		{
+			layout,
+			style: UiAttrs.feedback_text_paint(feedback),
+			a11y: Primitive.A11y.{
+				id: a11y_id,
+				role: Role(UiAttrs.feedback_a11y_role(feedback)),
+				live: UiAttrs.feedback_a11y_live(feedback),
+			},
+			extra_attrs: [] |> UiAttrs.add_non_empty(attr, "a11y-announce", announce_str),
+		},
+	)
 }
 
 tea_range_slider_view : {
 	label : Str,
-	low_pct : F64,
-	high_pct : F64,
+	low_frac : F64,
+	high_frac : F64,
 	low_now : Str,
 	high_now : Str,
 	low_text : Str,
 	high_text : Str,
 	min_text : Str,
 	max_text : Str,
-	step_text : Str,
+	step_f64 : F64,
 	bins : List(U32),
-	ticks : Look.TickPlacement,
-	tick_count : U64,
-	show_value_tooltip : Bool,
+	ticks : TeaUi.TickPlacement,
+	tick_path : Str,
 	enabled : Bool,
 	reference : Str,
 	on_live : [Ignored, Handled(F64 -> msg)],
 	on_commit : [Ignored, Handled(F64 -> msg)],
-	on_step : [Ignored, Handled([StepSmall(I64), StepLarge(I64), StepHome, StepEnd] -> msg)],
+	on_thumb_key : [Ignored, Handled((UiAttrs.SliderThumb, Primitive.KeyEvent -> Try(msg, [Ignored])))],
+	on_thumb_a11y : [Ignored, Handled((UiAttrs.SliderThumb, Primitive.A11yActionEvent -> Try(msg, [Ignored])))],
 } -> TeaUi.View(msg)
 tea_range_slider_view = |cfg| {
-	active_w_pct = (cfg.high_pct - cfg.low_pct).max(0.0).min(100.0)
-	make_thumb = |pct, role_name, val_now, val_text| TeaRuntime.elem({
-		tag: "prim-box",
-		key: NoKey,
-		attrs: [
-			attr("layout-dir", "stack"),
-			attr("layout-align", "center"),
-			attr("layout-justify", "center"),
-			attr("layout-pos", "absolute"),
-			attr("layout-inset", "6,,,${pct.to_str()}%"),
-			attr("layout-margin", "0,0,0,-10"),
-			attr("layout-w", "20"),
-			attr("layout-h", "20"),
-			attr("fill", "@slider.thumb.fill"),
-			attr("border-color", "@slider.thumb.border"),
-			attr("border-width", "1"),
-			attr("radius", "10"),
-			attr("a11y-role", "slider"),
-			attr("a11y-name", role_name),
-			attr("a11y-value-now", val_now),
-			attr("a11y-value-min", cfg.min_text),
-			attr("a11y-value-max", cfg.max_text),
-			attr("a11y-value-text", val_text),
-		],
-		props: [],
-		listeners: [],
-		focus_name: Unnamed,
-		children: [
-			TeaRuntime.elem({
-				tag: "prim-box",
-				key: NoKey,
-				attrs: [
-					attr("layout-w", "10"),
-					attr("layout-h", "10"),
-					attr("fill", if (cfg.enabled) "@slider.thumb.inner" else "@slider.disabled.fill"),
-					attr("radius", "5"),
-				],
-				props: [],
-				listeners: [],
-				focus_name: Unnamed,
-				children: [],
-			}),
-		],
-	})
-	var $track_listeners = []
-	if cfg.enabled {
-		match cfg.on_live {
-			Ignored => {}
-			Handled(fn) => {
-				$track_listeners = $track_listeners
-					.append({
-						event: "pointer-down",
-						kind: 1,
-						policies: 0,
-						handler: Filter(
-							|raw| match Primitive.decode_pointer(raw) {
-								Ok(ptr) if ptr.button == 0 => Ok(fn(ptr.x_frac))
-								_ => Err(Ignore)
-							},
-						),
-					})
-					.append({
-						event: "pointer-move",
-						kind: 1,
-						policies: 0,
-						handler: Filter(
-							|raw| match Primitive.decode_pointer(raw) {
-								Ok(ptr) if ptr.button == 0 => Ok(fn(ptr.x_frac))
-								_ => Err(Ignore)
-							},
-						),
-					})
-			}
+	low_pct = (cfg.low_frac * 100.0).max(0.0).min(100.0)
+	high_pct = (cfg.high_frac * 100.0).max(low_pct).min(100.0)
+	active_w_pct = (high_pct - low_pct).max(0.0)
+	dot_scale = if (cfg.enabled) "0.86" else "1.167"
+	make_thumb = |thumb, pct, val_now, val_min, val_max, val_text| {
+		prefix = match thumb {
+			LowThumb => "Minimum"
+			HighThumb => "Maximum"
 		}
-		match cfg.on_commit {
+		thumb_name = if (cfg.label.is_empty()) prefix else "${prefix} ${cfg.label}"
+		var $thumb_listeners = [
+			{ event: "focus-change", kind: 1, policies: 0, handler: Filter(|_| Err(Ignore)) },
+		]
+		match cfg.on_thumb_key {
 			Ignored => {}
 			Handled(fn) => {
-				$track_listeners = $track_listeners.append({
-					event: "pointer-up",
-					kind: 1,
-					policies: 0,
-					handler: Filter(
-						|raw| match Primitive.decode_pointer(raw) {
-							Ok(ptr) if ptr.button == 0 => Ok(fn(ptr.x_frac))
-							_ => Err(Ignore)
-						},
-					),
-				})
-			}
-		}
-	}
-	var $root_listeners = []
-	if cfg.enabled {
-		match cfg.on_step {
-			Ignored => {}
-			Handled(fn) => {
-				$root_listeners = $root_listeners.append({
+				$thumb_listeners = $thumb_listeners.append({
 					event: "key-down",
 					kind: 1,
 					policies: 0,
 					handler: Filter(
-						|raw| match Primitive.decode_key(raw) {
-							Ok({ key: "ArrowLeft", .. }) | Ok({ key: "ArrowDown", .. }) => Ok(fn(StepSmall(-1)))
-							Ok({ key: "ArrowRight", .. }) | Ok({ key: "ArrowUp", .. }) => Ok(fn(StepSmall(1)))
-							Ok({ key: "PageDown", .. }) => Ok(fn(StepLarge(-1)))
-							Ok({ key: "PageUp", .. }) => Ok(fn(StepLarge(1)))
-							Ok({ key: "Home", .. }) => Ok(fn(StepHome))
-							Ok({ key: "End", .. }) => Ok(fn(StepEnd))
-							_ => Err(Ignore)
+						|raw| {
+							if !cfg.enabled {
+								return Err(Ignore)
+							}
+							match Primitive.decode_key(raw) {
+								Ok(key_ev) => match fn(thumb, key_ev) {
+									Ok(m) => Ok(m)
+									Err(_) => Err(Ignore)
+								}
+								Err(_) => Err(Ignore)
+							}
 						},
 					),
 				})
 			}
 		}
-	}
-	track = TeaRuntime.elem({
-		tag: "prim-box",
-		key: NoKey,
-		attrs: [
-			attr("layout-dir", "stack"),
-			attr("layout-w", "100%"),
-			attr("layout-h", "32"),
-			attr("border-color", "@subtle.transparent"),
-			attr("focus-border-color", "@stroke.focus.outer"),
-			attr("border-width", "1"),
-			attr("radius", "4"),
-			attr("cursor", if (cfg.enabled) "ew-resize" else "default"),
-			attr("capture-pointer", "on-press"),
-		],
-		props: [],
-		listeners: $track_listeners,
-		focus_name: Unnamed,
-		children: [
-			TeaRuntime.elem({
-				tag: "prim-box",
-				key: NoKey,
-				attrs: [
-					attr("layout-pos", "absolute"),
-					attr("layout-inset", "14,0,,0"),
-					attr("layout-h", "4"),
-					attr("fill", if (cfg.enabled) "@slider.track" else "@slider.disabled.track"),
-					attr("radius", "2"),
-				],
-				props: [],
-				listeners: [],
-				focus_name: Unnamed,
-				children: [],
-			}),
-			TeaRuntime.elem({
-				tag: "prim-box",
-				key: NoKey,
-				attrs: [
-					attr("layout-dir", "stack"),
-					attr("layout-pos", "absolute"),
-					attr("layout-inset", "0,9,0,9"),
-				],
-				props: [],
-				listeners: [],
-				focus_name: Unnamed,
-				children: [
-					TeaRuntime.elem({
-						tag: "prim-box",
-						key: NoKey,
-						attrs: [
-							attr("layout-pos", "absolute"),
-							attr("layout-inset", "14,,,${cfg.low_pct.to_str()}%"),
-							attr("layout-w", "${active_w_pct.to_str()}%"),
-							attr("layout-h", "4"),
-							attr("fill", if (cfg.enabled) "@slider.fill" else "@slider.disabled.fill"),
-							attr("radius", "2"),
-						],
-						props: [],
-						listeners: [],
-						focus_name: Unnamed,
-						children: [],
-					}),
-					make_thumb(cfg.low_pct, if (cfg.label.is_empty()) "Low" else "${cfg.label} minimum", cfg.low_now, cfg.low_text),
-					make_thumb(cfg.high_pct, if (cfg.label.is_empty()) "High" else "${cfg.label} maximum", cfg.high_now, cfg.high_text),
-				],
-			}),
-		],
-	})
-	var $kids = []
-	if !cfg.label.is_empty() or cfg.show_value_tooltip {
-		header_text =
-			if !cfg.label.is_empty() and cfg.show_value_tooltip {
-				"${cfg.label}: ${cfg.low_text} – ${cfg.high_text}"
-			} else if !cfg.label.is_empty() {
-				cfg.label
-			} else {
-				"${cfg.low_text} – ${cfg.high_text}"
+		match cfg.on_thumb_a11y {
+			Ignored => {}
+			Handled(fn) => {
+				$thumb_listeners = $thumb_listeners.append({
+					event: "a11y-action",
+					kind: 1,
+					policies: 0,
+					handler: Filter(
+						|raw| {
+							if !cfg.enabled {
+								return Err(Ignore)
+							}
+							match Primitive.decode_a11y_action(raw) {
+								Ok(act) => match fn(thumb, act) {
+									Ok(m) => Ok(m)
+									Err(_) => Err(Ignore)
+								}
+								Err(_) => Err(Ignore)
+							}
+						},
+					),
+				})
 			}
+		}
+		inner_dot = tea_shape({
+			layout: Primitive.Layout.{ w: Px(12.0), h: Px(12.0) },
+			shape: UiAttrs.slider_thumb_dot_paint,
+			extra_attrs: [
+				attr("state-inherit", "parent"),
+				attr("scale", dot_scale),
+			],
+		})
+		tea_box(
+			{
+				layout: UiAttrs.slider_thumb_layout,
+				paint: UiAttrs.slider_thumb_paint,
+				a11y: Primitive.A11y.{
+					role: Role(Slider),
+					value_step: Val(cfg.step_f64),
+				},
+				extra_attrs: [
+					attr("layout-inset", "0,,,${pct.to_str()}%"),
+					attr("cursor", if (cfg.enabled) "ew-resize" else "default"),
+					attr("a11y-name", thumb_name),
+					attr("a11y-value-now", val_now),
+					attr("a11y-value-min", val_min),
+					attr("a11y-value-max", val_max),
+					attr("a11y-value-text", val_text),
+				]
+					|> UiAttrs.add_if(attr, cfg.enabled, "focusable", "true")
+					|> UiAttrs.add_if(attr, !cfg.enabled, "a11y-disabled", "true")
+					|> UiAttrs.add_if(attr, cfg.enabled, "a11y-actions", "focus,set-value,increment,decrement"),
+				listeners: $thumb_listeners,
+			},
+			[inner_dot],
+		)
+	}
+	var $track_listeners = []
+	match cfg.on_live {
+		Ignored => {}
+		Handled(fn) => {
+			$track_listeners = $track_listeners
+				.append({
+					event: "pointer-down",
+					kind: 1,
+					policies: 0,
+					handler: Filter(
+						|raw| {
+							if !cfg.enabled {
+								return Err(Ignore)
+							}
+							match Primitive.decode_pointer(raw) {
+								Ok(ptr) if ptr.button == 0 => Ok(fn(ptr.x_frac))
+								_ => Err(Ignore)
+							}
+						},
+					),
+				})
+				.append({
+					event: "pointer-move",
+					kind: 1,
+					policies: 0,
+					handler: Filter(
+						|raw| {
+							if !cfg.enabled {
+								return Err(Ignore)
+							}
+							match Primitive.decode_pointer(raw) {
+								Ok(ptr) if ptr.button == 0 => Ok(fn(ptr.x_frac))
+								_ => Err(Ignore)
+							}
+						},
+					),
+				})
+		}
+	}
+	match cfg.on_commit {
+		Ignored => {}
+		Handled(fn) => {
+			$track_listeners = $track_listeners.append({
+				event: "pointer-up",
+				kind: 1,
+				policies: 0,
+				handler: Filter(
+					|raw| {
+						if !cfg.enabled {
+							return Err(Ignore)
+						}
+						match Primitive.decode_pointer(raw) {
+							Ok(ptr) if ptr.button == 0 => Ok(fn(ptr.x_frac))
+							_ => Err(Ignore)
+						}
+					},
+				),
+			})
+		}
+	}
+	var $track_kids = [
+		tea_box(
+			{
+				layout: UiAttrs.slider_rail_layout,
+				paint: UiAttrs.slider_rail_paint,
+				extra_attrs: [attr("state-inherit", "parent")],
+			},
+			[],
+		),
+	]
+	if cfg.ticks != NoTicks and !cfg.tick_path.is_empty() {
+		tick_row = |top_dip, token| tea_shape({
+			layout: Primitive.Layout.{
+				pos: Absolute,
+				inset: Primitive.Insets.{ top: Px(top_dip), right: Px(9.0), left: Px(9.0) },
+				h: Px(4.0),
+			},
+			shape: Primitive.ShapePaint.{
+				kind: Path(cfg.tick_path),
+				stroke_token: token,
+				stroke_width: 1.0,
+			},
+			a11y: Primitive.A11y.{ hidden: Bool.True },
+			extra_attrs: [attr("pick", "none")],
+		})
+		match cfg.ticks {
+			NoTicks => {}
+			TopLeft => {
+				$track_kids = $track_kids.append(tick_row(6.0, "@control.strong.default"))
+			}
+			BottomRight => {
+				$track_kids = $track_kids.append(tick_row(22.0, "@control.strong.default"))
+			}
+			Inline => {
+				$track_kids = $track_kids.append(tick_row(14.0, "@field.focused.fill"))
+			}
+			Outside => {
+				$track_kids = $track_kids.append(
+					tea_box(
+						{
+							layout: Primitive.Layout.{ pos: Absolute, inset: Primitive.Insets.{ top: Px(0.0), right: Px(0.0), bottom: Px(0.0), left: Px(0.0) } },
+							a11y: Primitive.A11y.{ hidden: Bool.True },
+						},
+						[tick_row(6.0, "@control.strong.default"), tick_row(22.0, "@control.strong.default")],
+					),
+				)
+			}
+		}
+	}
+	$track_kids = $track_kids.append(
+		tea_box(
+			{
+				layout: UiAttrs.slider_travel_layout,
+				extra_attrs: [attr("state-inherit", "parent")],
+			},
+			[
+				tea_box(
+					{
+						layout: Primitive.Layout.{ pos: Absolute, h: Px(4.0) },
+						paint: { ..UiAttrs.slider_fill_paint, radius: 0.0 },
+						extra_attrs: [
+							attr("state-inherit", "parent"),
+							attr("layout-inset", "14,,,${low_pct.to_str()}%"),
+							attr("layout-w", "${active_w_pct.to_str()}%"),
+						],
+					},
+					[],
+				),
+				make_thumb(LowThumb, low_pct, cfg.low_now, cfg.min_text, cfg.high_now, cfg.low_text),
+				make_thumb(HighThumb, high_pct, cfg.high_now, cfg.low_now, cfg.max_text, cfg.high_text),
+			],
+		),
+	)
+	track = tea_box(
+		{
+			layout: UiAttrs.slider_track_layout,
+			extra_attrs: [
+				attr("capture-pointer", "on-press"),
+				attr("state-inherit", "parent"),
+				attr("cursor", if (cfg.enabled) "pointer" else "default"),
+			],
+			listeners: $track_listeners,
+		},
+		$track_kids,
+	)
+	var $kids = []
+	if !cfg.label.is_empty() {
 		$kids = $kids.append(
-			TeaRuntime.elem({
-				tag: "prim-text",
-				key: NoKey,
-				attrs: [attr("text-style", "body"), attr("color", if (cfg.enabled) "@text.primary" else "@text.disabled")],
-				props: [],
-				listeners: [],
-				focus_name: Unnamed,
-				children: [TeaRuntime.text(header_text)],
-			}),
+			tea_text(
+				cfg.label,
+				{
+					layout: UiAttrs.field_label_layout,
+					style: UiAttrs.control_label_text_paint,
+				},
+			),
 		)
 	}
 	if !cfg.bins.is_empty() {
-		max_bin = cfg.bins.fold(1.U32, |m, b| if (b > m) b else m)
-		var $bars = List.with_capacity(cfg.bins.len())
+		count = cfg.bins.len()
+		max_bin = cfg.bins.fold(0.U32, U32.max).to_f32()
+		active_tok = if (cfg.enabled) "@slider.fill" else "@slider.disabled.fill"
+		muted_tok = "@slider.disabled.track"
+		var $bars = List.with_capacity(count)
+		var $idx = 0.U64
 		for bin in cfg.bins {
-			bar_h = (((bin.to_f64() / max_bin.to_f64()) * 16.0).round_to_i64_try() ?? 2).max(2).to_str()
+			pct = if (bin == 0 or max_bin <= 0.0) 0.0 else (bin.to_f32() / max_bin * 100.0).max(8.0)
+			center = ($idx.to_f64() + 0.5) / count.to_f64()
+			in_range = center >= cfg.low_frac and center <= cfg.high_frac
 			$bars = $bars.append(
-				TeaRuntime.elem({
-					tag: "prim-box",
-					key: NoKey,
-					attrs: [attr("layout-grow", "1"), attr("layout-h", bar_h), attr("fill", "@slider.track"), attr("radius", "1")],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [],
-				}),
+				tea_box(
+					{
+						layout: Primitive.Layout.{ grow: 1.0, shrink: 1.0 },
+						paint: Primitive.Paint.{ fill_token: if (in_range) active_tok else muted_tok, radius: 2.0 },
+						extra_attrs: [attr("layout-h", "${pct.to_str()}%")],
+					},
+					[],
+				),
 			)
+			$idx = $idx + 1
 		}
 		$kids = $kids.append(
-			TeaRuntime.elem({
-				tag: "prim-box",
-				key: NoKey,
-				attrs: [attr("layout-dir", "row"), attr("layout-align", "end"), attr("layout-gap", "2"), attr("layout-w", "100%"), attr("layout-h", "18")],
-				props: [],
-				listeners: [],
-				focus_name: Unnamed,
-				children: $bars,
-			}),
+			tea_box(
+				{
+					layout: Primitive.Layout.{
+						dir: Row,
+						gap: 2.0,
+						align: End,
+						layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 4.0, left: 0.0 },
+						w: Pct(100.0),
+						h: Px(44.0),
+					},
+					a11y: Primitive.A11y.{ hidden: Bool.True },
+				},
+				$bars,
+			),
 		)
 	}
 	$kids = $kids.append(track)
-	if cfg.ticks != NoTicks and cfg.tick_count > 0 {
-		tick_total = cfg.tick_count.min(24)
-		var $ticks = []
-		var $ti = 0.U64
-		while $ti <= tick_total {
-			$ticks = $ticks.append(
-				TeaRuntime.elem({
-					tag: "prim-box",
-					key: NoKey,
-					attrs: [attr("layout-w", "1"), attr("layout-h", "4"), attr("fill", "@text.tertiary")],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [],
-				}),
-			)
-			$ti = $ti + 1
-		}
-		$kids = $kids.append(
-			TeaRuntime.elem({
-				tag: "prim-box",
-				key: NoKey,
-				attrs: [attr("layout-dir", "row"), attr("layout-justify", "space-between"), attr("layout-pad", "0,9,0,9"), attr("layout-w", "100%")],
-				props: [],
-				listeners: [],
-				focus_name: Unnamed,
-				children: $ticks,
-			}),
-		)
-	}
-	var $root_attrs = [
-		attr("spec-kind", "range-slider"),
-		attr("layout-dir", "column"),
-		attr("layout-gap", "4"),
-		attr("layout-w", "100%"),
-		attr("focusable", Look.bool_word(cfg.enabled)),
-		attr("a11y-role", "group"),
-		attr("a11y-value-min", cfg.min_text),
-		attr("a11y-value-max", cfg.max_text),
-		attr("a11y-value-step", cfg.step_text),
-		attr("a11y-value-text", "${cfg.low_text} – ${cfg.high_text}"),
-	]
-	if !cfg.label.is_empty() {
-		$root_attrs = $root_attrs.append(attr("a11y-name", cfg.label))
-	}
-	if !cfg.enabled {
-		$root_attrs = $root_attrs.append(attr("a11y-disabled", "true"))
-	}
-	TeaRuntime.elem({
-		tag: "prim-box",
-		key: NoKey,
-		attrs: $root_attrs,
-		props: [],
-		listeners: $root_listeners,
-		focus_name: if (cfg.reference.is_empty()) Unnamed else Named(cfg.reference),
-		children: $kids,
-	})
+	tea_box(
+		{
+			layout: Primitive.Layout.{ dir: Column, w: Pct(100.0) },
+			a11y: Primitive.A11y.{ role: Role(Group) },
+			extra_attrs: [attr("spec-kind", "range-slider")]
+				|> UiAttrs.add_non_empty(attr, "a11y-name", cfg.label)
+				|> UiAttrs.add_if(attr, !cfg.enabled, "a11y-disabled", "true"),
+			focus_name: if (cfg.reference.is_empty()) Unnamed else Named(cfg.reference),
+		},
+		$kids,
+	)
 }
 
-collection_row_height : Look.Density -> U32
-collection_row_height = |density| match density {
-	Compact => 28
-	Standard => 32
-	Comfortable => 40
-}
-
-encode_column_tracks : List(Look.WinColumn), Bool -> Str
-encode_column_tracks = |columns, is_tree_grid| {
-	if columns.is_empty() {
-		return "minmax(0,1fr)"
-	}
-	var $tracks = List.with_capacity(columns.len())
-	var $idx = 0.U64
-	for col in columns {
-		floor_dip = if (is_tree_grid and $idx == 0) 100.0.F32 else 20.0.F32
-		min_w = col.min_width.max(20).to_f32().max(floor_dip)
-		track = match col.width {
-			Fixed(dip) => Px(dip.to_f32().max(min_w))
-			Auto => MinMax(MinPx(min_w.max(80.0)), MaxFr(1.0))
-			FitContent =>
-				if col.max_width > 0 {
-					MinMax(MinPx(min_w), FitContentPx(col.max_width.to_f32().max(min_w)))
-				} else {
-					MinMax(MinPx(min_w), MaxContent)
-				}
-			Fill => MinMax(MinPx(min_w), MaxFr(1.0))
-			Weighted(w) => MinMax(MinPx(min_w), MaxFr(w.max(1).to_f32()))
-		}
-		$tracks = $tracks.append(track)
-		$idx = $idx + 1
-	}
-	Primitive.encode_grid_tracks($tracks)
-}
-
-columns_min_width : List(Look.WinColumn), Bool -> U32
-columns_min_width = |columns, is_tree_grid| {
-	var $sum = 0.0.F32
-	var $idx = 0.U64
-	for col in columns {
-		floor_dip = if (is_tree_grid and $idx == 0) 100.0.F32 else 20.0.F32
-		min_w = col.min_width.max(20).to_f32().max(floor_dip)
-		col_min = match col.width {
-			Fixed(dip) => dip.to_f32().max(min_w)
-			Auto => min_w.max(80.0)
-			FitContent | Fill | Weighted(_) => min_w
-		}
-		$sum = $sum + col_min
-		$idx = $idx + 1
-	}
-	(($sum.to_f64() + 0.999999).floor_to_i64_try() ?? 0).max(0).to_u32_wrap()
-}
-
-collection_root_attrs : Look.ControlHeight, U32, U32, Bool -> (List(TeaRuntime.Attr), List(TeaRuntime.Attr))
-collection_root_attrs = |height, visible_rows, row_h, has_header| {
-	extra_h = if (has_header) 36 else 0
-	match height {
-		Fill => (
-			[attr("layout-dir", "column"), attr("layout-w", "100%"), attr("layout-grow", "1"), attr("layout-min-w", "0"), attr("layout-min-h", "0")],
-			[attr("layout-grow", "1"), attr("layout-min-h", "0"), attr("layout-w", "100%")],
-		)
-		Fixed(px) => (
-			[attr("layout-dir", "column"), attr("layout-w", "100%"), attr("layout-min-w", "0")],
-			[attr("layout-h", px.max(48).to_str()), attr("layout-w", "100%")],
-		)
-		AutoRows => {
-			h = visible_rows.max(1) * row_h + extra_h + 2
-			(
-				[attr("layout-dir", "column"), attr("layout-w", "100%"), attr("layout-min-w", "0")],
-				[attr("layout-h", h.to_str()), attr("layout-w", "100%")],
-			)
-		}
-	}
-}
-
-tea_column_header_bar : List(Look.WinColumn), Str, U32, Look.ColumnSort, [Ignore, Handle(Str -> msg)], Bool -> TeaRuntime.VNode(msg)
-tea_column_header_bar = |columns, tracks, total_min_w, sort, on_sort, enabled| {
+tea_column_header_bar : List(Look.WinColumn), Str, F32, Look.ColumnSort, [Ignore, Handle(Str -> msg)], Bool -> TeaRuntime.VNode(msg)
+tea_column_header_bar = |columns, tracks, total_min_w, sort, on_sort, _enabled| {
 	var $cells = List.with_capacity(columns.len())
 	var $idx = 0.U64
 	for col in columns {
@@ -6840,8 +6048,8 @@ tea_column_header_bar = |columns, tracks, total_min_w, sort, on_sort, enabled| {
 		(cell_attrs, cell_listeners) = match on_sort {
 			Ignore => ([], [])
 			Handle(fn) => (
-				[attr("cursor", if (enabled) "pointer" else "default"), attr("hover-fill", "@grid.header.hover"), attr("pressed-fill", "@grid.header.pressed")],
-				if (enabled) [{ event: "click", kind: 1, policies: 0, handler: Tap(fn(col_key)) }] else [],
+				[attr("cursor", "pointer"), attr("hover-fill", "@grid.header.hover"), attr("pressed-fill", "@grid.header.pressed")],
+				[{ event: "click", kind: 10, policies: 0, handler: Click(|_| fn(col_key)) }],
 			)
 		}
 		a11y_sort = match sort {
@@ -6850,188 +6058,170 @@ tea_column_header_bar = |columns, tracks, total_min_w, sort, on_sort, enabled| {
 			_ => "none"
 		}
 		glyph = FluentCollections.header_sort_glyph(col_key, sort)
-		align_str = Look.fluent_text_align_word(col.align)
-		num_str = Look.numeral_style_word(col.numerals)
+		align_str = UiAttrs.cell_align_word(col.align)
+		num_str = UiAttrs.cell_numerals_word(col.numerals)
 		var $cell_kids = [
-			TeaRuntime.elem({
-				tag: "prim-text",
-				key: NoKey,
-				attrs: [
-					attr("text-style", "caption-strong"),
-					attr("color", "@grid.header.text"),
-					attr("text-align", align_str),
-					attr("text-numerals", num_str),
-					attr("text-wrap", "ellipsis"),
-					attr(if (col.align == Start) "layout-grow" else "layout-shrink", "1"),
-					attr("layout-min-w", "0"),
-				],
-				props: [],
-				listeners: [],
-				focus_name: Unnamed,
-				children: [TeaRuntime.text(col.heading)],
-			}),
+			tea_text(
+				col.heading,
+				{
+					extra_attrs: [
+						attr("text-style", "caption-strong"),
+						attr("color", "@grid.header.text"),
+						attr("text-align", align_str),
+						attr("text-numerals", num_str),
+						attr("text-wrap", "ellipsis"),
+						attr(if (col.align == Start) "layout-grow" else "layout-shrink", "1"),
+						attr("layout-min-w", "0"),
+					],
+				},
+			),
 		]
 		if !glyph.is_empty() {
 			$cell_kids = $cell_kids.append(
-				TeaRuntime.elem({
-					tag: "prim-box",
-					key: NoKey,
-					attrs: [attr("layout-pad", "0,0,0,4"), attr("layout-shrink", "0")],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [
-						TeaRuntime.elem({
-							tag: "prim-text",
-							key: NoKey,
-							attrs: [attr("font-family", "Segoe Fluent Icons"), attr("font-size", "10"), attr("color", "@grid.header.text"), attr("a11y-hidden", "true")],
-							props: [],
-							listeners: [],
-							focus_name: Unnamed,
-							children: [TeaRuntime.text(glyph)],
-						}),
+				tea_box(
+					{ extra_attrs: [attr("layout-pad", "0,0,0,4"), attr("layout-shrink", "0")] },
+					[
+						tea_text(
+							glyph,
+							{
+								extra_attrs: [
+									attr("font-family", "Segoe Fluent Icons"),
+									attr("font-size", "10"),
+									attr("color", "@grid.header.text"),
+									attr("a11y-hidden", "true"),
+								],
+							},
+						),
 					],
-				}),
+				),
 			)
 		}
 		$cells = $cells.append(
-			TeaRuntime.elem({
-				tag: "prim-box",
-				key: Key(col_key),
-				attrs: [
-					attr("spec-kind", "collection-column-header"),
-					attr("spec-col-key", col_key),
-					attr("layout-dir", "row"),
-					attr("layout-align", "center"),
-					attr("layout-justify", align_str),
-					attr("layout-pad", if (col_idx == 0) "0,8" else "0,4"),
-					attr("layout-h", "100%"),
-					attr("layout-min-w", "0"),
-					attr("clip", "true"),
-					attr("fill", "@grid.header.bg"),
-					attr("a11y-role", "column-header"),
-					attr("a11y-name", col.heading),
-					attr("a11y-col-index", col_idx.to_str()),
-					attr("a11y-sort", a11y_sort),
-				].concat(cell_attrs),
-				props: [],
-				listeners: cell_listeners,
-				focus_name: Unnamed,
-				children: $cell_kids,
-			}),
+			tea_box(
+				{
+					key: Key(col_key),
+					extra_attrs: [
+						attr("spec-kind", "collection-column-header"),
+						attr("spec-col-key", col_key),
+						attr("layout-dir", "row"),
+						attr("layout-align", "center"),
+						attr("layout-justify", align_str),
+						attr("layout-pad", UiAttrs.collection_header_pad(col_idx, columns.len())),
+						attr("layout-h", "100%"),
+						attr("layout-min-w", "0"),
+						attr("clip", "true"),
+						attr("fill", "@grid.header.bg"),
+						attr("a11y-role", "column-header"),
+						attr("a11y-name", col.heading),
+						attr("a11y-col-index", col_idx.to_str()),
+						attr("a11y-sort", a11y_sort),
+					].concat(cell_attrs),
+					listeners: cell_listeners,
+				},
+				$cell_kids,
+			),
 		)
 		$idx = $idx + 1
 	}
-	TeaRuntime.elem({
-		tag: "prim-box",
-		key: NoKey,
-		attrs: [
-			attr("layout-display", "grid"),
-			attr("layout-grid-tracks", tracks),
-			attr("layout-h", "36"),
-			attr("layout-w", "100%"),
-			attr("layout-min-w", total_min_w.to_str()),
-			attr("layout-sticky", "top"),
-			attr("fill", "@grid.header.bg"),
-			attr("border-color", "@grid.line"),
-			attr("border-width", "0,0,1,0"),
-			attr("a11y-role", "header"),
-		],
-		props: [],
-		listeners: [],
-		focus_name: Unnamed,
-		children: $cells,
-	})
-}
-
-tea_cell_font_attrs : FluentCollections.CellFont -> List(TeaRuntime.Attr)
-tea_cell_font_attrs = |font| match font {
-	Default => [attr("text-style", "body")]
-	Monospace => [attr("text-style", "monospace")]
-	PackagedFont(pf) => {
-		var $attrs = [attr("text-style", "body")]
-		if !pf.asset.is_empty() {
-			$attrs = $attrs.append(attr("font-asset", pf.asset))
-		}
-		if !pf.family.is_empty() {
-			$attrs = $attrs.append(attr("font-family", pf.family))
-		}
-		if pf.size_scale_pct != 100 {
-			$attrs = $attrs.append(attr("font-size-scale", FluentLayout.format_size_scale_pct(pf.size_scale_pct)))
-		}
-		match pf.face {
-			Regular => $attrs
-			Bold => $attrs.append(attr("font-weight", "700"))
-			Italic => $attrs.append(attr("text-italic", "true"))
-			BoldItalic => $attrs.append(attr("font-weight", "700")).append(attr("text-italic", "true"))
-		}
-	}
+	tea_box(
+		{
+			extra_attrs: [
+				attr("layout-display", "grid"),
+				attr("layout-grid-tracks", tracks),
+				attr("layout-h", UiAttrs.collection_header_height.to_str()),
+				attr("layout-w", "100%"),
+				attr("layout-min-w", total_min_w.to_str()),
+				attr("layout-sticky", "top"),
+				attr("fill", "@grid.header.bg"),
+				attr("border-color", "@grid.line"),
+				attr("border-width", "0,0,1,0"),
+				attr("a11y-role", "header"),
+			],
+		},
+		$cells,
+	)
 }
 
 tea_render_styled_cell : FluentCollections.ListCell, [Start, Center, End], [Proportional, Tabular], FluentCollections.CellFont -> TeaRuntime.VNode(msg)
 tea_render_styled_cell = |cell, align, numerals, font| {
-	align_str = Look.fluent_text_align_word(align)
-	num_str = Look.numeral_style_word(numerals)
-	pill_fill = match cell.presentation {
-		Pill => match cell.tone {
-			Positive => "@badge.success.fill"
-			Warning => "@badge.warning.fill"
-			Critical => "@badge.critical.fill"
-			Accent | Primary | Secondary => "@subtle.secondary"
-		}
-		Plain | Heat1 | Heat2 | Heat3 | Heat4 | Heat5 | Heat6 => "#00000000"
+	align_str = UiAttrs.cell_align_word(align)
+	num_str = UiAttrs.cell_numerals_word(numerals)
+	f = match font {
+		Default => Default
+		Monospace => Monospace
+		PackagedFont(pf) => PackagedFont({ asset: pf.asset, family: pf.family, face: pf.face, size_scale_pct: pf.size_scale_pct })
 	}
-	TeaRuntime.elem({
-		tag: "prim-box",
-		key: NoKey,
-		attrs: [attr("layout-dir", "row"), attr("layout-align", "center"), attr("layout-justify", align_str), attr("layout-grow", "1"), attr("layout-min-w", "0")],
-		props: [],
-		listeners: [],
-		focus_name: Unnamed,
-		children: [
-			TeaRuntime.elem({
-				tag: "prim-box",
-				key: NoKey,
-				attrs: [
-					attr("fill", pill_fill),
-					attr("layout-pad", if (cell.presentation == Pill) "2,8" else "0"),
-					attr("radius", if (cell.presentation == Pill) "10" else "0"),
-					attr("layout-min-w", "0"),
+	tea_box(
+		{
+			extra_attrs: [
+				attr("layout-dir", "row"),
+				attr("layout-align", "center"),
+				attr("layout-justify", align_str),
+				attr("layout-grow", "1"),
+				attr("layout-min-w", "0"),
+			],
+		},
+		[
+			tea_box(
+				{
+					extra_attrs: [
+						attr("fill", UiAttrs.cell_pill_fill_token(cell.tone, cell.presentation)),
+						attr("layout-pad", if (cell.presentation == Pill) "2,8" else "0"),
+						attr("radius", if (cell.presentation == Pill) "10" else "0"),
+						attr("layout-min-w", "0"),
+					],
+				},
+				[
+					tea_text(
+						cell.text,
+						{
+							extra_attrs: UiAttrs.cell_font_attrs_with([], attr, f).concat([
+								attr("color", UiAttrs.semantic_text_token(cell.tone)),
+								attr("text-align", align_str),
+								attr("text-numerals", num_str),
+								attr("text-wrap", "ellipsis"),
+								attr("layout-min-w", "0"),
+							]),
+						},
+					),
 				],
+			),
+		],
+	)
+}
+
+tea_optional_icon : Str, Str -> Try(TeaRuntime.VNode(msg), [Empty])
+tea_optional_icon = |icon, margin_str| {
+	margin_attrs = if (margin_str.is_empty()) [] else [attr("layout-margin", margin_str)]
+	if icon.is_empty() {
+		Err(Empty)
+	} else if icon.starts_with("glyph:") {
+		Ok(
+			tea_text(
+				icon.drop_prefix("glyph:"),
+				{
+					extra_attrs: [
+						attr("font-family", "Segoe Fluent Icons"),
+						attr("font-size", "14"),
+						attr("color", "@text.secondary"),
+						attr("a11y-hidden", "true"),
+					].concat(margin_attrs),
+				},
+			),
+		)
+	} else {
+		Ok(
+			TeaRuntime.elem({
+				tag: "prim-image",
+				key: NoKey,
+				attrs: [attr("src", icon), attr("layout-w", "16"), attr("layout-h", "16"), attr("layout-shrink", "0"), attr("a11y-hidden", "true")].concat(margin_attrs),
 				props: [],
 				listeners: [],
 				focus_name: Unnamed,
-				children: [
-					TeaRuntime.elem({
-						tag: "prim-text",
-						key: NoKey,
-						attrs: tea_cell_font_attrs(font).concat([
-							attr("color", semantic_text_color_token(cell.tone)),
-							attr("text-align", align_str),
-							attr("text-numerals", num_str),
-							attr("text-wrap", "ellipsis"),
-							attr("layout-min-w", "0"),
-						]),
-						props: [],
-						listeners: [],
-						focus_name: Unnamed,
-						children: [TeaRuntime.text(cell.text)],
-					}),
-				],
+				children: [],
 			}),
-		],
-	})
-}
-
-tea_cell_bg_token : FluentCollections.CellPresentation -> (Str, Str)
-tea_cell_bg_token = |pres| match pres {
-	Heat1 => ("#0078D414", "0")
-	Heat2 => ("#0078D426", "0")
-	Heat3 => ("#0078D43D", "0")
-	Heat4 => ("#0078D459", "0")
-	Heat5 => ("#0078D475", "0")
-	Heat6 => ("#0078D494", "0")
-	Plain | Pill => ("#00000000", "0,0,1,0")
+		)
+	}
 }
 
 tea_resolve_cell_font : [Inherit, Default, Monospace, PackagedFont(Look.WinPackagedFontProps)], FluentCollections.CellFont -> FluentCollections.CellFont
@@ -7053,71 +6243,49 @@ tea_list_row_cells = |columns, table_font, cells, icon, is_sel, is_table| {
 		var $kids = []
 		if c_idx == 0 {
 			$kids = $kids.append(
-				TeaRuntime.elem({
-					tag: "prim-box",
-					key: NoKey,
-					attrs: [
-						attr("layout-w", "3"),
-						attr("layout-h", "16"),
-						attr("radius", "1.5"),
-						attr("layout-shrink", "0"),
-						attr("fill", if (is_sel) "@accent.default" else "#00000000"),
-					],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [],
-				}),
+				tea_box(
+					{
+						extra_attrs: [
+							attr("layout-w", "3"),
+							attr("layout-h", "16"),
+							attr("layout-margin", "0,6,0,0"),
+							attr("radius", "1.5"),
+							attr("layout-shrink", "0"),
+							attr("fill", if (is_sel) "@accent.default" else "#00000000"),
+						],
+					},
+					[],
+				),
 			)
-			if !icon.is_empty() {
-				$kids = $kids.append(
-					TeaRuntime.elem({
-						tag: "prim-text",
-						key: NoKey,
-						attrs: [attr("font-family", "Segoe Fluent Icons"), attr("font-size", "14"), attr("color", "@text.secondary"), attr("layout-shrink", "0"), attr("a11y-hidden", "true")],
-						props: [],
-						listeners: [],
-						focus_name: Unnamed,
-						children: [TeaRuntime.text(icon)],
-					}),
-				)
+			match tea_optional_icon(icon, "0,6,0,0") {
+				Ok(ic_node) => {
+					$kids = $kids.append(ic_node)
+				}
+				Err(_) => {}
 			}
 		}
 		$kids = $kids.append(tea_render_styled_cell(cell, col.align, col.numerals, tea_resolve_cell_font(col.font, table_font)))
-		(bg_tok, bw) = tea_cell_bg_token(cell.presentation)
 		var $attrs = [
 			attr("layout-dir", "row"),
 			attr("layout-align", "center"),
-			attr("layout-pad", if (c_idx == 0) "0,8,0,4" else "0,4"),
-			attr("layout-gap", "6"),
+			attr("layout-pad", UiAttrs.collection_cell_pad(c_idx, col_list.len())),
 			attr("layout-w", "100%"),
 			attr("layout-h", "100%"),
 			attr("layout-min-w", "0"),
 			attr("clip", "true"),
-			attr("fill", bg_tok),
+			attr("fill", UiAttrs.cell_bg_fill_token(cell.presentation)),
 			attr("border-color", "@grid.line"),
-			attr("border-width", bw),
+			attr("border-width", if (UiAttrs.is_heat_presentation(cell.presentation)) "0" else "0,0,1,0"),
 		]
-		if !cell.tooltip.is_empty() {
-			$attrs = $attrs.append(attr("tooltip", cell.tooltip)).append(attr("a11y-description", cell.tooltip))
-		}
+			|> UiAttrs.add_non_empty(attr, "tooltip", cell.tooltip)
+			|> UiAttrs.add_non_empty(attr, "a11y-description", cell.tooltip)
 		if is_table {
 			$attrs = $attrs
 				.append(attr("a11y-role", "cell"))
 				.append(attr("a11y-col-index", c_idx.to_str()))
 				.append(attr("a11y-value-text", cell.text))
 		}
-		$out = $out.append(
-			TeaRuntime.elem({
-				tag: "prim-box",
-				key: NoKey,
-				attrs: $attrs,
-				props: [],
-				listeners: [],
-				focus_name: Unnamed,
-				children: $kids,
-			}),
-		)
+		$out = $out.append(tea_box({ extra_attrs: $attrs }, $kids))
 		$idx = $idx + 1
 	}
 	$out
@@ -7135,153 +6303,113 @@ tea_tree_grid_cells = |columns, table_font, vrow, node, is_sel, chev_listeners| 
 		if c_idx == 0 {
 			$kids = $kids
 				.append(
-					TeaRuntime.elem({
-						tag: "prim-box",
-						key: NoKey,
-						attrs: [
-							attr("layout-w", "3"),
-							attr("layout-h", "16"),
-							attr("radius", "1.5"),
-							attr("layout-shrink", "0"),
-							attr("fill", if (is_sel) "@accent.default" else "#00000000"),
-						],
-						props: [],
-						listeners: [],
-						focus_name: Unnamed,
-						children: [],
-					}),
+					tea_box(
+						{
+							extra_attrs: [
+								attr("layout-w", "3"),
+								attr("layout-h", "16"),
+								attr("radius", "1.5"),
+								attr("layout-shrink", "0"),
+								attr("fill", if (is_sel) "@accent.default" else "#00000000"),
+							],
+						},
+						[],
+					),
 				)
-				.append(
-					TeaRuntime.elem({
-						tag: "prim-box",
-						key: NoKey,
-						attrs: [attr("layout-w", (vrow.depth * 16).to_str()), attr("layout-shrink", "0")],
-						props: [],
-						listeners: [],
-						focus_name: Unnamed,
-						children: [],
-					}),
-				)
+				.append(tea_box({ extra_attrs: [attr("layout-w", (vrow.depth * 16).to_str()), attr("layout-shrink", "0")] }, []))
 			if vrow.has_children {
 				$kids = $kids.append(
-					TeaRuntime.elem({
-						tag: "prim-box",
-						key: NoKey,
-						attrs: [
-							attr("layout-w", "22"),
-							attr("layout-h", "22"),
-							attr("layout-align", "center"),
-							attr("layout-justify", "center"),
-							attr("layout-shrink", "0"),
-							attr("radius", "4"),
-							attr("hover-fill", "@subtle.secondary"),
-							attr("cursor", "pointer"),
-							attr("a11y-hidden", "true"),
+					tea_box(
+						{
+							extra_attrs: [
+								attr("layout-w", "22"),
+								attr("layout-h", "22"),
+								attr("layout-align", "center"),
+								attr("layout-justify", "center"),
+								attr("layout-shrink", "0"),
+								attr("radius", "4"),
+								attr("hover-fill", "@subtle.secondary"),
+								attr("cursor", "pointer"),
+								attr("a11y-hidden", "true"),
+							],
+							listeners: chev_listeners,
+						},
+						[
+							tea_text(
+								FluentCollections.tree_chevron_glyph(vrow),
+								{
+									extra_attrs: [
+										attr("font-family", "Segoe Fluent Icons"),
+										attr("font-size", "10"),
+										attr("color", "@text.secondary"),
+									],
+								},
+							),
 						],
-						props: [],
-						listeners: chev_listeners,
-						focus_name: Unnamed,
-						children: [
-							TeaRuntime.elem({
-								tag: "prim-text",
-								key: NoKey,
-								attrs: [attr("font-family", "Segoe Fluent Icons"), attr("font-size", "10"), attr("color", "@text.secondary")],
-								props: [],
-								listeners: [],
-								focus_name: Unnamed,
-								children: [TeaRuntime.text(FluentCollections.tree_chevron_glyph(vrow))],
-							}),
-						],
-					}),
+					),
 				)
 			} else {
 				$kids = $kids.append(
-					TeaRuntime.elem({
-						tag: "prim-box",
-						key: NoKey,
-						attrs: [attr("layout-w", "22"), attr("layout-h", "22"), attr("layout-shrink", "0"), attr("pick", "none"), attr("a11y-hidden", "true")],
-						props: [],
-						listeners: [],
-						focus_name: Unnamed,
-						children: [],
-					}),
+					tea_box(
+						{ extra_attrs: [attr("layout-w", "22"), attr("layout-h", "22"), attr("layout-shrink", "0"), attr("pick", "none"), attr("a11y-hidden", "true")] },
+						[],
+					),
 				)
 			}
-			if !node.icon.is_empty() {
-				$kids = $kids.append(
-					TeaRuntime.elem({
-						tag: "prim-text",
-						key: NoKey,
-						attrs: [attr("font-family", "Segoe Fluent Icons"), attr("font-size", "14"), attr("color", "@text.secondary"), attr("layout-shrink", "0"), attr("a11y-hidden", "true")],
-						props: [],
-						listeners: [],
-						focus_name: Unnamed,
-						children: [TeaRuntime.text(node.icon)],
-					}),
-				)
+			match tea_optional_icon(node.icon, "") {
+				Ok(ic_node) => {
+					$kids = $kids.append(ic_node)
+				}
+				Err(_) => {}
 			}
 		}
 		$kids = $kids.append(tea_render_styled_cell(cell, col.align, col.numerals, tea_resolve_cell_font(col.font, table_font)))
-		(bg_tok, bw) = tea_cell_bg_token(cell.presentation)
-		var $attrs = [
+		attrs = [
 			attr("layout-dir", "row"),
 			attr("layout-align", "center"),
-			attr("layout-pad", if (c_idx == 0) "0,8,0,4" else "0,4"),
+			attr("layout-pad", UiAttrs.collection_cell_pad(c_idx, col_list.len())),
 			attr("layout-gap", "4"),
 			attr("layout-w", "100%"),
 			attr("layout-h", "100%"),
 			attr("layout-min-w", "0"),
 			attr("clip", "true"),
-			attr("fill", bg_tok),
+			attr("fill", UiAttrs.cell_bg_fill_token(cell.presentation)),
 			attr("border-color", "@grid.line"),
-			attr("border-width", bw),
+			attr("border-width", if (UiAttrs.is_heat_presentation(cell.presentation)) "0" else "0,0,1,0"),
 			attr("a11y-role", "cell"),
 			attr("a11y-col-index", c_idx.to_str()),
 			attr("a11y-value-text", cell.text),
 		]
-		if !cell.tooltip.is_empty() {
-			$attrs = $attrs.append(attr("tooltip", cell.tooltip)).append(attr("a11y-description", cell.tooltip))
-		}
-		$out = $out.append(
-			TeaRuntime.elem({
-				tag: "prim-box",
-				key: NoKey,
-				attrs: $attrs,
-				props: [],
-				listeners: [],
-				focus_name: Unnamed,
-				children: $kids,
-			}),
-		)
+			|> UiAttrs.add_non_empty(attr, "tooltip", cell.tooltip)
+			|> UiAttrs.add_non_empty(attr, "a11y-description", cell.tooltip)
+		$out = $out.append(tea_box({ extra_attrs: attrs }, $kids))
 		$idx = $idx + 1
 	}
 	$out
 }
 
-tea_shader_raster_child : Str, Look.ShaderTexture -> List(TeaRuntime.VNode(msg))
-tea_shader_raster_child = |slot, texture| match texture {
-	RasterTexture(raster) => {
-		source = RasterImage(raster)
-		[
-			TeaRuntime.elem({
-				tag: "ui-shader-raster",
-				key: Key("${slot}:${raster_source_key(source)}"),
-				attrs: [attr("slot", slot)],
-				props: [],
-				listeners: [
-					{
-						event: "roc-raster-bind",
-						kind: 1,
-						policies: 0,
-						handler: SideEffect(|token| bind_raster_command(U64.from_str(token) ?? 0, source)),
-					},
-				],
-				focus_name: Unnamed,
-				children: [],
-			}),
-		]
+tea_shader_raster_child : Str, Look.ShaderTexture -> TeaRuntime.VNode(msg)
+tea_shader_raster_child = |slot, texture| {
+	source = match texture {
+		RasterTexture(raster) => RasterImage(raster)
+		NoTexture | AssetTexture(_) => NoImage
 	}
-	NoTexture | AssetTexture(_) => []
+	TeaRuntime.elem({
+		tag: "ui-shader-raster",
+		key: Key("${slot}:${raster_source_key(source)}"),
+		attrs: [attr("slot", slot)],
+		props: [],
+		listeners: [
+			{
+				event: "roc-raster-bind",
+				kind: 1,
+				policies: 0,
+				handler: SideEffect(|token| bind_raster_command(U64.from_str(token) ?? 0, source)),
+			},
+		],
+		focus_name: Unnamed,
+		children: [],
+	})
 }
 
 bind_raster_kind : U16
@@ -7519,151 +6647,344 @@ menu_island_cells : {
 }
 menu_island_cells = menu_island_store.cells()
 
-tea_menu_button_island : TeaRuntime.Island(MenuButtonIslandProps, MenuEmitEvent)
-tea_menu_button_island = TeaRuntime.island_store({
-	start: || menu_island_store.sending([
-		menu_island_cells.emit.sent_by(
-			Signals.on_post(
-				|ev| [Signals.command(TeaRuntime.emit_to_tea(ev))],
-				Signals.ignore({}),
-			),
-		),
-	]),
-	on_props: Signals.handle(|p| [menu_island_cells.props.set(p)]),
-	view: || Signals.state(
-		Bool.False,
-		|is_open| {
-			props_l = menu_island_cells.props.signal().lift()
-			emit_post = Signals.handle(|ev| [menu_island_cells.emit.post(ev)]).lift()
-			open_s = is_open.signal()
-			toggle_open = is_open.set_value_by(props_l, |cur, p, _| if (p.enabled) !cur else Bool.False)
-			close_open = is_open.set_value(|_, _| Bool.False)
-			bg_s = props_l.map(|p| if (!p.enabled) "@control.disabled" else if (p.emphasis == 1) "@accent.default" else if (p.emphasis == 2) "@subtle.transparent" else if (p.emphasis == 3) "@critical.default" else "@control.default")
-			fg_s = props_l.map(|p| if (!p.enabled) "@text.disabled" else if (p.emphasis == 1 or p.emphasis == 3) "@text.on-accent" else "@text.primary")
-			btn = Signals.element(
-				"prim-box",
-				[
-					Signals.attr("spec-kind", "menu-button"),
-					Signals.attr("layout-dir", "row"),
-					Signals.attr("layout-align", "center"),
-					Signals.attr("layout-gap", "@space.gap"),
-					Signals.attr("layout-pad", "@space.pad-y,@space.pad-x,@space.pad-y,@space.pad-x"),
-					Signals.attr("layout-min-h", "@size.control-h"),
-					Signals.attr_s("fill", bg_s),
-					Signals.attr("border-color", "@stroke.control.default"),
-					Signals.attr("focus-border-color", "@stroke.focus.outer"),
-					Signals.attr("border-width", "1"),
-					Signals.attr("radius", "4"),
-					Signals.attr_s("focusable", props_l.map(|p| Look.bool_word(p.enabled))),
-					Signals.attr_s("cursor", props_l.map(|p| if (p.enabled) "pointer" else "default")),
-					Signals.attr("a11y-role", "button"),
-					Signals.attr_s("a11y-name", props_l.map(|p| if (p.title.is_empty()) p.tooltip else p.title)),
-					Signals.attr_s("a11y-expanded", open_s.map(Look.bool_word)),
-					Signals.attr_presence("tooltip", props_l.map(|p| if (p.tooltip.is_empty()) Absent else Present(p.tooltip))),
-					Signals.on_click(toggle_open),
-				],
-				[
-					Signals.element(
-						"prim-text",
-						[Signals.attr("text-style", "body"), Signals.attr_s("color", fg_s)],
-						[Signals.text_s(props_l.map(|p| p.title))],
-					),
-					Signals.element(
-						"prim-text",
-						[Signals.attr("font-family", "Segoe Fluent Icons"), Signals.attr("font-size", "10"), Signals.attr_s("color", fg_s)],
-						[Signals.text("\u(E70D)")],
-					),
-				],
-			)
-			popup = Signals.when(
-				open_s,
-				|| {
-					popup_rows = Signals.each(
-						props_l.map(|p| Signals.Rows.distinct(p.items, |it| "${it.idx.to_str()}:${it.key}")),
-						|row_ref| {
-							it_r = row_ref.item()
-							close_r = close_open.lift_row()
-							emit_r = emit_post.lift_row()
-							row_view = |clickable| Signals.element(
-								"prim-box",
-								[
-									Signals.attr("spec-kind", "menu-item"),
-									Signals.attr("layout-dir", "row"),
-									Signals.attr("layout-align", "center"),
-									Signals.attr("layout-gap", "10"),
-									Signals.attr_s("layout-pad", it_r.map(|it| "6,12,6,${(12 + it.depth.to_u32() * 14).to_str()}")),
-									Signals.attr("hover-fill", "@menu.item.hover"),
-									Signals.attr("pressed-fill", "@menu.item.pressed"),
-									Signals.attr("radius", "4"),
-									Signals.attr_s("cursor", it_r.map(|it| if (it.enabled) "pointer" else "default")),
-									Signals.attr_s("a11y-name", it_r.map(|it| it.label)),
-								].concat(if (clickable) [Signals.on_click(close_r.also(emit_r.from_payload_by(it_r, |it, _| if (it.kind == 2) TogIdx(it.idx, !it.checked) else ActIdx(it.idx))))] else []),
-								[
-									Signals.element(
-										"prim-text",
-										[Signals.attr("font-family", "Segoe Fluent Icons"), Signals.attr("font-size", "12"), Signals.attr("color", "@text.primary"), Signals.attr("layout-w", "14")],
-										[Signals.text_s(it_r.map(|it| if (it.checked) "\u(E73E)" else it.glyph))],
-									),
-									Signals.element(
-										"prim-text",
-										[Signals.attr("text-style", "body"), Signals.attr_s("color", it_r.map(|it| if (it.enabled) "@text.primary" else "@text.disabled")), Signals.attr("layout-grow", "1")],
-										[Signals.text_s(it_r.map(|it| it.label))],
-									),
-									Signals.element(
-										"prim-text",
-										[Signals.attr("text-style", "caption"), Signals.attr("color", "@text.secondary")],
-										[Signals.text_s(it_r.map(|it| if (it.kind == 3) "\u(E76C)" else it.shortcut))],
-									),
-								],
-							)
-							Signals.element(
-								"prim-box",
-								[Signals.attr("layout-dir", "column"), Signals.attr("layout-w", "100%")],
-								[
-									Signals.when(
-										it_r.map(|it| it.kind == 0),
-										|| Signals.element(
-											"prim-box",
-											[Signals.attr("spec-kind", "menu-separator"), Signals.attr("layout-h", "1"), Signals.attr("layout-margin", "1,0,1,0"), Signals.attr("fill", "@menu.separator"), Signals.attr("a11y-role", "separator")],
-											[],
-										),
-										|| Signals.when(
-											it_r.map(|it| it.enabled and it.has_handler),
-											|| row_view(Bool.True),
-											|| row_view(Bool.False),
-										),
-									),
-								],
-							)
-						},
-					)
-					Signals.element(
+MenuButtonChrome : {
+	box_paint : Primitive.Paint,
+	text_paint : Primitive.TextPaint,
+	chevron_paint : Primitive.TextPaint,
+}
+
+menu_button_island_chrome : Look.ButtonEmphasis -> MenuButtonChrome
+menu_button_island_chrome = |emphasis| {
+	transitions = [{ prop: "fill", duration_ms: FluentTokens.brush_transition_ms, ease: EaseOut }]
+	match emphasis {
+		Standard => {
+			box_paint: Primitive.Paint.{
+				fill_token: "@control.default",
+				border_token: "@stroke.control.default",
+				border_width: Uniform(1.0),
+				radius: 4.0,
+				hover_fill: "@control.secondary",
+				pressed_fill: "@control.tertiary",
+				disabled_fill: "@control.disabled",
+				hover_border: "@stroke.control.default",
+				pressed_border: "@stroke.control.default",
+				disabled_border: "@stroke.control.disabled",
+				focus_border: "@stroke.focus.outer",
+				transitions,
+			},
+			text_paint: Primitive.TextPaint.{
+				text_style: "body",
+				color_token: "@text.primary",
+				hover_color: "@text.primary",
+				pressed_color: "@text.secondary",
+				disabled_color: "@text.disabled",
+				align: Center,
+				wrap: Ellipsis,
+			},
+			chevron_paint: Primitive.TextPaint.{
+				font_family: "Segoe Fluent Icons",
+				font_size: 8.0,
+				color_token: "@text.secondary",
+				hover_color: "@text.secondary",
+				pressed_color: "@text.tertiary",
+				disabled_color: "@text.disabled",
+				align: Center,
+				wrap: NoWrap,
+			},
+		}
+		Accent => {
+			box_paint: Primitive.Paint.{
+				fill_token: "@accent.default",
+				border_token: "@stroke.control.on-accent.default",
+				border_width: Uniform(1.0),
+				radius: 4.0,
+				hover_fill: "@accent.secondary",
+				pressed_fill: "@accent.tertiary",
+				disabled_fill: "@accent.disabled",
+				hover_border: "@stroke.control.on-accent.default",
+				pressed_border: "@stroke.control.on-accent.secondary",
+				disabled_border: "@stroke.control.disabled",
+				focus_border: "@stroke.focus.outer",
+				transitions,
+			},
+			text_paint: Primitive.TextPaint.{
+				text_style: "body",
+				color_token: "@text.on-accent",
+				hover_color: "@text.on-accent",
+				pressed_color: "@text.on-accent.secondary",
+				disabled_color: "@text.on-accent.disabled",
+				align: Center,
+				wrap: Ellipsis,
+			},
+			chevron_paint: Primitive.TextPaint.{
+				font_family: "Segoe Fluent Icons",
+				font_size: 8.0,
+				color_token: "@text.on-accent",
+				hover_color: "@text.on-accent",
+				pressed_color: "@text.on-accent.secondary",
+				disabled_color: "@text.on-accent.disabled",
+				align: Center,
+				wrap: NoWrap,
+			},
+		}
+		Subtle => {
+			box_paint: Primitive.Paint.{
+				fill_token: "@subtle.transparent",
+				border_width: Uniform(1.0),
+				radius: 4.0,
+				hover_fill: "@subtle.secondary",
+				pressed_fill: "@subtle.tertiary",
+				disabled_fill: "@subtle.disabled",
+				focus_border: "@stroke.focus.outer",
+				transitions,
+			},
+			text_paint: Primitive.TextPaint.{
+				text_style: "body",
+				color_token: "@text.primary",
+				hover_color: "@text.primary",
+				pressed_color: "@text.secondary",
+				disabled_color: "@text.disabled",
+				align: Center,
+				wrap: Ellipsis,
+			},
+			chevron_paint: Primitive.TextPaint.{
+				font_family: "Segoe Fluent Icons",
+				font_size: 8.0,
+				color_token: "@text.secondary",
+				hover_color: "@text.secondary",
+				pressed_color: "@text.tertiary",
+				disabled_color: "@text.disabled",
+				align: Center,
+				wrap: NoWrap,
+			},
+		}
+		Critical => {
+			box_paint: Primitive.Paint.{
+				fill_token: "@critical.default",
+				border_token: "@stroke.control.on-accent.default",
+				border_width: Uniform(1.0),
+				radius: 4.0,
+				hover_fill: "@critical.secondary",
+				pressed_fill: "@critical.tertiary",
+				disabled_fill: "@critical.disabled",
+				hover_border: "@stroke.control.on-accent.default",
+				pressed_border: "@stroke.control.on-accent.secondary",
+				disabled_border: "@stroke.control.disabled",
+				focus_border: "@stroke.focus.outer",
+				transitions,
+			},
+			text_paint: Primitive.TextPaint.{
+				text_style: "body",
+				color_token: "@critical.text",
+				hover_color: "@critical.text",
+				pressed_color: "@critical.text.secondary",
+				disabled_color: "@text.on-accent.disabled",
+				align: Center,
+				wrap: Ellipsis,
+			},
+			chevron_paint: Primitive.TextPaint.{
+				font_family: "Segoe Fluent Icons",
+				font_size: 8.0,
+				color_token: "@critical.text",
+				hover_color: "@critical.text",
+				pressed_color: "@critical.text.secondary",
+				disabled_color: "@text.on-accent.disabled",
+				align: Center,
+				wrap: NoWrap,
+			},
+		}
+	}
+}
+
+island_menu_popup_rows : Signals.Signal(ctx, MenuButtonIslandProps), Signals.HandlerOf(ctx, Signals.Click), Signals.HandlerOf(ctx, MenuEmitEvent) -> Signals.Elem(ctx)
+island_menu_popup_rows = |props_l, close_click, emit_post| Signals.each(
+	props_l.map(|p| Signals.Rows.distinct(p.items, |it| "${it.idx.to_str()}:${it.key}")),
+	|row_ref| {
+		it_r = row_ref.item()
+		close_r = close_click.lift_row()
+		emit_r = emit_post.lift_row()
+		row_view = |clickable| Signals.element(
+			"prim-box",
+			[
+				Signals.attr("spec-kind", "menu-item"),
+				Signals.attr("layout-dir", "row"),
+				Signals.attr("layout-align", "center"),
+				Signals.attr("layout-gap", "10"),
+				Signals.attr_s("layout-pad", it_r.map(|it| "6,12,6,${(12 + it.depth.to_u32() * 14).to_str()}")),
+				Signals.attr("hover-fill", "@menu.item.hover"),
+				Signals.attr("pressed-fill", "@menu.item.pressed"),
+				Signals.attr("radius", "4"),
+				Signals.attr_s("cursor", it_r.map(|it| if (it.enabled) "pointer" else "default")),
+				Signals.attr_s("a11y-name", it_r.map(|it| it.label)),
+			].concat(if (clickable) [Signals.on_click(close_r.also(emit_r.from_payload_by(it_r, |it, _| if (it.kind == 2) TogIdx(it.idx, !it.checked) else ActIdx(it.idx))))] else []),
+			[
+				Signals.element(
+					"prim-text",
+					[Signals.attr("font-family", "Segoe Fluent Icons"), Signals.attr("font-size", "12"), Signals.attr("color", "@text.primary"), Signals.attr("layout-w", "14")],
+					[Signals.text_s(it_r.map(|it| if (it.checked) "\u(E73E)" else it.glyph))],
+				),
+				Signals.element(
+					"prim-text",
+					[Signals.attr("text-style", "body"), Signals.attr_s("color", it_r.map(|it| if (it.enabled) "@text.primary" else "@text.disabled")), Signals.attr("layout-grow", "1")],
+					[Signals.text_s(it_r.map(|it| it.label))],
+				),
+				Signals.element(
+					"prim-text",
+					[Signals.attr("text-style", "caption"), Signals.attr("color", "@text.secondary")],
+					[Signals.text_s(it_r.map(|it| if (it.kind == 3) "\u(E76C)" else it.shortcut))],
+				),
+			],
+		)
+		Signals.element(
+			"prim-box",
+			[Signals.attr("layout-dir", "column"), Signals.attr("layout-w", "100%")],
+			[
+				Signals.when(
+					it_r.map(|it| it.kind == 0),
+					|| Signals.element(
 						"prim-box",
-						[
-							Signals.attr("spec-kind", "menu"),
+						[Signals.attr("spec-kind", "menu-separator"), Signals.attr("layout-h", "1"), Signals.attr("layout-margin", "1,0,1,0"), Signals.attr("fill", "@menu.separator"), Signals.attr("a11y-role", "separator")],
+						[],
+					),
+					|| Signals.when(
+						it_r.map(|it| it.enabled and it.has_handler),
+						|| row_view(Bool.True),
+						|| row_view(Bool.False),
+					),
+				),
+			],
+		)
+	},
+)
+
+make_menu_button_island : Look.ButtonEmphasis -> TeaRuntime.Island(MenuButtonIslandProps, MenuEmitEvent)
+make_menu_button_island = |emphasis| {
+	chrome = menu_button_island_chrome(emphasis)
+	TeaRuntime.island_store({
+		start: || menu_island_store.sending([
+			menu_island_cells.emit.sent_by(
+				Signals.on_post(
+					|ev| [Signals.command(TeaRuntime.emit_to_tea(ev))],
+					Signals.ignore({}),
+				),
+			),
+		]),
+		on_props: Signals.handle(|p| [menu_island_cells.props.set(p)]),
+		view: || Signals.state(
+			Bool.False,
+			|is_open| {
+				props_l = menu_island_cells.props.signal().lift()
+				emit_post = Signals.handle(|ev| [menu_island_cells.emit.post(ev)]).lift()
+				open_s = is_open.signal()
+				title_l = props_l.map(|p| p.title)
+				enabled_l = props_l.map(|p| p.enabled)
+				tooltip_l = props_l.map(|p| p.tooltip)
+				a11y_name = props_l.map(|p| if (p.title.is_empty()) p.tooltip else p.title)
+				on_click = is_open.set_value_by(enabled_l, |open, enabled, _| if (enabled) !open else open)
+				on_key = is_open.set_value_by(
+					enabled_l,
+					|open, enabled, ev| match ev {
+						Ok(key_ev) if enabled and FluentOverlays.is_menu_open_key(key_ev) => Bool.True
+						_ => open
+					},
+				)
+				on_a11y = is_open.set_value_by(
+					enabled_l,
+					|open, enabled, ev| FluentOverlays.apply_menu_button_a11y_action(open, enabled, ev),
+				)
+				close_open = is_open.set_value(|_, _| Bool.False)
+				close_click = is_open.set_value(|_, _| Bool.False)
+				menu = Primitive.static_box(
+					{
+						layout: UiAttrs.menu_surface_layout(BottomStart),
+						paint: UiAttrs.menu_surface_paint,
+						a11y: Primitive.A11y.{ role: Role(Menu) },
+						extra_attrs: [
 							Signals.attr("overlay-kind", "menu"),
-							Signals.attr("overlay-open", "true"),
+							Signals.attr_s("overlay-open", open_s.map(Look.bool_word)),
 							Signals.attr("overlay-placement", "bottom-start"),
 							Signals.attr("overlay-backdrop", "acrylic"),
-							Signals.attr("layout-dir", "column"),
-							Signals.attr("layout-pad", "2,0,2,0"),
-							Signals.attr("layout-min-w", "160"),
-							Signals.attr("fill", "@menu.fill"),
-							Signals.attr("border-color", "@menu.border"),
-							Signals.attr("border-width", "1"),
-							Signals.attr("radius", "8"),
-							Signals.attr("a11y-role", "menu"),
-							Signals.on("overlay-dismiss", is_open.set_value(|_, _| Bool.False)),
+							Signals.attr("overlay-dismiss-on-outside", "true"),
+							Signals.attr("overlay-modal", "false"),
+							Signals.attr("spec-kind", "menu"),
+							Signals.attr_s("a11y-name", title_l),
+							Signals.on("overlay-dismiss", close_open),
 						],
-						[popup_rows],
-					)
-				},
-				|| Signals.element("prim-box", [Signals.attr("layout-w", "0"), Signals.attr("layout-h", "0")], []),
-			)
-			Signals.element("prim-box", [Signals.attr("layout-dir", "column")], [btn, popup])
-		},
-	),
-})
+					},
+					[
+						Signals.when(
+							open_s,
+							|| island_menu_popup_rows(props_l, close_click, emit_post),
+							|| Primitive.static_box({ layout: Primitive.Layout.{ pos: Absolute, w: Px(0.0), h: Px(0.0) } }, []),
+						),
+					],
+				)
+				Primitive.static_box(
+					{
+						layout: Primitive.Layout.{
+							dir: Row,
+							gap_token: "@space.gap",
+							pad_token: "@space.pad-y,@space.pad-x",
+							align: Center,
+							justify: Center,
+							shrink: 0.0,
+							min_h_token: "@size.control-h",
+						},
+						paint: chrome.box_paint,
+						a11y: Primitive.A11y.{ role: Role(Button) },
+						input: {
+							focusable: FocusableS(enabled_l),
+							capture_pointer: CaptureOnPress,
+							on_click: OnClick(on_click),
+							on_key_down: Handle(on_key),
+							on_a11y_action: Handle(on_a11y),
+						},
+						extra_attrs: [
+							Signals.attr("spec-kind", "menu-button"),
+							Signals.attr_s("tooltip", tooltip_l),
+							Signals.attr_s("a11y-name", a11y_name),
+							Signals.attr_presence("a11y-description", tooltip_l.map(|desc| if (desc.is_empty()) Absent else Present(desc))),
+							Signals.attr_presence("a11y-disabled", enabled_l.map(|en| if (en) Absent else Present("true"))),
+							Signals.attr_s("a11y-expanded", open_s.map(Look.bool_word)),
+							Signals.attr_presence("a11y-actions", enabled_l.map(|en| if (en) Present("click,focus") else Absent)),
+						],
+					},
+					[
+						Primitive.static_text(title_l, { layout: Primitive.Layout.{ shrink: 0.0 }, style: chrome.text_paint }),
+						Primitive.static_text_literal(
+							"\u(E96E)",
+							{
+								layout: Primitive.Layout.{ w: Px(12.0), h: Px(12.0), shrink: 0.0 },
+								style: chrome.chevron_paint,
+							},
+						),
+						menu,
+					],
+				)
+			},
+		),
+	})
+}
+
+menu_button_island_standard : TeaRuntime.Island(MenuButtonIslandProps, MenuEmitEvent)
+menu_button_island_standard = make_menu_button_island(Standard)
+
+menu_button_island_accent : TeaRuntime.Island(MenuButtonIslandProps, MenuEmitEvent)
+menu_button_island_accent = make_menu_button_island(Accent)
+
+menu_button_island_subtle : TeaRuntime.Island(MenuButtonIslandProps, MenuEmitEvent)
+menu_button_island_subtle = make_menu_button_island(Subtle)
+
+menu_button_island_critical : TeaRuntime.Island(MenuButtonIslandProps, MenuEmitEvent)
+menu_button_island_critical = make_menu_button_island(Critical)
+
+menu_button_island_for : Look.ButtonEmphasis -> TeaRuntime.Island(MenuButtonIslandProps, MenuEmitEvent)
+menu_button_island_for = |emphasis| match emphasis {
+	Standard => menu_button_island_standard
+	Accent => menu_button_island_accent
+	Subtle => menu_button_island_subtle
+	Critical => menu_button_island_critical
+}
 
 TeaContextMenuTag := [TeaContextMenu]
 
@@ -7701,92 +7022,30 @@ tea_context_menu_island = TeaRuntime.island_store({
 			open_req = is_open.set_value(|_, _| Bool.True)
 			close_req = is_open.set_value(|_, _| Bool.False)
 			close_click = is_open.set_value(|_, _| Bool.False)
-			popup_rows = Signals.each(
-				props_l.map(|p| Signals.Rows.distinct(p.items, |it| "${it.idx.to_str()}:${it.key}")),
-				|row_ref| {
-					it_r = row_ref.item()
-					close_r = close_click.lift_row()
-					emit_r = emit_post.lift_row()
-					row_view = |clickable| Signals.element(
-						"prim-box",
-						[
-							Signals.attr("spec-kind", "menu-item"),
-							Signals.attr("layout-dir", "row"),
-							Signals.attr("layout-align", "center"),
-							Signals.attr("layout-gap", "10"),
-							Signals.attr_s("layout-pad", it_r.map(|it| "6,12,6,${(12 + it.depth.to_u32() * 14).to_str()}")),
-							Signals.attr("hover-fill", "@menu.item.hover"),
-							Signals.attr("pressed-fill", "@menu.item.pressed"),
-							Signals.attr("radius", "4"),
-							Signals.attr_s("cursor", it_r.map(|it| if (it.enabled) "pointer" else "default")),
-							Signals.attr_s("a11y-name", it_r.map(|it| it.label)),
-						].concat(if (clickable) [Signals.on_click(close_r.also(emit_r.from_payload_by(it_r, |it, _| if (it.kind == 2) TogIdx(it.idx, !it.checked) else ActIdx(it.idx))))] else []),
-						[
-							Signals.element(
-								"prim-text",
-								[Signals.attr("font-family", "Segoe Fluent Icons"), Signals.attr("font-size", "12"), Signals.attr("color", "@text.primary"), Signals.attr("layout-w", "14")],
-								[Signals.text_s(it_r.map(|it| if (it.checked) "\u(E73E)" else it.glyph))],
-							),
-							Signals.element(
-								"prim-text",
-								[Signals.attr("text-style", "body"), Signals.attr_s("color", it_r.map(|it| if (it.enabled) "@text.primary" else "@text.disabled")), Signals.attr("layout-grow", "1")],
-								[Signals.text_s(it_r.map(|it| it.label))],
-							),
-							Signals.element(
-								"prim-text",
-								[Signals.attr("text-style", "caption"), Signals.attr("color", "@text.secondary")],
-								[Signals.text_s(it_r.map(|it| if (it.kind == 3) "\u(E76C)" else it.shortcut))],
-							),
-						],
-					)
-					Signals.element(
-						"prim-box",
-						[Signals.attr("layout-dir", "column"), Signals.attr("layout-w", "100%")],
-						[
-							Signals.when(
-								it_r.map(|it| it.kind == 0),
-								|| Signals.element(
-									"prim-box",
-									[Signals.attr("spec-kind", "menu-separator"), Signals.attr("layout-h", "1"), Signals.attr("layout-margin", "1,0,1,0"), Signals.attr("fill", "@menu.separator"), Signals.attr("a11y-role", "separator")],
-									[],
-								),
-								|| Signals.when(
-									it_r.map(|it| it.enabled and it.has_handler),
-									|| row_view(Bool.True),
-									|| row_view(Bool.False),
-								),
-							),
-						],
-					)
+			Primitive.static_box(
+				{
+					layout: UiAttrs.menu_surface_layout(Cursor),
+					paint: UiAttrs.menu_surface_paint,
+					a11y: Primitive.A11y.{ role: Role(Menu) },
+					extra_attrs: [
+						Signals.attr("overlay-kind", "menu"),
+						Signals.attr_s("overlay-open", open_s.map(Look.bool_word)),
+						Signals.attr("overlay-placement", "cursor"),
+						Signals.attr("overlay-backdrop", "acrylic"),
+						Signals.attr("overlay-dismiss-on-outside", "true"),
+						Signals.attr("overlay-modal", "false"),
+						Signals.attr("spec-kind", "menu"),
+						Signals.attr("a11y-name", ""),
+						Signals.on("overlay-dismiss", close_req),
+						Signals.on("overlay-open-request", open_req),
+						Signals.on("context-menu", open_req),
+					],
 				},
-			)
-			Signals.element(
-				"prim-box",
-				[
-					Signals.attr("spec-kind", "menu"),
-					Signals.attr("overlay-kind", "menu"),
-					Signals.attr_s("overlay-open", open_s.map(Look.bool_word)),
-					Signals.attr("overlay-placement", "cursor"),
-					Signals.attr("overlay-backdrop", "acrylic"),
-					Signals.attr("layout-dir", "column"),
-					Signals.attr("layout-pad", "2,0,2,0"),
-					Signals.attr("layout-min-w", "128"),
-					Signals.attr("fill", "@menu.fill"),
-					Signals.attr("border-color", "@menu.border"),
-					Signals.attr("border-width", "1"),
-					Signals.attr("radius", "8"),
-					Signals.attr("clip", "true"),
-					Signals.attr("a11y-role", "menu"),
-					Signals.attr("a11y-name", "Context menu"),
-					Signals.on("overlay-open-request", open_req),
-					Signals.on("context-menu", open_req),
-					Signals.on("overlay-dismiss", close_req),
-				],
 				[
 					Signals.when(
 						open_s,
-						|| popup_rows,
-						|| Signals.element("prim-box", [Signals.attr("layout-w", "0"), Signals.attr("layout-h", "0")], []),
+						|| island_menu_popup_rows(props_l, close_click, emit_post),
+						|| Primitive.static_box({ layout: Primitive.Layout.{ pos: Absolute, w: Px(0.0), h: Px(0.0) } }, []),
 					),
 				],
 			)
@@ -8020,12 +7279,6 @@ make_time_picker_island = |cfg| TeaRuntime.island_store({
 	},
 })
 
-selection_word : Look.WinSelection -> Str
-selection_word = |sel| match sel {
-	NoSelection => ""
-	Selected(key) => key
-}
-
 label_visibility_word : Look.LabelVisibility -> Str
 label_visibility_word = |v| match v {
 	Visible => "visible"
@@ -8041,13 +7294,6 @@ weekday_word = |w| match w {
 	Thursday => "thursday"
 	Friday => "friday"
 	Saturday => "saturday"
-}
-
-density_word : Look.Density -> Str
-density_word = |d| match d {
-	Compact => "compact"
-	Standard => "standard"
-	Comfortable => "comfortable"
 }
 
 sort_word : Look.ColumnSort -> Str
@@ -8069,13 +7315,6 @@ shader_texture = |t| match t {
 	AssetTexture(path) => "asset:${path}"
 	RasterTexture(_) => "raster"
 }
-
-encode_shader_params : List(Look.ShaderParameter) -> Str
-encode_shader_params = |params|
-	Str.join_with(
-		params.map(|p| if (p.name.contains("=") or p.name.contains("\n") or p.name.contains("\r")) "invalid shader parameter" else "${p.name}=${p.value.to_str()}"),
-		"\n",
-	)
 
 shader_clock_parts : TeaUi.ShaderViewProps(msg) -> (List(TeaRuntime.Attr), List(TeaRuntime.Listener(msg)))
 shader_clock_parts = |props| match props.clock {
@@ -8104,85 +7343,51 @@ shader_clock_parts = |props| match props.clock {
 	}
 }
 
-graphic_attrs : TeaUi.GraphicDescription -> List(TeaRuntime.Attr)
-graphic_attrs = |desc| match desc {
-	Decorative => [attr("a11y-hidden", "true")]
-	Described(props) => {
-		base = [attr("a11y-role", "image"), attr("a11y-name", props.label)]
-		match props.details {
-			NoDetails => base
-			Details(d) => base.append(attr("a11y-description", d))
-		}
-	}
-}
-
-surface_input : TeaUi.SurfaceInput(msg) -> (List(TeaRuntime.Attr), List(TeaRuntime.Listener(msg)))
+surface_input : TeaUi.SurfaceInput(msg) -> (List(TeaRuntime.Attr), List(TeaRuntime.Prop), List(TeaRuntime.Listener(msg)))
 surface_input = |input| match input {
-	ReadOnly => ([], [])
+	ReadOnly => ([], [], [])
 	Interactive(props) => {
-		(p_attrs, p_listeners) = match props.pointer {
+		(p_props, p_listeners) = match props.pointer {
 			NoPointer => ([], [])
 			Pointer(b) => {
 				var $ls = []
 				match b.down {
 					NoHandler => {}
 					Handle(fn) => {
-						$ls = $ls.append({ event: "pointer-down", kind: 3, policies: if (b.capture == CaptureOnPress) 4 else 0, handler: Pointer(fn) })
+						$ls = $ls.append({ event: "pointerdown", kind: 3, policies: if (b.capture == CaptureOnPress) 4 else 0, handler: Pointer(fn) })
 					}
 				}
 				match b.move {
 					NoHandler => {}
 					Handle(fn) => {
-						$ls = $ls.append({ event: "pointer-move", kind: 3, policies: if (b.move_policy == LatestMove) 8 else 0, handler: Pointer(fn) })
+						$ls = $ls.append({ event: "pointermove", kind: 3, policies: if (b.move_policy == LatestMove) 8 else 0, handler: Pointer(fn) })
 					}
 				}
 				match b.up {
 					NoHandler => {}
 					Handle(fn) => {
-						$ls = $ls.append({ event: "pointer-up", kind: 3, policies: 0, handler: Pointer(fn) })
+						$ls = $ls.append({ event: "pointerup", kind: 3, policies: 0, handler: Pointer(fn) })
 					}
 				}
 				match b.cancel {
 					NoHandler => {}
 					Handle(fn) => {
-						$ls = $ls.append({ event: "pointer-cancel", kind: 3, policies: 0, handler: Pointer(fn) })
+						$ls = $ls.append({ event: "pointercancel", kind: 3, policies: 0, handler: Pointer(fn) })
 					}
 				}
-				([attr("pointer-zone", b.zone)], $ls)
+				([{ id: 3, value: b.zone }], $ls)
 			}
 		}
 		match props.keys {
-			NoKeys => (p_attrs, p_listeners)
+			NoKeys => ([], p_props, p_listeners)
 			FocusedKeys(k) => (
-				p_attrs.append(attr("keymap-down", Look.Chord.keymap_word(k.chords))).append(attr("focusable", "true")),
+				[attr("focusable", "true")],
+				p_props.append({ id: 4, value: Look.Chord.keymap_word(k.chords) }),
 				p_listeners.append({ event: "keydown", kind: 4, policies: 0, handler: Key(k.handle) }),
 			)
 		}
 	}
 }
-
-encode_columns : List(Look.WinColumn) -> Str
-encode_columns = |cols| Str.join_with(cols.map(|c| "${c.key}:${c.heading}"), "\n")
-
-encode_list_items : List(FluentCollections.ListItem) -> Str
-encode_list_items = |items|
-	Str.join_with(
-		items.map(
-			|it| match it {
-				ListGroup({ key, label }) => "G\t${key}\t${label}"
-				ListRow({ key, cells, .. }) =>
-					"R\t${key}\t${Str.join_with(cells.map(|c| c.text), "\t")}"
-			},
-		),
-		"\n",
-	)
-
-encode_tree_items : List(FluentCollections.TreeItem) -> Str
-encode_tree_items = |items|
-	Str.join_with(
-		items.map(|it| "${it.key}\t${if (it.expanded) "1" else "0"}\t${it.label}"),
-		"\n",
-	)
 
 flatten_tree : List(Look.TreeLiteral), [Root, ChildOf(Str)] -> List(Look.TreeNode)
 flatten_tree = |items, parent|
@@ -8539,7 +7744,7 @@ expect {
 		and tea_wire_has_listen_kind(raster_bytes, "roc-raster-bind", 1)
 }
 
-## Protocol 28 `LISTEN` listener `kind` bytes and `TeaUi.context_menu` open/dismiss wiring match host expectations (`close-request` = 1, `click` = 10 & 1, `focus-change` = 5, `pointer-down` = 3, `keydown` = 4, `overlay-open-request` = 1, `overlay-dismiss` = 1).
+## Protocol 28 `LISTEN` listener `kind` bytes and `TeaUi.context_menu` open/dismiss wiring match host expectations (`close-request` = 1, `click` = 10 & 1, `focus-change` = 1, `pointerdown` = 3, `keydown` = 4, `overlay-open-request` = 1, `overlay-dismiss` = 1).
 expect {
 	px = TeaUi.raster({ width: 1, height: 1, rgba: [255, 255, 255, 255] }) ?? crash "raster failed"
 	listen_bytes = tea_mount_wire_bytes(
@@ -8574,8 +7779,8 @@ expect {
 		and tea_wire_has_listen_kind(listen_bytes, "click", 10)
 		and tea_wire_has_listen_kind(listen_bytes, "click", 1)
 		and tea_wire_has_listen_kind(listen_bytes, "input", 1)
-		and tea_wire_has_listen_kind(listen_bytes, "focus-change", 5)
-		and tea_wire_has_listen_kind(listen_bytes, "pointer-down", 3)
+		and tea_wire_has_listen_kind(listen_bytes, "focus-change", 1)
+		and tea_wire_has_listen_kind(listen_bytes, "pointerdown", 3)
 		and tea_wire_has_listen_kind(listen_bytes, "keydown", 4)
 		and tea_wire_has_listen_kind(listen_bytes, "overlay-open-request", 1)
 		and tea_wire_has_listen_kind(listen_bytes, "overlay-dismiss", 1)
@@ -8777,7 +7982,7 @@ expect {
 	(s0, b0, w0) = (d.init)([], [])
 	move_listen = ServiceWire.put_u32([], "pointer-move".to_utf8().len().to_u32_wrap()).concat("pointer-move".to_utf8()).append(1)
 	move_count = tea_wire_count_bytes(b0, move_listen)
-	filter_ids = s0.handlers.to_list().keep_oks(
+	filter_ids = Box.unbox(s0.rt).handlers.to_list().keep_oks(
 		|(k, h)| match h {
 			Filter(_) => Ok(((k // 4294967296).to_u32_wrap(), (k % 4294967296).to_u32_wrap()))
 			_ => Err(NotFilter)
@@ -8816,7 +8021,7 @@ expect {
 	})
 	d = Program.driver(tabs_prog)
 	(s0, b0, w0) = (d.init)([], [])
-	tab_key_ids = s0.handlers.to_list().keep_oks(
+	tab_key_ids = Box.unbox(s0.rt).handlers.to_list().keep_oks(
 		|(k, h)| match h {
 			Filter(_) => Ok(((k // 4294967296).to_u32_wrap(), (k % 4294967296).to_u32_wrap()))
 			_ => Err(NotFilter)

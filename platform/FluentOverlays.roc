@@ -8,6 +8,7 @@ import Primitive
 import Program
 import Signals exposing [Attr, Elem, HandlerOf, Signal]
 import SystemFacts
+import UiAttrs
 
 ## Pure-Roc Fluent 2 overlay surfaces (menu, flyout, tooltip, and ContentDialog)
 ## composed from `Primitive` `prim-box` overlay nodes. Overlay roots carry the
@@ -279,9 +280,10 @@ FluentOverlays := [].{
 	menu_surface : MenuSurfaceProps(ctx), List(MenuItem(ctx)), Signal(ctx, OverlayTokens) -> Elem(ctx)
 	menu_surface = |props, items, tokens| {
 		dismiss = props.on_dismiss.from_payload_by(Signals.const({}), |_, _| {})
+		open_layout = UiAttrs.menu_surface_layout(props.placement)
 		Primitive.box(
 			{
-				layout: props.open.map(|open| overlay_layout(open, props.placement, menu_open_layout)),
+				layout: props.open.map(|open| overlay_layout(open, props.placement, open_layout)),
 				paint: { open: props.open, tokens }.Signals.Signal.map(
 					|{ open, tokens: t }| surface_paint(open, t.menu.fill, t.menu.border, t.menu.border_width, 8.0, Bool.False),
 				),
@@ -310,13 +312,8 @@ FluentOverlays := [].{
 		dismiss = props.on_dismiss.from_payload_by(Signals.const({}), |_, _| {})
 		Primitive.static_box(
 			{
-				layout: menu_open_layout(placement_inset(props.placement)),
-				paint: Primitive.Paint.{
-					fill_token: "@menu.fill",
-					border_token: "@menu.border",
-					border_width: Uniform(1.0),
-					radius: 8.0,
-				},
+				layout: UiAttrs.menu_surface_layout(props.placement),
+				paint: UiAttrs.menu_surface_paint,
 				a11y: Primitive.A11y.{ role: Role(Menu) },
 				extra_attrs: hosted_overlay_root_attrs(Menu, props.open, props.placement)
 					.concat([
@@ -496,8 +493,8 @@ FluentOverlays := [].{
 	flyout : FlyoutProps(ctx), Elem(ctx), Signal(ctx, OverlayTokens) -> Elem(ctx)
 	flyout = |props, content, tokens| {
 		dismiss = props.on_dismiss.from_payload_by(Signals.const({}), |_, _| {})
-		open_layout = |inset| flyout_open_layout_sized(
-			inset,
+		open_layout = UiAttrs.flyout_layout_sized(
+			props.placement,
 			{
 				pad: props.pad,
 				min_w: props.min_w,
@@ -530,8 +527,8 @@ FluentOverlays := [].{
 		dismiss = props.on_dismiss.from_payload_by(Signals.const({}), |_, _| {})
 		Primitive.static_box(
 			{
-				layout: flyout_open_layout_sized(
-					placement_inset(props.placement),
+				layout: UiAttrs.flyout_layout_sized(
+					props.placement,
 					{
 						pad: props.pad,
 						min_w: props.min_w,
@@ -540,13 +537,7 @@ FluentOverlays := [].{
 						max_h: props.max_h,
 					},
 				),
-				paint: Primitive.Paint.{
-					fill_token: "@menu.fill",
-					border_token: "@menu.border",
-					border_width: Uniform(1.0),
-					radius: 8.0,
-					clip: Bool.True,
-				},
+				paint: UiAttrs.flyout_paint,
 				a11y: Primitive.A11y.{ role: Role(Group) },
 				extra_attrs: hosted_overlay_root_attrs(Flyout, props.open, props.placement)
 					.concat([
@@ -576,15 +567,7 @@ FluentOverlays := [].{
 		}
 		surface = Primitive.box(
 			{
-				layout: Signals.const(
-					Primitive.Layout.{
-						dir: Column,
-						pos: Absolute,
-						inset: placement_inset(props.placement),
-						pad: Primitive.Edges.{ top: 6.0, right: 9.0, bottom: 8.0, left: 9.0 },
-						max_w: Px(320.0),
-					},
-				),
+				layout: Signals.const(UiAttrs.tooltip_layout(props.placement)),
 				paint: tokens.map(
 					|t| Primitive.Paint.{
 						fill: Color(t.tooltip.fill),
@@ -641,19 +624,8 @@ FluentOverlays := [].{
 		}
 		surface = Primitive.static_box(
 			{
-				layout: Primitive.Layout.{
-					dir: Column,
-					pos: Absolute,
-					inset: placement_inset(props.placement),
-					pad: Primitive.Edges.{ top: 6.0, right: 9.0, bottom: 8.0, left: 9.0 },
-					max_w: Px(320.0),
-				},
-				paint: Primitive.Paint.{
-					fill_token: "@tooltip.fill",
-					border_token: "@tooltip.border",
-					border_width: Uniform(1.0),
-					radius: 4.0,
-				},
+				layout: UiAttrs.tooltip_layout(props.placement),
+				paint: UiAttrs.tooltip_paint,
 				a11y: Primitive.A11y.{ role: Role(Tooltip) },
 				extra_attrs: hosted_overlay_root_attrs(Tooltip, open, props.placement)
 					.concat([
@@ -668,12 +640,7 @@ FluentOverlays := [].{
 			[
 				Primitive.static_text(
 					props.text,
-					{
-						style: Primitive.TextPaint.{
-							text_style: "caption",
-							color_token: "@tooltip.text",
-						},
-					},
+					{ style: UiAttrs.tooltip_text_paint },
 				),
 			],
 		)
@@ -692,19 +659,8 @@ FluentOverlays := [].{
 	hosted_anchored_tooltip : AnchoredTooltipProps(ctx), Elem(ctx) -> Elem(ctx)
 	hosted_anchored_tooltip = |props, content| Primitive.static_box(
 		{
-			layout: Primitive.Layout.{
-				dir: Column,
-				pos: Absolute,
-				inset: placement_inset(props.placement),
-				pad: Primitive.Edges.{ top: 6.0, right: 9.0, bottom: 8.0, left: 9.0 },
-				max_w: Px(320.0),
-			},
-			paint: Primitive.Paint.{
-				fill_token: "@tooltip.fill",
-				border_token: "@tooltip.border",
-				border_width: Uniform(1.0),
-				radius: 4.0,
-			},
+			layout: UiAttrs.tooltip_layout(props.placement),
+			paint: UiAttrs.tooltip_paint,
 			a11y: Primitive.A11y.{ role: Role(Tooltip) },
 			extra_attrs: hosted_overlay_root_attrs(Tooltip, props.open, props.placement)
 				.concat([
@@ -727,14 +683,8 @@ FluentOverlays := [].{
 		dismiss = props.on_dismiss.from_payload_by(Signals.const({}), |_, _| {})
 		Primitive.static_box(
 			{
-				layout: flyout_open_layout(placement_inset(props.placement)),
-				paint: Primitive.Paint.{
-					fill_token: "@menu.fill",
-					border_token: "@menu.border",
-					border_width: Uniform(1.0),
-					radius: 8.0,
-					clip: Bool.True,
-				},
+				layout: UiAttrs.flyout_layout(props.placement),
+				paint: UiAttrs.flyout_paint,
 				a11y: Primitive.A11y.{ role: Role(Group) },
 				extra_attrs: hosted_overlay_root_attrs(Flyout, props.open, props.placement)
 					.concat([
@@ -770,60 +720,25 @@ FluentOverlays := [].{
 
 	## Encode an [OverlayKind] as its `overlay-kind` wire word.
 	encode_kind : OverlayKind -> Str
-	encode_kind = |kind| match kind {
-		Menu => "menu"
-		Flyout => "flyout"
-		Tooltip => "tooltip"
-		Dialog => "dialog"
-	}
+	encode_kind = UiAttrs.overlay_kind_word
 
 	## Encode a [Placement] as its canonical `overlay-placement` wire word.
 	encode_placement : Placement -> Str
-	encode_placement = |placement| match placement {
-		TopStart => "top-start"
-		Top => "top"
-		TopEnd => "top-end"
-		BottomStart => "bottom-start"
-		Bottom => "bottom"
-		BottomEnd => "bottom-end"
-		LeftStart => "left-start"
-		Left => "left"
-		RightStart => "right-start"
-		Right => "right"
-		Auto => "auto"
-		Cursor => "cursor"
-		Center => "center"
-	}
+	encode_placement = Look.overlay_placement_word
 
 	## Encode an [AnchorRect] as its `overlay-anchor-rect` wire string (`"x,y,w,h"`),
 	## clamping negative sizes to `0`.
 	encode_anchor_rect : AnchorRect -> Str
-	encode_anchor_rect = |rect| {
-		w = if (rect.w < 0.0) 0.0 else rect.w
-		h = if (rect.h < 0.0) 0.0 else rect.h
-		"${rect.x.to_str()},${rect.y.to_str()},${w.to_str()},${h.to_str()}"
-	}
+	encode_anchor_rect = Look.anchor_rect_word
 
 	## Encode an [AnchorSpace] as its `overlay-anchor-space` wire word.
 	encode_anchor_space : AnchorSpace -> Str
-	encode_anchor_space = |space| match space {
-		ParentSpace => "parent"
-		WindowSpace => "window"
-	}
+	encode_anchor_space = Look.anchor_space_word
 
 	## Minimum and maximum width bounds in DIPs for a [DialogSize] preset.
 	## The host additionally clamps dialogs to `owner_client_rect.inset(12 * scale)`.
 	dialog_size_bounds : DialogSize -> { min_w : U32, max_w : U32 }
-	dialog_size_bounds = |size| match size {
-		Compact => { min_w: 320, max_w: 360 }
-		Standard => { min_w: 320, max_w: 548 }
-		Wide => { min_w: 480, max_w: 760 }
-		Max => { min_w: 480, max_w: 1200 }
-		Custom(w) => {
-			clamped = if (w < 320) 320 else if (w > 1200) 1200 else w
-			{ min_w: 320, max_w: clamped }
-		}
-	}
+	dialog_size_bounds = UiAttrs.dialog_size_bounds
 
 	## Encode a [Backdrop] as its `overlay-backdrop` wire word.
 	encode_backdrop : Backdrop -> Str
@@ -844,10 +759,7 @@ FluentOverlays := [].{
 	## Whether the host light-dismisses an overlay kind on an outside press
 	## (menus and flyouts light-dismiss; dialogs do not; tooltips never take input).
 	dismisses_on_outside : OverlayKind -> Bool
-	dismisses_on_outside = |kind| match kind {
-		Menu | Flyout => Bool.True
-		Tooltip | Dialog => Bool.False
-	}
+	dismisses_on_outside = UiAttrs.overlay_dismisses_on_outside
 
 	## The `paint-shadow` preset of an overlay kind (`shadow.tooltip`,
 	## `shadow.flyout`, `shadow.dialog`); none under High Contrast.
@@ -1015,9 +927,6 @@ MenuNav : {
 initial_nav : MenuNav
 initial_nav = { open: [], active: NoActive, pressed: NoPress, pending: NoPending, keyboard: Bool.False }
 
-bool_word : Bool -> Str
-bool_word = |value| if (value) "true" else "false"
-
 empty_elem : () -> Elem(ctx)
 empty_elem = || Primitive.static_box({ layout: Primitive.Layout.{ pos: Absolute, w: Px(0.0), h: Px(0.0) } }, [])
 
@@ -1050,12 +959,12 @@ motion_transitions = |reduced_motion, items| if (reduced_motion) [] else items
 ## Wire markers shared by every overlay root (`overlay-*`, `paint-shadow`).
 overlay_root_attrs : FluentOverlays.OverlayKind, Signal(ctx, Bool), FluentOverlays.Placement, Signal(ctx, FluentOverlays.OverlayTokens) -> List(Attr(ctx))
 overlay_root_attrs = |kind, open, placement, tokens| [
-	Signals.attr("overlay-kind", FluentOverlays.encode_kind(kind)),
-	Signals.attr_s("overlay-open", open.map(bool_word)),
-	Signals.attr("overlay-placement", FluentOverlays.encode_placement(placement)),
+	Signals.attr("overlay-kind", UiAttrs.overlay_kind_word(kind)),
+	Signals.attr_s("overlay-open", open.map(UiAttrs.bool_word)),
+	Signals.attr("overlay-placement", Look.overlay_placement_word(placement)),
 	Signals.attr_s("overlay-backdrop", tokens.map(|t| FluentOverlays.encode_backdrop(FluentOverlays.backdrop_for(kind, t)))),
-	Signals.attr("overlay-dismiss-on-outside", bool_word(FluentOverlays.dismisses_on_outside(kind))),
-	Signals.attr("overlay-modal", bool_word(kind == Dialog)),
+	Signals.attr("overlay-dismiss-on-outside", UiAttrs.bool_word(UiAttrs.overlay_dismisses_on_outside(kind))),
+	Signals.attr("overlay-modal", UiAttrs.bool_word(kind == Dialog)),
 	Signals.attr_presence(
 		"paint-shadow",
 		tokens.map(
@@ -1071,85 +980,23 @@ overlay_root_attrs = |kind, open, placement, tokens| [
 ## dark/HC/shadow palette from `SceneTokens` automatically).
 hosted_overlay_root_attrs : FluentOverlays.OverlayKind, Signal(ctx, Bool), FluentOverlays.Placement -> List(Attr(ctx))
 hosted_overlay_root_attrs = |kind, open, placement| [
-	Signals.attr("overlay-kind", FluentOverlays.encode_kind(kind)),
-	Signals.attr_s("overlay-open", open.map(bool_word)),
-	Signals.attr("overlay-placement", FluentOverlays.encode_placement(placement)),
+	Signals.attr("overlay-kind", UiAttrs.overlay_kind_word(kind)),
+	Signals.attr_s("overlay-open", open.map(UiAttrs.bool_word)),
+	Signals.attr("overlay-placement", Look.overlay_placement_word(placement)),
 	Signals.attr("overlay-backdrop", if (kind == Dialog) "smoke" else "acrylic"),
-	Signals.attr("overlay-dismiss-on-outside", bool_word(FluentOverlays.dismisses_on_outside(kind))),
-	Signals.attr("overlay-modal", bool_word(kind == Dialog)),
+	Signals.attr("overlay-dismiss-on-outside", UiAttrs.bool_word(UiAttrs.overlay_dismisses_on_outside(kind))),
+	Signals.attr("overlay-modal", UiAttrs.bool_word(kind == Dialog)),
 ]
-
-## In-scene fallback position of an overlay root relative to its anchor parent.
-## The overlay host replaces it with monitor-aware placement.
-placement_inset : FluentOverlays.Placement -> Primitive.Insets
-placement_inset = |placement| match placement {
-	BottomStart | Bottom | BottomEnd => Primitive.Insets.{ top: Pct(100.0), left: Px(0.0) }
-	TopStart | Top | TopEnd => Primitive.Insets.{ bottom: Pct(100.0), left: Px(0.0) }
-	RightStart | Right => Primitive.Insets.{ top: Px(0.0), left: Pct(100.0) }
-	LeftStart | Left => Primitive.Insets.{ top: Px(0.0), right: Pct(100.0) }
-	Auto | Cursor | Center => Primitive.Insets.{ top: Px(0.0), left: Px(0.0) }
-}
 
 ## Layout of an overlay root: out of flow, sized by `open_layout` while open
 ## and collapsed to nothing while closed.
-overlay_layout : Bool, FluentOverlays.Placement, (Primitive.Insets -> Primitive.Layout) -> Primitive.Layout
-overlay_layout = |open, placement, open_layout| {
-	inset = placement_inset(placement)
+overlay_layout : Bool, FluentOverlays.Placement, Primitive.Layout -> Primitive.Layout
+overlay_layout = |open, placement, open_layout|
 	if open {
-		open_layout(inset)
+		open_layout
 	} else {
-		Primitive.Layout.{ pos: Absolute, inset, w: Px(0.0), h: Px(0.0) }
+		Primitive.Layout.{ pos: Absolute, inset: UiAttrs.overlay_placement_inset(placement), w: Px(0.0), h: Px(0.0) }
 	}
-}
-
-## MenuFlyoutPresenter layout: padding 0 / 2 / 0 / 2, min 96 x 32.
-menu_open_layout : Primitive.Insets -> Primitive.Layout
-menu_open_layout = |inset| Primitive.Layout.{
-	dir: Column,
-	pos: Absolute,
-	inset,
-	pad: Primitive.Edges.{ top: 2.0, bottom: 2.0 },
-	min_w: Px(96.0),
-	min_h: Px(32.0),
-}
-
-## FlyoutPresenter layout with configurable padding and min/max bounds.
-flyout_open_layout_sized : Primitive.Insets, { pad : Primitive.Edges, min_w : Primitive.Dim, min_h : Primitive.Dim, max_w : Primitive.Dim, max_h : Primitive.Dim } -> Primitive.Layout
-flyout_open_layout_sized = |inset, sizing| Primitive.Layout.{
-	dir: Column,
-	pos: Absolute,
-	inset,
-	pad: sizing.pad,
-	min_w: sizing.min_w,
-	min_h: sizing.min_h,
-	max_w: sizing.max_w,
-	max_h: sizing.max_h,
-}
-
-## FlyoutPresenter layout: WinUI padding 16 / 15 / 16 / 17 inside the border, min 96 x 40, max 456 x 758.
-flyout_open_layout : Primitive.Insets -> Primitive.Layout
-flyout_open_layout = |inset| flyout_open_layout_sized(
-	inset,
-	{
-		pad: Primitive.Edges.{ top: 15.0, right: 16.0, bottom: 17.0, left: 16.0 },
-		min_w: Px(96.0),
-		min_h: Px(40.0),
-		max_w: Px(456.0),
-		max_h: Px(758.0),
-	},
-)
-
-## ContentDialog layout with configurable `min_w`/`max_w` bounds.
-dialog_open_layout_sized : Primitive.Insets, U32, U32 -> Primitive.Layout
-dialog_open_layout_sized = |inset, min_w, max_w| Primitive.Layout.{
-	dir: Column,
-	pos: Absolute,
-	inset,
-	min_w: Px(min_w.to_f32()),
-	max_w: Px(max_w.to_f32()),
-	min_h: Px(184.0),
-	max_h: Px(756.0),
-}
 
 ## Paint of an overlay surface: nothing while closed so a host without an
 ## overlay layer draws no stray chrome. Acrylic surfaces fill with the opaque
@@ -1809,7 +1656,7 @@ menu_item_box = |site, row, dismiss| {
 submenu_overlay : Str, Signals.State(ctx, MenuNav), List(U64), List(FluentOverlays.MenuItem(ctx)), Signal(ctx, Str), Signal(ctx, Bool), HandlerOf(ctx, {}), Signal(ctx, FluentOverlays.OverlayTokens) -> Elem(ctx)
 submenu_overlay = |reference, local, path, items, label, open, dismiss, tokens| Primitive.box(
 	{
-		layout: open.map(|is_open| overlay_layout(is_open, RightStart, menu_open_layout)),
+		layout: open.map(|is_open| overlay_layout(is_open, RightStart, UiAttrs.menu_surface_layout(RightStart))),
 		paint: { open, tokens }.Signals.Signal.map(
 			|{ open: is_open, tokens: t }| surface_paint(is_open, t.menu.fill, t.menu.border, t.menu.border_width, 8.0, Bool.False),
 		),
@@ -2319,7 +2166,7 @@ hosted_menu_item_box = |site, row, dismiss| {
 		NoCheck => []
 	}
 	expanded_attr = if is_submenu {
-		[Signals.attr_s("a11y-expanded", sub_open.map(bool_word))]
+		[Signals.attr_s("a11y-expanded", sub_open.map(UiAttrs.bool_word))]
 	} else {
 		[]
 	}
@@ -2369,13 +2216,8 @@ hosted_menu_item_box = |site, row, dismiss| {
 hosted_submenu_overlay : Str, Signals.State(ctx, MenuNav), List(U64), List(FluentOverlays.MenuItem(ctx)), Signal(ctx, Str), Signal(ctx, Bool), HandlerOf(ctx, {}) -> Elem(ctx)
 hosted_submenu_overlay = |reference, local, path, items, label, open, dismiss| Primitive.static_box(
 	{
-		layout: menu_open_layout(placement_inset(RightStart)),
-		paint: Primitive.Paint.{
-			fill_token: "@menu.fill",
-			border_token: "@menu.border",
-			border_width: Uniform(1.0),
-			radius: 8.0,
-		},
+		layout: UiAttrs.menu_surface_layout(RightStart),
+		paint: UiAttrs.menu_surface_paint,
 		a11y: Primitive.A11y.{ role: Role(Menu) },
 		extra_attrs: hosted_overlay_root_attrs(Menu, open, RightStart)
 			.concat([
@@ -2607,9 +2449,9 @@ hosted_menu_button_view = |title, props, items| Signals.state(
 					Signals.attr("spec-kind", "menu-button"),
 					Signals.attr_s("tooltip", tooltip_l),
 					Signals.attr_s("a11y-name", a11y_name),
-					Signals.attr_presence("a11y-description", tooltip_l.map(|desc| if (desc.is_empty()) Absent else Present(desc))),
+					Signals.attr_presence("a11y-description", tooltip_l.map(UiAttrs.optional_str)),
 					Signals.attr_presence("a11y-disabled", enabled_l.map(|en| if (en) Absent else Present("true"))),
-					Signals.attr_s("a11y-expanded", open_sig.map(bool_word)),
+					Signals.attr_s("a11y-expanded", open_sig.map(UiAttrs.bool_word)),
 					Signals.attr_presence("a11y-actions", enabled_l.map(|en| if (en) Present("click,focus") else Absent)),
 				],
 			},
@@ -2710,13 +2552,8 @@ hosted_dialog_view = |props, content| {
 	)
 	header = Primitive.static_box(
 		{
-			layout: Primitive.Layout.{
-				dir: Column,
-				gap: 4.0,
-				shrink: 0.0,
-				pad: Primitive.Edges.{ top: 24.0, right: 24.0, bottom: 12.0, left: 24.0 },
-			},
-			paint: Primitive.Paint.{ fill_token: "@dialog.content" },
+			layout: UiAttrs.dialog_header_layout,
+			paint: UiAttrs.dialog_header_paint,
 			extra_attrs: [Signals.attr("spec-kind", "dialog-header")],
 		},
 		[title_row, subtitle_elem],
@@ -2724,13 +2561,8 @@ hosted_dialog_view = |props, content| {
 	scroll_body = Primitive.static_scroll(
 		{
 			axis: Y,
-			layout: Primitive.Layout.{
-				dir: Column,
-				grow: 1.0,
-				min_h: Px(0.0),
-				pad: Primitive.Edges.{ top: 0.0, right: 24.0, bottom: 24.0, left: 24.0 },
-			},
-			paint: Primitive.Paint.{ fill_token: "@dialog.content" },
+			layout: UiAttrs.dialog_body_layout,
+			paint: UiAttrs.dialog_body_paint,
 			extra_attrs: [Signals.attr("spec-kind", "dialog-body")],
 		},
 		[content],
@@ -2742,19 +2574,8 @@ hosted_dialog_view = |props, content| {
 			scroll_body,
 			Primitive.static_box(
 				{
-					layout: Primitive.Layout.{
-						dir: Row,
-						gap: 8.0,
-						shrink: 0.0,
-						pad: Primitive.edges_all(24.0),
-						align: Center,
-						justify: End,
-					},
-					paint: Primitive.Paint.{
-						fill_token: "@dialog.footer",
-						border_token: "@dialog.separator",
-						border_width: PerEdge(Primitive.Edges.{ top: 1.0 }),
-					},
+					layout: UiAttrs.dialog_footer_layout,
+					paint: UiAttrs.dialog_footer_paint,
 					extra_attrs: [Signals.attr("spec-kind", "dialog-footer")],
 				},
 				[footer],
@@ -2785,21 +2606,15 @@ hosted_dialog_view = |props, content| {
 	}
 	Primitive.static_box(
 		{
-			layout: dialog_open_layout_sized(placement_inset(Center), bounds.min_w, bounds.max_w),
-			paint: Primitive.Paint.{
-				fill_token: "@dialog.fill",
-				border_token: "@dialog.border",
-				border_width: Uniform(1.0),
-				radius: 8.0,
-				clip: Bool.True,
-			},
+			layout: UiAttrs.dialog_layout(props.size),
+			paint: UiAttrs.dialog_paint,
 			a11y: Primitive.A11y.{ role: Role(Dialog) },
 			extra_attrs: [
 				Signals.attr("overlay-kind", "dialog"),
-				Signals.attr_s("overlay-open", props.open.map(bool_word)),
+				Signals.attr_s("overlay-open", props.open.map(UiAttrs.bool_word)),
 				Signals.attr("overlay-placement", "center"),
 				Signals.attr("overlay-backdrop", "smoke"),
-				Signals.attr("overlay-dismiss-on-outside", bool_word(props.dismiss_on_outside)),
+				Signals.attr("overlay-dismiss-on-outside", UiAttrs.bool_word(props.dismiss_on_outside)),
 				Signals.attr("overlay-modal", "true"),
 				Signals.attr("overlay-min-w", bounds.min_w.to_str()),
 				Signals.attr("overlay-max-w", bounds.max_w.to_str()),
@@ -2890,14 +2705,14 @@ dialog_view = |props, content, tokens| {
 	)
 	Primitive.box(
 		{
-			layout: props.open.map(|open| overlay_layout(open, Center, |inset| dialog_open_layout_sized(inset, bounds.min_w, bounds.max_w))),
+			layout: props.open.map(|open| overlay_layout(open, Center, UiAttrs.dialog_layout(props.size))),
 			paint: { open: props.open, tokens }.Signals.Signal.map(
 				|{ open, tokens: t }| surface_paint(open, t.dialog.fill, t.dialog.border, t.dialog.border_width, 8.0, Bool.True),
 			),
 			a11y: props.title.map(|name| Primitive.A11y.{ role: Role(Dialog), name }),
 			extra_attrs: overlay_root_attrs(Dialog, props.open, Center, tokens)
 				.concat([
-					Signals.attr("overlay-dismiss-on-outside", bool_word(props.dismiss_on_outside)),
+					Signals.attr("overlay-dismiss-on-outside", UiAttrs.bool_word(props.dismiss_on_outside)),
 					Signals.attr("overlay-min-w", bounds.min_w.to_str()),
 					Signals.attr("overlay-max-w", bounds.max_w.to_str()),
 					Signals.attr("spec-kind", "dialog"),
@@ -3559,8 +3374,8 @@ expect {
 	sep : FluentOverlays.MenuEntry
 	sep = { kind: Separator, enabled: Bool.True, label: "" }
 
-	compact_layout = flyout_open_layout_sized(
-		placement_inset(RightStart),
+	compact_layout = UiAttrs.flyout_layout_sized(
+		RightStart,
 		{
 			pad: Primitive.edges_all(4.0),
 			min_w: Px(36.0),
@@ -3569,8 +3384,8 @@ expect {
 			max_h: Px(758.0),
 		},
 	)
-	wide_layout = flyout_open_layout_sized(
-		placement_inset(BottomStart),
+	wide_layout = UiAttrs.flyout_layout_sized(
+		BottomStart,
 		{
 			pad: Primitive.Edges.{ top: 15.0, right: 16.0, bottom: 17.0, left: 16.0 },
 			min_w: Px(96.0),

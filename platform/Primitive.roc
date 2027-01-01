@@ -1344,6 +1344,36 @@ Primitive := [].{
 		Signals.attr("density", word)
 	}
 
+	## Encode only non-default [Layout] fields into `attrs` using a polymorphic attribute constructor `mk`.
+	append_static_layout_attrs_with : List(a), Layout, (name, Str -> a) -> List(a)
+		where [name.from_quote : Str -> Try(name, _)]
+	append_static_layout_attrs_with = encode_static_layout_attrs_with
+
+	## Encode only non-default [Paint] fields and non-empty token/state-paint fields into `attrs` using `mk`.
+	append_static_paint_attrs_with : List(a), Paint, (name, Str -> a) -> List(a)
+		where [name.from_quote : Str -> Try(name, _)]
+	append_static_paint_attrs_with = encode_static_paint_attrs_with
+
+	## Encode only non-default [TextPaint] fields and non-empty semantic/state fields into `attrs` using `mk`.
+	append_static_text_paint_attrs_with : List(a), TextPaint, (name, Str -> a) -> List(a)
+		where [name.from_quote : Str -> Try(name, _)]
+	append_static_text_paint_attrs_with = encode_static_text_paint_attrs_with
+
+	## Encode only non-default [ShapePaint] fields and non-empty token/state fields into `attrs` using `mk`.
+	append_static_shape_paint_attrs_with : List(a), ShapePaint, (name, Str -> a) -> List(a)
+		where [name.from_quote : Str -> Try(name, _)]
+	append_static_shape_paint_attrs_with = encode_static_shape_paint_attrs_with
+
+	## Encode only non-default [TextEditStyle] fields and non-empty token overrides into `attrs` using `mk`.
+	append_static_text_edit_style_attrs_with : List(a), TextEditStyle, (name, Str -> a) -> List(a)
+		where [name.from_quote : Str -> Try(name, _)]
+	append_static_text_edit_style_attrs_with = encode_static_text_edit_style_attrs_with
+
+	## Encode only non-default [A11y] fields into `attrs` using `mk`.
+	append_static_a11y_attrs_with : List(a), A11y, (name, Str -> a) -> List(a)
+		where [name.from_quote : Str -> Try(name, _)]
+	append_static_a11y_attrs_with = encode_static_a11y_attrs_with
+
 	## Encode only non-default [Layout] fields as static `Signals.attr` values (0 signal holes).
 	static_layout_attrs : Layout -> List(Attr(ctx))
 	static_layout_attrs = |layout| {
@@ -1729,6 +1759,7 @@ Primitive := [].{
 		x : Signal(ctx, List(F32)),
 		y : Signal(ctx, List(F32)),
 		text : Signal(ctx, List(Str)),
+		font_family : Str ?? "",
 		font_size : Channel(ctx, F32) ?? Default,
 		font_weight : U16 ?? 400,
 		numerals : Numerals ?? Proportional,
@@ -1866,6 +1897,28 @@ Primitive := [].{
 		Labelled({ name : Str, role_description : Str, labels : List(Str) }),
 	]
 
+	## Columnar data for a declarative TEA `Labels` layer.
+	TeaLabelMarks := {
+		x : List(F32),
+		y : List(F32),
+		text : List(Str),
+		font_family : Str ?? "",
+		font_size : TeaChannel(F32) ?? Default,
+		font_weight : U16 ?? 400,
+		numerals : Numerals ?? Proportional,
+		rotation : TeaChannel(F32) ?? Default,
+		priority : [NaturalPriority, Priority(List(F32))] ?? NaturalPriority,
+		anchor : LabelAnchor ?? Center,
+		offset_x : F32 ?? 0.0,
+		offset_y : F32 ?? 0.0,
+		padding : F32 ?? 2.0,
+		collide : LabelCollide ?? GreedyCollide,
+	}.{
+		is_eq : _
+		encoder_for : _
+		parser_for : _
+	}
+
 	## Layer kind and columnar data for a declarative TEA layer.
 	TeaLayerKind : [
 		Shapes(GeometrySource),
@@ -1882,23 +1935,7 @@ Primitive := [].{
 				size_space : SizeSpace,
 			},
 		),
-		Labels(
-			{
-				x : List(F32),
-				y : List(F32),
-				text : List(Str),
-				font_size : TeaChannel(F32),
-				font_weight : U16,
-				numerals : Numerals,
-				rotation : TeaChannel(F32),
-				priority : [NaturalPriority, Priority(List(F32))],
-				anchor : LabelAnchor,
-				offset_x : F32,
-				offset_y : F32,
-				padding : F32,
-				collide : LabelCollide,
-			},
-		),
+		Labels(TeaLabelMarks),
 		Images(
 			{
 				x : List(F32),
@@ -2505,10 +2542,19 @@ Primitive := [].{
 				),
 			),
 			AttrOnly(
+				"layer-font-family",
+				l_sig.map(
+					|l| match l.kind {
+						Labels(marks) if !marks.font_family.is_empty() => Present(marks.font_family)
+						_ => Absent
+					},
+				),
+			),
+			AttrOnly(
 				"layer-font-weight",
 				l_sig.map(
 					|l| match l.kind {
-						Labels({ font_weight, .. }) if font_weight != 400 => Present(font_weight.to_str())
+						Labels(marks) if marks.font_weight != 400 => Present(marks.font_weight.to_str())
 						_ => Absent
 					},
 				),
@@ -3951,478 +3997,504 @@ append_all = |dst, src| {
 	$out
 }
 
-append_non_empty_attr : List(Attr(ctx)), Signals.AttrName, Str -> List(Attr(ctx))
-append_non_empty_attr = |attrs, name, value| if (value.is_empty()) attrs else attrs.append(Signals.attr(name, value))
+append_non_empty_with : List(a), name, Str, (name, Str -> a) -> List(a)
+	where [name.from_quote : Str -> Try(name, _)]
+append_non_empty_with = |attrs, name, value, mk|
+	if (value.is_empty()) attrs else attrs.append(mk(name, value))
 
 append_static_layout_attrs : List(Attr(ctx)), Primitive.Layout -> List(Attr(ctx))
-append_static_layout_attrs = |attrs, l| {
+append_static_layout_attrs = |attrs, l| encode_static_layout_attrs_with(attrs, l, Signals.attr)
+
+encode_static_layout_attrs_with : List(a), Primitive.Layout, (name, Str -> a) -> List(a)
+	where [name.from_quote : Str -> Try(name, _)]
+encode_static_layout_attrs_with = |attrs, l, mk| {
 	if l == default_layout {
 		return attrs
 	}
 	var $out = attrs
 	if l.dir != Column {
-		$out = $out.append(Signals.attr("layout-dir", Primitive.encode_dir(l.dir)))
+		$out = $out.append(mk("layout-dir", Primitive.encode_dir(l.dir)))
 	}
 	if !l.gap_token.is_empty() {
-		$out = $out.append(Signals.attr("layout-gap", l.gap_token))
+		$out = $out.append(mk("layout-gap", l.gap_token))
 	} else if l.gap != 0.0 {
-		$out = $out.append(Signals.attr("layout-gap", l.gap.to_str()))
+		$out = $out.append(mk("layout-gap", l.gap.to_str()))
 	}
 	if !l.pad_token.is_empty() {
-		$out = $out.append(Signals.attr("layout-pad", l.pad_token))
+		$out = $out.append(mk("layout-pad", l.pad_token))
 	} else if has_non_zero_edges(l.pad) {
-		$out = $out.append(Signals.attr("layout-pad", Primitive.encode_edges(l.pad)))
+		$out = $out.append(mk("layout-pad", Primitive.encode_edges(l.pad)))
 	}
 	if has_non_zero_edges(l.layout_margin) {
-		$out = $out.append(Signals.attr("layout-margin", Primitive.encode_edges(l.layout_margin)))
+		$out = $out.append(mk("layout-margin", Primitive.encode_edges(l.layout_margin)))
 	}
 	if l.align != Stretch {
-		$out = $out.append(Signals.attr("layout-align", Primitive.encode_align(l.align)))
+		$out = $out.append(mk("layout-align", Primitive.encode_align(l.align)))
 	}
 	if l.align_self != Auto {
-		$out = $out.append(Signals.attr("layout-align-self", Primitive.encode_align_self(l.align_self)))
+		$out = $out.append(mk("layout-align-self", Primitive.encode_align_self(l.align_self)))
 	}
 	if l.fill_w {
-		$out = $out.append(Signals.attr("layout-fill-w", "true"))
+		$out = $out.append(mk("layout-fill-w", "true"))
 	}
 	if l.justify != Start {
-		$out = $out.append(Signals.attr("layout-justify", Primitive.encode_justify(l.justify)))
+		$out = $out.append(mk("layout-justify", Primitive.encode_justify(l.justify)))
 	}
 	if l.grow != 0.0 {
-		$out = $out.append(Signals.attr("layout-grow", l.grow.to_str()))
+		$out = $out.append(mk("layout-grow", l.grow.to_str()))
 	}
 	if l.shrink != 1.0 {
-		$out = $out.append(Signals.attr("layout-shrink", l.shrink.to_str()))
+		$out = $out.append(mk("layout-shrink", l.shrink.to_str()))
 	}
 	match l.w {
 		Auto => {
-			$out = append_non_empty_attr($out, "layout-w", l.w_token)
+			$out = append_non_empty_with($out, "layout-w", l.w_token, mk)
 		}
 		dim => {
-			$out = $out.append(Signals.attr("layout-w", Primitive.encode_dim(dim)))
+			$out = $out.append(mk("layout-w", Primitive.encode_dim(dim)))
 		}
 	}
 	match l.h {
 		Auto => {
-			$out = append_non_empty_attr($out, "layout-h", l.h_token)
+			$out = append_non_empty_with($out, "layout-h", l.h_token, mk)
 		}
 		dim => {
-			$out = $out.append(Signals.attr("layout-h", Primitive.encode_dim(dim)))
+			$out = $out.append(mk("layout-h", Primitive.encode_dim(dim)))
 		}
 	}
 	match l.min_w {
 		Auto => {}
 		dim => {
-			$out = $out.append(Signals.attr("layout-min-w", Primitive.encode_dim(dim)))
+			$out = $out.append(mk("layout-min-w", Primitive.encode_dim(dim)))
 		}
 	}
 	match l.min_h {
 		Auto => {
-			$out = append_non_empty_attr($out, "layout-min-h", l.min_h_token)
+			$out = append_non_empty_with($out, "layout-min-h", l.min_h_token, mk)
 		}
 		dim => {
-			$out = $out.append(Signals.attr("layout-min-h", Primitive.encode_dim(dim)))
+			$out = $out.append(mk("layout-min-h", Primitive.encode_dim(dim)))
 		}
 	}
 	match l.max_w {
 		Auto => {}
 		dim => {
-			$out = $out.append(Signals.attr("layout-max-w", Primitive.encode_dim(dim)))
+			$out = $out.append(mk("layout-max-w", Primitive.encode_dim(dim)))
 		}
 	}
 	match l.max_h {
 		Auto => {}
 		dim => {
-			$out = $out.append(Signals.attr("layout-max-h", Primitive.encode_dim(dim)))
+			$out = $out.append(mk("layout-max-h", Primitive.encode_dim(dim)))
 		}
 	}
 	if l.pos == Absolute {
-		$out = $out.append(Signals.attr("layout-pos", "absolute"))
+		$out = $out.append(mk("layout-pos", "absolute"))
 	}
 	if has_any_inset(l.inset) {
-		$out = $out.append(Signals.attr("layout-inset", Primitive.encode_insets(l.inset)))
+		$out = $out.append(mk("layout-inset", Primitive.encode_insets(l.inset)))
 	}
 	if l.wrap {
-		$out = $out.append(Signals.attr("layout-wrap", "wrap"))
+		$out = $out.append(mk("layout-wrap", "wrap"))
 	}
 	if l.stack_below > 0.0 {
-		$out = $out.append(Signals.attr("layout-stack-below", l.stack_below.to_str()))
+		$out = $out.append(mk("layout-stack-below", l.stack_below.to_str()))
 	}
 	match Primitive.encode_grid_tracks_presence(l.grid_tracks) {
 		Absent => {}
 		Present(tracks) => {
-			$out = $out.append(Signals.attr("layout-grid-tracks", tracks))
+			$out = $out.append(mk("layout-grid-tracks", tracks))
 		}
 	}
 	match Primitive.encode_grid_tracks_presence(l.grid_row_tracks) {
 		Absent => {}
 		Present(tracks) => {
-			$out = $out.append(Signals.attr("layout-grid-row-tracks", tracks))
+			$out = $out.append(mk("layout-grid-row-tracks", tracks))
 		}
 	}
 	match l.grid_col_start {
 		AutoPlace => {}
 		Line(n) => {
 			if n >= 1 {
-				$out = $out.append(Signals.attr("layout-grid-col-start", n.to_str()))
+				$out = $out.append(mk("layout-grid-col-start", n.to_str()))
 			}
 		}
 	}
 	if l.grid_col_span > 1 {
-		$out = $out.append(Signals.attr("layout-grid-col-span", l.grid_col_span.to_str()))
+		$out = $out.append(mk("layout-grid-col-span", l.grid_col_span.to_str()))
 	}
 	match l.grid_row_start {
 		AutoPlace => {}
 		Line(n) => {
 			if n >= 1 {
-				$out = $out.append(Signals.attr("layout-grid-row-start", n.to_str()))
+				$out = $out.append(mk("layout-grid-row-start", n.to_str()))
 			}
 		}
 	}
 	if l.grid_row_span > 1 {
-		$out = $out.append(Signals.attr("layout-grid-row-span", l.grid_row_span.to_str()))
+		$out = $out.append(mk("layout-grid-row-span", l.grid_row_span.to_str()))
 	}
 	match Primitive.encode_sticky_edge(l.sticky) {
 		Absent => {}
 		Present(edge) => {
-			$out = $out.append(Signals.attr("layout-sticky", edge))
+			$out = $out.append(mk("layout-sticky", edge))
 		}
 	}
 	if l.row_gap > 0.0 {
-		$out = $out.append(Signals.attr("layout-row-gap", l.row_gap.to_str()))
+		$out = $out.append(mk("layout-row-gap", l.row_gap.to_str()))
 	}
 	if l.col_gap > 0.0 {
-		$out = $out.append(Signals.attr("layout-col-gap", l.col_gap.to_str()))
+		$out = $out.append(mk("layout-col-gap", l.col_gap.to_str()))
 	}
 	$out
 }
 
 append_static_paint_attrs : List(Attr(ctx)), Primitive.Paint -> List(Attr(ctx))
-append_static_paint_attrs = |attrs, p| {
+append_static_paint_attrs = |attrs, p| encode_static_paint_attrs_with(attrs, p, Signals.attr)
+
+encode_static_paint_attrs_with : List(a), Primitive.Paint, (name, Str -> a) -> List(a)
+	where [name.from_quote : Str -> Try(name, _)]
+encode_static_paint_attrs_with = |attrs, p, mk| {
 	if p == default_paint {
 		return attrs
 	}
 	var $out = attrs
 	match (p.gradient, p.fill) {
 		(Gradient(gradient), _) => {
-			$out = $out.append(Signals.attr("fill", Primitive.encode_gradient(gradient)))
+			$out = $out.append(mk("fill", Primitive.encode_gradient(gradient)))
 		}
 		(NoGradient, Color(c)) => {
-			$out = $out.append(Signals.attr("fill", SystemFacts.format_rgba(c)))
+			$out = $out.append(mk("fill", SystemFacts.format_rgba(c)))
 		}
 		(NoGradient, NoFill) => {
-			$out = append_non_empty_attr($out, "fill", p.fill_token)
+			$out = append_non_empty_with($out, "fill", p.fill_token, mk)
 		}
 	}
 	match p.border_color {
 		Color(c) => {
-			$out = $out.append(Signals.attr("border-color", SystemFacts.format_rgba(c)))
+			$out = $out.append(mk("border-color", SystemFacts.format_rgba(c)))
 		}
 		NoBorder => {
-			$out = append_non_empty_attr($out, "border-color", p.border_token)
+			$out = append_non_empty_with($out, "border-color", p.border_token, mk)
 		}
 	}
 	if has_border_width(p.border_width) {
-		$out = $out.append(Signals.attr("border-width", Primitive.encode_border_width(p.border_width)))
+		$out = $out.append(mk("border-width", Primitive.encode_border_width(p.border_width)))
 	}
 	if p.radius > 0.0 {
-		$out = $out.append(Signals.attr("radius", p.radius.to_str()))
+		$out = $out.append(mk("radius", p.radius.to_str()))
 	}
 	if p.opacity != 1.0 {
-		$out = $out.append(Signals.attr("opacity", p.opacity.to_str()))
+		$out = $out.append(mk("opacity", p.opacity.to_str()))
 	}
 	if p.scale != 1.0 {
-		$out = $out.append(Signals.attr("scale", p.scale.to_str()))
+		$out = $out.append(mk("scale", p.scale.to_str()))
 	}
 	if p.clip {
-		$out = $out.append(Signals.attr("clip", "true"))
+		$out = $out.append(mk("clip", "true"))
 	}
 	if p.cursor != Default {
-		$out = $out.append(Signals.attr("cursor", Primitive.encode_cursor(p.cursor)))
+		$out = $out.append(mk("cursor", Primitive.encode_cursor(p.cursor)))
 	}
 	if !p.transitions.is_empty() {
-		$out = $out.append(Signals.attr("transition", Primitive.encode_transitions(p.transitions)))
+		$out = $out.append(mk("transition", Primitive.encode_transitions(p.transitions)))
 	}
 	if !Primitive.is_identity_transform(p.transform) {
-		$out = $out.append(Signals.attr("transform", Primitive.encode_transform(p.transform)))
+		$out = $out.append(mk("transform", Primitive.encode_transform(p.transform)))
 	}
-	$out = append_non_empty_attr($out, "hover-fill", p.hover_fill)
-	$out = append_non_empty_attr($out, "pressed-fill", p.pressed_fill)
-	$out = append_non_empty_attr($out, "disabled-fill", p.disabled_fill)
-	$out = append_non_empty_attr($out, "focus-fill", p.focus_fill)
-	$out = append_non_empty_attr($out, "hover-border-color", p.hover_border)
-	$out = append_non_empty_attr($out, "pressed-border-color", p.pressed_border)
-	$out = append_non_empty_attr($out, "disabled-border-color", p.disabled_border)
-	$out = append_non_empty_attr($out, "focus-border-color", p.focus_border)
-	$out = append_non_empty_attr($out, "hover-color", p.hover_color)
-	$out = append_non_empty_attr($out, "pressed-color", p.pressed_color)
-	$out = append_non_empty_attr($out, "disabled-color", p.disabled_color)
-	$out = append_non_empty_attr($out, "focus-color", p.focus_color)
+	$out = append_non_empty_with($out, "hover-fill", p.hover_fill, mk)
+	$out = append_non_empty_with($out, "pressed-fill", p.pressed_fill, mk)
+	$out = append_non_empty_with($out, "disabled-fill", p.disabled_fill, mk)
+	$out = append_non_empty_with($out, "focus-fill", p.focus_fill, mk)
+	$out = append_non_empty_with($out, "hover-border-color", p.hover_border, mk)
+	$out = append_non_empty_with($out, "pressed-border-color", p.pressed_border, mk)
+	$out = append_non_empty_with($out, "disabled-border-color", p.disabled_border, mk)
+	$out = append_non_empty_with($out, "focus-border-color", p.focus_border, mk)
+	$out = append_non_empty_with($out, "hover-color", p.hover_color, mk)
+	$out = append_non_empty_with($out, "pressed-color", p.pressed_color, mk)
+	$out = append_non_empty_with($out, "disabled-color", p.disabled_color, mk)
+	$out = append_non_empty_with($out, "focus-color", p.focus_color, mk)
 	$out
 }
 
 append_static_text_paint_attrs : List(Attr(ctx)), Primitive.TextPaint -> List(Attr(ctx))
-append_static_text_paint_attrs = |attrs, s| {
+append_static_text_paint_attrs = |attrs, s| encode_static_text_paint_attrs_with(attrs, s, Signals.attr)
+
+encode_static_text_paint_attrs_with : List(a), Primitive.TextPaint, (name, Str -> a) -> List(a)
+	where [name.from_quote : Str -> Try(name, _)]
+encode_static_text_paint_attrs_with = |attrs, s, mk| {
 	var $out = attrs
-	$out = append_non_empty_attr($out, "text-style", s.text_style)
-	$out = append_non_empty_attr($out, "text-tone", s.text_tone)
+	$out = append_non_empty_with($out, "text-style", s.text_style, mk)
+	$out = append_non_empty_with($out, "text-tone", s.text_tone, mk)
 	if !s.font_family.is_empty() and s.font_family != default_font_family {
-		$out = $out.append(Signals.attr("font-family", s.font_family))
+		$out = $out.append(mk("font-family", s.font_family))
 	}
 	if s.font_size != 14.0 {
-		$out = $out.append(Signals.attr("font-size", s.font_size.to_str()))
+		$out = $out.append(mk("font-size", s.font_size.to_str()))
 	}
 	if s.font_weight != 400 {
-		$out = $out.append(Signals.attr("font-weight", s.font_weight.to_str()))
+		$out = $out.append(mk("font-weight", s.font_weight.to_str()))
 	}
 	if !s.color_token.is_empty() {
-		$out = $out.append(Signals.attr("color", s.color_token))
+		$out = $out.append(mk("color", s.color_token))
 	} else if !s.text_tone.is_empty() {
 		if s.color != default_text_color {
-			$out = $out.append(Signals.attr("color", SystemFacts.format_rgba(s.color)))
+			$out = $out.append(mk("color", SystemFacts.format_rgba(s.color)))
 		}
 	} else if s.color != host_default_text_color {
-		$out = $out.append(Signals.attr("color", SystemFacts.format_rgba(s.color)))
+		$out = $out.append(mk("color", SystemFacts.format_rgba(s.color)))
 	}
 	if s.align != Start {
-		$out = $out.append(Signals.attr("text-align", Primitive.encode_text_align(s.align)))
+		$out = $out.append(mk("text-align", Primitive.encode_text_align(s.align)))
 	}
 	if s.wrap != Wrap {
-		$out = $out.append(Signals.attr("text-wrap", Primitive.encode_text_wrap(s.wrap)))
+		$out = $out.append(mk("text-wrap", Primitive.encode_text_wrap(s.wrap)))
 	}
 	if s.line_height > 0.0 {
-		$out = $out.append(Signals.attr("text-line-height", s.line_height.to_str()))
+		$out = $out.append(mk("text-line-height", s.line_height.to_str()))
 	}
 	match s.slant {
 		Normal => {}
 		Italic => {
-			$out = $out.append(Signals.attr("text-italic", "true"))
+			$out = $out.append(mk("text-italic", "true"))
 		}
 	}
 	match s.numerals {
 		Proportional => {}
 		Tabular => {
-			$out = $out.append(Signals.attr("text-tabular", "true"))
+			$out = $out.append(mk("text-tabular", "true"))
 		}
 	}
-	$out = append_non_empty_attr($out, "hover-color", s.hover_color)
-	$out = append_non_empty_attr($out, "pressed-color", s.pressed_color)
-	$out = append_non_empty_attr($out, "disabled-color", s.disabled_color)
-	$out = append_non_empty_attr($out, "focus-color", s.focus_color)
+	$out = append_non_empty_with($out, "hover-color", s.hover_color, mk)
+	$out = append_non_empty_with($out, "pressed-color", s.pressed_color, mk)
+	$out = append_non_empty_with($out, "disabled-color", s.disabled_color, mk)
+	$out = append_non_empty_with($out, "focus-color", s.focus_color, mk)
 	$out
 }
 
 append_static_shape_paint_attrs : List(Attr(ctx)), Primitive.ShapePaint -> List(Attr(ctx))
-append_static_shape_paint_attrs = |attrs, s| {
+append_static_shape_paint_attrs = |attrs, s| encode_static_shape_paint_attrs_with(attrs, s, Signals.attr)
+
+encode_static_shape_paint_attrs_with : List(a), Primitive.ShapePaint, (name, Str -> a) -> List(a)
+	where [name.from_quote : Str -> Try(name, _)]
+encode_static_shape_paint_attrs_with = |attrs, s, mk| {
 	var $out = attrs
 	match s.kind {
 		Path(path) => {
 			# `ShapeKind::Path` is host-scene's default; omit redundant `shape-kind="path"`.
-			$out = append_non_empty_attr($out, "shape-path", path)
+			$out = append_non_empty_with($out, "shape-path", path, mk)
 		}
 		Bars(bars) => {
-			$out = $out.append(Signals.attr("shape-kind", "bars"))
+			$out = $out.append(mk("shape-kind", "bars"))
 			if !bars.is_empty() {
-				$out = $out.append(Signals.attr("shape-bars", Primitive.encode_shape_bars(bars)))
+				$out = $out.append(mk("shape-bars", Primitive.encode_shape_bars(bars)))
 			}
 		}
 		Circle => {
-			$out = $out.append(Signals.attr("shape-kind", "circle"))
+			$out = $out.append(mk("shape-kind", "circle"))
 		}
 	}
 	match s.fill {
 		Color(c) => {
-			$out = $out.append(Signals.attr("fill", SystemFacts.format_rgba(c)))
+			$out = $out.append(mk("fill", SystemFacts.format_rgba(c)))
 		}
 		NoFill => {
-			$out = append_non_empty_attr($out, "fill", s.fill_token)
+			$out = append_non_empty_with($out, "fill", s.fill_token, mk)
 		}
 	}
 	match s.stroke_color {
 		Color(c) => {
-			$out = $out.append(Signals.attr("stroke-color", SystemFacts.format_rgba(c)))
+			$out = $out.append(mk("stroke-color", SystemFacts.format_rgba(c)))
 		}
 		NoStroke => {
-			$out = append_non_empty_attr($out, "stroke-color", s.stroke_token)
+			$out = append_non_empty_with($out, "stroke-color", s.stroke_token, mk)
 		}
 	}
 	if s.stroke_width > 0.0 {
-		$out = $out.append(Signals.attr("stroke-width", s.stroke_width.to_str()))
+		$out = $out.append(mk("stroke-width", s.stroke_width.to_str()))
 	}
 	if s.stroke_join != Round {
-		$out = $out.append(Signals.attr("stroke-join", Primitive.encode_stroke_join(s.stroke_join)))
+		$out = $out.append(mk("stroke-join", Primitive.encode_stroke_join(s.stroke_join)))
 	}
 	if s.stroke_cap != Round {
-		$out = $out.append(Signals.attr("stroke-cap", Primitive.encode_stroke_cap(s.stroke_cap)))
+		$out = $out.append(mk("stroke-cap", Primitive.encode_stroke_cap(s.stroke_cap)))
 	}
 	if !s.dash.is_empty() {
-		$out = $out.append(Signals.attr("stroke-dash", Primitive.encode_dash(s.dash, s.dash_offset)))
+		$out = $out.append(mk("stroke-dash", Primitive.encode_dash(s.dash, s.dash_offset)))
 	}
 	if s.fill_rule != NonZero {
-		$out = $out.append(Signals.attr("fill-rule", Primitive.encode_fill_rule(s.fill_rule)))
+		$out = $out.append(mk("fill-rule", Primitive.encode_fill_rule(s.fill_rule)))
 	}
 	if s.stroke_scaling != World {
-		$out = $out.append(Signals.attr("stroke-scaling", Primitive.encode_stroke_scaling(s.stroke_scaling)))
+		$out = $out.append(mk("stroke-scaling", Primitive.encode_stroke_scaling(s.stroke_scaling)))
 	}
 	if s.opacity != 1.0 {
-		$out = $out.append(Signals.attr("opacity", s.opacity.to_str()))
+		$out = $out.append(mk("opacity", s.opacity.to_str()))
 	}
 	if s.scale != 1.0 {
-		$out = $out.append(Signals.attr("scale", s.scale.to_str()))
+		$out = $out.append(mk("scale", s.scale.to_str()))
 	}
 	if s.cursor != Default {
-		$out = $out.append(Signals.attr("cursor", Primitive.encode_cursor(s.cursor)))
+		$out = $out.append(mk("cursor", Primitive.encode_cursor(s.cursor)))
 	}
 	if !s.transitions.is_empty() {
-		$out = $out.append(Signals.attr("transition", Primitive.encode_transitions(s.transitions)))
+		$out = $out.append(mk("transition", Primitive.encode_transitions(s.transitions)))
 	}
 	if !Primitive.is_identity_transform(s.transform) {
-		$out = $out.append(Signals.attr("transform", Primitive.encode_transform(s.transform)))
+		$out = $out.append(mk("transform", Primitive.encode_transform(s.transform)))
 	}
-	$out = append_non_empty_attr($out, "hover-fill", s.hover_fill)
-	$out = append_non_empty_attr($out, "pressed-fill", s.pressed_fill)
-	$out = append_non_empty_attr($out, "disabled-fill", s.disabled_fill)
-	$out = append_non_empty_attr($out, "focus-fill", s.focus_fill)
+	$out = append_non_empty_with($out, "hover-fill", s.hover_fill, mk)
+	$out = append_non_empty_with($out, "pressed-fill", s.pressed_fill, mk)
+	$out = append_non_empty_with($out, "disabled-fill", s.disabled_fill, mk)
+	$out = append_non_empty_with($out, "focus-fill", s.focus_fill, mk)
 	$out
 }
 
 append_static_text_edit_style_attrs : List(Attr(ctx)), Primitive.TextEditStyle -> List(Attr(ctx))
-append_static_text_edit_style_attrs = |attrs, s| {
+append_static_text_edit_style_attrs = |attrs, s| encode_static_text_edit_style_attrs_with(attrs, s, Signals.attr)
+
+encode_static_text_edit_style_attrs_with : List(a), Primitive.TextEditStyle, (name, Str -> a) -> List(a)
+	where [name.from_quote : Str -> Try(name, _)]
+encode_static_text_edit_style_attrs_with = |attrs, s, mk| {
 	var $out = attrs
 	if !s.font_family.is_empty() and s.font_family != default_font_family {
-		$out = $out.append(Signals.attr("font-family", s.font_family))
+		$out = $out.append(mk("font-family", s.font_family))
 	}
 	if s.font_size != 14.0 {
-		$out = $out.append(Signals.attr("font-size", s.font_size.to_str()))
+		$out = $out.append(mk("font-size", s.font_size.to_str()))
 	}
 	if s.text_align != Start {
-		$out = $out.append(Signals.attr("text-align", Primitive.encode_text_align(s.text_align)))
+		$out = $out.append(mk("text-align", Primitive.encode_text_align(s.text_align)))
 	}
 	if s.numerals == Tabular {
-		$out = $out.append(Signals.attr("text-tabular", "true"))
+		$out = $out.append(mk("text-tabular", "true"))
 	}
 	if !s.color_token.is_empty() {
-		$out = $out.append(Signals.attr("color", s.color_token))
+		$out = $out.append(mk("color", s.color_token))
 	} else if s.color != host_default_text_color {
-		$out = $out.append(Signals.attr("color", SystemFacts.format_rgba(s.color)))
+		$out = $out.append(mk("color", SystemFacts.format_rgba(s.color)))
 	}
 	if !s.placeholder_color_token.is_empty() {
-		$out = $out.append(Signals.attr("placeholder-color", s.placeholder_color_token))
+		$out = $out.append(mk("placeholder-color", s.placeholder_color_token))
 	} else if s.placeholder_color != host_default_placeholder_color {
-		$out = $out.append(Signals.attr("placeholder-color", SystemFacts.format_rgba(s.placeholder_color)))
+		$out = $out.append(mk("placeholder-color", SystemFacts.format_rgba(s.placeholder_color)))
 	}
 	if !s.selection_color_token.is_empty() {
-		$out = $out.append(Signals.attr("selection-color", s.selection_color_token))
+		$out = $out.append(mk("selection-color", s.selection_color_token))
 	} else if s.selection_color != host_default_selection_color {
-		$out = $out.append(Signals.attr("selection-color", SystemFacts.format_rgba(s.selection_color)))
+		$out = $out.append(mk("selection-color", SystemFacts.format_rgba(s.selection_color)))
 	}
 	if !s.caret_color_token.is_empty() {
-		$out = $out.append(Signals.attr("caret-color", s.caret_color_token))
+		$out = $out.append(mk("caret-color", s.caret_color_token))
 	} else if s.caret_color != host_default_text_color {
-		$out = $out.append(Signals.attr("caret-color", SystemFacts.format_rgba(s.caret_color)))
+		$out = $out.append(mk("caret-color", SystemFacts.format_rgba(s.caret_color)))
 	}
 	$out
 }
 
 append_static_a11y_attrs : List(Attr(ctx)), Primitive.A11y -> List(Attr(ctx))
-append_static_a11y_attrs = |attrs, a| {
+append_static_a11y_attrs = |attrs, a| encode_static_a11y_attrs_with(attrs, a, Signals.attr)
+
+encode_static_a11y_attrs_with : List(a), Primitive.A11y, (name, Str -> a) -> List(a)
+	where [name.from_quote : Str -> Try(name, _)]
+encode_static_a11y_attrs_with = |attrs, a, mk| {
 	if a == default_a11y {
 		return attrs
 	}
 	var $out = attrs
-	$out = append_non_empty_attr($out, "a11y-id", a.id)
+	$out = append_non_empty_with($out, "a11y-id", a.id, mk)
 	match a.role {
 		NoRole => {}
 		Role(role) => {
-			$out = $out.append(Signals.attr("a11y-role", Primitive.encode_role(role)))
+			$out = $out.append(mk("a11y-role", Primitive.encode_role(role)))
 		}
 	}
-	$out = append_non_empty_attr($out, "a11y-name", a.name)
-	$out = append_non_empty_attr($out, "a11y-description", a.description)
+	$out = append_non_empty_with($out, "a11y-name", a.name, mk)
+	$out = append_non_empty_with($out, "a11y-description", a.description, mk)
 	if a.live != Off {
-		$out = $out.append(Signals.attr("a11y-live", Primitive.encode_live(a.live)))
+		$out = $out.append(mk("a11y-live", Primitive.encode_live(a.live)))
 	}
 	if a.disabled {
-		$out = $out.append(Signals.attr("a11y-disabled", "true"))
+		$out = $out.append(mk("a11y-disabled", "true"))
 	}
 	match a.expanded {
 		Unset => {}
 		Expanded(open) => {
-			$out = $out.append(Signals.attr("a11y-expanded", bool_word(open)))
+			$out = $out.append(mk("a11y-expanded", bool_word(open)))
 		}
 	}
 	match a.checked {
 		Unset => {}
 		Checked(state) => {
-			$out = $out.append(Signals.attr("a11y-checked", Primitive.encode_checked(state)))
+			$out = $out.append(mk("a11y-checked", Primitive.encode_checked(state)))
 		}
 	}
 	match a.selected {
 		NotSelectable => {}
 		Selected(sel) => {
-			$out = $out.append(Signals.attr("a11y-selected", bool_word(sel)))
+			$out = $out.append(mk("a11y-selected", bool_word(sel)))
 		}
 	}
 	if a.invalid {
-		$out = $out.append(Signals.attr("a11y-invalid", "true"))
+		$out = $out.append(mk("a11y-invalid", "true"))
 	}
 	if a.read_only {
-		$out = $out.append(Signals.attr("a11y-read-only", "true"))
+		$out = $out.append(mk("a11y-read-only", "true"))
 	}
 	match a.value_now {
 		Unset => {}
 		Val(v) => {
-			$out = $out.append(Signals.attr("a11y-value-now", v.to_str()))
+			$out = $out.append(mk("a11y-value-now", v.to_str()))
 		}
 	}
 	match a.value_min {
 		Unset => {}
 		Val(v) => {
-			$out = $out.append(Signals.attr("a11y-value-min", v.to_str()))
+			$out = $out.append(mk("a11y-value-min", v.to_str()))
 		}
 	}
 	match a.value_max {
 		Unset => {}
 		Val(v) => {
-			$out = $out.append(Signals.attr("a11y-value-max", v.to_str()))
+			$out = $out.append(mk("a11y-value-max", v.to_str()))
 		}
 	}
 	match a.value_step {
 		Unset => {}
 		Val(v) => {
-			$out = $out.append(Signals.attr("a11y-value-step", v.to_str()))
+			$out = $out.append(mk("a11y-value-step", v.to_str()))
 		}
 	}
-	$out = append_non_empty_attr($out, "a11y-value-text", a.value_text)
-	$out = append_non_empty_attr($out, "a11y-labelled-by", a.labelled_by)
-	$out = append_non_empty_attr($out, "a11y-described-by", a.described_by)
+	$out = append_non_empty_with($out, "a11y-value-text", a.value_text, mk)
+	$out = append_non_empty_with($out, "a11y-labelled-by", a.labelled_by, mk)
+	$out = append_non_empty_with($out, "a11y-described-by", a.described_by, mk)
 	if !a.actions.is_empty() {
-		$out = $out.append(Signals.attr("a11y-actions", Primitive.encode_a11y_actions(a.actions)))
+		$out = $out.append(mk("a11y-actions", Primitive.encode_a11y_actions(a.actions)))
 	}
 	if a.hidden {
-		$out = $out.append(Signals.attr("a11y-hidden", "true"))
+		$out = $out.append(mk("a11y-hidden", "true"))
 	}
-	$out = append_non_empty_attr($out, "a11y-role-description", a.role_description)
+	$out = append_non_empty_with($out, "a11y-role-description", a.role_description, mk)
 	match a.pos_in_set {
 		Unset => {}
 		Pos(n) => {
-			$out = $out.append(Signals.attr("a11y-pos-in-set", n.to_str()))
+			$out = $out.append(mk("a11y-pos-in-set", n.to_str()))
 		}
 	}
 	match a.set_size {
 		Unset => {}
 		Size(n) => {
-			$out = $out.append(Signals.attr("a11y-set-size", n.to_str()))
+			$out = $out.append(mk("a11y-set-size", n.to_str()))
 		}
 	}
 	if a.landmark {
-		$out = $out.append(Signals.attr("a11y-landmark", "true"))
+		$out = $out.append(mk("a11y-landmark", "true"))
 	}
 	if a.required {
-		$out = $out.append(Signals.attr("a11y-required", "true"))
+		$out = $out.append(mk("a11y-required", "true"))
 	}
-	$out = append_non_empty_attr($out, "a11y-active-descendant", a.active_descendant)
-	$out = append_non_empty_attr($out, "a11y-controls", a.controls)
+	$out = append_non_empty_with($out, "a11y-active-descendant", a.active_descendant, mk)
+	$out = append_non_empty_with($out, "a11y-controls", a.controls, mk)
 	$out
 }
 
@@ -5613,6 +5685,7 @@ layer_static_pairs = |props| {
 			[("layer-kind", "labels")]
 				.concat(pair_when(marks.anchor != Center, "layer-label-anchor", Primitive.encode_label_anchor(marks.anchor)))
 				.concat(pair_when(marks.offset_x != 0.0 or marks.offset_y != 0.0, "layer-label-offset", "${marks.offset_x.to_str()},${marks.offset_y.to_str()}"))
+				.concat(pair_when(!marks.font_family.is_empty(), "layer-font-family", marks.font_family))
 				.concat(pair_when(marks.font_weight != 400, "layer-font-weight", marks.font_weight.to_str()))
 				.concat(pair_when(marks.numerals == Tabular, "layer-text-tabular", "true"))
 				.concat(pair_when(marks.padding != 2.0, "layer-label-padding", marks.padding.to_str()))
@@ -7035,6 +7108,7 @@ expect {
 						x: Signals.const([10.0, 50.0]),
 						y: Signals.const([90.0, 90.0]),
 						text: Signals.const(["2025", "2026"]),
+						font_family: "Cascadia Mono",
 						font_weight: 600,
 						numerals: Tabular,
 						rotation: Same(Signals.const(-0.785)),
@@ -7067,9 +7141,32 @@ expect {
 		and text.contains("layer-clip")
 		and text.contains("layer-image-sampling")
 		and text.contains("nearest")
+		and text.contains("layer-font-family")
+		and text.contains("Cascadia Mono")
 		and text.contains("layer-font-weight")
 		and text.contains("layer-text-tabular")
 		and text.contains("layer-label-collide")
 		and text.contains("layer-stroke-dash-palette")
 		and text.contains("layer-symbol-index")
+}
+
+## `TeaLabelMarks` emits `layer-font-family` when `font_family` is non-empty and omits it at default.
+expect {
+	bytes = mount_wire_bytes(
+		|| Primitive.mount_tea_layer(
+			Signals.const(
+				Primitive.TeaLayerProps.{
+					key: "term",
+					kind: Labels({
+						x: [0.0],
+						y: [0.0],
+						text: ["$ ls"],
+						font_family: "Cascadia Mono",
+					}),
+				},
+			),
+		),
+	)
+	text = Str.from_utf8_lossy(bytes)
+	text.contains("layer-font-family") and text.contains("Cascadia Mono")
 }
