@@ -1233,7 +1233,14 @@ impl App {
                     continue;
                 }
                 let key_dirty = self.dirty.is_dirty(key);
-                surface.reference_guarded(&self.tree, op, key, focus_changed, key_dirty)?;
+                surface.reference_guarded(
+                    &self.tree,
+                    op,
+                    key,
+                    focus_changed,
+                    key_dirty,
+                    self.driven,
+                )?;
             }
         }
         if let Some(start) = probe {
@@ -5503,7 +5510,7 @@ mod turn_tests {
         app.surface
             .at_mut(0)
             .unwrap()
-            .reference_guarded(&app.tree, 1, slider_key, false, false)
+            .reference_guarded(&app.tree, 1, slider_key, false, false, false)
             .unwrap();
         assert!(app.surface.at(0).unwrap().has_scene_host());
     }

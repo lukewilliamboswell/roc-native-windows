@@ -686,7 +686,7 @@ impl Surface {
 
     #[cfg(test)]
     pub(crate) fn reference(&mut self, tree: &Tree, op: u8, key: Key) -> Result<()> {
-        self.reference_guarded(tree, op, key, false, false)
+        self.reference_guarded(tree, op, key, false, false, false)
     }
 
     pub(crate) fn reference_guarded(
@@ -696,8 +696,10 @@ impl Surface {
         key: Key,
         focus_changed: bool,
         native_dirty: bool,
+        allow_background: bool,
     ) -> Result<()> {
         let active = self.active();
+        let can_focus = active || allow_background;
         if op == 4 && !native_dirty {
             if let Some(edit_key) = spec_scene_text_edit(tree, key) {
                 let desired = tree
@@ -717,7 +719,7 @@ impl Surface {
             return Ok(());
         }
         if op == 2
-            && active
+            && can_focus
             && !focus_changed
             && let Some(host) = &self.scene_host
         {
@@ -727,7 +729,7 @@ impl Surface {
             }
             return Ok(());
         }
-        if matches!(op, 1 | 3 | 5) && active && !focus_changed {
+        if matches!(op, 1 | 3 | 5) && can_focus && !focus_changed {
             if tree.contains(key) && self.spec_disabled(tree, key).unwrap_or(false) {
                 return Ok(());
             }
@@ -745,8 +747,10 @@ impl Surface {
                     self.pending_a11y.push(events);
                 }
                 drop(h);
-                // SAFETY: The top-level scene window is live on this UI thread.
-                unsafe { SetFocus(self.window) };
+                if active {
+                    // SAFETY: The top-level scene window is live and active on this UI thread.
+                    unsafe { SetFocus(self.window) };
+                }
             }
         }
         Ok(())

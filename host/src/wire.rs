@@ -1178,8 +1178,12 @@ impl Tree {
         self.node(node.parent?).children.prev_before(node.slot)
     }
 
+    /// Resolve a Protocol 28 reference target id (`opcode 18`): either an
+    /// explicit template ref-hole binding (`self.refs`) or a direct element
+    /// wire id (`self.ids`, emitted by `roc-signals` for direct `CreateElement`
+    /// refs and by `TeaRuntime`).
     pub(crate) fn reference(&self, id: u32) -> Option<Key> {
-        self.refs.get(&id).copied()
+        self.refs.get(&id).or_else(|| self.ids.get(&id)).copied()
     }
 
     /// Bumped by every command that changed something.
@@ -2205,6 +2209,7 @@ mod tests {
         assert_eq!(tree.caption(second), "second");
         assert_eq!(tree.node(second).attr("enabled"), Some("true"));
         assert_eq!(tree.reference(121), Some(second));
+        assert_eq!(tree.reference(20), Some(first));
         assert_eq!(
             tree.event(second, "click"),
             Some((

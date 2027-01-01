@@ -890,6 +890,7 @@ impl Capture {
         if !valid_file_name(stem) {
             return Err("screenshot needs an ordinary filename stem".into());
         }
+        flush_screenshot_transitions(window)?;
         capture::screenshot(window, &self.output.join(format!("{stem}.png")))
     }
 
@@ -2165,23 +2166,59 @@ impl App {
     }
 
     /// `key-press` on a primitive: focus it and press the key through its
-    /// scene, as keyboard input would, so the scene's own keys (mark
-    /// navigation, canvas zoom and pan, Enter and Space activation) run
-    /// before the app sees `key-down`.
+    /// scene, as keyboard input would, so document shortcuts and the scene's
+    /// own keys (mark navigation, canvas zoom and pan, Enter and Space
+    /// activation) run before the app sees `key-down`.
     fn spec_scene_key(&mut self, surface: &SpecSurface, key: Key, name: &str) -> Result<()> {
         let (scene_key, mods) = scene_key(name)?;
         if self.surface.active()?.spec_disabled(&self.tree, key)? {
             return Err("control is disabled".into());
         }
-        let host = self.spec_scene_host(surface, key)?;
-        let prefer = crate::view::spec_scene_key_target(&self.tree, key)
-            .map(|listener| host_scene::NodeId(listener as u64));
-        let events = {
-            let mut host = host.try_borrow_mut().map_err(|_| "the scene is busy")?;
-            host.spec_key(host_scene::NodeId(key as u64), prefer, scene_key, mods)?;
-            host.drain_wire_events()
+        let in_text_edit = matches!(
+            &self.tree.node(key).kind,
+            Kind::Element(tag) if tag == "prim-text-edit"
+        );
+        let doc_vk = scene_key_to_vk(&scene_key);
+        let doc_mods = u8::from(mods.ctrl)
+            | (u8::from(mods.alt) << 1)
+            | (u8::from(mods.shift) << 2)
+            | (u8::from(mods.meta) << 3);
+        let prevented_down = if let Some(vk) = doc_vk {
+            self.dispatch_document_key(
+                surface.id,
+                Phase::KeyDown,
+                vk,
+                0,
+                doc_mods,
+                false,
+                in_text_edit,
+            )?
+        } else {
+            false
         };
-        self.deliver_scene_events(events)
+        if !prevented_down && self.tree.contains(key) {
+            let host = self.spec_scene_host(surface, key)?;
+            let prefer = crate::view::spec_scene_key_target(&self.tree, key)
+                .map(|listener| host_scene::NodeId(listener as u64));
+            let events = {
+                let mut host = host.try_borrow_mut().map_err(|_| "the scene is busy")?;
+                host.spec_key(host_scene::NodeId(key as u64), prefer, scene_key, mods)?;
+                host.drain_wire_events()
+            };
+            self.deliver_scene_events(events)?;
+        }
+        if let Some(vk) = doc_vk {
+            let _ = self.dispatch_document_key(
+                surface.id,
+                Phase::KeyUp,
+                vk,
+                0,
+                doc_mods,
+                false,
+                in_text_edit,
+            )?;
+        }
+        Ok(())
     }
 
     fn spec_tab(&mut self, shift: bool) -> Result<()> {
@@ -2729,6 +2766,64 @@ fn permille(value: &str) -> Result<f64> {
     Ok(f64::from(value) / 1000.0)
 }
 
+/// Flush any active scene transitions to completion and present the settled
+/// frame before capturing a spec screenshot.
+fn flush_screenshot_transitions(window: HWND) -> Result<()> {
+    if let Some(host) = crate::scene::lookup_host(window) {
+        let mut host = host.try_borrow_mut().map_err(|_| "the scene is busy")?;
+        if host.scene().has_active_transitions() {
+            let real_now = host.now_ms();
+            let _ = host.scene_mut().step_transitions(u64::MAX);
+            host.scene_mut().set_now_ms(real_now);
+            host.present_if_dirty()?;
+        }
+    }
+    Ok(())
+}
+
+/// Map a parsed `host_scene::Key` to a Win32 virtual-key code for document
+/// shortcut dispatch (`Engine.on_document_key`).
+fn scene_key_to_vk(key: &host_scene::Key) -> Option<u16> {
+    use host_scene::Key as K;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        VK_ADD, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN,
+        VK_RIGHT, VK_SPACE, VK_SUBTRACT, VK_UP,
+    };
+    match key {
+        K::ArrowLeft => Some(VK_LEFT),
+        K::ArrowRight => Some(VK_RIGHT),
+        K::ArrowUp => Some(VK_UP),
+        K::ArrowDown => Some(VK_DOWN),
+        K::Home => Some(VK_HOME),
+        K::End => Some(VK_END),
+        K::PageUp => Some(VK_PRIOR),
+        K::PageDown => Some(VK_NEXT),
+        K::Enter => Some(VK_RETURN),
+        K::Space => Some(VK_SPACE),
+        K::Escape => Some(VK_ESCAPE),
+        K::Named(name) => {
+            let n: u16 = name.strip_prefix('F')?.parse().ok()?;
+            (1..=24).contains(&n).then_some(VK_F1 + n - 1)
+        }
+        K::Character(ch) => match ch.as_str() {
+            "+" => Some(VK_ADD),
+            "-" => Some(VK_SUBTRACT),
+            s if s.len() == 1 => {
+                let b = s.as_bytes()[0];
+                if b.is_ascii_digit() || b.is_ascii_uppercase() {
+                    Some(u16::from(b))
+                } else if b.is_ascii_lowercase() {
+                    Some(u16::from(b.to_ascii_uppercase()))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// A `key-press` key name, after any `Ctrl+`, `Shift+` and `Alt+`
 /// prefixes, as the key and modifiers a scene receives.
 fn scene_key(name: &str) -> Result<(host_scene::Key, host_scene::Modifiers)> {
@@ -2997,5 +3092,13 @@ mod tests {
         ] {
             assert!(scene_key(bad).is_err(), "{bad:?}");
         }
+        assert_eq!(
+            scene_key_to_vk(&K::Escape),
+            Some(windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE)
+        );
+        assert_eq!(
+            scene_key_to_vk(&K::Named("F6".into())),
+            Some(windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F6)
+        );
     }
 }

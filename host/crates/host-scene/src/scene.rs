@@ -227,6 +227,10 @@ pub struct SceneNode {
     pub content_h: f64,
     /// Virtual viewport state and hysteresis tracking (`prim-scroll`).
     pub virtual_scroll: Option<Box<VirtualScrollState>>,
+    /// Combined height in DIPs of direct `layout-sticky="top"` children (`prim-scroll`).
+    pub(crate) sticky_top_chrome_h: f64,
+    /// Combined height in DIPs of direct `layout-sticky="bottom"` children (`prim-scroll`).
+    pub(crate) sticky_bottom_chrome_h: f64,
     /// Descendants with `layout-sticky != None` cached per layout for O(sticky) scroll updates.
     pub sticky_descendants: Vec<NodeId>,
     /// Layout rect relative to parent in logical DIPs.
@@ -331,6 +335,8 @@ impl SceneNode {
             content_w: 0.0,
             content_h: 0.0,
             virtual_scroll: None,
+            sticky_top_chrome_h: 0.0,
+            sticky_bottom_chrome_h: 0.0,
             sticky_descendants: Vec::new(),
             local_rect: Rect::ZERO,
             base_abs_rect: Rect::ZERO,
@@ -3171,8 +3177,95 @@ impl Scene {
                 if let Some(&tid) = id_map.get(&id)
                     && let Ok(mut style) = taffy.style(tid).cloned()
                 {
+                    use taffy::style::{AlignItems, AlignSelf, Display, JustifyContent, Position};
+                    use taffy::style_helpers::{auto, length, percent};
+
                     style.flex_direction = taffy::FlexDirection::Column;
+                    if style.align_items == AlignItems::CENTER {
+                        style.align_items = AlignItems::START;
+                    }
+                    if style.justify_content == JustifyContent::SPACE_BETWEEN
+                        || style.justify_content == JustifyContent::SPACE_AROUND
+                        || style.justify_content == JustifyContent::SPACE_EVENLY
+                    {
+                        style.justify_content = JustifyContent::START;
+                    }
                     let _ = taffy.set_style(tid, style);
+
+                    if let Some(row_node) = nodes.get(&id) {
+                        for &cid in &row_node.children {
+                            let Some(child) = nodes.get(&cid) else {
+                                continue;
+                            };
+                            if child.layout_props.pos != Position::Relative {
+                                continue;
+                            }
+                            let Some(&ctid) = id_map.get(&cid) else {
+                                continue;
+                            };
+                            let Ok(mut cstyle) = taffy.style(ctid).cloned() else {
+                                continue;
+                            };
+
+                            let is_horizontal_spacer = child.kind == NodeKind::Box
+                                && child.children.is_empty()
+                                && child.layout_props.grow > 0.0
+                                && child.layout_props.height == auto()
+                                && child.layout_props.min_height == auto()
+                                && child.effective_fill().is_none()
+                                && child.paint_props.fill_gradient.is_none()
+                                && child.bg_image.is_none()
+                                && child.paint_props.border_width == EdgeWidths::default();
+
+                            if is_horizontal_spacer {
+                                cstyle.display = Display::None;
+                                cstyle.flex_grow = 0.0;
+                                cstyle.size.height = length(0.0);
+                                cstyle.min_size.height = length(0.0);
+                            } else {
+                                let width_is_pct_100 = child.layout_props.width == percent(1.0);
+                                let wants_col_stretch = child.layout_props.fill_width
+                                    || width_is_pct_100
+                                    || child.layout_props.grow > 0.0
+                                    || (child.kind == NodeKind::Scroll
+                                        && child.layout_props.width == auto());
+                                if wants_col_stretch {
+                                    if child.layout_props.align_self.is_none() {
+                                        cstyle.align_self = Some(AlignSelf::STRETCH);
+                                    }
+                                    if cstyle.min_size.width == auto()
+                                        && (child.layout_props.width == auto() || width_is_pct_100)
+                                    {
+                                        cstyle.min_size.width = length(0.0);
+                                    }
+                                }
+                                if child.kind == NodeKind::Text
+                                    && (child.layout_props.fill_width || width_is_pct_100)
+                                {
+                                    // Undo `build_taffy_subtree`'s Row-specific text flex transform.
+                                    cstyle.size.width = child.layout_props.width;
+                                    cstyle.flex_grow = 0.0;
+                                } else if child.layout_props.grow > 0.0
+                                    && child.layout_props.height == auto()
+                                {
+                                    // Horizontal `grow` in a Row must not stretch vertically in Column.
+                                    cstyle.flex_grow = 0.0;
+                                }
+                                if child.kind == NodeKind::Text
+                                    && child.text_props.wrap == TextWrap::Ellipsis
+                                    && child.layout_props.width == auto()
+                                {
+                                    if cstyle.min_size.width == auto() {
+                                        cstyle.min_size.width = length(0.0);
+                                    }
+                                    if cstyle.max_size.width == auto() {
+                                        cstyle.max_size.width = percent(1.0);
+                                    }
+                                }
+                            }
+                            let _ = taffy.set_style(ctid, cstyle);
+                        }
+                    }
                     flipped = true;
                 }
                 false
@@ -3727,7 +3820,7 @@ impl Scene {
                     max_right = max_right.max(f64::from(cl.location.x) + f64::from(cl.size.width));
                     max_bottom =
                         max_bottom.max(f64::from(cl.location.y) + f64::from(cl.size.height));
-                    if is_virtual && let Some(cn) = self.nodes.get(&cid) {
+                    if let Some(cn) = self.nodes.get(&cid) {
                         if cn.layout_props.sticky.top {
                             h_top += f64::from(cl.size.height);
                         } else if cn.layout_props.sticky.bottom {
@@ -3761,6 +3854,8 @@ impl Scene {
                     let content_w = max_right.max(eff_view_w);
                     node.content_w = content_w;
                     node.content_h = virtual_content_h.max(eff_view_h);
+                    node.sticky_top_chrome_h = h_top;
+                    node.sticky_bottom_chrome_h = h_bot;
                     let max_x = (content_w - eff_view_w).max(0.0);
                     let max_y = (virtual_body_h - body_view_h).max(0.0);
                     node.scroll_x = scroll_x.clamp(0.0, max_x);
@@ -3833,6 +3928,8 @@ impl Scene {
                 let (clamped_x, clamped_y) = {
                     let node = self.nodes.get_mut(&node_id).expect("scroll node exists");
                     node.virtual_scroll = None;
+                    node.sticky_top_chrome_h = h_top;
+                    node.sticky_bottom_chrome_h = h_bot;
                     node.content_w = content_w;
                     node.content_h = content_h;
                     let max_x = (content_w - eff_view_w).max(0.0);
@@ -4416,18 +4513,25 @@ impl Scene {
                 if !has_v || r.height() <= 0.0 || r.width() <= 0.0 {
                     return None;
                 }
-                let track_len = (r.height() - corner).max(0.0);
+                let (top_chrome_h, bottom_chrome_h) = node.virtual_scroll.as_deref().map_or(
+                    (node.sticky_top_chrome_h, node.sticky_bottom_chrome_h),
+                    |vs| (vs.top_chrome_h, vs.bottom_chrome_h),
+                );
+                let track_y0 = r.y0 + top_chrome_h;
+                let track_len = (r.height() - corner - top_chrome_h - bottom_chrome_h).max(0.0);
                 if track_len <= 0.0 {
                     return None;
                 }
                 let view_len = node
                     .virtual_scroll
                     .as_deref()
-                    .map_or(r.height(), |vs| vs.body_view_h.max(1.0));
+                    .map_or((r.height() - top_chrome_h - bottom_chrome_h).max(1.0), |vs| {
+                        vs.body_view_h.max(1.0)
+                    });
                 let content_len = node
                     .virtual_scroll
                     .as_deref()
-                    .map_or(node.content_h, |vs| {
+                    .map_or((node.content_h - top_chrome_h - bottom_chrome_h).max(view_len), |vs| {
                         (vs.total_rows as f64) * vs.row_height.max(1.0)
                     })
                     .max(view_len);
@@ -4441,9 +4545,13 @@ impl Scene {
                 };
                 let thumb_pos = frac * travel;
                 let x0 = (r.x1 - SCROLLBAR_GUTTER_DIP).max(r.x0);
-                let track_rect = Rect::new(x0, r.y0, r.x1, r.y0 + track_len);
-                let thumb_rect =
-                    Rect::new(x0, r.y0 + thumb_pos, r.x1, r.y0 + thumb_pos + thumb_len);
+                let track_rect = Rect::new(x0, track_y0, r.x1, track_y0 + track_len);
+                let thumb_rect = Rect::new(
+                    x0,
+                    track_y0 + thumb_pos,
+                    r.x1,
+                    track_y0 + thumb_pos + thumb_len,
+                );
                 Some(ScrollbarGeom {
                     track_rect,
                     thumb_rect,
@@ -8691,12 +8799,22 @@ fn resolve_synced_grid_columns(
             nodes[&scope_id].scroll_props.axis,
             ScrollAxis::X | ScrollAxis::Both
         );
-        if !scrolls_x
-            && !kinds
+        let has_fit = kinds
+            .iter()
+            .any(|k| matches!(k, SyncColTrack::FitContent { .. }));
+        if !has_fit {
+            let min_required: f32 = kinds
                 .iter()
-                .any(|k| matches!(k, SyncColTrack::FitContent { .. }))
-        {
-            continue;
+                .map(|k| match *k {
+                    SyncColTrack::Fixed(px) => px,
+                    SyncColTrack::FitContent { min_px, .. } | SyncColTrack::Flex { min_px, .. } => {
+                        min_px
+                    }
+                })
+                .sum();
+            if !scrolls_x || min_required <= avail_w {
+                continue;
+            }
         }
 
         let matching_rows: Vec<NodeId> = grid_rows
@@ -8740,9 +8858,18 @@ fn resolve_synced_grid_columns(
         }
 
         let resolved = distribute_synced_columns(&kinds, &state.watermarks, avail_w, scrolls_x);
+        let sum: f32 = resolved.iter().sum();
+        let overflows_x = sum > avail_w + 0.5;
         let locked_tracks: Vec<taffy::style::GridTemplateComponent<String>> = resolved
             .iter()
-            .map(|&w| taffy::style_helpers::length(w))
+            .enumerate()
+            .map(|(j, &w)| {
+                if !overflows_x && matches!(kinds[j], SyncColTrack::Flex { .. }) {
+                    taffy::style::GridTemplateComponent::Single(flat_tracks[j])
+                } else {
+                    taffy::style_helpers::length(w)
+                }
+            })
             .collect();
 
         for row_id in matching_rows {
@@ -8751,10 +8878,10 @@ fn resolve_synced_grid_columns(
             {
                 style.grid_template_columns = locked_tracks.clone();
                 // Scroll extent comes from the row box, not its overflowing
-                // children. Include the full track width in horizontal grids.
-                if scrolls_x {
-                    style.min_size.width =
-                        taffy::style_helpers::length(resolved.iter().sum::<f32>());
+                // children. Only lock `min_size.width` on true horizontal overflow
+                // so fitting tables stay responsive across pass 2 without bloating.
+                if scrolls_x && overflows_x {
+                    style.min_size.width = taffy::style_helpers::length(sum);
                 }
                 let _ = taffy.set_style(tid, style);
                 any_changed = true;
@@ -10986,6 +11113,160 @@ mod state_paint_tests {
             "expected IME caret x >= {}, got {}",
             gutter_w + 6.0,
             caret.0
+        );
+    }
+
+    #[test]
+    fn stack_below_resets_row_alignment_stretches_fill_children_and_collapses_spacer() {
+        let mut scene = Scene::new();
+        let root = NodeId(1);
+        let row = NodeId(2);
+        let label = NodeId(3);
+        let spacer = NodeId(4);
+        let slider = NodeId(5);
+
+        scene.create_node(root, NodeKind::Box);
+        scene.set_attr(root, "layout-dir", "column");
+        scene.set_attr(root, "layout-w", "100%");
+        scene.set_attr(root, "layout-h", "100%");
+
+        scene.create_node(row, NodeKind::Box);
+        scene.set_attr(row, "layout-dir", "row");
+        scene.set_attr(row, "layout-w", "100%");
+        scene.set_attr(row, "layout-align", "center");
+        scene.set_attr(row, "layout-justify", "between");
+        scene.set_attr(row, "layout-gap", "8");
+        scene.set_attr(row, "layout-stack-below", "400");
+
+        scene.create_node(label, NodeKind::Box);
+        scene.set_attr(label, "layout-w", "80");
+        scene.set_attr(label, "layout-h", "20");
+
+        // Horizontal-only Ui.spacer()
+        scene.create_node(spacer, NodeKind::Box);
+        scene.set_attr(spacer, "layout-grow", "1");
+
+        // Filling control (like Ui.slider / Ui.flex)
+        scene.create_node(slider, NodeKind::Box);
+        scene.set_attr(slider, "layout-fill-w", "true");
+        scene.set_attr(slider, "layout-grow", "1");
+        scene.set_attr(slider, "layout-h", "24");
+
+        scene.set_children(row, &[label, spacer, slider]);
+        scene.set_children(root, &[row]);
+        scene.set_root(Some(root));
+
+        // Narrow: flips to column, left-aligns label, collapses spacer, stretches slider full width.
+        scene.layout(300.0, 200.0, 1.0);
+        let label_r = scene.node(label).unwrap().abs_rect;
+        let spacer_r = scene.node(spacer).unwrap().abs_rect;
+        let slider_r = scene.node(slider).unwrap().abs_rect;
+        assert!(
+            label_r.x0.abs() < 0.5,
+            "stacked label must left-align, got {label_r:?}"
+        );
+        assert!(
+            spacer_r.height().abs() < 0.5,
+            "horizontal spacer must collapse vertically, got {spacer_r:?}"
+        );
+        assert!(
+            (slider_r.width() - 300.0).abs() < 0.5,
+            "fill-w child must stretch to full column width, got {slider_r:?}"
+        );
+        assert!(
+            (slider_r.y0 - (label_r.y1 + 8.0)).abs() < 0.5,
+            "collapsed spacer must not insert an extra gap: label={label_r:?}, slider={slider_r:?}"
+        );
+    }
+
+    #[test]
+    fn synced_grid_fitting_flex_tracks_stay_responsive_without_bloating() {
+        let mut scene = Scene::new();
+        let vp = NodeId(1);
+        let header = NodeId(2);
+        let h0 = NodeId(3);
+        let h1 = NodeId(4);
+        let row = NodeId(5);
+        let r0 = NodeId(6);
+        let r1 = NodeId(7);
+
+        scene.create_node(vp, NodeKind::Scroll);
+        scene.set_attr(vp, "scroll-axis", "both");
+        scene.set_attr(vp, "scrollbar-mode", "hidden");
+        scene.set_attr(vp, "layout-grid-sync", "true");
+        scene.set_attr(vp, "layout-dir", "column");
+        scene.set_attr(vp, "layout-w", "100%");
+        scene.set_attr(vp, "layout-h", "140");
+
+        for grid_row in [header, row] {
+            scene.create_node(grid_row, NodeKind::Box);
+            scene.set_attr(grid_row, "layout-display", "grid");
+            scene.set_attr(grid_row, "layout-grid-tracks", "minmax(80px,1fr) 120px");
+            scene.set_attr(grid_row, "layout-w", "100%");
+            scene.set_attr(grid_row, "layout-h", "32");
+        }
+        for cell in [h0, h1, r0, r1] {
+            scene.create_node(cell, NodeKind::Box);
+        }
+        scene.set_children(header, &[h0, h1]);
+        scene.set_children(row, &[r0, r1]);
+        scene.set_children(vp, &[header, row]);
+        scene.set_root(Some(vp));
+
+        scene.layout(500.0, 140.0, 1.0);
+        assert!((scene.node(r1).unwrap().abs_rect.x1 - 500.0).abs() < 0.5);
+        assert!(Scene::scroll_max_offsets(scene.node(vp).unwrap()).0 <= 0.5);
+
+        // Resizing narrower (still above min_required 200px) must keep filling exact width with 0 overflow.
+        scene.layout(320.0, 140.0, 1.0);
+        assert!((scene.node(r1).unwrap().abs_rect.x1 - 320.0).abs() < 0.5);
+        assert!(Scene::scroll_max_offsets(scene.node(vp).unwrap()).0 <= 0.5);
+    }
+
+    #[test]
+    fn vertical_scrollbar_sits_between_sticky_header_and_footer() {
+        let mut scene = Scene::new();
+        let scroll = NodeId(1);
+        let header = NodeId(2);
+        let body = NodeId(3);
+        let footer = NodeId(4);
+
+        scene.create_node(scroll, NodeKind::Scroll);
+        scene.set_attr(scroll, "scroll-axis", "y");
+        scene.set_attr(scroll, "scrollbar-mode", "gutter");
+        scene.set_attr(scroll, "layout-dir", "column");
+        scene.set_attr(scroll, "layout-w", "300");
+        scene.set_attr(scroll, "layout-h", "200");
+
+        scene.create_node(header, NodeKind::Box);
+        scene.set_attr(header, "layout-w", "100%");
+        scene.set_attr(header, "layout-h", "36");
+        scene.set_attr(header, "layout-sticky", "top");
+
+        scene.create_node(body, NodeKind::Box);
+        scene.set_attr(body, "layout-w", "100%");
+        scene.set_attr(body, "layout-h", "600");
+
+        scene.create_node(footer, NodeKind::Box);
+        scene.set_attr(footer, "layout-w", "100%");
+        scene.set_attr(footer, "layout-h", "28");
+        scene.set_attr(footer, "layout-sticky", "bottom");
+
+        scene.set_children(scroll, &[header, body, footer]);
+        scene.set_root(Some(scroll));
+        scene.layout(300.0, 200.0, 1.0);
+
+        let geom = Scene::scrollbar_geom(scene.node(scroll).unwrap(), ScrollbarAxis::Vertical)
+            .expect("vertical scrollbar present");
+        assert!(
+            (geom.track_rect.y0 - 36.0).abs() < 0.01,
+            "vertical scrollbar must start below sticky header: {:?}",
+            geom.track_rect
+        );
+        assert!(
+            (geom.track_rect.y1 - (200.0 - 28.0)).abs() < 0.01,
+            "vertical scrollbar must end above sticky footer: {:?}",
+            geom.track_rect
         );
     }
 }
