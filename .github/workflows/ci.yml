@@ -28,6 +28,7 @@ jobs:
           persist-credentials: false
       - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
+          sha256-x86_64-windows: 823e40cbe37b85ac5bb3671e30b1805b5d8b1e9af357b92a5d70081222a5db0e
           cache: 'true'
           cache-workload: windows-smoke
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
@@ -38,7 +39,7 @@ jobs:
       - id: fingerprint
         shell: pwsh
         run: |
-          $fp = blueprint run build -- host --fingerprint
+          $fp = (blueprint run build -- host --fingerprint | Select-Object -Last 1).Trim()
           echo "fingerprint=$fp" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
       - id: cache
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25

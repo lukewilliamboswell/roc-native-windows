@@ -37,6 +37,7 @@ jobs:
           persist-credentials: false
       - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
+          sha256-x86_64-windows: 823e40cbe37b85ac5bb3671e30b1805b5d8b1e9af357b92a5d70081222a5db0e
           cache: 'true'
           cache-workload: windows-deep
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
@@ -62,6 +63,7 @@ jobs:
           persist-credentials: false
       - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
+          sha256-x86_64-windows: 823e40cbe37b85ac5bb3671e30b1805b5d8b1e9af357b92a5d70081222a5db0e
           cache: 'true'
           cache-workload: windows-deep
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
@@ -92,6 +94,7 @@ jobs:
           persist-credentials: false
       - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
+          sha256-x86_64-linux: 1059cc3afb8ce7b2d7fe28f83ab923139af525f2198166fff0cca308bd67f5bc
           cache: 'true'
           cache-workload: windows-platform
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
@@ -123,6 +126,7 @@ jobs:
           persist-credentials: false
       - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
+          sha256-x86_64-linux: 1059cc3afb8ce7b2d7fe28f83ab923139af525f2198166fff0cca308bd67f5bc
           cache: 'true'
           cache-workload: windows-platform
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
