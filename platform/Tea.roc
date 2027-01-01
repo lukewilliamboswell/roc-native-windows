@@ -2,6 +2,7 @@ import App
 import Effect
 import Program as HostProgram
 import TeaRuntime
+import Versioned
 import Wire
 
 ## The Elm Architecture (TEA) for native Windows apps.
@@ -209,7 +210,7 @@ Tea := [].{
 	fragment : List(View(msg)) -> View(msg)
 	fragment = TeaRuntime.fragment
 
-	## Attach a stable sibling diff key to an element or island view without adding a wrapper view.
+	## Attach a stable sibling diff key to an element, lazy, or island view without adding a wrapper view.
 	keyed : Str, View(msg) -> View(msg)
 	keyed = TeaRuntime.keyed
 
@@ -217,6 +218,18 @@ Tea := [].{
 	## slot is `lazy` with an equal key, the thunk is skipped and 0 bytes are emitted.
 	lazy : Str, (() -> View(msg)) -> View(msg)
 	lazy = TeaRuntime.lazy
+
+	## Memoize a subtree under an `(id, rev)` pair without allocating a string key.
+	## When the previous mounted node at the same slot has an equal `(id, rev)`,
+	## the thunk is skipped and 0 bytes are emitted.
+	memo : U64, U64, (() -> View(msg)) -> View(msg)
+	memo = TeaRuntime.memo
+
+	## Memoize a subtree driven by a `Versioned(a)` value.
+	## When the previous mounted node at the same slot matches `(id, rev)`, the
+	## render function is skipped in `O(1)` and 0 bytes are emitted.
+	lazy_versioned : Versioned(a), (a -> View(msg)) -> View(msg)
+	lazy_versioned = TeaRuntime.lazy_versioned
 
 	## Transform the message type carried by a view tree.
 	map_view : View(a), (a -> b) -> View(b)

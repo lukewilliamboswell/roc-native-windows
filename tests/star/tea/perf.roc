@@ -80,6 +80,18 @@ target = Star.suite([
 		run: |{ size, state, work }| step_lazy_turns(size, state, work, 512),
 		max_growth: Constant,
 	}),
+	Bench.in_place({
+		name: "tea-update-in-place-constant",
+		cases: [1_000, 10_000, 40_000],
+		setup: |size| {
+			prog = update_in_place_program(size)
+			d = Program.driver(prog)
+			(s0, _b0, w0) = (d.init)([], [])
+			{ state: s0, work: w0 }
+		},
+		update: |{ state, work }| step_update_in_place_turns(state, work, 64),
+		max_growth: Constant,
+	}),
 	Bench.workload({
 		name: "tea-batch-cmds-linear",
 		cases: [64, 128, 256, 512, 1024],
@@ -199,6 +211,42 @@ step_lazy_turns = |size, state, work, turns| {
 		$i = $i + 1
 	}
 	($state, $cmds, $work)
+}
+
+UpdateInPlaceModel : {
+	seq : U64,
+	rows : List(U64),
+}
+
+update_in_place_program : U64 -> Tea.Program(UpdateInPlaceModel, [SetFirst])
+update_in_place_program = |size|
+	Tea.program({
+		init: || ({ seq: 0.U64, rows: List.repeat(0.U64, size) }, Tea.none()),
+		update: |model, SetFirst| {
+			{ seq, rows } = model
+			next_seq = seq + 1
+			next_rows = rows.set(0, next_seq) ?? []
+			({ seq: next_seq, rows: next_rows }, Tea.none())
+		},
+		view: |model|
+			TeaUi.window(
+				{ close: Handle(SetFirst) },
+				TeaUi.text(model.seq.to_str()),
+			),
+	})
+
+step_update_in_place_turns = |state, work, turns| {
+	d = Program.driver(update_in_place_program(0))
+	var $state = state
+	var $work = work
+	var $i = 0.U64
+	while $i < turns {
+		(next_state, _cmds, next_work) = (d.event)($state, [], $work, 1, 1, [0, 0])
+		$state = next_state
+		$work = next_work
+		$i = $i + 1
+	}
+	{ state: $state, work: $work }
 }
 
 batch_cmds_program : U64 -> Tea.Program(U64, [Fire, Tick])

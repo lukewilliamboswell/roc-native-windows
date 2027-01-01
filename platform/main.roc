@@ -12,7 +12,7 @@
 # TODO(fmt-requires)
 platform ""
 	requires { [State : st] for grants : Grants.Config, main : Program.Program(State) }
-	exposes [App, Audio, Canvas, Charts, Clipboard, Clock, Cmd, Dashboard, Diagrams, Effect, Evidence, Files, FluentDataGrid, Format, Forms, GeoMap, Grants, Hid, Http, Layout, Look, Notifications, Plots, Print, Program, Pty, Reports, RowSet, Serial, Signals, SignalsUi, SingleInstance, Sqlite, Storage, System, SystemFacts, Tcp, Tea, TeaUi, Telemetry, Tray, Video, Viz, Wire, Worker]
+	exposes [App, Audio, Canvas, Charts, Clipboard, Clock, Cmd, Dashboard, Diagrams, Effect, Evidence, Files, FluentDataGrid, Format, Forms, GeoMap, Grants, Hid, Http, Layout, Look, Notifications, Plots, Print, Program, Pty, Reports, RowSet, Serial, Signals, SignalsUi, SingleInstance, Sqlite, Storage, System, SystemFacts, Tcp, Tea, TeaUi, Telemetry, Tray, Versioned, Video, Viz, Wire, Worker]
 	packages {
 		engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.12.0-rc1/engine-owLCHocYdfCxmR9gPQ1CovP1yASHdcndf9YXpCXxHzC.tar.zst",
 		layout: "https://github.com/lukewilliamboswell/roc-graph-layout/releases/download/0.4.0/layout-21Hp5xxSFLU3WN25NxREEzxZ8JHqEBTt9j3VNRJkLCL4.tar.zst",
@@ -159,6 +159,7 @@ import Tea
 import TeaUi
 import Telemetry
 import Tray
+import Versioned
 import Video
 import Viz
 import WaitHost

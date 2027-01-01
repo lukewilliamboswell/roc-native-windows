@@ -11,11 +11,12 @@ import Look
 import Program
 import ServiceWire
 import StreamRemap
+import Versioned
 import Wire
 import WorkerRuntime
 
 ## Pure-Roc Elm-Architecture (TEA) runtime and Protocol 28 VDOM differ.
-## Produces the exact wire command stream consumed by the unmodified Swift host (`libhost.a`).
+## Produces the exact wire command stream consumed by the unmodified Rust Win32/Direct2D host (`libhost.a`).
 TeaRuntime := [].{
 
 	protocol_version : U32
@@ -25,7 +26,7 @@ TeaRuntime := [].{
 	island_emit_kind : U16
 	island_emit_kind = 65000
 
-	## One DOM/AppKit element attribute.
+	## One DOM/Windows element attribute.
 	Attr : { name : Str, value : Str }
 
 	## One Protocol 28 dynamic property (`PROP` opcode 21).
@@ -94,13 +95,16 @@ TeaRuntime := [].{
 		children : List(VNode(msg)),
 	}
 
+	## Cache key carried by a memoized `Lazy` node.
+	MemoKey : [StrKey(Str), PairKey(U64, U64)]
+
 	## Declarative virtual node tree produced by a TEA `view`.
 	VNode(msg) :: [
 		Elem(ElemProps(msg)),
 		Text(Str),
 		Empty,
 		Fragment(List(VNode(msg))),
-		Lazy(Str, (() -> VNode(msg))),
+		Lazy({ key : [NoKey, Key(Str)], memo : MemoKey, thunk : () -> VNode(msg) }),
 		Island({ key : Str, props : List(U8), mount : IslandMount, on_emit : List(U8) -> msg, transparent : Bool }),
 	]
 
@@ -122,25 +126,13 @@ TeaRuntime := [].{
 	]
 
 	## Opaque-friendly runtime state owned by the host between turns.
-	## `model` sits behind `Box` so Roc 0.1.0 `--specialize=no` does not copy
-	## lists/dicts/tables inside `model` during `update` (`UPSTREAM_COMPILER_BUGS.md`).
+	## `model` sits behind `Box` alongside `dirty` and the boxed `RuntimeState(msg)`
+	## so `State` stays a small 3-field record and Roc 0.1.0 `--specialize=no`
+	## keeps `rc == 1` on `model` across `update` (`UPSTREAM_COMPILER_BUGS.md`).
 	State(model, msg) : {
 		model : Box(model),
-		mounted : Mounted,
-		next_node_id : U32,
-		next_handler_id : U32,
-		next_req_id : U64,
-		next_island_slot : U32,
-		handlers : Dict(U64, Handler(msg)),
-		focus_map : Dict(Str, U32),
-		islands : Dict(U32, LiveIsland(msg)),
-		pending_island_bytes : List(U8),
-		active_subs : List(ActiveSub(msg)),
-		pending_fx : List(PendingFx(msg)),
-		queued_cmds : List(Cmd(msg)),
-		guard_on : Bool,
 		dirty : Bool,
-		counters : Counters,
+		rt : Box(RuntimeState(msg)),
 	}
 
 	## Internal specification passed to [runner].
@@ -168,10 +160,11 @@ TeaRuntime := [].{
 	fragment : List(VNode(msg)) -> VNode(msg)
 	fragment = |items| VNode.Fragment(items)
 
-	## Attach a stable sibling diff key to an element or island node without adding a wrapper view.
+	## Attach a stable sibling diff key to an element, lazy, or island node without adding a wrapper view.
 	keyed : Str, VNode(msg) -> VNode(msg)
 	keyed = |key, vnode| match vnode {
 		VNode.Elem(props) => VNode.Elem({ ..props, key: Key(key) })
+		VNode.Lazy(cfg) => VNode.Lazy({ ..cfg, key: Key(key) })
 		VNode.Island(cfg) => VNode.Island({ ..cfg, key })
 		other => other
 	}
@@ -179,7 +172,25 @@ TeaRuntime := [].{
 	## Build a memoized subtree keyed by `key`. When the previous mounted node at
 	## the same slot is `Lazy` with an equal key, the thunk is skipped and 0 bytes are emitted.
 	lazy : Str, (() -> VNode(msg)) -> VNode(msg)
-	lazy = |key, thunk| VNode.Lazy(key, thunk)
+	lazy = |key, thunk| VNode.Lazy({ key: NoKey, memo: StrKey(key), thunk })
+
+	## Build a memoized subtree keyed by an `(id, rev)` pair without allocating a string key.
+	## When the previous mounted node at the same slot is `Lazy` with an equal `(id, rev)`,
+	## the thunk is skipped and 0 bytes are emitted.
+	memo : U64, U64, (() -> VNode(msg)) -> VNode(msg)
+	memo = |id, rev, thunk| VNode.Lazy({ key: NoKey, memo: PairKey(id, rev), thunk })
+
+	## Build a memoized subtree driven by a `Versioned(a)` value.
+	## Extracts `(id, rev)` and `value` before constructing the thunk so the closure
+	## does not retain the `Versioned` wrapper, skipping rebuilds in `O(1)` when
+	## `(id, rev)` matches.
+	lazy_versioned : Versioned(a), (a -> VNode(msg)) -> VNode(msg)
+	lazy_versioned = |versioned, render| {
+		id = versioned.id()
+		rev = versioned.rev()
+		val = versioned.value()
+		VNode.Lazy({ key: NoKey, memo: PairKey(id, rev), thunk: || render(val) })
+	}
 
 	## Embed a live Signals-inside-TEA island with typed `Wire.Sendable` props and emitted messages.
 	island : { key : Str, props : props, mount : Island(props, emit), on_emit : emit -> msg } -> VNode(msg)
@@ -295,7 +306,7 @@ TeaRuntime := [].{
 		VNode.Text(s) => VNode.Text(s)
 		VNode.Empty => VNode.Empty
 		VNode.Fragment(items) => VNode.Fragment(items.map(|child| map_view(child, f)))
-		VNode.Lazy(key, thunk) => VNode.Lazy(key, || map_view(thunk(), f))
+		VNode.Lazy({ key, memo: memo_key, thunk }) => VNode.Lazy({ key, memo: memo_key, thunk: || map_view(thunk(), f) })
 		VNode.Island({ key, props, mount, on_emit, transparent }) => VNode.Island({ key, props, mount, on_emit: |bytes| f(on_emit(bytes)), transparent })
 		VNode.Elem({ tag, key, attrs, props, listeners, focus_name, children }) =>
 			VNode.Elem({
@@ -490,7 +501,7 @@ Mounted :: [
 	),
 	MText({ id : U32, text : Str }),
 	MEmpty({ id : U32 }),
-	MLazy({ key : Str, inner : Mounted }),
+	MLazy({ sibling_key : [NoKey, Key(Str)], memo : TeaRuntime.MemoKey, inner : Mounted }),
 	MIsland({ id : U32, slot : U32, key : Str, props : List(U8) }),
 ]
 
@@ -516,6 +527,23 @@ PendingFx(msg) : {
 	delivery : [OneShot, Parts, Subscription, OneShotWithProgress],
 	on_progress : [NoProgress, OnProgress(TeaRuntime.ProgressInfo -> msg)],
 	on_result : EngineHost.ServiceOutcome -> Try(msg, [Ignore]),
+}
+
+RuntimeState(msg) : {
+	mounted : Mounted,
+	next_node_id : U32,
+	next_handler_id : U32,
+	next_req_id : U64,
+	next_island_slot : U32,
+	handlers : Dict(U64, TeaRuntime.Handler(msg)),
+	focus_map : Dict(Str, U32),
+	islands : Dict(U32, LiveIsland(msg)),
+	pending_island_bytes : List(U8),
+	active_subs : List(ActiveSub(msg)),
+	pending_fx : List(PendingFx(msg)),
+	queued_cmds : List(TeaRuntime.Cmd(msg)),
+	guard_on : Bool,
+	counters : Counters,
 }
 
 Counters : {
@@ -642,16 +670,25 @@ build_drivers = |spec, checked, worker_names| {
 			{ cmds, state: Box.box(state), work }
 		},
 		event: |boxed, buf, wbuf, node_id, handler_id, payload| {
-			(next, cmds, work) = run_event(spec, checked, worker_names, Box.unbox(boxed), buf, wbuf, node_id, handler_id, payload)
+			(next, cmds, work) = match (boxed, spare_box) {
+				(first, _) => run_event(spec, checked, worker_names, Box.unbox(first), buf, wbuf, node_id, handler_id, payload)
+			}
 			{ cmds, state: Box.box(next), work }
 		},
 		handles: |boxed, buf, wbuf, node_id, handler_id, record, blobs| {
-			(next, cmds, work) = run_handles(spec, checked, worker_names, Box.unbox(boxed), buf, wbuf, node_id, handler_id, record, blobs)
+			(next, cmds, work) = match (boxed, spare_box) {
+				(first, _) => run_handles(spec, checked, worker_names, Box.unbox(first), buf, wbuf, node_id, handler_id, record, blobs)
+			}
 			{ cmds, state: Box.box(next), work }
 		},
-		collect: |boxed, req_id, record, handles| Box.box(run_collect(spec, checked, Box.unbox(boxed), req_id, record, handles)),
+		collect: |boxed, req_id, record, handles|
+			match (boxed, spare_box) {
+				(first, _) => Box.box(run_collect(spec, checked, Box.unbox(first), req_id, record, handles))
+			},
 		settle: |boxed, buf, wbuf| {
-			(next, cmds, work) = run_settle(spec, checked, worker_names, Box.unbox(boxed), buf, wbuf)
+			(next, cmds, work) = match (boxed, spare_box) {
+				(first, _) => run_settle(spec, checked, worker_names, Box.unbox(first), buf, wbuf)
+			}
 			{ cmds, state: Box.box(next), work }
 		},
 	}
@@ -950,124 +987,128 @@ run_init = |spec, checked, worker_names, boot_bytes, launch_handles| {
 	state : TeaRuntime.State(model, msg)
 	state = {
 		model: Box.box(final_model),
-		mounted: final_mounted,
-		next_node_id: final_tx.next_node_id,
-		next_handler_id: final_tx.next_handler_id,
-		next_req_id: final_req,
-		next_island_slot: final_tx.next_island_slot,
-		handlers: final_handlers,
-		focus_map: final_tx.focus_map,
-		islands: final_islands,
-		pending_island_bytes: [],
-		active_subs: final_subs,
-		pending_fx: final_pending,
-		queued_cmds: [],
-		guard_on: final_guard,
 		dirty: Bool.False,
-		counters: final_tx.counters,
+		rt: Box.box({
+			mounted: final_mounted,
+			next_node_id: final_tx.next_node_id,
+			next_handler_id: final_tx.next_handler_id,
+			next_req_id: final_req,
+			next_island_slot: final_tx.next_island_slot,
+			handlers: final_handlers,
+			focus_map: final_tx.focus_map,
+			islands: final_islands,
+			pending_island_bytes: [],
+			active_subs: final_subs,
+			pending_fx: final_pending,
+			queued_cmds: [],
+			guard_on: final_guard,
+			counters: final_tx.counters,
+		}),
 	}
 	(state, out_bytes, write_work_record(init_work_buf(), final_tx.counters))
 }
 
 run_event : TeaRuntime.ProgramSpec(model, msg), CheckedProps, List(Str), TeaRuntime.State(model, msg), List(U8), List(U8), U32, U32, List(U8) -> (TeaRuntime.State(model, msg), List(U8), List(U8))
 run_event = |spec, checked, worker_names, state, buf, wbuf, node_id, handler_id, payload| {
-	counters_with_turn = { ..state.counters, turns: state.counters.turns + 1 }
+	{ model: st_model, dirty: st_dirty, rt: st_rt_box } = state
+	st_rt = match (st_rt_box, spare_box) {
+		(first, _) => Box.unbox(first)
+	}
+	counters_with_turn = { ..st_rt.counters, turns: st_rt.counters.turns + 1 }
 	if node_id >= island_node_stride {
-		return route_island_event(spec, checked, worker_names, { ..state, counters: counters_with_turn }, buf, wbuf, node_id, handler_id, payload)
+		return route_island_event(spec, checked, worker_names, st_model, st_dirty, { ..st_rt, counters: counters_with_turn }, buf, wbuf, node_id, handler_id, payload)
 	}
 	key = pack_handler_key(node_id, handler_id)
-	match state.handlers.get(key) {
-		Err(KeyNotFound) => {
-			next_state = { ..state, counters: counters_with_turn }
-			(next_state, buf.take_first(0), write_work_record(wbuf, counters_with_turn))
-		}
-		Ok(SideEffect(fn)) => {
-			raw_str = Str.from_utf8(payload) ?? ""
-			eff_cmd = fn(raw_str)
-			enc0 = { bytes: buf.take_first(0).append(0), counters: counters_with_turn }
-			enc1 = emit_effect_command(enc0, checked.media, worker_names, state.focus_map, eff_cmd)
-			next_state = { ..state, counters: enc1.counters }
-			(next_state, finish_batch(enc1.bytes), write_work_record(wbuf, enc1.counters))
-		}
+	action = match st_rt.handlers.get(key) {
+		Err(KeyNotFound) => NoOp
+		Ok(SideEffect(fn)) => RunEffect(fn(Str.from_utf8(payload) ?? ""))
 		Ok(handler) => match decode_event_payload(handler, payload) {
-			Err(Ignore) => {
-				next_state = { ..state, counters: counters_with_turn }
-				(next_state, buf.take_first(0), write_work_record(wbuf, counters_with_turn))
-			}
-			Ok(msg) => apply_turn(spec, checked, worker_names, state, counters_with_turn, buf, wbuf, One(msg), [])
+			Err(Ignore) => NoOp
+			Ok(msg) => Dispatch(msg)
 		}
+	}
+	match action {
+		NoOp => ({ model: st_model, dirty: st_dirty, rt: Box.box({ ..st_rt, counters: counters_with_turn }) }, buf.take_first(0), write_work_record(wbuf, counters_with_turn))
+		RunEffect(eff_cmd) => {
+			enc0 = { bytes: buf.take_first(0).append(0), counters: counters_with_turn }
+			enc1 = emit_effect_command(enc0, checked.media, worker_names, st_rt.focus_map, eff_cmd)
+			({ model: st_model, dirty: st_dirty, rt: Box.box({ ..st_rt, counters: enc1.counters }) }, finish_batch(enc1.bytes), write_work_record(wbuf, enc1.counters))
+		}
+		Dispatch(msg) => apply_turn(spec, checked, worker_names, st_model, st_rt, counters_with_turn, buf, wbuf, One(msg), [])
 	}
 }
 
 run_handles : TeaRuntime.ProgramSpec(model, msg), CheckedProps, List(Str), TeaRuntime.State(model, msg), List(U8), List(U8), U32, U32, List(U8), List(Box(U64)) -> (TeaRuntime.State(model, msg), List(U8), List(U8))
 run_handles = |spec, checked, worker_names, state, buf, wbuf, node_id, handler_id, record, blobs| {
-	counters_with_turn = { ..state.counters, turns: state.counters.turns + 1 }
+	{ model: st_model, dirty: st_dirty, rt: st_rt_box } = state
+	st_rt = match (st_rt_box, spare_box) {
+		(first, _) => Box.unbox(first)
+	}
+	counters_with_turn = { ..st_rt.counters, turns: st_rt.counters.turns + 1 }
 	if node_id >= island_node_stride {
-		return route_island_handles(spec, checked, worker_names, { ..state, counters: counters_with_turn }, buf, wbuf, node_id, handler_id, record, blobs)
+		return route_island_handles(spec, checked, worker_names, st_model, st_dirty, { ..st_rt, counters: counters_with_turn }, buf, wbuf, node_id, handler_id, record, blobs)
 	}
 	key = pack_handler_key(node_id, handler_id)
-	match state.handlers.get(key) {
-		Err(KeyNotFound) => {
-			next_state = { ..state, counters: counters_with_turn }
-			(next_state, buf.take_first(0), write_work_record(wbuf, counters_with_turn))
-		}
+	action = match st_rt.handlers.get(key) {
+		Err(KeyNotFound) => NoOp
 		Ok(handler) => match decode_handles_payload(handler, record, blobs) {
-			Err(Ignore) => {
-				next_state = { ..state, counters: counters_with_turn }
-				(next_state, buf.take_first(0), write_work_record(wbuf, counters_with_turn))
-			}
-			Ok(msg) => apply_turn(spec, checked, worker_names, state, counters_with_turn, buf, wbuf, One(msg), [])
+			Err(Ignore) => NoOp
+			Ok(msg) => Dispatch(msg)
 		}
+	}
+	match action {
+		NoOp => ({ model: st_model, dirty: st_dirty, rt: Box.box({ ..st_rt, counters: counters_with_turn }) }, buf.take_first(0), write_work_record(wbuf, counters_with_turn))
+		Dispatch(msg) => apply_turn(spec, checked, worker_names, st_model, st_rt, counters_with_turn, buf, wbuf, One(msg), [])
 	}
 }
 
-route_island_event : TeaRuntime.ProgramSpec(model, msg), CheckedProps, List(Str), TeaRuntime.State(model, msg), List(U8), List(U8), U32, U32, List(U8) -> (TeaRuntime.State(model, msg), List(U8), List(U8))
-route_island_event = |spec, checked, worker_names, state, buf, wbuf, host_node, handler_id, payload| {
+route_island_event : TeaRuntime.ProgramSpec(model, msg), CheckedProps, List(Str), Box(model), Bool, RuntimeState(msg), List(U8), List(U8), U32, U32, List(U8) -> (TeaRuntime.State(model, msg), List(U8), List(U8))
+route_island_event = |spec, checked, worker_names, st_model, st_dirty, st_rt, buf, wbuf, host_node, handler_id, payload| {
 	slot = host_node // island_node_stride
-	match state.islands.get(slot) {
-		Err(KeyNotFound) => (state, buf.take_first(0), write_work_record(wbuf, state.counters))
+	match st_rt.islands.get(slot) {
+		Err(KeyNotFound) => ({ model: st_model, dirty: st_dirty, rt: Box.box(st_rt) }, buf.take_first(0), write_work_record(wbuf, st_rt.counters))
 		Ok(isl) => {
 			child_node = match StreamRemap.route_event_node(isl.offsets, host_node) {
 				Ok(n) => n
-				Err(OutsideIsland) => return (state, buf.take_first(0), write_work_record(wbuf, state.counters))
+				Err(OutsideIsland) => return ({ model: st_model, dirty: st_dirty, rt: Box.box(st_rt) }, buf.take_first(0), write_work_record(wbuf, st_rt.counters))
 			}
 			step = (isl.runner.event)(child_node, handler_id, payload)
-			next_islands = state.islands.insert(slot, { ..isl, runner: step.next })
+			next_islands = st_rt.islands.insert(slot, { ..isl, runner: step.next })
 			emitted = step.emitted.map(isl.on_emit)
 			if emitted.is_empty() {
-				({ ..state, islands: next_islands }, step.bytes, write_work_record(wbuf, state.counters))
+				({ model: st_model, dirty: st_dirty, rt: Box.box({ ..st_rt, islands: next_islands }) }, step.bytes, write_work_record(wbuf, st_rt.counters))
 			} else {
-				apply_turn(spec, checked, worker_names, { ..state, islands: next_islands }, state.counters, buf, wbuf, Many(emitted), step.bytes)
+				apply_turn(spec, checked, worker_names, st_model, { ..st_rt, islands: next_islands }, st_rt.counters, buf, wbuf, Many(emitted), step.bytes)
 			}
 		}
 	}
 }
 
-route_island_handles : TeaRuntime.ProgramSpec(model, msg), CheckedProps, List(Str), TeaRuntime.State(model, msg), List(U8), List(U8), U32, U32, List(U8), List(Box(U64)) -> (TeaRuntime.State(model, msg), List(U8), List(U8))
-route_island_handles = |spec, checked, worker_names, state, buf, wbuf, host_node, handler_id, record, blobs| {
+route_island_handles : TeaRuntime.ProgramSpec(model, msg), CheckedProps, List(Str), Box(model), Bool, RuntimeState(msg), List(U8), List(U8), U32, U32, List(U8), List(Box(U64)) -> (TeaRuntime.State(model, msg), List(U8), List(U8))
+route_island_handles = |spec, checked, worker_names, st_model, st_dirty, st_rt, buf, wbuf, host_node, handler_id, record, blobs| {
 	slot = host_node // island_node_stride
-	match state.islands.get(slot) {
-		Err(KeyNotFound) => (state, buf.take_first(0), write_work_record(wbuf, state.counters))
+	match st_rt.islands.get(slot) {
+		Err(KeyNotFound) => ({ model: st_model, dirty: st_dirty, rt: Box.box(st_rt) }, buf.take_first(0), write_work_record(wbuf, st_rt.counters))
 		Ok(isl) => {
 			child_node = match StreamRemap.route_event_node(isl.offsets, host_node) {
 				Ok(n) => n
-				Err(OutsideIsland) => return (state, buf.take_first(0), write_work_record(wbuf, state.counters))
+				Err(OutsideIsland) => return ({ model: st_model, dirty: st_dirty, rt: Box.box(st_rt) }, buf.take_first(0), write_work_record(wbuf, st_rt.counters))
 			}
 			step = (isl.runner.handles)(child_node, handler_id, record, blobs)
-			next_islands = state.islands.insert(slot, { ..isl, runner: step.next })
+			next_islands = st_rt.islands.insert(slot, { ..isl, runner: step.next })
 			emitted = step.emitted.map(isl.on_emit)
 			if emitted.is_empty() {
-				({ ..state, islands: next_islands }, step.bytes, write_work_record(wbuf, state.counters))
+				({ model: st_model, dirty: st_dirty, rt: Box.box({ ..st_rt, islands: next_islands }) }, step.bytes, write_work_record(wbuf, st_rt.counters))
 			} else {
-				apply_turn(spec, checked, worker_names, { ..state, islands: next_islands }, state.counters, buf, wbuf, Many(emitted), step.bytes)
+				apply_turn(spec, checked, worker_names, st_model, { ..st_rt, islands: next_islands }, st_rt.counters, buf, wbuf, Many(emitted), step.bytes)
 			}
 		}
 	}
 }
 
-apply_turn : TeaRuntime.ProgramSpec(model, msg), CheckedProps, List(Str), TeaRuntime.State(model, msg), Counters, List(U8), List(U8), TurnMsgs(msg), List(U8) -> (TeaRuntime.State(model, msg), List(U8), List(U8))
-apply_turn = |spec, checked, worker_names, state, st_counters, buf, wbuf, initial_msgs, prefix_bytes| {
-	{ model: st_model, mounted: st_mounted, next_node_id: st_nid, next_handler_id: st_hid, next_req_id: st_req_id, next_island_slot: st_slot, handlers: st_handlers, focus_map: st_focus_map, islands: st_islands, pending_island_bytes: st_pending_ib, active_subs: st_active_subs, pending_fx: st_pending_fx, queued_cmds: st_queued_cmds, guard_on: st_guard_on, .. } = state
+apply_turn : TeaRuntime.ProgramSpec(model, msg), CheckedProps, List(Str), Box(model), RuntimeState(msg), Counters, List(U8), List(U8), TurnMsgs(msg), List(U8) -> (TeaRuntime.State(model, msg), List(U8), List(U8))
+apply_turn = |spec, checked, worker_names, st_model, st_rt, st_counters, buf, wbuf, initial_msgs, prefix_bytes| {
+	{ mounted: st_mounted, next_node_id: st_nid, next_handler_id: st_hid, next_req_id: st_req_id, next_island_slot: st_slot, handlers: st_handlers, focus_map: st_focus_map, islands: st_islands, pending_island_bytes: st_pending_ib, active_subs: st_active_subs, pending_fx: st_pending_fx, queued_cmds: st_queued_cmds, guard_on: st_guard_on, .. } = st_rt
 	(model1, cmds1) = match (st_model, spare_box) {
 		(first, _) => match initial_msgs {
 			One(msg) => match (spec.update)(Box.unbox(first), msg) {
@@ -1127,21 +1168,23 @@ apply_turn = |spec, checked, worker_names, state, st_counters, buf, wbuf, initia
 	out_bytes = merge_batches(merge_batches(pre_island_bytes, finish_batch(enc2.bytes)), c3_ib)
 	next_state = {
 		model: Box.box(model3),
-		mounted: mounted3,
-		next_node_id: c3_nid,
-		next_handler_id: c3_hid,
-		next_req_id: next_req2,
-		next_island_slot: c3_slot,
-		handlers: c3_hs,
-		focus_map: c3_fm,
-		islands: c3_is,
-		pending_island_bytes: [],
-		active_subs: next_subs,
-		pending_fx: pending1,
-		queued_cmds: st_queued_cmds,
-		guard_on: next_guard,
 		dirty: Bool.False,
-		counters: enc2.counters,
+		rt: Box.box({
+			mounted: mounted3,
+			next_node_id: c3_nid,
+			next_handler_id: c3_hid,
+			next_req_id: next_req2,
+			next_island_slot: c3_slot,
+			handlers: c3_hs,
+			focus_map: c3_fm,
+			islands: c3_is,
+			pending_island_bytes: [],
+			active_subs: next_subs,
+			pending_fx: pending1,
+			queued_cmds: st_queued_cmds,
+			guard_on: next_guard,
+			counters: enc2.counters,
+		}),
 	}
 	(next_state, out_bytes, write_work_record(wbuf, enc2.counters))
 }
@@ -1150,17 +1193,21 @@ apply_turn = |spec, checked, worker_names, state, st_counters, buf, wbuf, initia
 ## `settle` flushes all accumulated commands, view diff, and subscriptions once.
 run_collect : TeaRuntime.ProgramSpec(model, msg), CheckedProps, TeaRuntime.State(model, msg), U64, List(U8), List(Box(U64)) -> TeaRuntime.State(model, msg)
 run_collect = |spec, checked, state, req_id, raw_record, boxes| {
+	{ model: st_model, dirty, rt: st_rt_box } = state
+	st_rt = match (st_rt_box, spare_box) {
+		(first, _) => Box.unbox(first)
+	}
 	if req_id >= island_req_stride {
 		slot = (req_id // island_req_stride).to_u32_wrap()
-		match state.islands.get(slot) {
-			Err(KeyNotFound) => return state
+		match st_rt.islands.get(slot) {
+			Err(KeyNotFound) => return { model: st_model, dirty, rt: Box.box(st_rt) }
 			Ok(isl) => {
 				child_req = match StreamRemap.route_answer_id(isl.offsets, req_id) {
 					Ok(r) => r
-					Err(OutsideIsland) => return state
+					Err(OutsideIsland) => return { model: st_model, dirty, rt: Box.box(st_rt) }
 				}
 				step = (isl.runner.answer)(child_req, raw_record, boxes)
-				{ model: st_model, mounted, next_node_id, next_handler_id, next_req_id, next_island_slot, handlers, focus_map, islands, pending_island_bytes, active_subs, pending_fx, queued_cmds, guard_on, dirty, counters } = state
+				{ mounted, next_node_id, next_handler_id, next_req_id, next_island_slot, handlers, focus_map, islands, pending_island_bytes, active_subs, pending_fx, queued_cmds, guard_on, counters } = st_rt
 				next_islands = islands.insert(slot, { ..isl, runner: step.next })
 				emitted = step.emitted.map(isl.on_emit)
 				(next_model, new_cmds) = match (st_model, spare_box) {
@@ -1173,21 +1220,23 @@ run_collect = |spec, checked, state, req_id, raw_record, boxes| {
 				}
 				return {
 					model: Box.box(next_model),
-					mounted,
-					next_node_id,
-					next_handler_id,
-					next_req_id,
-					next_island_slot,
-					handlers,
-					focus_map,
-					islands: next_islands,
-					pending_island_bytes: merge_batches(pending_island_bytes, step.bytes),
-					active_subs,
-					pending_fx,
-					queued_cmds: queued,
-					guard_on,
 					dirty: dirty or !emitted.is_empty(),
-					counters: { ..counters, fx_delivered: counters.fx_delivered + 1 },
+					rt: Box.box({
+						mounted,
+						next_node_id,
+						next_handler_id,
+						next_req_id,
+						next_island_slot,
+						handlers,
+						focus_map,
+						islands: next_islands,
+						pending_island_bytes: merge_batches(pending_island_bytes, step.bytes),
+						active_subs,
+						pending_fx,
+						queued_cmds: queued,
+						guard_on,
+						counters: { ..counters, fx_delivered: counters.fx_delivered + 1 },
+					}),
 				}
 			}
 		}
@@ -1195,9 +1244,9 @@ run_collect = |spec, checked, state, req_id, raw_record, boxes| {
 	record = Environment.prepare_result(checked.snapshot_declarations, raw_record)
 	(ended, frame) = match parse_service_answer(record, boxes) {
 		Ok(parsed) => parsed
-		Err(MalformedAnswer) => return state
+		Err(MalformedAnswer) => return { model: st_model, dirty, rt: Box.box(st_rt) }
 	}
-	{ model: st_model, mounted, next_node_id, next_handler_id, next_req_id, next_island_slot, handlers, focus_map, islands, pending_island_bytes, active_subs, pending_fx, queued_cmds, guard_on, dirty, counters } = state
+	{ mounted, next_node_id, next_handler_id, next_req_id, next_island_slot, handlers, focus_map, islands, pending_island_bytes, active_subs, pending_fx, queued_cmds, guard_on, counters } = st_rt
 	match take_pending_fx(pending_fx, req_id, ended) {
 		Found(entry, remaining_fx) => {
 			(is_progress, res_msg) = match (ended, entry.delivery, entry.on_progress) {
@@ -1225,9 +1274,9 @@ run_collect = |spec, checked, state, req_id, raw_record, boxes| {
 						TeaRuntime.Cmd.None => queued_cmds
 						_ => queued_cmds.append(cmd)
 					}
-					{ model: Box.box(next_model), mounted, next_node_id, next_handler_id, next_req_id, next_island_slot, handlers, focus_map, islands, pending_island_bytes, active_subs, pending_fx: remaining_fx, queued_cmds: next_cmds, guard_on, dirty: Bool.True, counters: counters1 }
+					{ model: Box.box(next_model), dirty: Bool.True, rt: Box.box({ mounted, next_node_id, next_handler_id, next_req_id, next_island_slot, handlers, focus_map, islands, pending_island_bytes, active_subs, pending_fx: remaining_fx, queued_cmds: next_cmds, guard_on, counters: counters1 }) }
 				}
-				Err(Ignore) => { model: st_model, mounted, next_node_id, next_handler_id, next_req_id, next_island_slot, handlers, focus_map, islands, pending_island_bytes, active_subs, pending_fx: remaining_fx, queued_cmds, guard_on, dirty, counters: counters1 }
+				Err(Ignore) => { model: st_model, dirty, rt: Box.box({ mounted, next_node_id, next_handler_id, next_req_id, next_island_slot, handlers, focus_map, islands, pending_island_bytes, active_subs, pending_fx: remaining_fx, queued_cmds, guard_on, counters: counters1 }) }
 			}
 		}
 		Missing => {
@@ -1243,11 +1292,11 @@ run_collect = |spec, checked, state, req_id, raw_record, boxes| {
 								TeaRuntime.Cmd.None => queued_cmds
 								_ => queued_cmds.append(cmd)
 							}
-							{ model: Box.box(next_model), mounted, next_node_id, next_handler_id, next_req_id, next_island_slot, handlers, focus_map, islands, pending_island_bytes, active_subs: remaining_subs, pending_fx, queued_cmds: next_cmds, guard_on, dirty: Bool.True, counters: counters1 }
+							{ model: Box.box(next_model), dirty: Bool.True, rt: Box.box({ mounted, next_node_id, next_handler_id, next_req_id, next_island_slot, handlers, focus_map, islands, pending_island_bytes, active_subs: remaining_subs, pending_fx, queued_cmds: next_cmds, guard_on, counters: counters1 }) }
 						}
-						Err(Ignore) => { model: st_model, mounted, next_node_id, next_handler_id, next_req_id, next_island_slot, handlers, focus_map, islands, pending_island_bytes, active_subs: remaining_subs, pending_fx, queued_cmds, guard_on, dirty, counters: counters1 }
+						Err(Ignore) => { model: st_model, dirty, rt: Box.box({ mounted, next_node_id, next_handler_id, next_req_id, next_island_slot, handlers, focus_map, islands, pending_island_bytes, active_subs: remaining_subs, pending_fx, queued_cmds, guard_on, counters: counters1 }) }
 					}
-				Missing => { model: st_model, mounted, next_node_id, next_handler_id, next_req_id, next_island_slot, handlers, focus_map, islands, pending_island_bytes, active_subs, pending_fx, queued_cmds, guard_on, dirty, counters: counters1 }
+				Missing => { model: st_model, dirty, rt: Box.box({ mounted, next_node_id, next_handler_id, next_req_id, next_island_slot, handlers, focus_map, islands, pending_island_bytes, active_subs, pending_fx, queued_cmds, guard_on, counters: counters1 }) }
 			}
 		}
 	}
@@ -1255,17 +1304,25 @@ run_collect = |spec, checked, state, req_id, raw_record, boxes| {
 
 run_settle : TeaRuntime.ProgramSpec(model, msg), CheckedProps, List(Str), TeaRuntime.State(model, msg), List(U8), List(U8) -> (TeaRuntime.State(model, msg), List(U8), List(U8))
 run_settle = |spec, checked, worker_names, state, buf, wbuf| {
-	counters_with_turn = { ..state.counters, turns: state.counters.turns + 1 }
-	if !state.dirty {
-		{ model: st_model, mounted, next_node_id, next_handler_id, next_req_id, next_island_slot, handlers, focus_map, islands, pending_island_bytes, active_subs, pending_fx, queued_cmds, guard_on, dirty, .. } = state
-		(model1, enc1, next_req1, pending1, _) = match (st_model, spare_box) {
+	{ model: st_model_box, dirty, rt: st_rt_box } = state
+	st_rt = match (st_rt_box, spare_box) {
+		(first, _) => Box.unbox(first)
+	}
+	counters_with_turn = { ..st_rt.counters, turns: st_rt.counters.turns + 1 }
+	if !dirty {
+		{ mounted, next_node_id, next_handler_id, next_req_id, next_island_slot, handlers, focus_map, islands, pending_island_bytes, active_subs, pending_fx, queued_cmds, guard_on, .. } = st_rt
+		(model1, enc1, next_req1, pending1, _) = match (st_model_box, spare_box) {
 			(first, _) => run_cmds(spec, checked, worker_names, Box.unbox(first), { bytes: buf.take_first(0).append(0), counters: counters_with_turn }, focus_map, next_req_id, pending_fx, queued_cmds)
 		}
 		flushed_bytes = merge_batches(finish_batch(enc1.bytes), pending_island_bytes)
-		next_state = { model: Box.box(model1), mounted, next_node_id, next_handler_id, next_req_id: next_req1, next_island_slot, handlers, focus_map, islands, pending_island_bytes: [], active_subs, pending_fx: pending1, queued_cmds: [], guard_on, dirty, counters: enc1.counters }
+		next_state = {
+			model: Box.box(model1),
+			dirty,
+			rt: Box.box({ mounted, next_node_id, next_handler_id, next_req_id: next_req1, next_island_slot, handlers, focus_map, islands, pending_island_bytes: [], active_subs, pending_fx: pending1, queued_cmds: [], guard_on, counters: enc1.counters }),
+		}
 		return (next_state, flushed_bytes, write_work_record(wbuf, enc1.counters))
 	}
-	{ model: st_model_box, mounted: st_mounted, next_node_id: st_nid, next_handler_id: st_hid, next_req_id: st_req_id, next_island_slot: st_slot, handlers: st_handlers, focus_map: st_focus_map, islands: st_islands, pending_island_bytes: st_pending_ib, active_subs: st_active_subs, pending_fx: st_pending_fx, queued_cmds: st_queued_cmds, guard_on: st_guard_on, .. } = state
+	{ mounted: st_mounted, next_node_id: st_nid, next_handler_id: st_hid, next_req_id: st_req_id, next_island_slot: st_slot, handlers: st_handlers, focus_map: st_focus_map, islands: st_islands, pending_island_bytes: st_pending_ib, active_subs: st_active_subs, pending_fx: st_pending_fx, queued_cmds: st_queued_cmds, guard_on: st_guard_on, .. } = st_rt
 	st_model = match (st_model_box, spare_box) {
 		(first, _) => Box.unbox(first)
 	}
@@ -1322,21 +1379,23 @@ run_settle = |spec, checked, worker_names, state, buf, wbuf| {
 	out_bytes = merge_batches(merge_batches(st_pending_ib, finish_batch(enc2.bytes)), c3_ib)
 	next_state = {
 		model: Box.box(model2),
-		mounted: mounted3,
-		next_node_id: c3_nid,
-		next_handler_id: c3_hid,
-		next_req_id: next_req2,
-		next_island_slot: c3_slot,
-		handlers: c3_hs,
-		focus_map: c3_fm,
-		islands: c3_is,
-		pending_island_bytes: [],
-		active_subs: next_subs,
-		pending_fx: pending1,
-		queued_cmds: [],
-		guard_on: next_guard,
 		dirty: Bool.False,
-		counters: enc2.counters,
+		rt: Box.box({
+			mounted: mounted3,
+			next_node_id: c3_nid,
+			next_handler_id: c3_hid,
+			next_req_id: next_req2,
+			next_island_slot: c3_slot,
+			handlers: c3_hs,
+			focus_map: c3_fm,
+			islands: c3_is,
+			pending_island_bytes: [],
+			active_subs: next_subs,
+			pending_fx: pending1,
+			queued_cmds: [],
+			guard_on: next_guard,
+			counters: enc2.counters,
+		}),
 	}
 	(next_state, out_bytes, write_work_record(wbuf, enc2.counters))
 }
@@ -1372,15 +1431,17 @@ mounted_id = |m| match m {
 mounted_key : Mounted -> [NoKey, Key(Str)]
 mounted_key = |m| match m {
 	MElem({ key, .. }) => key
+	MLazy({ sibling_key, .. }) => sibling_key
 	MIsland({ key, .. }) => Key(key)
-	MLazy(_) | MText(_) | MEmpty(_) => NoKey
+	MText(_) | MEmpty(_) => NoKey
 }
 
 vnode_key : TeaRuntime.VNode(msg) -> [NoKey, Key(Str)]
 vnode_key = |v| match v {
 	TeaRuntime.VNode.Elem({ key, .. }) => key
+	TeaRuntime.VNode.Lazy({ key, .. }) => key
 	TeaRuntime.VNode.Island({ key, .. }) => Key(key)
-	TeaRuntime.VNode.Lazy(_, _) | TeaRuntime.VNode.Text(_) | TeaRuntime.VNode.Empty | TeaRuntime.VNode.Fragment(_) => NoKey
+	TeaRuntime.VNode.Text(_) | TeaRuntime.VNode.Empty | TeaRuntime.VNode.Fragment(_) => NoKey
 }
 
 flatten_children : List(TeaRuntime.VNode(msg)) -> List(TeaRuntime.VNode(msg))
@@ -1420,8 +1481,15 @@ same_node_kind = |m, v| match (m, v) {
 	(MText(_), TeaRuntime.VNode.Text(_)) => Bool.True
 	(MEmpty(_), TeaRuntime.VNode.Empty) => Bool.True
 	(MElem(o), TeaRuntime.VNode.Elem(n)) => o.tag == n.tag
-	(MLazy(_), TeaRuntime.VNode.Lazy(_, _)) => Bool.True
+	(MLazy(_), TeaRuntime.VNode.Lazy(_)) => Bool.True
 	(MIsland(o), TeaRuntime.VNode.Island(n)) => o.key == n.key
+	_ => Bool.False
+}
+
+memo_key_eq : TeaRuntime.MemoKey, TeaRuntime.MemoKey -> Bool
+memo_key_eq = |a, b| match (a, b) {
+	(PairKey(id_a, rev_a), PairKey(id_b, rev_b)) => id_a == id_b and rev_a == rev_b
+	(StrKey(sa), StrKey(sb)) => sa == sb
 	_ => Bool.False
 }
 
@@ -1713,9 +1781,9 @@ mount_node = |bytes, tx, mctx, parent_id, before_id, vnode| match vnode {
 		[single] => mount_node(bytes, tx, mctx, parent_id, before_id, single)
 		many => mount_node(bytes, tx, mctx, parent_id, before_id, TeaRuntime.VNode.Elem({ tag: "prim-box", key: NoKey, attrs: [{ name: "layout-dir", value: "column" }], props: [], listeners: [], focus_name: Unnamed, children: many }))
 	}
-	TeaRuntime.VNode.Lazy(key, thunk) => {
+	TeaRuntime.VNode.Lazy({ key, memo, thunk }) => {
 		(inner, b1, tx1, mctx1) = mount_node(bytes, tx, mctx, parent_id, before_id, thunk())
-		(MLazy({ key, inner }), b1, tx1, mctx1)
+		(MLazy({ sibling_key: key, memo, inner }), b1, tx1, mctx1)
 	}
 	TeaRuntime.VNode.Island(cfg) => mount_island(bytes, tx, mctx, parent_id, before_id, cfg)
 	TeaRuntime.VNode.Elem({ tag, key, attrs, props, listeners, focus_name, children }) => {
@@ -1846,13 +1914,17 @@ diff_node = |bytes, tx, mctx, parent_id, next_sibling_id, old_node, new_node| ma
 			(MText({ id, text: new_text }), b1, tx1, mctx)
 		}
 	(MEmpty(_), TeaRuntime.VNode.Empty) => (old_node, bytes, tx, mctx)
-	(MLazy({ key: old_key, inner: old_inner }), TeaRuntime.VNode.Lazy(new_key, new_thunk)) =>
-		if old_key == new_key {
+	(MLazy({ sibling_key: old_sib, memo: old_memo, inner: old_inner }), TeaRuntime.VNode.Lazy({ key: new_sib, memo: new_memo, thunk: new_thunk })) =>
+		if memo_key_eq(old_memo, new_memo) {
 			# O(1) memoized skip: thunk is NOT called and 0 bytes are emitted.
-			(old_node, bytes, tx, mctx)
+			if old_sib == new_sib {
+				(old_node, bytes, tx, mctx)
+			} else {
+				(MLazy({ sibling_key: new_sib, memo: old_memo, inner: old_inner }), bytes, tx, mctx)
+			}
 		} else {
 			(next_inner, b1, tx1, mctx1) = diff_node(bytes, tx, mctx, parent_id, next_sibling_id, old_inner, new_thunk())
-			(MLazy({ key: new_key, inner: next_inner }), b1, tx1, mctx1)
+			(MLazy({ sibling_key: new_sib, memo: new_memo, inner: next_inner }), b1, tx1, mctx1)
 		}
 	(MIsland(old), TeaRuntime.VNode.Island(new)) if old.key == new.key => {
 		{ handlers, islands, emitted_msgs } = mctx
@@ -3369,6 +3441,10 @@ has_opcode_bytes = |haystack, needle| {
 	Bool.False
 }
 
+## Helper to inspect boxed RuntimeState fields in unit tests.
+rt_of : TeaRuntime.State(model, msg) -> RuntimeState(msg)
+rt_of = |st| Box.unbox(st.rt)
+
 ## Declarations emit exact sections [2, 6, 10, 11, 12, 14, 15, 16] in host order.
 expect {
 	bytes = TeaRuntime.encode_declarations({ storage_keys: ["k"], media: ["(color)"], zone_days: 7, session_keys: ["s"], env_vars: ["E"] })
@@ -3431,15 +3507,15 @@ expect {
 	# Removed "hover" listener must no longer fire!
 	(s3, b3, _w3) = (d.event)(s2, b2, w2, 2, 1, [])
 	unlisten_hover = ServiceWire.put_str(ServiceWire.put_u32([38], 2), "hover")
-	s0.counters.elems == 3
-		and s0.counters.listens == 2
+	rt_of(s0).counters.elems == 3
+		and rt_of(s0).counters.listens == 2
 		and has_opcode_bytes(b1, unlisten_hover)
-		and s1.counters.listens == 2
-		and s2.counters.listens == 2
+		and rt_of(s1).counters.listens == 2
+		and rt_of(s2).counters.listens == 2
 		and Box.unbox(s2.model) == 2
 		and has_opcode_bytes(b2, ServiceWire.put_str([0, 0, 0, 0, 0], "value").append(0))
 		and b3.is_empty()
-		and s3.counters.turns == 3
+		and rt_of(s3).counters.turns == 3
 }
 
 ## Keyed sibling diffing uses LIS for minimal MOVEs:
@@ -3477,20 +3553,20 @@ expect {
 	(s2, b2, w2) = (d.event)(s1, b1, w1, 1, 1, "c,x,a,b".to_utf8())
 	# Remove a and b -> [c, x]: 2 removes, 0 MOVEs!
 	(s3, _b3, _w3) = (d.event)(s2, b2, w2, 1, 1, "c,x".to_utf8())
-	ids_of = |st| match st.mounted {
+	ids_of = |st| match rt_of(st).mounted {
 		MElem({ children, .. }) => children.map(mounted_id)
 		_ => []
 	}
 	ids_of(s0) == [2, 4, 6]
 		and ids_of(s1) == [6, 2, 4]
-		and s1.counters.moves == 1
-		and s1.counters.removes == 0
+		and rt_of(s1).counters.moves == 1
+		and rt_of(s1).counters.removes == 0
 		and ids_of(s2) == [6, 8, 2, 4]
-		and s2.counters.elems == s1.counters.elems + 1
-		and s2.counters.moves == 1
+		and rt_of(s2).counters.elems == rt_of(s1).counters.elems + 1
+		and rt_of(s2).counters.moves == 1
 		and ids_of(s3) == [6, 8]
-		and s3.counters.removes == 2
-		and s3.counters.moves == 1
+		and rt_of(s3).counters.removes == 2
+		and rt_of(s3).counters.moves == 1
 }
 
 ## LIS handles general middle reorder [a, b, c, d, e] -> [a, d, b, c, e] with 1 MOVE.
@@ -3514,14 +3590,14 @@ expect {
 	d = Program.driver(prog)
 	(s0, b0, w0) = (d.init)([], [])
 	(s1, _b1, _w1) = (d.event)(s0, b0, w0, 1, 1, "a,d,b,c,e".to_utf8())
-	ids_of = |st| match st.mounted {
+	ids_of = |st| match rt_of(st).mounted {
 		MElem({ children, .. }) => children.map(mounted_id)
 		_ => []
 	}
 	ids_of(s0) == [2, 3, 4, 5, 6]
 		and ids_of(s1) == [2, 5, 3, 4, 6]
-		and s1.counters.moves == 1
-		and s1.counters.removes == 0
+		and rt_of(s1).counters.moves == 1
+		and rt_of(s1).counters.removes == 0
 }
 
 ## `lazy` skips calling the thunk when the key matches, emits 0 bytes, and preserves live handlers!
@@ -3574,10 +3650,10 @@ expect {
 	(s3, b3, _w3) = (d.event)(s2, b2, w2, 1, 1, "v2".to_utf8())
 	Box.unbox(s1.model).count == 1
 		and Box.unbox(s2.model).count == 2
-		and s1.counters.settexts == 1
-		and s1.counters.attrs == s0.counters.attrs
-		and s1.counters.listens == s0.counters.listens
-		and s3.counters.attrs == s0.counters.attrs + 1
+		and rt_of(s1).counters.settexts == 1
+		and rt_of(s1).counters.attrs == rt_of(s0).counters.attrs
+		and rt_of(s1).counters.listens == rt_of(s0).counters.listens
+		and rt_of(s3).counters.attrs == rt_of(s0).counters.attrs + 1
 		and Str.from_utf8_lossy(b3).contains("v2")
 }
 
@@ -3603,11 +3679,11 @@ expect {
 	(s0, b0, w0) = (d.init)([], [])
 	(s1, b1, w1) = (d.event)(s0, b0, w0, 1, 1, [])
 	(s2, _b2, _w2) = (d.event)(s1, b1, w1, 1, 1, [])
-	s0.counters.comments == 1
-		and s1.counters.textnodes == 1
-		and s1.counters.removes == 1
-		and s2.counters.comments == 2
-		and s2.counters.removes == 2
+	rt_of(s0).counters.comments == 1
+		and rt_of(s1).counters.textnodes == 1
+		and rt_of(s1).counters.removes == 1
+		and rt_of(s2).counters.comments == 2
+		and rt_of(s2).counters.removes == 2
 }
 
 ## `latest` cancels prior in-flight request with same key; `cancel` cancels explicitly;
@@ -3658,11 +3734,11 @@ expect {
 	has_opcode_bytes(b1, ServiceWire.put_u64([14], 1))
 		and has_opcode_bytes(b1, ServiceWire.put_u32([18, 1], 2))
 		and has_opcode_bytes(b2, ServiceWire.put_u64([14], 2))
-		and s0.counters.fx_issued == 1
-		and s1.counters.fx_cancelled == 1
-		and s1.counters.fx_issued == 2
-		and s2.counters.fx_cancelled == 2
-		and s2.pending_fx.is_empty()
+		and rt_of(s0).counters.fx_issued == 1
+		and rt_of(s1).counters.fx_cancelled == 1
+		and rt_of(s1).counters.fx_issued == 2
+		and rt_of(s2).counters.fx_cancelled == 2
+		and rt_of(s2).pending_fx.is_empty()
 }
 
 ## `send_with_progress` decodes non-final tag-26 progress frames without retiring the request.
@@ -3718,9 +3794,9 @@ expect {
 	c2 = (d.collect)(s1, 1, final_record, [])
 	(s2, _b2, _w2) = (d.settle)(c2, b1, w1)
 	Box.unbox(s1.model) == "50/100"
-		and s1.pending_fx.len() == 1
+		and rt_of(s1).pending_fx.len() == 1
 		and Box.unbox(s2.model) == "done:ok"
-		and s2.pending_fx.is_empty()
+		and rt_of(s2).pending_fx.is_empty()
 }
 
 ## `Sub` diffing + `GuardLeave` (emits GUARD 25 only when effective Bool changes) +
@@ -3757,17 +3833,17 @@ expect {
 	c1 = (d.collect)(s0, 1, tick_rec(100), [])
 	c2 = (d.collect)(c1, 1, tick_rec(147), [])
 	(s1, b1, _w1) = (d.settle)(c2, b0, w0)
-	s0.guard_on
-		and s0.counters.guards == 1
+	rt_of(s0).guard_on
+		and rt_of(s0).counters.guards == 1
 		and Box.unbox(c1.model).ticks == 1
-		and c1.counters.settexts == 0
+		and rt_of(c1).counters.settexts == 0
 		and Box.unbox(c2.model).ticks == 2
-		and c2.counters.settexts == 0
-		and s1.counters.settexts == 1
-		and s1.counters.fx_cancelled == 1
-		and s1.counters.guards == 2
-		and !s1.guard_on
-		and s1.active_subs.is_empty()
+		and rt_of(c2).counters.settexts == 0
+		and rt_of(s1).counters.settexts == 1
+		and rt_of(s1).counters.fx_cancelled == 1
+		and rt_of(s1).counters.guards == 2
+		and !rt_of(s1).guard_on
+		and rt_of(s1).active_subs.is_empty()
 		and Str.from_utf8_lossy(b1).contains("ticks=2")
 }
 
@@ -3928,12 +4004,12 @@ expect {
 	(s2, b2, w2) = (d.event)(s1, b1, w1, island_node_stride + 2, 0, [0, 0])
 	# 4. Hide island -> removes island from state.islands!
 	(s3, _b3, _w3) = (d.event)(s2, b2, w2, 1, 2, [])
-	s0.islands.len() == 1
+	rt_of(s0).islands.len() == 1
 		and Str.from_utf8_lossy(b0).contains("hello")
 		and Str.from_utf8_lossy(b1).contains("world")
 		and Box.unbox(s2.model).heard == "from:world"
 		and Str.from_utf8_lossy(b2).contains("from:world")
-		and s3.islands.is_empty()
+		and rt_of(s3).islands.is_empty()
 }
 
 ## Changing a `lazy` memo key diffs its inner node in place without creating elements,
@@ -3957,13 +4033,13 @@ expect {
 	})
 	d = Program.driver(prog)
 	(s0, b0, w0) = (d.init)([], [])
-	elems0 = s0.counters.elems
+	elems0 = rt_of(s0).counters.elems
 	(s1, b1, w1) = (d.event)(s0, b0, w0, 1, 1, "a".to_utf8())
 	(s2, _b2, _w2) = (d.event)(s1, b1, w1, 1, 1, "b".to_utf8())
 	b1.is_empty()
-		and s2.counters.elems == elems0
-		and s2.counters.removes == 0
-		and s2.counters.settexts == 1
+		and rt_of(s2).counters.elems == elems0
+		and rt_of(s2).counters.removes == 0
+		and rt_of(s2).counters.settexts == 1
 }
 
 ## Replacing a node with a different tag emits REMOVE before the replacement ELEM
@@ -4019,9 +4095,9 @@ expect {
 	(s0, b0, w0) = (d.init)([], [])
 	(s1, _b1, _w1) = (d.event)(s0, b0, w0, 1, 1, [])
 	# Root ui-scroll (1) + two direct ui-text children (2) = 3 elems total; reordering emits 1 MOVE and 0 new elems.
-	s0.counters.elems == 3
-		and s1.counters.elems == 3
-		and s1.counters.moves == 1
+	rt_of(s0).counters.elems == 3
+		and rt_of(s1).counters.elems == 3
+		and rt_of(s1).counters.moves == 1
 }
 
 ## Nested `Tea.batch` executes commands in strict left-to-right DFS order.
@@ -4069,7 +4145,7 @@ expect {
 	s1 = (d.collect)(s0, 1, progress_rec, [])
 	(s2, _b2, w2) = (d.settle)(s1, b0, w0)
 	# Counter 47 sits at byte offset 4 + 8 * 47 = 380 in the work record.
-	Box.unbox(s2.model) == 42 and s2.counters.fx_progress == 1 and w2.get(4 + 8 * 47) == Ok(1)
+	Box.unbox(s2.model) == 42 and rt_of(s2).counters.fx_progress == 1 and w2.get(4 + 8 * 47) == Ok(1)
 }
 
 ## Typed Signals-inside-TEA island via `Wire.Sendable` (`encoder_for` / `parser_for`),
@@ -4237,4 +4313,242 @@ expect {
 		and !s1.dirty
 		and Box.unbox(s2.model) == 30
 		and !b2.is_empty()
+}
+
+## `keyed` on `lazy` preserves sibling keys during keyed list reorder without remounting or re-running thunks.
+expect {
+	prog = TeaRuntime.program({
+		props: {},
+		init: |_| ({ items: ["a", "b", "c"], reordered: Bool.False }, TeaRuntime.none()),
+		update: |_, Set(xs)| ({ items: xs, reordered: Bool.True }, TeaRuntime.none()),
+		view: |m|
+			t_elem(
+				"ui-vstack",
+				NoKey,
+				[],
+				[],
+				[{ event: "set", kind: 1, policies: 0, handler: Text(|raw| Set(raw.split_on(","))) }],
+				Unnamed,
+				m.items.map(
+					|k| TeaRuntime.keyed(
+						k,
+						TeaRuntime.lazy(
+							k,
+							|| {
+								if m.reordered {
+									crash "keyed lazy thunk must NOT run during pure reorder"
+								}
+								t_elem("ui-text", NoKey, [], [], [], Unnamed, [TeaRuntime.text(k)])
+							},
+						),
+					),
+				),
+			),
+		subscriptions: |_| TeaRuntime.no_sub(),
+	})
+	d = Program.driver(prog)
+	(s0, b0, w0) = (d.init)([], [])
+	(s1, _b1, _w1) = (d.event)(s0, b0, w0, 1, 1, "c,a,b".to_utf8())
+	ids_of = |st| match rt_of(st).mounted {
+		MElem({ children, .. }) => children.map(mounted_id)
+		_ => []
+	}
+	ids_of(s0) == [2, 4, 6]
+		and ids_of(s1) == [6, 2, 4]
+		and rt_of(s1).counters.moves == 1
+		and rt_of(s1).counters.removes == 0
+		and rt_of(s1).counters.elems == rt_of(s0).counters.elems
+		and rt_of(s1).counters.settexts == 0
+}
+
+## `memo` skips on matching `(id, rev)` and re-renders when `rev` advances.
+expect {
+	prog = TeaRuntime.program({
+		props: {},
+		init: |_| ({ count: 0.U64, rev: 0.U64 }, TeaRuntime.none()),
+		update: |m, msg| match msg {
+			Bump => ({ ..m, count: m.count + 1 }, TeaRuntime.none())
+			NextRev => ({ ..m, rev: m.rev + 1 }, TeaRuntime.none())
+		},
+		view: |m|
+			t_elem(
+				"ui-vstack",
+				NoKey,
+				[],
+				[],
+				[
+					{ event: "bump", kind: 0, policies: 0, handler: Tap(Bump) },
+					{ event: "next", kind: 0, policies: 0, handler: Tap(NextRev) },
+				],
+				Unnamed,
+				[
+					TeaRuntime.text(m.count.to_str()),
+					TeaRuntime.memo(
+						42,
+						m.rev,
+						|| {
+							if m.count > 0 and m.rev == 0 {
+								crash "memo thunk must NOT run when (id, rev) is unchanged"
+							}
+							TeaRuntime.text("r=${m.rev.to_str()}")
+						},
+					),
+				],
+			),
+		subscriptions: |_| TeaRuntime.no_sub(),
+	})
+	d = Program.driver(prog)
+	(s0, b0, w0) = (d.init)([], [])
+	(s1, b1, w1) = (d.event)(s0, b0, w0, 1, 1, [])
+	(s2, b2, _w2) = (d.event)(s1, b1, w1, 1, 2, [])
+	Box.unbox(s1.model).count == 1
+		and rt_of(s1).counters.settexts == 1
+		and rt_of(s1).counters.elems == rt_of(s0).counters.elems
+		and rt_of(s1).counters.removes == 0
+		and !Str.from_utf8_lossy(b1).contains("r=")
+		and rt_of(s2).counters.settexts == 2
+		and Str.from_utf8_lossy(b2).contains("r=1")
+}
+
+## `lazy_versioned` skips when `Versioned` is unchanged and re-renders after `update` and `take`/`commit`.
+expect {
+	prog = TeaRuntime.program({
+		props: {},
+		init: |_| ({ other: 0.U64, data: Versioned.new(10, "v0") }, TeaRuntime.none()),
+		update: |m, msg| match msg {
+			BumpOther => ({ ..m, other: m.other + 1 }, TeaRuntime.none())
+			ViaUpdate => ({ ..m, data: m.data.update(|s| "${s}+u") }, TeaRuntime.none())
+			ViaTakeCommit => {
+				(cur, tok) = m.data.take()
+				({ ..m, data: Versioned.commit(tok, "${cur}+c") }, TeaRuntime.none())
+			}
+		},
+		view: |m|
+			t_elem(
+				"ui-vstack",
+				NoKey,
+				[],
+				[],
+				[
+					{ event: "other", kind: 0, policies: 0, handler: Tap(BumpOther) },
+					{ event: "upd", kind: 0, policies: 0, handler: Tap(ViaUpdate) },
+					{ event: "tc", kind: 0, policies: 0, handler: Tap(ViaTakeCommit) },
+				],
+				Unnamed,
+				[
+					TeaRuntime.text(m.other.to_str()),
+					TeaRuntime.lazy_versioned(
+						m.data,
+						|val| {
+							if m.other > 0 and val == "v0" {
+								crash "lazy_versioned must NOT run when Versioned is unchanged"
+							}
+							TeaRuntime.text(val)
+						},
+					),
+				],
+			),
+		subscriptions: |_| TeaRuntime.no_sub(),
+	})
+	d = Program.driver(prog)
+	(s0, b0, w0) = (d.init)([], [])
+	(s1, b1, w1) = (d.event)(s0, b0, w0, 1, 1, [])
+	(s2, b2, w2) = (d.event)(s1, b1, w1, 1, 2, [])
+	(s3, b3, _w3) = (d.event)(s2, b2, w2, 1, 3, [])
+	Box.unbox(s1.model).data.rev() == 0
+		and rt_of(s1).counters.settexts == 1
+		and Box.unbox(s2.model).data.rev() == 1
+		and rt_of(s2).counters.settexts == 2
+		and Str.from_utf8_lossy(b2).contains("v0+u")
+		and Box.unbox(s3.model).data.rev() == 2
+		and rt_of(s3).counters.settexts == 3
+		and Str.from_utf8_lossy(b3).contains("v0+u+c")
+		and rt_of(s3).counters.elems == rt_of(s0).counters.elems
+		and rt_of(s3).counters.removes == 0
+}
+
+## `map_view` over `lazy_versioned` preserves `(id, rev)` skipping and keeps mapped handlers alive.
+expect {
+	prog = TeaRuntime.program({
+		props: {},
+		init: |_| ({ tick: 0.U64, item: Versioned.new(7, "alpha") }, TeaRuntime.none()),
+		update: |m, msg| match msg {
+			Tick => ({ ..m, tick: m.tick + 1 }, TeaRuntime.none())
+			Rename(next) => ({ ..m, item: m.item.replace(next) }, TeaRuntime.none())
+		},
+		view: |m|
+			t_elem(
+				"ui-vstack",
+				NoKey,
+				[],
+				[],
+				[{ event: "rename", kind: 1, policies: 0, handler: Text(|s| Rename(s)) }],
+				Unnamed,
+				[
+					TeaRuntime.text(m.tick.to_str()),
+					TeaRuntime.map_view(
+						TeaRuntime.lazy_versioned(
+							m.item,
+							|val| {
+								if m.tick > 0 and val == "alpha" {
+									crash "mapped lazy_versioned must NOT run when (id, rev) is unchanged"
+								}
+								t_elem(
+									"ui-button",
+									NoKey,
+									[],
+									[],
+									[{ event: "click", kind: 0, policies: 0, handler: Tap(ChildClick) }],
+									Unnamed,
+									[TeaRuntime.text(val)],
+								)
+							},
+						),
+						|ChildClick| Tick,
+					),
+				],
+			),
+		subscriptions: |_| TeaRuntime.no_sub(),
+	})
+	d = Program.driver(prog)
+	(s0, b0, w0) = (d.init)([], [])
+	# Click mapped button (node 3, handler 2) twice while `item` stays at (7, 0).
+	(s1, b1, w1) = (d.event)(s0, b0, w0, 3, 2, [])
+	(s2, b2, w2) = (d.event)(s1, b1, w1, 3, 2, [])
+	# Rename advances rev to 1 -> thunk runs and updates label to "beta".
+	(s3, b3, _w3) = (d.event)(s2, b2, w2, 1, 1, "beta".to_utf8())
+	Box.unbox(s1.model).tick == 1
+		and Box.unbox(s2.model).tick == 2
+		and rt_of(s2).counters.settexts == 2
+		and rt_of(s2).counters.listens == rt_of(s0).counters.listens
+		and rt_of(s3).counters.settexts == 3
+		and Str.from_utf8_lossy(b3).contains("beta")
+}
+
+## Distinct `Versioned` ids at `rev == 0` in the same slot do NOT false-hit the cache.
+expect {
+	prog = TeaRuntime.program({
+		props: {},
+		init: |_| (Versioned.new(1, "first"), TeaRuntime.none()),
+		update: |_, Swap| (Versioned.new(2, "second"), TeaRuntime.none()),
+		view: |v|
+			t_elem(
+				"ui-vstack",
+				NoKey,
+				[],
+				[],
+				[{ event: "swap", kind: 0, policies: 0, handler: Tap(Swap) }],
+				Unnamed,
+				[TeaRuntime.lazy_versioned(v, |val| TeaRuntime.text(val))],
+			),
+		subscriptions: |_| TeaRuntime.no_sub(),
+	})
+	d = Program.driver(prog)
+	(s0, b0, w0) = (d.init)([], [])
+	(s1, b1, _w1) = (d.event)(s0, b0, w0, 1, 1, [])
+	Box.unbox(s0.model).rev() == 0
+		and Box.unbox(s1.model).rev() == 0
+		and Box.unbox(s1.model).id() == 2
+		and rt_of(s1).counters.settexts == 1
+		and Str.from_utf8_lossy(b1).contains("second")
 }

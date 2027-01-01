@@ -23,9 +23,12 @@ FormsHistory := [].{
 		revision : U64,
 	}
 
-	## Opaque bounded undo/redo stack with edit coalescing and `saved_revision` dirty tracking.
+	## Opaque bounded undo/redo stack backed by a fixed-capacity ring buffer,
+	## with edit coalescing and `saved_revision` dirty tracking.
 	UndoStack(s) :: {
-		past : List(UndoEntry(s)),
+		snapshots : List(UndoEntry(s)),
+		start : U64,
+		past_len : U64,
 		present : UndoEntry(s),
 		future : List(UndoEntry(s)),
 		limit : U64,
@@ -44,109 +47,185 @@ FormsHistory := [].{
 
 		## Create an `UndoStack` with explicit `limit` (clamped `>= 1`) and `coalesce_ms` (clamped `>= 0`).
 		with_config : s, UndoConfig -> UndoStack(s)
-		with_config = |initial, cfg| {
-			past: [],
-			present: { state: initial, label: "", revision: 0 },
-			future: [],
-			limit: cfg.limit.max(1),
-			coalesce_ms: cfg.coalesce_ms.max(0),
-			last_group: "",
-			last_at_ms: 0,
-			has_coalesce_window: Bool.False,
-			next_revision: 1,
-			saved_revision: 0,
-		}
+		with_config = |initial, cfg| UndoStack.(
+			{
+				snapshots: [],
+				start: 0,
+				past_len: 0,
+				present: { state: initial, label: "", revision: 0 },
+				future: [],
+				limit: cfg.limit.max(1),
+				coalesce_ms: cfg.coalesce_ms.max(0),
+				last_group: "",
+				last_at_ms: 0,
+				has_coalesce_window: Bool.False,
+				next_revision: 1,
+				saved_revision: 0,
+			},
+		)
 
 		## The active state at the top of the stack.
 		current : UndoStack(s) -> s
 		current = |stack| stack.present.state
 
 		## Push a discrete state checkpoint with a human-readable `label` (e.g. `"Change address"`).
-		## Clears the redo stack and evicts the oldest undo entry when `limit` is exceeded.
+		## Clears the redo stack and evicts the oldest undo entry in `O(1)` when `limit` is reached.
 		push : UndoStack(s), Str, s -> UndoStack(s)
-		push = |stack, label, next_state| {
-			appended = stack.past.append(stack.present)
-			bounded = if appended.len() > stack.limit {
-				appended.drop_first(appended.len() - stack.limit)
-			} else {
-				appended
-			}
-			rev = stack.next_revision
-			{
-				..stack,
-				past: bounded,
-				present: { state: next_state, label, revision: rev },
-				future: [],
-				last_group: "",
-				last_at_ms: 0,
-				has_coalesce_window: Bool.False,
-				next_revision: rev + 1,
-			}
+		push = |UndoStack.({ snapshots, start, past_len, present, limit, coalesce_ms, next_revision, saved_revision, .. }), label, next_state| {
+			(next_snapshots, next_start, next_past_len) = ring_push(snapshots, start, past_len, limit, present)
+			UndoStack.(
+				{
+					snapshots: next_snapshots,
+					start: next_start,
+					past_len: next_past_len,
+					present: { state: next_state, label, revision: next_revision },
+					future: [],
+					limit,
+					coalesce_ms,
+					last_group: "",
+					last_at_ms: 0,
+					has_coalesce_window: Bool.False,
+					next_revision: next_revision + 1,
+					saved_revision,
+				},
+			)
 		}
 
 		## Push an edit that coalesces with the active revision when `group` is non-empty,
 		## matches the previous coalesced edit's `group`, `future` is empty, and
 		## `0 <= at_ms - last_at_ms <= coalesce_ms`.
 		push_coalesced : UndoStack(s), { group : Str, label : Str, at_ms : I64 }, s -> UndoStack(s)
-		push_coalesced = |stack, meta, next_state| {
-			elapsed = meta.at_ms - stack.last_at_ms
+		push_coalesced = |UndoStack.({ snapshots, start, past_len, present, future, limit, coalesce_ms, last_group, last_at_ms, has_coalesce_window, next_revision, saved_revision }), meta, next_state| {
+			elapsed = meta.at_ms - last_at_ms
 			can_merge =
 				!meta.group.is_empty()
-					and stack.has_coalesce_window
-					and stack.last_group == meta.group
-					and stack.future.is_empty()
+					and has_coalesce_window
+					and last_group == meta.group
+					and future.is_empty()
 					and elapsed >= 0
-					and elapsed <= stack.coalesce_ms
+					and elapsed <= coalesce_ms
 			if can_merge {
-				rev = stack.next_revision
-				{
-					..stack,
-					present: { state: next_state, label: meta.label, revision: rev },
-					last_at_ms: meta.at_ms,
-					next_revision: rev + 1,
-				}
+				UndoStack.(
+					{
+						snapshots,
+						start,
+						past_len,
+						present: { state: next_state, label: meta.label, revision: next_revision },
+						future,
+						limit,
+						coalesce_ms,
+						last_group,
+						last_at_ms: meta.at_ms,
+						has_coalesce_window,
+						next_revision: next_revision + 1,
+						saved_revision,
+					},
+				)
 			} else {
-				pushed = stack.push(meta.label, next_state)
-				{
-					..pushed,
-					last_group: meta.group,
-					last_at_ms: meta.at_ms,
-					has_coalesce_window: !meta.group.is_empty(),
-				}
+				(next_snapshots, next_start, next_past_len) = ring_push(snapshots, start, past_len, limit, present)
+				UndoStack.(
+					{
+						snapshots: next_snapshots,
+						start: next_start,
+						past_len: next_past_len,
+						present: { state: next_state, label: meta.label, revision: next_revision },
+						future: [],
+						limit,
+						coalesce_ms,
+						last_group: meta.group,
+						last_at_ms: meta.at_ms,
+						has_coalesce_window: !meta.group.is_empty(),
+						next_revision: next_revision + 1,
+						saved_revision,
+					},
+				)
 			}
 		}
 
 		## Step one checkpoint backward. Returns the stack unchanged when `past` is empty.
 		undo : UndoStack(s) -> UndoStack(s)
-		undo = |stack| match stack.past.last() {
-			Err(_) => stack
-			Ok(prev) => {
-				..stack,
-				past: stack.past.drop_last(1),
-				present: prev,
-				future: stack.future.append(stack.present),
-				last_group: "",
-				has_coalesce_window: Bool.False,
+		undo = |UndoStack.({ snapshots, start, past_len, present, future, limit, coalesce_ms, last_group, last_at_ms, has_coalesce_window, next_revision, saved_revision })| {
+			match ring_pop(snapshots, start, past_len, limit) {
+				Err(Empty) => UndoStack.(
+					{
+						snapshots,
+						start,
+						past_len,
+						present,
+						future,
+						limit,
+						coalesce_ms,
+						last_group,
+						last_at_ms,
+						has_coalesce_window,
+						next_revision,
+						saved_revision,
+					},
+				)
+				Ok((prev, next_past_len)) => UndoStack.(
+					{
+						snapshots,
+						start,
+						past_len: next_past_len,
+						present: prev,
+						future: future.append(present),
+						limit,
+						coalesce_ms,
+						last_group: "",
+						last_at_ms,
+						has_coalesce_window: Bool.False,
+						next_revision,
+						saved_revision,
+					},
+				)
 			}
 		}
 
 		## Step one checkpoint forward. Returns the stack unchanged when `future` is empty.
 		redo : UndoStack(s) -> UndoStack(s)
-		redo = |stack| match stack.future.last() {
-			Err(_) => stack
-			Ok(next) => {
-				..stack,
-				past: stack.past.append(stack.present),
-				present: next,
-				future: stack.future.drop_last(1),
-				last_group: "",
-				has_coalesce_window: Bool.False,
+		redo = |UndoStack.({ snapshots, start, past_len, present, future, limit, coalesce_ms, last_group, last_at_ms, has_coalesce_window, next_revision, saved_revision })| {
+			match future.last() {
+				Err(_) => UndoStack.(
+					{
+						snapshots,
+						start,
+						past_len,
+						present,
+						future,
+						limit,
+						coalesce_ms,
+						last_group,
+						last_at_ms,
+						has_coalesce_window,
+						next_revision,
+						saved_revision,
+					},
+				)
+				Ok(next) => {
+					(next_snapshots, next_start, next_past_len) = ring_push(snapshots, start, past_len, limit, present)
+					UndoStack.(
+						{
+							snapshots: next_snapshots,
+							start: next_start,
+							past_len: next_past_len,
+							present: next,
+							future: future.drop_last(1),
+							limit,
+							coalesce_ms,
+							last_group: "",
+							last_at_ms,
+							has_coalesce_window: Bool.False,
+							next_revision,
+							saved_revision,
+						},
+					)
+				}
 			}
 		}
 
 		## True when at least one undo checkpoint is available.
 		can_undo : UndoStack(s) -> Bool
-		can_undo = |stack| !stack.past.is_empty()
+		can_undo = |stack| stack.past_len > 0
 
 		## True when at least one redo checkpoint is available.
 		can_redo : UndoStack(s) -> Bool
@@ -155,7 +234,7 @@ FormsHistory := [].{
 		## Label of the action that `undo` will revert (`None` when `can_undo` is false).
 		undo_label : UndoStack(s) -> [None, Label(Str)]
 		undo_label = |stack|
-			if stack.past.is_empty() {
+			if stack.past_len == 0 {
 				None
 			} else {
 				Label(stack.present.label)
@@ -171,7 +250,22 @@ FormsHistory := [].{
 		## Mark the current revision as saved (`is_dirty` becomes `False`).
 		## Undoing back to this exact revision later also clears `is_dirty`.
 		mark_saved : UndoStack(s) -> UndoStack(s)
-		mark_saved = |stack| { ..stack, saved_revision: stack.present.revision }
+		mark_saved = |UndoStack.({ snapshots, start, past_len, present, future, limit, coalesce_ms, last_group, last_at_ms, has_coalesce_window, next_revision, .. })| UndoStack.(
+			{
+				snapshots,
+				start,
+				past_len,
+				present,
+				future,
+				limit,
+				coalesce_ms,
+				last_group,
+				last_at_ms,
+				has_coalesce_window,
+				next_revision,
+				saved_revision: present.revision,
+			},
+		)
 
 		## True when the current revision differs from the last saved revision.
 		is_dirty : UndoStack(s) -> Bool
@@ -179,7 +273,7 @@ FormsHistory := [].{
 
 		## Number of available undo steps.
 		history_len : UndoStack(s) -> U64
-		history_len = |stack| stack.past.len()
+		history_len = |stack| stack.past_len
 
 		## Number of available redo steps.
 		future_len : UndoStack(s) -> U64
@@ -187,14 +281,29 @@ FormsHistory := [].{
 
 		## Drop past and future checkpoints while keeping the current state and dirty status.
 		clear_history : UndoStack(s) -> UndoStack(s)
-		clear_history = |stack| { ..stack, past: [], future: [], last_group: "", has_coalesce_window: Bool.False }
+		clear_history = |UndoStack.({ present, limit, coalesce_ms, last_at_ms, next_revision, saved_revision, .. })| UndoStack.(
+			{
+				snapshots: [],
+				start: 0,
+				past_len: 0,
+				present,
+				future: [],
+				limit,
+				coalesce_ms,
+				last_group: "",
+				last_at_ms,
+				has_coalesce_window: Bool.False,
+				next_revision,
+				saved_revision,
+			},
+		)
 
 		is_eq : UndoStack(s), UndoStack(s) -> Bool
 			where [s.is_eq : s, s -> Bool]
 		is_eq = |a, b|
 			a.present.revision == b.present.revision
 				and a.saved_revision == b.saved_revision
-				and a.past.len() == b.past.len()
+				and a.past_len == b.past_len
 				and a.future.len() == b.future.len()
 				and a.present.state == b.present.state
 	}
@@ -678,6 +787,34 @@ FormsHistory := [].{
 
 # --- Private Helpers ---
 
+ring_push : List(FormsHistory.UndoEntry(s)), U64, U64, U64, FormsHistory.UndoEntry(s) -> (List(FormsHistory.UndoEntry(s)), U64, U64)
+ring_push = |snapshots, start, past_len, limit, entry| {
+	if past_len == limit {
+		next_snapshots = snapshots.set(start, entry) ?? crash "FormsHistory.ring_push: eviction index out of bounds"
+		(next_snapshots, (start + 1) % limit, past_len)
+	} else {
+		write_idx = (start + past_len) % limit
+		if write_idx < snapshots.len() {
+			next_snapshots = snapshots.set(write_idx, entry) ?? crash "FormsHistory.ring_push: overwrite index out of bounds"
+			(next_snapshots, start, past_len + 1)
+		} else {
+			(snapshots.append(entry), start, past_len + 1)
+		}
+	}
+}
+
+ring_pop : List(FormsHistory.UndoEntry(s)), U64, U64, U64 -> Try((FormsHistory.UndoEntry(s), U64), [Empty])
+ring_pop = |snapshots, start, past_len, limit| {
+	if past_len == 0 {
+		return Err(Empty)
+	}
+	newest_idx = (start + past_len - 1) % limit
+	match snapshots.get(newest_idx) {
+		Ok(entry) => Ok((entry, past_len - 1))
+		Err(_) => crash "FormsHistory.ring_pop: ring index out of bounds"
+	}
+}
+
 empty_box : {} -> Elem(ctx)
 empty_box = |{}| Primitive.static_box({ layout: { w: Px(0.0), h: Px(0.0) } }, [])
 
@@ -877,6 +1014,126 @@ expect {
 		and s4.undo().current() == "Ali"
 		and s5.history_len() == 3
 		and s5.undo().current() == "Alice"
+}
+
+## `UndoStack` with `limit` clamped to `1` evicts in place and supports undo/redo/push cycles.
+expect {
+	s0 = FormsHistory.UndoStack.with_config("v0", { limit: 0 })
+	s1 = s0.push("e1", "v1")
+	s2 = s1.push("e2", "v2")
+	s3 = s2.push("e3", "v3")
+	u1 = s3.undo()
+	u2 = u1.undo()
+	r1 = u1.redo()
+	after_branch = u1.push("e4", "v4")
+
+	s3.history_len() == 1
+		and s3.current() == "v3"
+		and s3.undo_label() == Label("e3")
+		and u1.current() == "v2"
+		and !u1.can_undo()
+		and u1.undo_label() == None
+		and u1.redo_label() == Label("e3")
+		and u2.current() == "v2"
+		and u2.future_len() == 1
+		and r1.current() == "v3"
+		and r1.history_len() == 1
+		and !r1.can_redo()
+		and after_branch.current() == "v4"
+		and after_branch.history_len() == 1
+		and !after_branch.can_redo()
+		and after_branch.undo().current() == "v2"
+}
+
+## Ring-buffer wrap-around evicts oldest entries across multiple revolutions and preserves exact undo/redo order.
+expect {
+	s0 = FormsHistory.UndoStack.with_config("v0", { limit: 3 })
+	s8 = s0
+		.push("e1", "v1")
+		.push("e2", "v2")
+		.push("e3", "v3")
+		.push("e4", "v4")
+		.push("e5", "v5")
+		.push("e6", "v6")
+		.push("e7", "v7")
+		.push("e8", "v8")
+
+	u1 = s8.undo()
+	u2 = u1.undo()
+	u3 = u2.undo()
+	u4 = u3.undo()
+
+	r1 = u3.redo()
+	r2 = r1.redo()
+	r3 = r2.redo()
+
+	# Undo twice after wrap-around, branch with new pushes, and wrap around again.
+	b = u2
+		.push("b1", "vb1")
+		.push("b2", "vb2")
+		.push("b3", "vb3")
+		.push("b4", "vb4")
+	bu1 = b.undo()
+	bu2 = bu1.undo()
+	bu3 = bu2.undo()
+
+	s8.history_len() == 3
+		and u1.current() == "v7"
+		and u1.redo_label() == Label("e8")
+		and u1.undo_label() == Label("e7")
+		and u2.current() == "v6"
+		and u2.redo_label() == Label("e7")
+		and u2.undo_label() == Label("e6")
+		and u3.current() == "v5"
+		and u3.redo_label() == Label("e6")
+		and u3.undo_label() == None
+		and !u3.can_undo()
+		and u4.current() == "v5"
+		and u4.future_len() == 3
+		and r1.current() == "v6"
+		and r2.current() == "v7"
+		and r3.current() == "v8"
+		and r3.history_len() == 3
+		and !r3.can_redo()
+		and b.history_len() == 3
+		and bu1.current() == "vb3"
+		and bu2.current() == "vb2"
+		and bu3.current() == "vb1"
+		and !bu3.can_undo()
+}
+
+## `clear_history` resets ring offsets cleanly after wrap-around and `is_eq` ignores backing ring layout.
+expect {
+	wrapped = FormsHistory.UndoStack.with_config("v0", { limit: 2 })
+		.push("e1", "v1")
+		.push("e2", "v2")
+		.push("e3", "v3")
+		.push("e4", "v4")
+	cleared = wrapped.clear_history()
+	rebuilt = cleared.push("n1", "nv1").push("n2", "nv2").push("n3", "nv3")
+
+	a = FormsHistory.UndoStack.with_config("a", { limit: 3 })
+		.push("e1", "b")
+		.push("e2", "c")
+		.undo()
+		.undo()
+		.push("e3", "d")
+	b = FormsHistory.UndoStack.with_config("a", { limit: 3 })
+		.push_coalesced({ group: "g", label: "e1", at_ms: 100 }, "x")
+		.push_coalesced({ group: "g", label: "e2", at_ms: 200 }, "y")
+		.push_coalesced({ group: "g", label: "e3", at_ms: 300 }, "d")
+
+	cleared.current() == "v4"
+		and cleared.is_dirty()
+		and cleared.history_len() == 0
+		and cleared.future_len() == 0
+		and !cleared.can_undo()
+		and !cleared.can_redo()
+		and rebuilt.history_len() == 2
+		and rebuilt.undo().current() == "nv2"
+		and rebuilt.undo().undo().current() == "nv1"
+		and !rebuilt.undo().undo().can_undo()
+		and a == b
 }
 
 ## `wizard` navigation helpers enforce `Linear`, `FreeJumpVisited`, `FreeJumpAll`, and validation gating.
