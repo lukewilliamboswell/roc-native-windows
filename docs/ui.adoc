@@ -1,8 +1,25 @@
 [#ui-controls]
 = UI controls
 
-Import `pf.Ui` for Fluent 2 controls, `pf.Canvas` for retained 2D vector
-graphics, `pf.Files` for files, and `pf.System` for system services.
+Both UI frontends expose the same Fluent 2 controls, share `Look`, `UiWords`,
+`ListWords`, and `UiAttrs`, and speak Protocol 28 to `SceneHost`:
+
+* **`pf.TeaUi`** (with `pf.Tea`) — declarative immutable `View(msg)` trees with
+  `Tea.lazy`, `Tea.memo`, `Tea.lazy_versioned`, `Tea.keyed`, `Tea.fragment`,
+  `Tea.map_view`, and `Tea.island` / `Tea.island_store` for embedding
+  fine-grained Signals islands inside a TEA view. See
+  xref:apps.adoc#choose-frontend[Choose between Tea and Signals] and
+  xref:apps.adoc#tea-performance[Keep TEA updates fast].
+* **`pf.SignalsUi`** (with `pf.Signals`, backed by the
+  https://github.com/lukewilliamboswell/roc-signals[roc-signals engine]) —
+  fine-grained reactive cells, signals, `Table`/`OrderedTable` stores, and
+  windowed views (`rows_by`, `options_s`, `data_grid`, `list_view`,
+  `tree_grid`).
+
+Import `pf.SignalsUi as Ui` (or `pf.TeaUi as Ui`) for Fluent 2 controls,
+`pf.Canvas` for retained 2D vector graphics, `pf.Files` for files, and
+`pf.System` for system services. The snippets below use `SignalsUi` with
+`Signals` (aliased as `Engine`).
 
 [#window]
 == Windows and dialogs

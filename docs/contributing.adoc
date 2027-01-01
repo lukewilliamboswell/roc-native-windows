@@ -76,9 +76,12 @@ tests/accessibility/run.ps1 -Target arm64mingw -FreshPlayer -BuiltApps C:\arm64\
 === Check a pull request
 
 Run `blueprint run check` before opening or updating a pull request.
-It checks formatting, generated bindings and docs, runs Clippy and Cargo
-tests, validates specs and runs Roc tests, including the roc-star campaigns
-on supported hosts. App checks treat Roc warnings as errors. The task
+It checks formatting, `Signals`/`Layout` facades, `SignalsUi`/`TeaUi`
+declaration parity (`scripts/ui_gen.roc -- --check` via
+`scripts/src/UiCatalog.roc`), generated bindings and docs, runs Clippy and
+Cargo tests, validates specs and runs Roc tests, including the roc-star
+campaigns (and Protocol 28 mount parity in `tests/star/tea/UiParity.roc`) on
+supported hosts. App checks treat Roc warnings as errors. The task
 checks the newest versioned release notes and reads crates.io and GitHub
 to verify the source components and license notices for a release.
 
@@ -814,6 +817,11 @@ baseline format is unchanged by the JSON report.
 
 The benchmark runs locally only. CI does not run it, and long fuzz
 or oracle campaigns such as `ROC_HOST_ITERS=20000` are local too.
+
+Beside `bench/app`, `bench/tea` stresses the TEA runtime and island bridge
+(`keyed`, `lazy`, `depth`, and `island` scenarios) across three input sizes
+through `roc ../../cli/main.roc -- test --skip-expects --observe`. See
+`bench/tea/README.adoc` and xref:apps.adoc#tea-performance[Keep TEA updates fast].
 
 `test --stage-native` also writes demo plans to `demo-plans/` beside
 `plans/`, so the harness can sample demos. Demos run without their `wait`

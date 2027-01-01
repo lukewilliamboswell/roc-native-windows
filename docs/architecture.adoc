@@ -3,11 +3,13 @@
 [#engine-and-host]
 == How Roc and Win32 fit together
 
-A Roc app describes a view and how events change its state. Roc Signals
-tracks that state and emits incremental commands. The Rust host keeps
-a scene of `prim-*` elements for each window (`SceneHost`) and manages
-its popups (`OverlayBridge`). It paints the scene on a DirectComposition
-surface, falling back to GDI when necessary.
+A Roc app describes a view and how events change its state using either
+`Signals` (`SignalsUi`) or `Tea` (`TeaUi`, optionally embedding reactive
+`Tea.island` stores). Both frontends compile to `Program.Program(state)` and
+emit incremental Protocol 28 wire commands. The Rust host keeps a scene of
+`prim-*` elements for each window (`SceneHost`) and manages its popups
+(`OverlayBridge`). It paints the scene on a DirectComposition surface, falling
+back to GDI when necessary.
 
 The window thread translates Win32 input and UI Automation actions into
 Roc events. Live apps run Roc UI turns on a dedicated `roc-engine` thread.
@@ -481,8 +483,11 @@ into three layers, each testable without the one below it.
 * Six pure-Roc modules compose the Fluent 2 controls from primitives and
   tokens, matching WinUI 3's colours, spacing, motion, keyboard handling,
   and UI Automation properties. A control's look in each state, its
-  keyboard handling, and its accessibility attributes are pure Roc, and
-  `Ui` exposes them:
+  keyboard handling, and its accessibility attributes are pure Roc, and both
+  `SignalsUi` and `TeaUi` expose them (sharing `Look`, `UiWords`, `ListWords`,
+  and `UiAttrs` over the same Protocol 28 wire grammar; `scripts/ui_gen.roc -- --check`
+  verifies declaration parity via `scripts/src/UiCatalog.roc`, and
+  `tests/star/tea/UiParity.roc` verifies Protocol 28 mount parity):
 ** `platform/FluentControls.roc`: leaf, command, input, status and
    choice controls (buttons, links, toolbar, text fields, multiline text
    areas, search box, checkboxes, toggle switches, radio groups, combo

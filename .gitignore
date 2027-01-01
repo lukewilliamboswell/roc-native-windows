@@ -8,6 +8,8 @@
 /examples/*/build/
 /examples/*/dist/
 /examples/*/.roc-fuzz/
+/.roc-star/
+/examples/*/.roc-star/
 /bench/app/build/
 /bench/tea/build/
 /tests/accessibility/progress/build/

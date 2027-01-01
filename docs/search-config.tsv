@@ -22,6 +22,15 @@ document	guides	Number and name allocations	../allocations.html	allocations.adoc
 document	guides	Contributing	../contributing.html	contributing.adoc
 term	api	Grants	Grants/	permissions capabilities native features authority security allowlist origins endpoints
 term	api	Grants.none	Grants/#Grants.none	zero authority default no permissions empty grants
+term	api	Tea	Tea/	elm architecture model update view cmd sub lazy memo lazy_versioned Versioned keyed island fragment performance
+term	api	Tea.lazy	Tea/#Tea.lazy	memoize subtree skip diff MLazy Versioned memo lazy_versioned rc
+term	api	Tea.memo	Tea/#Tea.memo	memoize subtree u64 id rev zero allocation cache key
+term	api	Tea.lazy_versioned	Tea/#Tea.lazy_versioned	memoize Versioned subtree O(1) id rev skip diff
+term	api	Tea.island	Tea/#Tea.island	embed signals store inside tea island_store emit_to_tea bridge
+term	api	TeaUi	TeaUi/	fluent 2 controls windows dialogs layout tea declarative view
+term	api	Versioned	Versioned/	versioned opaque token take commit id rev rc 1 in-place update memoization
+term	api	Signals	Signals/	reactive cells store table ordered_table program_store fine-grained updates
+term	api	SignalsUi	SignalsUi/	fluent 2 controls windows dialogs layout reactive signals
 term	api	SignalsUi.asset	SignalsUi/#SignalsUi.asset	packaged resources fonts icons images shaders assets.json
 term	api	FluentDataGrid	FluentDataGrid/	table spreadsheet grid rows columns editable cells
 term	api	SignalsUi.list_view	SignalsUi/#SignalsUi.list_view	virtualized report list rows columns groups selection

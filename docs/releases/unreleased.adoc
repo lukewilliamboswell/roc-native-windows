@@ -90,6 +90,22 @@ Elm Architecture state (`Tea` and `TeaUi`, with `Tea.program`,
 compile to `Program.Program(state)` (`Program.Driver(state)` and
 `Program.HostDriver(state)`).
 
+TEA memoization and parity additions:
+
+* Opaque `Versioned(a)` (`Token`, `take`, and `commit`), `Tea.memo`, and
+  `Tea.lazy_versioned` provide `O(1)` subtree memoization keyed by an
+  unforgeable `(id, rev)` token, preventing cross-instance collisions and
+  keeping collections at `rc == 1` for in-place updates.
+* `Tea.keyed` now attaches sibling diff keys directly onto `Tea.lazy` nodes
+  without adding a wrapper element.
+* `SignalsUi` and `TeaUi` share `UiAttrs` and Fluent 2 control recipes on
+  Protocol 28, checked by the lean declaration-parity checker
+  `scripts/ui_gen.roc -- --check` (`scripts/src/UiCatalog.roc`) and Protocol 28
+  mount-parity tests in `tests/star/tea/UiParity.roc`.
+* See xref:../apps.adoc#choose-frontend[Choose between Tea and Signals] and
+  xref:../apps.adoc#tea-performance[Keep TEA updates fast] for choosing a
+  frontend and preserving `rc == 1` in-place updates.
+
 Platform and gate tooling upgrades include `roc-signals` `0.12.0-rc1`,
 `roc-blueprint` `0.16.0` with `roc-policy`, and `UPSTREAM_COMPILER_BUGS.md`
 `TODO(name)` checks in `blueprint run check -- --smoke` and

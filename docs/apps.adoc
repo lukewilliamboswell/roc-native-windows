@@ -75,7 +75,7 @@ Run these commands in the directory containing `src/main.roc`.
 
 Roc stores installed tools separately from its package cache, by compiler
 version. Repeat the install after switching compiler versions. Installing
-the same URL under the same name again reuses the tool. Roc 0.1.0 rejects
+the same URL under the same name again reuses the tool. Roc rejects
 a different URL under that name. Install the new CLI alongside the old one
 and run its checks in the app directory.
 
@@ -153,6 +153,132 @@ roc run windows build --target arm64mingw
 roc run windows package --profile size
 roc run windows test --profile size --observe
 ----
+
+[#choose-frontend]
+== Choose between Tea and Signals
+
+Apps can use either pure Elm Architecture state (`pf.Tea` and `pf.TeaUi`) or
+fine-grained reactive signals (`pf.Signals` and `pf.SignalsUi`). Both frontends
+compile to `Program.Program(state)` and speak the same Protocol 28 wire stream
+to `SceneHost`, so they share `libhost.a`, `Look`, `Effect`, `Grants`,
+background workers, and the Fluent 2 controls.
+
+Choose the frontend up front by the shape of your data:
+
+* **Start in `pf.Tea` and `pf.TeaUi`** when updates are event-driven, views are
+  mostly forms, editors, dialogs, or static chrome, or large datasets live in
+  background `Worker` tasks or paginated queries. Use `Tea.lazy`, `Tea.memo`,
+  or `Tea.lazy_versioned` to skip unchanged subtrees and `Tea.keyed` to reorder
+  siblings with minimal moves.
+* **Embed a `Tea.island`** (with `Tea.island_store`, `Tea.island_from_program`,
+  and `Tea.emit_to_tea`, as in `bench/tea/src/IslandList.roc`) when one screen
+  inside a TEA app needs fine-grained reactive updates—such as a virtualized
+  `Signals.ordered_view_where` list backed by `Signals.Table` or
+  `Signals.OrderedTable`. Keep the boundary narrow: both TEA's `Model` and the
+  island's `Store` own a copy of shared state, props and emitted messages
+  serialize through `Wire.Sendable` and `StreamRemap`, and the pair must handle
+  `NeedSync` resyncs. Push `O(changed)` deltas across the bridge instead of
+  re-sending the whole collection on every edit.
+* **Start in `pf.Signals` and `pf.SignalsUi`** when the whole app revolves
+  around high-frequency updates over large in-memory `Table` or `OrderedTable`
+  collections, virtualized `list_view`, `data_grid`, or `tree_grid` views, or
+  when you would otherwise mirror most of your state across a `Tea.island`
+  bridge. Declare cells with `Signals.store`, read through `store.cells()`, and
+  start with `Signals.program_store`. Annotate `cells` so Roc builds the
+  store once, and give a Signals store at least two cells because `roc check`
+  rejects a single-field record builder.
+
+See <<tea-performance>> for how `Tea.lazy`, `Tea.memo`, `Tea.lazy_versioned`,
+and `Versioned(a)` work and how to keep TEA `update` mutations in place
+(`rc == 1`).
+
+[#tea-performance]
+== Keep TEA updates fast
+
+TEA rebuilds the `View(msg)` tree after each turn and diffs it against the
+mounted tree. Two habits keep large TEA apps fast: memoize unchanged subtrees
+with sound `O(1)` keys, and keep `model` collections uniquely owned (`rc == 1`)
+during `update` so Roc mutates them in place instead of copying them.
+
+=== How `Tea.lazy`, `Tea.memo`, `Tea.lazy_versioned`, and `Versioned(a)` work
+
+* `Tea.lazy(memo, || ...)` builds a `VNode.Lazy` whose memo key is compared
+  before calling the thunk. If the previous mounted node at the same slot is
+  `MLazy` with an equal `memo`, the runtime skips the thunk and emits 0 wire
+  bytes.
+* `Mounted.MLazy` stores only `{ sibling_key, memo, inner }` and drops `thunk`
+  as soon as diffing finishes. Collections captured inside the thunk return to
+  refcount `1` before the next turn.
+* `Tea.map_view` preserves both `key` and `memo` outside the wrapped thunk, so
+  transforming a child view's message type never defeats memoization.
+  `Tea.keyed(instance_id, Tea.lazy(...))` attaches the sibling key directly to
+  `VNode.Lazy` without adding a wrapper element.
+* `Versioned(a)` is an opaque wrapper (`Versioned.new(id, initial)`) that pairs
+  a value (such as a large list, table, or sub-model) with an unforgeable
+  `(id, rev)` pair. Moving a collection out with `Versioned.take` returns
+  `(value, token)`—where `Versioned.Token` holds only `(id, rev)` and no
+  reference to `value`—so the collection stays at `rc == 1` in both `--opt=dev`
+  and `--opt=speed`, and `Versioned.commit(token, next)` wraps the updated
+  value back with `rev` incremented under the same `id`.
+* `Tea.memo(id, rev, || ...)` compares two `U64` integers directly without
+  allocating a string memo key, and `Tea.lazy_versioned(versioned, |value| ...)`
+  compares `Versioned.key(versioned)` (`(id, rev)`) in `O(1)` time before
+  calling the render function—preventing cross-instance collisions automatically.
+
+=== Avoid memo key traps
+
+* **Missing dependencies:** every field read inside the thunk that can change
+  its output must contribute to `memo` (or come from the `Versioned` inputs),
+  or the UI shows stale values.
+* **`O(N)` key construction:** avoid calling `Str.inspect` on a collection or
+  mapping a list into a joined string (`list.map(...).join_with(...)`) on every
+  `view` call. Wrap the collection in `Versioned(a)` with `Tea.lazy_versioned`
+  or `Tea.memo`, or keep a plain `U64` revision counter on your model (as
+  `heavy_ver` and `island_rev` do in `bench/tea/src/main.roc`), bump it when
+  the collection mutates, and put that counter in the memo key.
+* **Cross-instance collisions:** two tabs, documents, or panes rendered in the
+  same slot both starting at revision `0` share a plain revision key when you
+  switch between them. Use `Versioned(a)` (whose `(id, rev)` `Token`
+  distinguishes instances), include the instance identifier in `memo`, or
+  attach a sibling key with `Tea.keyed(instance_id, Tea.lazy(rev.to_str(), || ...))`.
+
+=== Preserve `rc == 1` in-place updates
+
+Roc updates a `List`, `Dict`, or table in place when its reference count is `1`
+at the call site, and copies the whole backing buffer when a second reference is
+live (`rc >= 2`). For a single edit on an 80 KB `List(I64)` (10,000 elements),
+an in-place update allocates roughly **1–2 KB**, while a retained second
+reference forces a full copy of roughly **82 KB**.
+
+1. **Do not retain the old `Model` across `update`.** Passing both `before` and
+   `after` to an effect-diffing helper (`sync_effects(before, after)`) or
+   pushing full `Model` snapshots onto an undo stack holds every collection at
+   `rc >= 2` while `update` runs. Extract only the scalar fields or flags you
+   need before mutating `model`, and store inverse deltas for undo/redo.
+2. **Do not fall back to the mutated collection.** Writing
+   `items.set(i, value) ?? items` keeps a live reference to `items` across
+   `List.set`, forcing a copy. Use `?? []` or an explicit `match` that does
+   not reference `items` in the error branch:
++
+[source,roc]
+----
+updated = match items.set(i, value) {
+	Ok(next) => next
+	Err(OutOfBounds) => [] # handle out-of-bounds without referencing `items`
+}
+----
+3. **Avoid closures that retain a collection across `update`.** Returning or
+   storing a closure that captures a `List`, `Dict`, or table keeps its
+   reference count at `rc >= 2` while the closure is live, and higher-order
+   polymorphic wrappers can stay uninlined in unoptimized builds. Use
+   `Versioned` `take`/`commit` and direct updates on the collection instead of
+   holding closures over model collections across turns.
+4. **Verify allocations under optimized builds (`--opt=speed`), not `--opt=dev`.**
+   Higher-order polymorphic wrappers can stay uninlined under `--opt=dev`, and
+   `--opt=size` or `--specialize=no` uses boxy lowering (see <<build-profiles>>).
+   Verify hot-path allocation counts with
+   `roc run windows test --profile speed --observe` (and compare scaling with
+   `bench/tea` in xref:contributing.adoc#benchmark-the-host[Benchmark the host]).
 
 [#build-values]
 == Choose when to set a value
