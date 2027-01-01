@@ -306,7 +306,7 @@ view = || {
 					Ui.text_with(filename, { style: Title }),
 					Ui.badge("Read only", { tone: Engine.const(Secondary) }),
 					Ui.flex(1, Ui.empty()),
-					Ui.button("Open .db File...", { on_press: Engine.handle(|_| [cells.pick.update(|seq| seq + 1)]) }),
+					Ui.button("Open .db File…", { on_press: Engine.handle(|_| [cells.pick.update(|seq| seq + 1)]) }),
 				],
 			),
 			Engine.when(
@@ -319,20 +319,23 @@ view = || {
 				}),
 				|| Ui.empty(),
 			),
-			Ui.split_pane(
-				{ orientation: Horizontal, initial_primary: 296, min_primary: 164, min_secondary: 450, height: Natural },
-				Ui.panel({ surface: Elevated, border: Subtle, padding: 12, radius: 8, width: Fill }, schema_tree()),
-				Ui.tabs(
-					{ label: "Workspace", label_visibility: AccessibleOnly, selected: tab, on_select: Engine.handle(|key| [cells.tab.set(key)]) },
-					[Ui.tab("query", "Query"), Ui.tab("saved", "Saved Queries")],
-					Engine.switch(
-						tab,
-						["query", "saved"],
-						|key| if key == "query" {
-							editor()
-						} else {
-							saved_queries()
-						},
+			Ui.flex(
+				1,
+				Ui.split_pane(
+					{ orientation: Horizontal, initial_primary: 296, min_primary: 164, min_secondary: 450, height: Fill },
+					schema_tree(),
+					Ui.tabs(
+						{ label: "Workspace", label_visibility: AccessibleOnly, selected: tab, on_select: Engine.handle(|key| [cells.tab.set(key)]) },
+						[Ui.tab("query", "Query"), Ui.tab("saved", "Saved Queries")],
+						Engine.switch(
+							tab,
+							["query", "saved"],
+							|key| if key == "query" {
+								editor()
+							} else {
+								saved_queries()
+							},
+						),
 					),
 				),
 			),
@@ -343,7 +346,7 @@ view = || {
 			startup: { position: Centered, size: Size({ width: 1200, height: 850 }) },
 			status_bar: StatusBar(Dashboard.status_bar({ text: status, trailing: [{ text: "SQLite", width: 80 }] })),
 		},
-		Ui.scroll_view({}, body),
+		body,
 	)
 }
 
@@ -374,6 +377,7 @@ schema_tree = || {
 		{
 			label: "Schema",
 			selected: cells.selected.signal(),
+			height: Fill,
 			visible_rows: 18,
 			density: Compact,
 			on_expand: Engine.handle(
@@ -408,10 +412,160 @@ preset : Str, Browser.Draft -> Elem(Engine.StoreRoot(_))
 preset = |label, draft| Ui.button(
 	Engine.const(label),
 	{
-		emphasis: Subtle,
+		emphasis: Standard,
 		on_press: Engine.handle(|_| [cells.draft.set(draft)]),
 	},
 )
+
+is_sql_ident_start : U8 -> Bool
+is_sql_ident_start = |b| (b >= 'A' and b <= 'Z') or (b >= 'a' and b <= 'z') or b == '_'
+
+is_sql_ident_cont : U8 -> Bool
+is_sql_ident_cont = |b| is_sql_ident_start(b) or (b >= '0' and b <= '9')
+
+is_digit : U8 -> Bool
+is_digit = |b| b >= '0' and b <= '9'
+
+ascii_upper : List(U8) -> Str
+ascii_upper = |bytes| Str.from_utf8_lossy(bytes.map(|b| if (b >= 'a' and b <= 'z') b - 32 else b))
+
+sql_keywords : Set(Str)
+sql_keywords = Set.from_list([
+	"SELECT",
+	"FROM",
+	"WHERE",
+	"JOIN",
+	"LEFT",
+	"RIGHT",
+	"INNER",
+	"OUTER",
+	"CROSS",
+	"ORDER",
+	"BY",
+	"GROUP",
+	"HAVING",
+	"LIMIT",
+	"OFFSET",
+	"AS",
+	"ON",
+	"AND",
+	"OR",
+	"NOT",
+	"IN",
+	"IS",
+	"NULL",
+	"LIKE",
+	"GLOB",
+	"BETWEEN",
+	"CASE",
+	"WHEN",
+	"THEN",
+	"ELSE",
+	"END",
+	"DISTINCT",
+	"UNION",
+	"ALL",
+	"WITH",
+	"RECURSIVE",
+	"VALUES",
+	"DESC",
+	"ASC",
+	"CREATE",
+	"TABLE",
+	"DROP",
+	"INSERT",
+	"INTO",
+	"UPDATE",
+	"SET",
+	"DELETE",
+	"PRAGMA",
+	"EXISTS",
+	"IF",
+])
+
+sql_builtins : Set(Str)
+sql_builtins = Set.from_list(["COUNT", "SUM", "AVG", "MIN", "MAX", "COALESCE", "ROUND", "INTEGER", "TEXT", "REAL", "BLOB"])
+
+highlight_sql : Str -> List(Ui.CodeSpan)
+highlight_sql = |source| {
+	bytes = source.to_utf8()
+	total = bytes.len()
+	var $i = 0.U64
+	var $spans = []
+	while $i < total {
+		b = bytes.get($i) ?? 0
+		next = bytes.get($i + 1) ?? 0
+		if b == '-' and next == '-' {
+			begin = $i
+			$i = $i + 2
+			while $i < total and (bytes.get($i) ?? 0) != '\n' {
+				$i = $i + 1
+			}
+			$spans = $spans.append({ start: begin, len: $i - begin, token: Comment })
+		} else if b == '/' and next == '*' {
+			begin = $i
+			$i = $i + 2
+			while $i + 1 < total and !((bytes.get($i) ?? 0) == '*' and (bytes.get($i + 1) ?? 0) == '/') {
+				$i = $i + 1
+			}
+			$i = if ($i + 1 < total) $i + 2 else total
+			$spans = $spans.append({ start: begin, len: $i - begin, token: Comment })
+		} else if b == '\'' or ((b == 'X' or b == 'x') and next == '\'') {
+			begin = $i
+			$i = if (b == '\'') $i + 1 else $i + 2
+			var $closed = Bool.False
+			while $i < total and !$closed {
+				c = bytes.get($i) ?? 0
+				if c == '\'' {
+					if (bytes.get($i + 1) ?? 0) == '\'' {
+						$i = $i + 2
+					} else {
+						$i = $i + 1
+						$closed = Bool.True
+					}
+				} else {
+					$i = $i + 1
+				}
+			}
+			$spans = $spans.append({ start: begin, len: $i - begin, token: StringLit })
+		} else if is_digit(b) {
+			begin = $i
+			$i = $i + 1
+			while $i < total and (is_digit(bytes.get($i) ?? 0) or (bytes.get($i) ?? 0) == '.') {
+				$i = $i + 1
+			}
+			$spans = $spans.append({ start: begin, len: $i - begin, token: NumberLit })
+		} else if b == '?' or (b == ':' and is_sql_ident_start(next)) {
+			begin = $i
+			$i = $i + 1
+			while $i < total and is_sql_ident_cont(bytes.get($i) ?? 0) {
+				$i = $i + 1
+			}
+			$spans = $spans.append({ start: begin, len: $i - begin, token: TypeName })
+		} else if is_sql_ident_start(b) {
+			begin = $i
+			$i = $i + 1
+			while $i < total and is_sql_ident_cont(bytes.get($i) ?? 0) {
+				$i = $i + 1
+			}
+			word = ascii_upper(bytes.sublist({ start: begin, len: $i - begin }))
+			if sql_keywords.contains(word) {
+				$spans = $spans.append({ start: begin, len: $i - begin, token: Keyword })
+			} else if sql_builtins.contains(word) {
+				$spans = $spans.append({ start: begin, len: $i - begin, token: TypeName })
+			}
+		} else if b == '=' or b == '<' or b == '>' or b == '!' or b == '+' or b == '-' or b == '*' or b == '/' or b == '%' or b == '|' {
+			$spans = $spans.append({ start: $i, len: 1, token: Operator })
+			$i = $i + 1
+		} else if b == ',' or b == ';' or b == '(' or b == ')' or b == '.' {
+			$spans = $spans.append({ start: $i, len: 1, token: Punctuation })
+			$i = $i + 1
+		} else {
+			$i = $i + 1
+		}
+	}
+	$spans
+}
 
 editor : () -> Elem(Engine.StoreRoot(_))
 editor = || {
@@ -427,7 +581,7 @@ editor = || {
 		{ align: Stretch, spacing: 10 },
 		[
 			Ui.hstack(
-				{ align: Center, spacing: 4, stack_below: 600 },
+				{ align: Center, spacing: 6, stack_below: 600 },
 				[
 					preset("Events", sample),
 					preset("Summary", { sql: "SELECT * FROM summary ORDER BY mean_ms DESC", parameter: "" }),
@@ -435,13 +589,18 @@ editor = || {
 					preset("Slow recursive query", { sql: "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000000000) SELECT sum(i) FROM n", parameter: "" }),
 				],
 			),
-			Ui.text_area(
-				draft.map(|value| value.sql),
-				{
-					label: "SQL",
-					rows: 3,
-					mode: Editable(Engine.handle(|sql| [cells.draft.update(|previous| { ..previous, sql })])),
-				},
+			Ui.test_id(
+				"sql-editor",
+				Ui.code_area(
+					draft.map(|value| value.sql),
+					{
+						label: "SQL",
+						rows: 3,
+						line_numbers: Bool.True,
+						highlight: highlight_sql,
+						mode: Editable(Engine.handle(|sql| [cells.draft.update(|previous| { ..previous, sql })])),
+					},
+				),
 			),
 			Ui.hstack(
 				{ align: Center, spacing: 8, stack_below: 440 },
@@ -482,7 +641,7 @@ editor = || {
 					),
 				],
 			),
-			results(),
+			Ui.flex(1, results()),
 		],
 	)
 }
@@ -546,28 +705,85 @@ results = || {
 				),
 				|| Ui.empty(),
 			),
-			Engine.switch(
-				page.map2(first, |value, position| value.columns.len().max(position) - position).map(|count| count.min(6)),
-				[0, 1, 2, 3, 4, 5, 6],
-				|width| if width == 0 {
-					Ui.empty()
-				} else {
-					result_grid(width)
-				},
+			Ui.flex(
+				1,
+				Engine.switch(
+					page.map2(first, |value, position| grid_layout(value.columns.drop_first(position).take_first(6))),
+					[Empty, EventsLayout, SummaryLayout, TypedLayout, IdFirst2, Numeric1, Cols1, Cols2, Cols3, Cols4, Cols5, Cols6],
+					|layout| match layout {
+						Empty => Ui.empty()
+						_ => result_grid(layout)
+					},
+				),
 			),
 		],
 	)
 }
 
-result_grid : U64 -> Elem(Engine.StoreRoot(_))
-result_grid = |width| {
+GridLayout : [Empty, EventsLayout, SummaryLayout, TypedLayout, IdFirst2, Numeric1, Cols1, Cols2, Cols3, Cols4, Cols5, Cols6]
+
+ColumnSpec : { width : FluentDataGrid.ColumnWidth, align : [Start, Center, End], numerals : [Proportional, Tabular] }
+
+is_numeric_column : Str -> Bool
+is_numeric_column = |name|
+	name == "id"
+		or name.ends_with("_id")
+		or name.ends_with("_ms")
+		or name == "count"
+		or name == "ratio"
+		or name == "requests"
+		or name == "timeouts"
+		or name.starts_with("sum(")
+		or name.starts_with("count(")
+		or name.starts_with("avg(")
+
+grid_layout : List(Str) -> GridLayout
+grid_layout = |visible| match visible {
+	[] => Empty
+	[c0, c1, _, c3, _, _] if is_numeric_column(c0) and is_numeric_column(c1) and is_numeric_column(c3) => EventsLayout
+	[c0, c1, c2, c3] if !is_numeric_column(c0) and is_numeric_column(c1) and is_numeric_column(c2) and is_numeric_column(c3) => SummaryLayout
+	[_, c1, c2, _, _] if is_numeric_column(c1) and is_numeric_column(c2) => TypedLayout
+	[c0, _] if is_numeric_column(c0) => IdFirst2
+	[c0] if is_numeric_column(c0) => Numeric1
+	[_] => Cols1
+	[_, _] => Cols2
+	[_, _, _] => Cols3
+	[_, _, _, _] => Cols4
+	[_, _, _, _, _] => Cols5
+	_ => Cols6
+}
+
+column_specs : GridLayout -> List(ColumnSpec)
+column_specs = |layout| {
+	text_col = { width: Fill, align: Start, numerals: Tabular }
+	num_col = |dip| { width: Fixed(dip), align: End, numerals: Tabular }
+	match layout {
+		Empty => []
+		EventsLayout => [num_col(72), num_col(96), { width: Fixed(190), align: Start, numerals: Tabular }, num_col(104), text_col, text_col]
+		SummaryLayout => [text_col, num_col(104), num_col(104), num_col(104)]
+		TypedLayout => [{ width: Fixed(96), align: Start, numerals: Tabular }, num_col(88), num_col(88), text_col, text_col]
+		IdFirst2 => [num_col(80), text_col]
+		Numeric1 => [num_col(140)]
+		Cols1 => [text_col]
+		Cols2 => List.repeat(text_col, 2)
+		Cols3 => List.repeat(text_col, 3)
+		Cols4 => List.repeat(text_col, 4)
+		Cols5 => List.repeat(text_col, 5)
+		Cols6 => List.repeat(text_col, 6)
+	}
+}
+
+result_grid : GridLayout -> Elem(Engine.StoreRoot(_))
+result_grid = |layout| {
 	first = cells.first_column.signal()
 	headings = cells.page.signal().map(|value| value.columns)
-	columns = List.repeat({}, width).map_with_index(
-		|_, index| FluentDataGrid.GridColumnDef.{
+	columns = column_specs(layout).map_with_index(
+		|spec, index| FluentDataGrid.GridColumnDef.{
 			key: index.to_str(),
 			heading: headings.map2(first, |names, offset| names.get(offset + index) ?? ""),
-			width: if (width == 6 and index == 2) Fixed(190) else Fill,
+			width: spec.width,
+			align: spec.align,
+			numerals: spec.numerals,
 			cell: TextCell({ value: |_, row| row.signal().map2(first.lift_row(), |values, offset| values.get(index + offset) ?? "") }),
 		},
 	)
@@ -581,7 +797,8 @@ result_grid = |width| {
 			plan: |_| { keep: |_, _| Bool.True, sort: |key, _| key },
 			row_key: U64.to_str,
 		}),
-		visible_rows: 12,
+		height: Fill,
+		visible_rows: 16,
 		density: Compact,
 		resizable_columns: Bool.True,
 		columns,
@@ -596,24 +813,28 @@ saved_queries = || {
 		{ align: Stretch, spacing: 12 },
 		[
 			Ui.text_with("Select a query to load it into the editor.", { tone: SecondaryText }),
-			Ui.list_view(
-				{
-					label: "Saved statements",
-					columns: [{ key: "sql", heading: "SQL", width: Fill }, { key: "parameter", heading: "?1", width: Fixed(100) }],
-					selected,
-					visible_rows: 12,
-					on_select: Engine.handle_by(
-						saved,
-						|entries, selection| match selection {
-							Selected(id) => match entries.find_first(|entry| entry.id == id) {
-								Ok(entry) => [cells.draft.set(entry.draft), cells.saved_id.set(selection)]
-								Err(_) => []
-							}
-							NoSelection => [cells.saved_id.set(NoSelection)]
-						},
-					),
-				},
-				saved.map(|entries| entries.map(|entry| Ui.list_row({ key: entry.id }, [Ui.list_cell(entry.draft.sql, {}), Ui.list_cell(entry.draft.parameter, {})]))),
+			Ui.flex(
+				1,
+				Ui.list_view(
+					{
+						label: "Saved statements",
+						columns: [{ key: "sql", heading: "SQL", width: Fill }, { key: "parameter", heading: "?1", width: Fixed(100) }],
+						selected,
+						height: Fill,
+						visible_rows: 12,
+						on_select: Engine.handle_by(
+							saved,
+							|entries, selection| match selection {
+								Selected(id) => match entries.find_first(|entry| entry.id == id) {
+									Ok(entry) => [cells.draft.set(entry.draft), cells.saved_id.set(selection)]
+									Err(_) => []
+								}
+								NoSelection => [cells.saved_id.set(NoSelection)]
+							},
+						),
+					},
+					saved.map(|entries| entries.map(|entry| Ui.list_row({ key: entry.id }, [Ui.list_cell(entry.draft.sql, {}), Ui.list_cell(entry.draft.parameter, {})]))),
+				),
 			),
 			Ui.hstack(
 				{ align: Center, spacing: 8 },
@@ -652,4 +873,17 @@ saved_queries = || {
 			),
 		],
 	)
+}
+
+expect {
+	spans = highlight_sql("SELECT ?1, 1.25, 'London', X'00CAFE' -- ok")
+	spans.contains({ start: 0, len: 6, token: Keyword })
+		and spans.contains({ start: 7, len: 2, token: TypeName })
+		and spans.contains({ start: 11, len: 4, token: NumberLit })
+		and spans.contains({ start: 17, len: 8, token: StringLit })
+		and spans.contains({ start: 27, len: 9, token: StringLit })
+		and spans.contains({ start: 37, len: 5, token: Comment })
+		and grid_layout(["id", "project_id", "recorded_at", "latency_ms", "error", "trace"]) == EventsLayout
+		and grid_layout(["name", "requests", "mean_ms", "timeouts"]) == SummaryLayout
+		and grid_layout(["id", "name"]) == IdFirst2
 }

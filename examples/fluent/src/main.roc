@@ -814,7 +814,7 @@ sidebar_header_controls = || {
 								NoSelection => []
 							},
 						),
-						visible_rows: 8,
+						visible_rows: 6,
 					},
 					Ui.options_s(filtered.map(|cats| cats.map(|c| choice(c.key, c.label)))),
 				),
@@ -840,7 +840,7 @@ sidebar_footer_card = || {
 			design.group,
 			[
 				Ui.hstack(
-					design.row_between,
+					design.sidebar_footer_row,
 					[
 						Ui.text_with(active_theme.map(|t| t.label), design.label_strong),
 						Ui.badge(active_theme.map(|t| t.accent_hex), { tone: Engine.const(Accent) }),
@@ -1053,48 +1053,65 @@ appearance_page = || {
 	Ui.vstack(
 		design.card_stack,
 		[
-			Ui.panel(
-				design.preview_panel,
-				Ui.hstack(
-					{ align: Center, justify: SpaceBetween, spacing: 10, stack_below: 615 },
-					[
-						Ui.vstack(
-							design.tight,
-							[
-								Ui.hstack(
-									design.row,
-									[
-										Ui.text_with(active.map(|theme| theme.label), design.section_title),
-										Ui.badge(active.map(|theme| theme.accent_hex), { tone: Engine.const(Accent) }),
-									],
-								),
-								Ui.status_text(cells.appearance_status.signal(), { text: design.caption }),
-							],
-						),
-						Ui.wrap(
-							design.wrap_row,
-							[
-								Ui.button(
-									"Save",
-									{
-										icon: Engine.const(IconGlyph(Save)),
-										emphasis: Accent,
-										on_press: Engine.handle_by(
-											preview,
-											|snapshot, _| {
-												theme = GalleryData.find_theme(snapshot.appearance.theme)
-												message = "Saved ${theme.label} for this session."
-												[cells.saved_preview.set(snapshot), cells.appearance_status.set(message), announce_polite(message)]
-											},
-										),
-									},
-								),
-								Ui.button("Revert", { on_press: Engine.handle_by(cells.saved_preview.signal(), |saved, _| restore_preview(saved, "Restored the saved preview.")) }),
-								Ui.button("Reset", { emphasis: Subtle, on_press: Engine.handle(|_| restore_preview(initial_preview, "Restored gallery defaults.")) }),
-							],
-						),
-					],
-				),
+			Engine.element(
+				"prim-box",
+				[
+					Engine.attr("layout-dir", "column"),
+					Engine.attr("layout-align", "stretch"),
+					Engine.attr("layout-w", "100%"),
+					Engine.attr("layout-pad", "10,16,10,16"),
+					Engine.attr("fill", "@card.default"),
+					Engine.attr("border-color", "@stroke.card.default"),
+					Engine.attr("border-width", "1"),
+					Engine.attr("radius", "8"),
+					Engine.attr("spec-kind", "panel"),
+					Engine.attr_s(
+						"backdrop",
+						active.map(|theme| "shader\n${Ui.asset("glow")}\nhue=${theme.hue_turn.to_str()}\nstrength=0.85"),
+					),
+				],
+				[
+					Ui.hstack(
+						{ align: Center, justify: SpaceBetween, spacing: 10, stack_below: 615 },
+						[
+							Ui.vstack(
+								design.tight,
+								[
+									Ui.hstack(
+										design.row,
+										[
+											Ui.text_with(active.map(|theme| theme.label), design.section_title),
+											Ui.badge(active.map(|theme| theme.accent_hex), { tone: Engine.const(Accent) }),
+										],
+									),
+									Ui.status_text(cells.appearance_status.signal(), { text: design.caption }),
+								],
+							),
+							Ui.wrap(
+								design.wrap_row,
+								[
+									Ui.button(
+										"Save",
+										{
+											icon: Engine.const(IconGlyph(Save)),
+											emphasis: Accent,
+											on_press: Engine.handle_by(
+												preview,
+												|snapshot, _| {
+													theme = GalleryData.find_theme(snapshot.appearance.theme)
+													message = "Saved ${theme.label} for this session."
+													[cells.saved_preview.set(snapshot), cells.appearance_status.set(message), announce_polite(message)]
+												},
+											),
+										},
+									),
+									Ui.button("Revert", { on_press: Engine.handle_by(cells.saved_preview.signal(), |saved, _| restore_preview(saved, "Restored the saved preview.")) }),
+									Ui.button("Reset", { emphasis: Subtle, on_press: Engine.handle(|_| restore_preview(initial_preview, "Restored gallery defaults.")) }),
+								],
+							),
+						],
+					),
+				],
 			),
 			Ui.grid(
 				design.section_grid,

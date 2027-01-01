@@ -50,6 +50,7 @@ Screen := [].{
 						x: glyphs.map(|marks| marks.x),
 						y: glyphs.map(|marks| marks.y),
 						text: glyphs.map(|marks| marks.labels),
+						font_family: "Consolas",
 						font_size: Same(Engine.const(14.0)),
 						numerals: Tabular,
 						anchor: TopLeft,

@@ -190,7 +190,7 @@ Investment := [].{
 											{
 												label: "Visible figures",
 												label_visibility: AccessibleOnly,
-												columns: [{ key: "name", heading: "Item", width: Fixed(168) }, { key: "values", heading: "Values", width: Fill, numerals: Tabular }],
+												columns: [{ key: "name", heading: "Item", width: FitContent, min_width: 185, max_width: 240 }, { key: "values", heading: "Values", width: Fill, numerals: Tabular }],
 												visible_rows: 7,
 												selected: selected.map(|pick| if (pick == Cleared) NoSelection else Selected(Viz.key(pick))),
 												on_select: Engine.handle(

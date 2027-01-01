@@ -38,6 +38,10 @@ Series := [].{
 	axis_height : F32
 	axis_height = 26.0
 
+	## Width of the Y-axis gutter on the left of the chart.
+	plot_left : F32
+	plot_left = 36.0
+
 	## Points the decimated line keeps per DIP of width: a bucket's minimum
 	## and maximum.
 	buckets : U64
@@ -51,20 +55,29 @@ Series := [].{
 	## Points of a polyline in chart world units.
 	Polyline : { x : List(F32), y : List(F32) }
 
+	## Plot frame covering the clipped sensor area below the top axis gutter
+	## and to the right of the left Y-axis gutter, scaled to `canvas_w` DIPs.
+	plot_frame_for : F32 -> Charts.Core.PlotFrame
+	plot_frame_for = |canvas_w| {
+		width = canvas_w.max(Series.plot_left + 1.0)
+		left = Series.plot_left * width / Series.chart_width
+		Charts.Core.PlotFrame.{
+			width,
+			height: Series.chart_height,
+			margins: Charts.Core.Margins.{ top: Series.axis_height, right: 0.0, bottom: 0.0, left },
+			plot: Charts.Core.PlotRect.{ x: left, y: Series.axis_height, w: width - left, h: Series.chart_height - Series.axis_height },
+		}
+	}
+
 	## Plot frame covering the clipped sensor area below the top axis gutter.
 	plot_frame : Charts.Core.PlotFrame
-	plot_frame = Charts.Core.PlotFrame.{
-		width: Series.chart_width,
-		height: Series.chart_height,
-		margins: Charts.Core.Margins.{ top: Series.axis_height, right: 0.0, bottom: 0.0, left: 0.0 },
-		plot: Charts.Core.PlotRect.{ x: 0.0, y: Series.axis_height, w: Series.chart_width, h: Series.chart_height - Series.axis_height },
-	}
+	plot_frame = Series.plot_frame_for(Series.chart_width)
 
 	## First and last visible sample at viewport (`tx`, `scale`).
 	visible_range : F32, F32 -> { first : U64, last : U64 }
 	visible_range = |tx, scale| {
 		s = scale.max(0.000_001)
-		lo = (0.0 - tx) / s
+		lo = (Series.plot_left - tx) / s
 		hi = (Series.chart_width - tx) / s
 		{ first: sample_at(lo), last: sample_at(hi) }
 	}
@@ -159,11 +172,11 @@ Series := [].{
 	}
 
 	## The visible window drawn over the sparkline: its left edge and width
-	## in sparkline DIPs.
+	## in sparkline world coordinates.
 	window : F32, F32 -> { x : F32, w : F32 }
 	window = |tx, scale| {
 		s = scale.max(0.000_001)
-		lo = ((0.0 - tx) / s).max(0.0)
+		lo = ((Series.plot_left - tx) / s).max(Series.plot_left)
 		hi = ((Series.chart_width - tx) / s).min(Series.chart_width)
 		{ x: lo, w: (hi - lo).max(2.0) }
 	}
@@ -173,12 +186,12 @@ Series := [].{
 	crosshair_at : F32, Canvas.Viewport -> Charts.Core.CrosshairPoint
 	crosshair_at = |x_dip, viewport| {
 		s = viewport.scale_x.max(0.000_001)
-		x_world = ((x_dip - viewport.tx) / s).max(0.0).min(Series.chart_width)
+		x_world = ((x_dip - viewport.tx) / s).max(Series.plot_left).min(Series.chart_width)
 		index = sample_at(x_world)
 		value = Series.samples.get(index) ?? 0.0
 		snapped_wx = world_x(index)
 		snapped_wy = world_y(value)
-		snapped_dx = (snapped_wx * s + viewport.tx).max(0.0).min(Series.chart_width)
+		snapped_dx = (snapped_wx * s + viewport.tx).max(Series.plot_left).min(Series.chart_width)
 		snapped_dy = (snapped_wy * viewport.scale_y + viewport.ty).max(Series.axis_height).min(Series.chart_height)
 		Charts.Core.CrosshairPoint.{
 			x_world: snapped_wx.to_f64(),
@@ -187,6 +200,22 @@ Series := [].{
 			y_dip: snapped_dy,
 			snapped_x: index.to_f64(),
 			snapped_index: index,
+		}
+	}
+
+	## Snap a screen-space pointer X (DIPs) on a responsively sized canvas of
+	## width `canvas_w` to the nearest sample.
+	crosshair_at_width : F32, F32, Canvas.Viewport -> Charts.Core.CrosshairPoint
+	crosshair_at_width = |x_dip, canvas_w, viewport| {
+		scale_dip = (canvas_w / Series.chart_width).max(0.000_001)
+		pt = Series.crosshair_at(x_dip / scale_dip, viewport)
+		Charts.Core.CrosshairPoint.{
+			x_world: pt.x_world,
+			y_world: pt.y_world,
+			x_dip: pt.x_dip * scale_dip,
+			y_dip: pt.y_dip,
+			snapped_x: pt.snapped_x,
+			snapped_index: pt.snapped_index,
 		}
 	}
 
@@ -236,9 +265,9 @@ Series := [].{
 				children: [
 					VRect(
 						Charts.Core.VRectProps.{
-							x: 0.0,
+							x: Series.plot_left,
 							y: 120.0,
-							w: Series.chart_width,
+							w: Series.chart_width - Series.plot_left,
 							h: 50.0,
 							paint: Charts.Core.VectorPaint.{ fill: SolidFill(Canvas.rgba(0x00, 0x9A, 0x70, 0x28)) },
 						},
@@ -258,7 +287,7 @@ Series := [].{
 				],
 			}),
 			VPolyline({
-				points: [{ x: 0.0, y: Series.axis_height }, { x: Series.chart_width, y: Series.axis_height }],
+				points: [{ x: Series.plot_left, y: Series.axis_height }, { x: Series.chart_width, y: Series.axis_height }],
 				paint: Charts.Core.VectorPaint.{
 					stroke: SolidStroke(Charts.Core.VectorStroke.{ color: Canvas.rgb(0x88, 0x92, 0xA0), width: 1.0 }),
 				},
@@ -275,9 +304,9 @@ Series := [].{
 	}
 }
 
-## World `x` of sample `index`.
+## World `x` of sample `index`, mapped into `[Series.plot_left, Series.chart_width]`.
 world_x : U64 -> F32
-world_x = |index| index.to_f32() * Series.chart_width / Series.count.to_f32()
+world_x = |index| Series.plot_left + index.to_f32() * (Series.chart_width - Series.plot_left) / Series.count.to_f32()
 
 ## World `y` of a value: the top of the plot is just below the axis gutter.
 world_y : F32 -> F32
@@ -290,7 +319,7 @@ world_y = |value| {
 ## The sample at world `x`, clamped to the series.
 sample_at : F32 -> U64
 sample_at = |x| {
-	raw = (x * Series.count.to_f32() / Series.chart_width).to_f64()
+	raw = ((x - Series.plot_left) * Series.count.to_f32() / (Series.chart_width - Series.plot_left)).to_f64()
 	if raw <= 0.0 {
 		0
 	} else {
@@ -340,8 +369,8 @@ expect {
 ## middle is. Overscan pads ±50% around the visible span and stays clamped.
 expect {
 	rest = Series.visible_range(0.0, 1.0)
-	zoomed = Series.visible_range(-360.0, 2.0)
-	padded = Series.overscan_range(-360.0, 2.0)
+	zoomed = Series.visible_range(-378.0, 2.0)
+	padded = Series.overscan_range(-378.0, 2.0)
 	rest == { first: 0, last: Series.count - 1 }
 		and zoomed == { first: 3_000, last: 9_000 }
 		and padded.first == 0
@@ -351,19 +380,19 @@ expect {
 		and Series.y_ticks.len() == 4
 }
 
-## Ticks land on round sample numbers inside the chart.
+## Ticks land on round sample numbers inside the plot area.
 expect {
 	rest = Series.ticks(0.0, 1.0)
 	rest.map(|t| t.sample) == [0, 2000, 4000, 6000, 8000, 10000]
-		and rest.all(|t| t.screen_x >= 0.0 and t.screen_x <= Series.chart_width)
+		and rest.all(|t| t.screen_x >= Series.plot_left and t.screen_x <= Series.chart_width)
 }
 
 ## The sparkline window covers the visible part of the chart.
-expect Series.window(0.0, 1.0) == { x: 0.0, w: 720.0 } and Series.window(-360.0, 2.0) == { x: 180.0, w: 360.0 }
+expect Series.window(0.0, 1.0) == { x: 36.0, w: 684.0 } and Series.window(-378.0, 2.0) == { x: 207.0, w: 342.0 }
 
 ## Crosshair snapping and deterministic SVG export produce valid output.
 expect {
-	pt = Series.crosshair_at(360.0, Canvas.viewport_rest)
+	pt = Series.crosshair_at(378.0, Canvas.viewport_rest)
 	readout = Series.format_crosshair(pt)
 	svg = Charts.Core.emit_svg(Series.vector_scene(Canvas.viewport_rest), {})
 	pt.snapped_index == 6_000

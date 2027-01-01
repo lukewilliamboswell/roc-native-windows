@@ -34,12 +34,12 @@ update = |count, msg| {
 ## Fluent 2 layout and typography defaults with a Mica window backdrop.
 CounterStyle := {
 	appearance : Ui.AppearanceProps ?? { backdrop: Mica, corners: Rounded },
-	page : Ui.StackProps ?? { padding: 24, spacing: 16 },
+	page : Ui.StackProps ?? { padding: 20, spacing: 12 },
 	header : Ui.StackProps ?? { spacing: 12, align: Center },
 	commands : Ui.StackProps ?? { spacing: 8, stack_below: 284 },
 	title : Ui.TextProps ?? { style: Title },
-	readout_panel : Ui.PanelProps ?? { surface: Elevated, border: Subtle, width: Fill, padding: 24, radius: 8 },
-	readout_body : Ui.StackProps ?? { spacing: 16 },
+	readout_panel : Ui.PanelProps ?? { surface: Elevated, border: Subtle, width: Fill, padding: 20, radius: 8 },
+	readout_body : Ui.StackProps ?? { spacing: 12 },
 	readout_row : Ui.StackProps ?? { spacing: 12, align: Center },
 	readout : Ui.TextProps ?? { style: Display, numerals: Tabular },
 }
@@ -63,6 +63,7 @@ view = |count| {
 	Ui.window(
 		{
 			appearance: design.appearance,
+			startup: { size: Size({ width: 480, height: 304 }), position: Centered },
 			min_size: Constrained({ width: Dip(320), height: Dip(240) }),
 			max_size: Constrained({ width: Dip(640), height: Dip(480) }),
 		},

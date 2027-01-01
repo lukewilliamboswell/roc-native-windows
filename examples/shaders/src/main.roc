@@ -96,6 +96,7 @@ pacing_button : Studio.Pacing, Studio.Pacing -> Ui.View(Msg)
 pacing_button = |current, option| Ui.button(
 	Studio.pacing_label(option),
 	{
+		emphasis: if (option == current) Accent else Standard,
 		icon: if (option == current) IconGlyph(Check) else NoIcon,
 		tooltip: Studio.pacing_hint(option),
 		on_press: Handled(|_| SelectPacing(option)),
@@ -161,13 +162,10 @@ view = |model| {
 								{ spacing: 12, align: Center },
 								[
 									Ui.text_with("Shader Studio", { style: Title }),
-									Ui.panel(
-										{ padding: 6, radius: 12, surface: Elevated },
-										Ui.text_with("Pacing: ${Studio.pacing_label(model.pacing)}", { style: Caption, tone: AccentText }),
-									),
+									Ui.test_id("pacing-badge", Ui.badge("Pacing: ${Studio.pacing_label(model.pacing)}", { tone: Accent })),
 								],
 							),
-							Ui.panel({ padding: 8, radius: 8, surface: Elevated }, Ui.text_with(meter, { style: BodyStrong, numerals: Tabular })),
+							Ui.panel({ padding: 8, radius: 8, surface: Elevated, border: Subtle }, Ui.text_with(meter, { style: BodyStrong, numerals: Tabular })),
 						],
 					),
 					Ui.tabs(
@@ -207,7 +205,7 @@ view = |model| {
 					),
 					Ui.text_with(Studio.pacing_hint(model.pacing), { tone: SecondaryText }),
 					Ui.panel(
-						{ padding: 14, radius: 8, surface: Elevated, width: Fill },
+						{ padding: 14, radius: 8, surface: Elevated, border: Subtle, width: Fill },
 						Ui.vstack(
 							{ spacing: 8, align: Stretch },
 							[

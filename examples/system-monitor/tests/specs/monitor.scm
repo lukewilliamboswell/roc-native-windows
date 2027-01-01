@@ -1,4 +1,5 @@
 (test "Sample at each interval, freeze, step, and explore the process table"
+  (setup (window-size 1120 860))
   (steps
     (advance-time 0)
     (expect-visible (text "CPU · 25%"))

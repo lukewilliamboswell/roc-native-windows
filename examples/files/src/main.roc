@@ -196,6 +196,7 @@ view = || Ui.windows(
 			Ui.window(
 				{
 					appearance: Engine.const(design.appearance),
+					startup: { position: Centered, size: Size({ width: 860, height: 640 }) },
 					min_size: Engine.const(Constrained({ width: Dip(320), height: Dip(420) })),
 					title: entry.map(
 						|window| match window.file {
@@ -538,7 +539,7 @@ main_inspector = || {
 				),
 				label: Engine.const("File location"),
 			}),
-			Ui.hstack(
+			Ui.wrap(
 				design.commands,
 				[
 					Ui.file_button(
@@ -578,7 +579,7 @@ main_inspector = || {
 						},
 					),
 					Ui.button(
-						"Print...",
+						"Print…",
 						{
 							enabled: can_print,
 							on_press: Engine.handle(|_| [cells.print_seq.update(|n| n + 1)]),
@@ -597,16 +598,19 @@ main_inspector = || {
 				}),
 				|| Ui.vstack({}, []),
 			),
-			Ui.split_pane(
-				{
-					orientation: Horizontal,
-					initial_primary: 224,
-					min_primary: 112,
-					min_secondary: 152,
-					height: Natural,
-				},
-				Ui.panel(design.queue_panel, queue_pane),
-				Ui.panel(design.details_panel, details),
+			Ui.flex(
+				1,
+				Ui.split_pane(
+					{
+						orientation: Horizontal,
+						initial_primary: 224,
+						min_primary: 112,
+						min_secondary: 152,
+						height: Fill,
+					},
+					Ui.panel(design.queue_panel, queue_pane),
+					Ui.panel(design.details_panel, Ui.scroll_view({ axis: Vertical, height: Fill, width: Fill }, details)),
+				),
 			),
 			Engine.watch(
 				Engine.const({}),
@@ -815,12 +819,18 @@ photo_result = |answer| match answer {
 	Err(problem) => PreviewRefused("Could not preview image: ${Str.inspect(problem)}")
 }
 
+preview_stage : Elem(ctx) -> Elem(ctx)
+preview_stage = |child| Ui.panel(
+	design.preview_frame,
+	Ui.hstack({ justify: Center, align: Center }, [child]),
+)
+
 photo_preview : () -> Elem(ctx) where [ctx.store : () -> Engine.Reach(ctx, _)]
 photo_preview = || {
 	photo = cells.photo.signal()
 	mode = cells.photo_mode.signal()
 	Ui.vstack(
-		{ spacing: 6 },
+		{ spacing: 6, align: Stretch },
 		[
 			Ui.combo_box(
 				{
@@ -846,9 +856,11 @@ photo_preview = || {
 				|key| match key {
 					"contrast" => contrast_photo(photo)
 					"compare" => compare_photo(photo)
-					"calibration" => Ui.image(
-						Engine.const(calibration.map_ok(|raster| RasterImage(raster)) ?? NoImage),
-						{ description: Described({ label: "Calibration reference" }), width: 300, height: 150, fit: Contain },
+					"calibration" => preview_stage(
+						Ui.image(
+							Engine.const(calibration.map_ok(|raster| RasterImage(raster)) ?? NoImage),
+							{ description: Described({ label: "Calibration reference" }), width: 300, height: 150, fit: Contain },
+						),
 					)
 					_ => original_photo(photo)
 				},
@@ -872,16 +884,18 @@ photo_status_row = |photo| Ui.hstack(
 
 original_photo : Signal(ctx, Photo) -> Elem(ctx)
 original_photo = |photo| Ui.vstack(
-	{ spacing: 4 },
+	{ spacing: 6, align: Stretch },
 	[
-		Ui.image(
-			photo.map(
-				|current| match current {
-					PreviewReady(raster) => RasterImage(raster)
-					_ => NoImage
-				},
+		preview_stage(
+			Ui.image(
+				photo.map(
+					|current| match current {
+						PreviewReady(raster) => RasterImage(raster)
+						_ => NoImage
+					},
+				),
+				{ description: Described({ label: "Original image" }), width: 300, height: 150, fit: Contain },
 			),
-			{ description: Described({ label: "Original image" }), width: 300, height: 150, fit: Contain },
 		),
 		photo_status_row(photo),
 	],
@@ -904,16 +918,18 @@ contrast_photo : Signal(ctx, Photo) -> Elem(ctx) where [ctx.store : () -> Engine
 contrast_photo = |photo| {
 	value = cells.contrast.signal()
 	Ui.vstack(
-		{ spacing: 6 },
+		{ spacing: 6, align: Stretch },
 		[
-			Ui.shader_view({
-				description: Described({ label: "Contrast-adjusted image" }),
-				shader: Ui.asset("scan-contrast"),
-				width: 300,
-				height: 150,
-				texture: photo.map(photo_texture),
-				parameters: value.map(|percent| [{ name: "contrast", value: percent.to_f32() / 50.F32 }]),
-			}),
+			preview_stage(
+				Ui.shader_view({
+					description: Described({ label: "Contrast-adjusted image" }),
+					shader: Ui.asset("scan-contrast"),
+					width: 300,
+					height: 150,
+					texture: photo.map(photo_texture),
+					parameters: value.map(|percent| [{ name: "contrast", value: percent.to_f32() / 50.F32 }]),
+				}),
+			),
 			Ui.slider(value, { label: "Contrast", on_change: Engine.handle(|percent| [cells.contrast.set(percent)]) }),
 			photo_status_row(photo),
 		],
@@ -943,28 +959,30 @@ compare_photo = |photo| Engine.state(
 		)
 		stop = drag.update(|_| Bool.False)
 		Ui.vstack(
-			{ spacing: 6 },
+			{ spacing: 6, align: Stretch },
 			[
-				Ui.shader_view({
-					description: Described({ label: "Image comparison" }),
-					shader: Ui.asset("image-compare"),
-					width: 300,
-					height: 150,
-					texture: photo_at_surface.map(photo_texture),
-					second_texture: Engine.const(calibration.map_ok(|raster| RasterTexture(raster)) ?? NoTexture),
-					parameters: divider.map(|percent| [{ name: "divider", value: percent.to_f32() / 100.F32 }].concat(guide_parameters)),
-					input: Interactive({
-						pointer: Pointer({
-							zone: "calibration-comparison",
-							down: Handle(on_press),
-							move: Handle(on_move),
-							up: Handle(stop),
-							cancel: Handle(stop),
-							capture: CaptureOnPress,
-							move_policy: LatestMove,
+				preview_stage(
+					Ui.shader_view({
+						description: Described({ label: "Image comparison" }),
+						shader: Ui.asset("image-compare"),
+						width: 300,
+						height: 150,
+						texture: photo_at_surface.map(photo_texture),
+						second_texture: Engine.const(calibration.map_ok(|raster| RasterTexture(raster)) ?? NoTexture),
+						parameters: divider.map(|percent| [{ name: "divider", value: percent.to_f32() / 100.F32 }].concat(guide_parameters)),
+						input: Interactive({
+							pointer: Pointer({
+								zone: "calibration-comparison",
+								down: Handle(on_press),
+								move: Handle(on_move),
+								up: Handle(stop),
+								cancel: Handle(stop),
+								capture: CaptureOnPress,
+								move_policy: LatestMove,
+							}),
 						}),
 					}),
-				}),
+				),
 				Ui.slider(
 					divider,
 					{

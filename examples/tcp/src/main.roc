@@ -575,7 +575,6 @@ connection_card = |design, endpoint_check| {
 						Forms.field(
 							{
 								label: Engine.const("Host"),
-								label_placement: AccessibleOnly,
 								density: Compact,
 								feedback: host_feedback,
 							},
@@ -583,6 +582,7 @@ connection_card = |design, endpoint_check| {
 								cells.host.signal(),
 								{
 									label: "Host",
+									label_visibility: AccessibleOnly,
 									placeholder: "example.com",
 									tooltip: Engine.const("Host name to connect to on port 443 over TLS"),
 									enabled: cells.local.signal().map(|local| !local),
@@ -605,7 +605,7 @@ connection_card = |design, endpoint_check| {
 								label_visibility: AccessibleOnly,
 								pattern: port_mask,
 								placeholder: "443",
-								width: Fixed(96),
+								width: Fill,
 								enabled: cells.local.signal().map(|local| !local),
 								on_change: Engine.handle(|raw| [cells.port.set(raw)]),
 							},
@@ -648,6 +648,7 @@ connection_card = |design, endpoint_check| {
 								|_| [
 									cells.session.set(Disconnected),
 									cells.connection_status.set("Disconnected. Dropping the connection closed it."),
+									cells.answer_status.set("Connection closed."),
 									cells.error_banner.set(NoFailure),
 								],
 							),

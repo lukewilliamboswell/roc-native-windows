@@ -6,7 +6,7 @@
     (expect-visible (text "Chart: Zoom 1.49x, pan -177, 0"))
     (drag (test-id "series-chart") 600 500 400 500 10)
     (expect-visible (text "Chart: Zoom 1.49x, pan -321, 0"))
-    (expect-visible (text "Samples 3587 to 11631"))
+    (expect-visible (text "Samples 3567 to 11611"))
     (drag (test-id "series-chart") 900 500 100 500 10)
     (expect-visible (text "Chart: Zoom 1.49x, pan -354, 0"))
     (expect-visible (text "Samples 3956 to 11999"))

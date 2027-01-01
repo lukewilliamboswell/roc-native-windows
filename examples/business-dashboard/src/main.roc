@@ -218,7 +218,7 @@ page = || Engine.switch(
 	|key| Ui.scroll_view(
 		{},
 		Ui.vstack(
-			{ align: Stretch, spacing: 12, padding: Edges({ top: 8, bottom: 20, left: 2, right: 8 }) },
+			{ align: Stretch, spacing: 12, padding: Edges({ top: 8, bottom: 20, left: 2, right: 16 }) },
 			[
 				match key {
 					"portfolio" => Investment.view()

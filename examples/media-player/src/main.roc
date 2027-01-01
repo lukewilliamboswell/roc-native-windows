@@ -751,39 +751,39 @@ stage : () -> Elem(Engine.StoreRoot(_))
 stage = || {
 	song = cells.queue.signal().map(current)
 	state = cells.state.signal()
-	Engine.when(
-		song.map(is_video),
-		|| Video.signals_view({
-			description: Described({ label: song.map(|entry| entry.title), details: cells.status.signal().map(|s| Details(time_label(s))) }),
-			source: song.map(
-				|entry| match entry.source {
-					Film(source) => source
-					Music(_) => NoVideo
-				},
-			),
-			playback: cells.transport.signal().map(|action| if (action == Play) Playing else Paused),
-			volume: cells.volume.signal().map(|v| v.to_f32() / 100.0),
-			mute: cells.muted.signal().map(|silent| if (silent) Muted else Unmuted),
-			playback_rate: cells.rate.signal(),
-			seek_request: cells.request.signal().map(seek),
-			fit: cells.fit.signal(),
-			height: Fill,
-			on_status: Handle(Engine.handle_by(cells.queue.signal(), status_changed)),
-		}),
-		|| Engine.element(
-			"prim-box",
-			[
-				Engine.attr("layout-dir", "column"),
-				Engine.attr("layout-align", "stretch"),
-				Engine.attr("layout-justify", "center"),
-				Engine.attr("layout-w", "100%"),
-				Engine.attr("layout-h", "100%"),
-				Engine.attr("fill", "#050918FF"),
-				Engine.attr("radius", "16"),
-				Engine.attr("clip", "true"),
-			],
-			[
-				Engine.when(
+	Engine.element(
+		"prim-box",
+		[
+			Engine.attr("layout-dir", "column"),
+			Engine.attr("layout-align", "stretch"),
+			Engine.attr("layout-justify", "center"),
+			Engine.attr("layout-w", "100%"),
+			Engine.attr("layout-h", "100%"),
+			Engine.attr("fill", "#050918FF"),
+			Engine.attr("radius", "16"),
+			Engine.attr("clip", "true"),
+		],
+		[
+			Engine.when(
+				song.map(is_video),
+				|| Video.signals_view({
+					description: Described({ label: song.map(|entry| entry.title), details: cells.status.signal().map(|s| Details(time_label(s))) }),
+					source: song.map(
+						|entry| match entry.source {
+							Film(source) => source
+							Music(_) => NoVideo
+						},
+					),
+					playback: cells.transport.signal().map(|action| if (action == Play) Playing else Paused),
+					volume: cells.volume.signal().map(|v| v.to_f32() / 100.0),
+					mute: cells.muted.signal().map(|silent| if (silent) Muted else Unmuted),
+					playback_rate: cells.rate.signal(),
+					seek_request: cells.request.signal().map(seek),
+					fit: cells.fit.signal(),
+					height: Fill,
+					on_status: Handle(Engine.handle_by(cells.queue.signal(), status_changed)),
+				}),
+				|| Engine.when(
 					cells.visual.signal(),
 					|| Ui.shader_view({
 						description: Described({ label: "Music visualization responding to bass, midrange and treble" }),
@@ -806,20 +806,25 @@ stage = || {
 								_ => Bool.False
 							},
 						),
-						|| Charts.sparkline({
-							values: song.map(
-								|item| match item.source {
-									Music(AssetSource("tidal")) => Peaks.tidal
-									Music(AssetSource("glass")) => Peaks.glass
-									Music(AssetSource("polymorphic")) => Peaks.polymorphic
-									_ => Peaks.afterglow
-								},
-							),
-							color_token: "@accent.default",
-							width: Fill,
-							height: 185,
-							show_last_dot: Bool.False,
-						}),
+						|| Ui.vstack(
+							{ padding: Axes({ x: 24, y: 20 }), align: Stretch },
+							[
+								Charts.sparkline({
+									values: song.map(
+										|item| match item.source {
+											Music(AssetSource("tidal")) => Peaks.tidal
+											Music(AssetSource("glass")) => Peaks.glass
+											Music(AssetSource("polymorphic")) => Peaks.polymorphic
+											_ => Peaks.afterglow
+										},
+									),
+									color_token: "@accent.default",
+									width: Fill,
+									height: 280,
+									show_last_dot: Bool.False,
+								}),
+							],
+						),
 						|| Ui.hstack(
 							{ justify: Center },
 							[
@@ -839,8 +844,8 @@ stage = || {
 						),
 					),
 				),
-			],
-		),
+			),
+		],
 	)
 }
 
@@ -937,7 +942,14 @@ transport = || {
 									"prim-box",
 									[Engine.attr("layout-w", "112"), Engine.attr("layout-align", "stretch")],
 									[
-										Ui.slider(cells.volume.signal(), { label: "Volume", label_visibility: AccessibleOnly, on_change: Engine.handle(|volume| [cells.volume.set(volume)]) }),
+										Ui.slider(
+											cells.volume.signal().map2(muted, |vol, silent| if (silent) 0 else vol),
+											{
+												label: "Volume",
+												label_visibility: AccessibleOnly,
+												on_change: Engine.handle(|volume| [cells.volume.set(volume)]),
+											},
+										),
 									],
 								),
 							],

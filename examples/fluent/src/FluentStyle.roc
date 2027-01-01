@@ -16,6 +16,7 @@ FluentStyle := {
 	density_slot : Ui.PanelProps ?? { surface: Transparent, border: NoBorder, padding: 0, width: Fixed(132) },
 	sidebar_header : Ui.StackProps ?? { spacing: 8, align: Stretch },
 	sidebar_meta_card : Ui.PanelProps ?? { surface: Elevated, border: Subtle, width: Fill, padding: 10, radius: 8 },
+	sidebar_footer_row : Ui.StackProps ?? { spacing: 6, align: Center, justify: SpaceBetween },
 	content_scroll : Ui.ScrollViewProps ?? { axis: Vertical, height: Fill, width: Fill },
 	content_page : Ui.StackProps ?? { spacing: 8, padding: Axes({ x: 18, y: 10 }), align: Stretch },
 	page_header : Ui.StackProps ?? { spacing: 2, align: Stretch },
@@ -24,7 +25,7 @@ FluentStyle := {
 	preview_panel : Ui.PanelProps ?? {
 		surface: ShaderSurface({
 			shader: Ui.asset("glow"),
-			parameters: [{ name: "hue", value: 0.58 }, { name: "strength", value: 1.6 }],
+			parameters: [{ name: "hue", value: 0.58 }, { name: "strength", value: 0.85 }],
 		}),
 		border: Subtle,
 		width: Fill,

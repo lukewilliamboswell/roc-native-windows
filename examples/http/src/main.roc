@@ -144,6 +144,9 @@ encode_placement = |p| {
 	"${p.x.to_str()},${p.y.to_str()},${p.width.to_str()},${p.height.to_str()},${mode},${p.dpi.to_str()}"
 }
 
+default_startup : Ui.WindowStartup
+default_startup = { size: Size({ width: 560, height: 680 }), position: Centered }
+
 startup_from_boot : App.Boot -> Ui.WindowStartup
 startup_from_boot = |boot|
 	match App.boot_storage(boot, "window-placement") {
@@ -153,9 +156,9 @@ startup_from_boot = |boot|
 				size: Size({ width: p.width, height: p.height }),
 				state: p.mode,
 			}
-			Err(_) => {}
+			Err(_) => default_startup
 		}
-		Err(_) => {}
+		Err(_) => default_startup
 	}
 
 view : App.Boot -> Elem(Engine.StoreRoot(_))
@@ -187,12 +190,14 @@ view = |boot| {
 		|{ status, error }| if (!error.is_empty()) "Request failed" else status,
 	)
 	status_bar_trailing = badge.map(badge_label)
-	response_state = { body: cells.body.signal(), fetching: is_fetching }.Signal.map(
-		|{ body, fetching }|
+	response_state = { body: cells.body.signal(), fetching: is_fetching, error: cells.error_banner.signal() }.Signal.map(
+		|{ body, fetching, error }|
 			if !body.is_empty() {
 				HasBody
 			} else if fetching {
 				Loading
+			} else if !error.is_empty() {
+				Failed
 			} else {
 				Empty
 			},
@@ -325,24 +330,28 @@ view = |boot| {
 										}),
 									],
 								),
-								|| Dashboard.empty_state({
-									icon: Download,
-									size: Compact,
-									title: Engine.const("No response yet"),
-									description: Engine.const("Enter an allowlisted URL above or fetch example.com."),
-									primary_action: Ui.button(
-										"Fetch example.com",
-										{
-											emphasis: Subtle,
-											on_press: Engine.handle_by(
-												request,
-												|previous, _| [cells.url.set("https://example.com")].concat(
-													begin_fetch({ url: "https://example.com", serial: previous.serial + 1, phase: Starting }),
+								|| Engine.when(
+									response_state.map(|s| s == Empty),
+									|| Dashboard.empty_state({
+										icon: Download,
+										size: Compact,
+										title: Engine.const("No response yet"),
+										description: Engine.const("Enter an allowlisted URL above or fetch example.com."),
+										primary_action: Ui.button(
+											"Fetch example.com",
+											{
+												emphasis: Standard,
+												on_press: Engine.handle_by(
+													request,
+													|previous, _| [cells.url.set("https://example.com")].concat(
+														begin_fetch({ url: "https://example.com", serial: previous.serial + 1, phase: Starting }),
+													),
 												),
-											),
-										},
-									),
-								}),
+											},
+										),
+									}),
+									|| Ui.empty(),
+								),
 							),
 						),
 						Ui.hstack(

@@ -3,6 +3,7 @@ app [grants, main] { logic: "../logic/main.roc", pf: platform "../../../platform
 import HistoryStyle
 import logic.History
 import pf.Clipboard
+import pf.Dashboard
 import pf.Grants
 import pf.Program
 import pf.Signals as Engine exposing [Elem, Signal]
@@ -127,6 +128,8 @@ view = || {
 	)
 	count_tone = paused.map(|is_paused| if (is_paused) Warning else Accent)
 	pause_label = paused.map(|is_paused| if (is_paused) "Resume Capture" else "Pause Capture")
+	pause_icon : Signal(_, Ui.CommandIcon)
+	pause_icon = paused.map(|is_paused| if (is_paused) IconGlyph(Codepoint(0xE768)) else IconGlyph(Codepoint(0xE769)))
 	has_unpinned = history.map(|h| History.unpinned_count(h) > 0)
 	tray_tooltip = history.map(|h| "Clipboard History (${h.entries.len().to_str()} items)")
 	window_visibility = cells.hidden.signal().map(|is_hidden| if (is_hidden) Hidden else Visible)
@@ -211,14 +214,18 @@ view = || {
 		),
 	)
 
-	filter_pill = |label, target_filter| Ui.button(
-		Engine.const(label),
-		{
-			emphasis: Standard,
-			tooltip: Engine.const("Show ${label} items"),
-			on_press: Engine.handle(|_| [cells.filter.set(target_filter)]),
-		},
-	)
+	filter_pill = |label, target_filter| {
+		is_active = filter.map(|f| f == target_filter)
+		make_pill = |emphasis| Ui.button(
+			Engine.const(label),
+			{
+				emphasis,
+				tooltip: Engine.const("Show ${label} items"),
+				on_press: Engine.handle(|_| [cells.filter.set(target_filter)]),
+			},
+		)
+		Engine.when(is_active, || make_pill(Accent), || make_pill(Standard))
+	}
 
 	top_bar = Ui.panel(
 		design.toolbar_panel,
@@ -227,11 +234,14 @@ view = || {
 			[
 				Ui.flex(
 					1,
-					Ui.search_box(
+					Ui.text_field(
 						query,
 						{
 							label: Engine.const("Search clipboard history"),
+							label_visibility: AccessibleOnly,
 							placeholder: "Search text, format, or app...",
+							leading: GlyphAffix(Search),
+							clearable: Bool.True,
 							on_input: Engine.handle(|text| [cells.query.set(text)]),
 						},
 					),
@@ -247,7 +257,7 @@ view = || {
 				Ui.button(
 					pause_label,
 					{
-						icon: Engine.const(IconGlyph(Eye)),
+						icon: pause_icon,
 						tooltip: Engine.const("Pause or resume capturing clipboard updates"),
 						on_press: Engine.handle(
 							|_| [
@@ -373,7 +383,7 @@ detail_pane = |design, active_entry| {
 				pin_word = if (entry.pinned) "Pinned" else "Unpinned"
 				"Source: ${History.owner_label(entry.owner_app)} · ${pin_word}"
 			}
-			Err(_) => "Copy text or an image in any app to capture it here. Password manager entries are automatically skipped."
+			Err(_) => "Waiting for clipboard activity"
 		},
 	)
 	pin_label = active_entry.map(
@@ -396,6 +406,15 @@ detail_pane = |design, active_entry| {
 			Ok(entry) => match entry.content {
 				Text(_) => Bool.True
 				Image(_) => Bool.False
+			}
+			Err(_) => Bool.False
+		},
+	)
+	is_image = active_entry.map(
+		|res| match res {
+			Ok(entry) => match entry.content {
+				Image(_) => Bool.True
+				Text(_) => Bool.False
 			}
 			Err(_) => Bool.False
 		},
@@ -478,23 +497,36 @@ detail_pane = |design, active_entry| {
 					),
 				],
 			),
-			Ui.panel(
-				design.detail_body_panel,
-				Ui.vstack(
-					{ spacing: 10, align: Stretch },
-					[
-						Ui.text_with(text_preview, design.monospace_body),
-						Ui.image(
-							image_source,
-							{
-								description: Described({ label: Engine.const("Captured clipboard image preview") }),
-								width: 340,
-								height: 220,
-								fit: Contain,
-							},
+			Engine.when(
+				has_item,
+				|| Ui.panel(
+					design.detail_body_panel,
+					Engine.when(
+						is_image,
+						|| Ui.vstack(
+							{ spacing: 10, align: Stretch },
+							[
+								Ui.text_with(text_preview, design.caption),
+								Ui.image(
+									image_source,
+									{
+										description: Described({ label: Engine.const("Captured clipboard image preview") }),
+										width: 340,
+										height: 220,
+										fit: Contain,
+									},
+								),
+							],
 						),
-					],
+						|| Ui.text_with(text_preview, design.monospace_body),
+					),
 				),
+				|| Dashboard.empty_state({
+					icon: Copy,
+					size: Standard,
+					title: Engine.const("No clipboard item selected"),
+					description: Engine.const("Copy text or an image in any app to capture it here. Password manager entries are automatically skipped."),
+				}),
 			),
 		],
 	)

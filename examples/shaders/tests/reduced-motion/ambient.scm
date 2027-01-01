@@ -9,7 +9,7 @@
     (click (button "Uncapped"))
     (step-shader-clock 500)
     (await-work)
-    (expect-visible (text "Pacing: Uncapped"))
+    (expect-text (test-id "pacing-badge") "Pacing: Uncapped")
     (expect-visible (text "Reduced motion"))
     (expect-absent (text "Render rate: 2 fps · 500 ms/frame"))
     (expect-shader (shader-view "Shader preview") "rendered")
