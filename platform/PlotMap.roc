@@ -79,7 +79,7 @@ PlotMap := [].{
 			$max = $max.max(sample.amount)
 			$samples = $samples.append(sample)
 		}
-		rail = if (props.labels == CalloutRail) frame.width.min(420.0) * 0.38 else 0.0
+		rail = if (props.labels == CalloutRail) (frame.width * 0.32).max(frame.width.min(420.0) * 0.38).min(220.0) else 0.0
 		rect = Viz.Rect.{ x: 12, y: 12, w: frame.width - 24 - rail, h: frame.height - 60 }
 		bounds = if $xs.is_empty() {
 			{ x: { low: 0.0, high: 1.0 }, y: { low: 0.0, high: 1.0 } }
@@ -106,7 +106,7 @@ PlotMap := [].{
 			highlighted = emphasis.contains(key)
 			$marks = $marks.append(Viz.Mark.{ shape: Line(projected.outline), token: if (highlighted) "@map.selection" else "@map.separator", stroke: if (highlighted) 3.0 else 1.0 })
 			midpoint = projected.center
-			$centers = $centers.append({ midpoint, label })
+			$centers = $centers.append({ midpoint, label, name: sample.region.label, display: sample.display })
 			match props.symbols {
 				NoSymbols => {}
 				Proportional({ max_radius }) => {
@@ -138,7 +138,7 @@ PlotMap := [].{
 					for point in ordered {
 						x = rect.x + rect.w + 6.0
 						$marks = $marks.append(Viz.Mark.{ shape: Line([point.midpoint, Viz.Point.{ x: x - 5, y: $y }, Viz.Point.{ x, y: $y }]), stroke: 1.0, token: "@viz.axis" })
-						$marks = $marks.append(Frame.text(Viz.fit_label(point.label, rail - 6, 12), { x: x + 3, y: $y, align: Start }))
+						$marks = $marks.append(Frame.text(fit_callout(point.name, point.display, (rail - 9.0).max(0.0)), { x: x + 3, y: $y, align: Start }))
 						$y = $y + spacing
 					}
 				}
@@ -172,6 +172,27 @@ PlotMap := [].{
 }
 
 Sample : { region : PlotMap.Region, amount : F64, known : Bool, population : Str, display : Str, class : U64 }
+
+fit_callout : Str, Str, F32 -> Str
+fit_callout = |name, display, width| {
+	full = "${name} · ${display}"
+	if Viz.measure(full, 12) <= width {
+		return full
+	}
+	suffix = " · ${display}"
+	name_room = width - Viz.measure(suffix, 12)
+	if name_room >= Viz.measure("…", 12) {
+		short_name = Viz.fit_label(name, name_room, 12)
+		if !short_name.is_empty() {
+			return "${short_name}${suffix}"
+		}
+	}
+	if Viz.measure(display, 12) <= width {
+		display
+	} else {
+		Viz.fit_label(display, width, 12)
+	}
+}
 
 observe : PlotMap.Region, PlotMap.ChoroplethProps -> Try(Sample, Frame.Error)
 observe = |region, props| {
@@ -260,4 +281,10 @@ expect {
 		regions: [{ key: "north", label: "North", polygon: [{ x: 0, y: 0 }, { x: 1, y: 1 }, { x: 2, y: 2 }], value: Missing("survey") }],
 	}
 	PlotMap.choropleth(p) == Err(InvalidOrder("breaks")) and PlotMap.choropleth({ ..p, breaks: [] }) == Err(InvalidGeometry("north"))
+}
+
+## Long region names truncate only the name prefix so numeric values stay intact.
+expect {
+	fit_callout("Central Market", "18.27", 208.0) == "Central Market · 18.27"
+		and fit_callout("Greater Metropolitan Central Market", "18.27", 140.0).ends_with("… · 18.27")
 }

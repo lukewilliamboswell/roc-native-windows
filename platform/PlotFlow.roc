@@ -221,6 +221,8 @@ diagram = |flow, mode| {
 	var $nodes = Dict.empty()
 	var $tops = Dict.empty()
 	var $marks = []
+	var $labels = []
+	budget = if (g.last == 1) (span * 0.48).min(180) else (span * 0.72).min(180)
 	for node in flow.nodes {
 		count = g.stage_count.get(node.stage) ?? 1
 		volume = g.stage_size.get(node.stage) ?? 1
@@ -235,7 +237,16 @@ diagram = |flow, mode| {
 		label = "${node.label} · ${amount.to_str()}"
 		$marks = $marks.append(Viz.Mark.{ key: node.key, label, shape: Box(rect), token: g.tokens.get(node.key) ?? "@viz.1" })
 		if mode == Channels or h > 16 {
-			$marks = $marks.append(Frame.text(Viz.fit_label(label, span.min(120), 12), { x: x + bar * 0.5, y: if (mode == Channels) y - 11 else y + h * 0.5, align: Mid }))
+			(label_x, align, max_w) = if node.stage == 0 {
+				(x, Start, (frame.width - x - 6).min(budget))
+			} else if node.stage == g.last {
+				(x + bar, End, (x + bar - 6).min(budget))
+			} else {
+				center = x + bar * 0.5
+				half = (center - 6).min(frame.width - center - 6)
+				(center, Mid, (half * 2).min(budget))
+			}
+			$labels = $labels.append(Frame.text(Viz.fit_label(label, max_w.max(0), 12), { x: label_x, y: if (mode == Channels) y - 11 else y + h * 0.5, align }))
 		}
 	}
 	var $tails = Dict.empty()
@@ -260,7 +271,7 @@ diagram = |flow, mode| {
 		$tails = $tails.insert(edge.from, top + width)
 		$heads = $heads.insert(edge.to, end + width)
 	}
-	Ok(finish(flow, { graph: g, marks: $marks }))
+	Ok(finish(flow, { graph: g, marks: $marks.concat($labels) }))
 }
 
 fixture : PlotFlow.FlowProps
@@ -300,4 +311,44 @@ expect add(18446744073709551615, { amount: 1, key: "Limit" }) == Err(InvalidCoun
 expect {
 	p = PlotFlow.FlowMapProps.{ flow: fixture, positions: Dict.empty().insert("a", { x: 0.0, y: 1.0 }).insert("b", { x: 5.0, y: 1.0 }) }
 	PlotFlow.flow_map(p) == Err(MissingKey("c")) and PlotFlow.flow_map({ ..p, positions: p.positions.insert("c", { x: 8.0, y: 6.0 }) }).map_ok(|plan| plan.rows.map(|r| r.key)) == Ok(["ab", "bc"])
+}
+
+## Sankey aligns outer stage labels inward and paints all node labels after edge ribbons.
+expect {
+	flow = {
+		..fixture,
+		nodes: [
+			{ key: "a", stage: 0, label: "Retail", role: Source },
+			{ key: "b", stage: 1, label: "Central", role: Transfer },
+			{ key: "c", stage: 2, label: "Collection", role: Sink },
+		],
+		edges: [{ key: "ab", from: "a", to: "b", volume: 1420 }, { key: "bc", from: "b", to: "c", volume: 1420 }],
+	}
+	match PlotFlow.sankey(flow) {
+		Ok(plan) => {
+			var $last_ribbon = 0.U64
+			var $first_text = plan.marks.len()
+			var $anchors = []
+			var $has_full = Bool.False
+			for (m, i) in plan.marks.map_with_index(|m, i| (m, i)) {
+				match m.shape {
+					Polygon(_) => {
+						$last_ribbon = i
+					}
+					Text(t) => {
+						if $first_text == plan.marks.len() {
+							$first_text = i
+						}
+						$anchors = $anchors.append(t.anchor)
+						if t.text == "Collection · 1420" {
+							$has_full = Bool.True
+						}
+					}
+					_ => {}
+				}
+			}
+			$first_text > $last_ribbon and $anchors == [Left, Center, Right] and $has_full
+		}
+		Err(_) => Bool.False
+	}
 }

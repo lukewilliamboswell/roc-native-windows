@@ -152,80 +152,44 @@ Charts := [].{
 	## terminal marker dot, and optional reference hairline.
 	sparkline : SparklineProps(ctx) -> Elem(ctx)
 	sparkline = |props| {
-		w_dip = width_dip_hint(props.width, 96.0)
 		h_dip = props.height.max(12).to_f32()
-		pad = 3.0.F32
-		computed = props.values.map(|vals| compute_sparkline(vals, w_dip, h_dip, pad, props.curve, props.reference_value))
-		var $layers = []
-		if props.area_fill {
-			grad = Linear({
-				angle_deg: 90.0,
-				stops: [
-					Canvas.token_stop("${props.color_token}*0.28", 0.0),
-					Canvas.token_stop("${props.color_token}*0.0", 1.0),
-				],
-			})
-			$layers = $layers.append(
-				Primitive.LayerProps.{
-					key: "spark-area",
-					kind: Shapes(computed.map(|c| c.area_geom)),
-					fill_gradient: FillGradient(Signals.const(Gradient(grad))),
+		if !needs_responsive_size(props.width, Fixed(props.height)) {
+			build_sparkline_view(
+				Signals.const(width_dip_hint(props.width, 96.0)),
+				NoHandler,
+				props.values,
+				props.description,
+				props.width,
+				props.height,
+				props.color_token,
+				props.area_fill,
+				props.show_last_dot,
+				props.curve,
+				props.reference_value,
+			)
+		} else {
+			Signals.state(
+				initial_chart_size,
+				|sz| {
+					w_sig = sz.signal().map(
+						|measured| resolve_chart_dims(props.width, Fixed(props.height), 96.0, h_dip, measured).width,
+					)
+					build_sparkline_view(
+						w_sig,
+						Handle(sz.set_value(update_chart_size)),
+						props.values.lift(),
+						lift_description(props.description),
+						props.width,
+						props.height,
+						props.color_token,
+						props.area_fill,
+						props.show_last_dot,
+						props.curve,
+						props.reference_value,
+					)
 				},
 			)
 		}
-		match props.reference_value {
-			NoRef => {}
-			Ref(_) => {
-				$layers = $layers.append(
-					Primitive.LayerProps.{
-						key: "spark-ref",
-						kind: Lines({
-							x: computed.map(|c| c.ref_x),
-							y: computed.map(|c| c.ref_y),
-							runs: computed.map(|c| c.ref_runs),
-						}),
-						stroke: Same(Signals.const(Token("@viz.axis"))),
-						stroke_width: Same(Signals.const(1.0)),
-						dash: [3.0, 2.0],
-					},
-				)
-			}
-		}
-		$layers = $layers.append(
-			Primitive.LayerProps.{
-				key: "spark-line",
-				kind: Shapes(computed.map(|c| c.line_geom)),
-				stroke: Same(Signals.const(Token(props.color_token))),
-				stroke_width: Same(Signals.const(1.5)),
-				cap: Round,
-				join: Round,
-			},
-		)
-		if props.show_last_dot {
-			$layers = $layers.append(
-				Primitive.LayerProps.{
-					key: "spark-last",
-					kind: Symbols({
-						symbol: Signals.const(InlineGeometry(Geometry.unit_circle)),
-						x: computed.map(|c| c.last_x),
-						y: computed.map(|c| c.last_y),
-						size: Same(Signals.const(4.0)),
-						size_space: Screen,
-					}),
-					fill: Same(Signals.const(Token(props.color_token))),
-				},
-			)
-		}
-		Canvas.view(
-			{
-				description: props.description,
-				width: props.width,
-				height: Fixed(props.height),
-				world: Signals.const(Canvas.world_rect(0.0, 0.0, w_dip, h_dip)),
-				fit: Fill,
-			},
-			$layers,
-		)
 	}
 
 	## Props for [Charts.spark_bar].
@@ -1885,6 +1849,85 @@ width_dip_hint : Look.Width, F32 -> F32
 width_dip_hint = |w, fallback| match w {
 	Fixed(px) => px.max(24).to_f32()
 	Fill => fallback
+}
+
+build_sparkline_view :
+	Signal(ctx, F32), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(F64)), FluentLayout.GraphicDescription(ctx), Look.Width, U32, Str, Bool, Bool, ChartCore.CurveKind, [NoRef, Ref(F64)] -> Elem(ctx)
+build_sparkline_view = |w_sig, on_size, values, description, width, height, color_token, area_fill, show_last_dot, curve, reference_value| {
+	h_dip = height.max(12).to_f32()
+	pad = 3.0.F32
+	computed = values.map2(w_sig, |vals, w_dip| compute_sparkline(vals, w_dip, h_dip, pad, curve, reference_value))
+	var $layers = []
+	if area_fill {
+		grad = Linear({
+			angle_deg: 90.0,
+			stops: [
+				Canvas.token_stop("${color_token}*0.28", 0.0),
+				Canvas.token_stop("${color_token}*0.0", 1.0),
+			],
+		})
+		$layers = $layers.append(
+			Primitive.LayerProps.{
+				key: "spark-area",
+				kind: Shapes(computed.map(|c| c.area_geom)),
+				fill_gradient: FillGradient(Signals.const(Gradient(grad))),
+			},
+		)
+	}
+	match reference_value {
+		NoRef => {}
+		Ref(_) => {
+			$layers = $layers.append(
+				Primitive.LayerProps.{
+					key: "spark-ref",
+					kind: Lines({
+						x: computed.map(|c| c.ref_x),
+						y: computed.map(|c| c.ref_y),
+						runs: computed.map(|c| c.ref_runs),
+					}),
+					stroke: Same(Signals.const(Token("@viz.axis"))),
+					stroke_width: Same(Signals.const(1.0)),
+					dash: [3.0, 2.0],
+				},
+			)
+		}
+	}
+	$layers = $layers.append(
+		Primitive.LayerProps.{
+			key: "spark-line",
+			kind: Shapes(computed.map(|c| c.line_geom)),
+			stroke: Same(Signals.const(Token(color_token))),
+			stroke_width: Same(Signals.const(1.5)),
+			cap: Round,
+			join: Round,
+		},
+	)
+	if show_last_dot {
+		$layers = $layers.append(
+			Primitive.LayerProps.{
+				key: "spark-last",
+				kind: Symbols({
+					symbol: Signals.const(InlineGeometry(Geometry.unit_circle)),
+					x: computed.map(|c| c.last_x),
+					y: computed.map(|c| c.last_y),
+					size: Same(Signals.const(4.0)),
+					size_space: Screen,
+				}),
+				fill: Same(Signals.const(Token(color_token))),
+			},
+		)
+	}
+	Canvas.view(
+		{
+			description,
+			width,
+			height: Fixed(height),
+			world: w_sig.map(|w_dip| Canvas.world_rect(0.0, 0.0, w_dip, h_dip)),
+			fit: Fill,
+			on_size,
+		},
+		$layers,
+	)
 }
 
 height_dip_hint : Look.SizeSpec, F32 -> F32
@@ -4809,6 +4852,18 @@ expect {
 			width: Fill,
 		}),
 	)
+	fill_spark_wire = charts_mount_wire_bytes(
+		|| Charts.sparkline({
+			values: Signals.const([1.0, 3.0, 2.0]),
+			width: Fill,
+		}),
+	)
+	fixed_spark_wire = charts_mount_wire_bytes(
+		|| Charts.sparkline({
+			values: Signals.const([1.0, 3.0, 2.0]),
+			width: Fixed(96),
+		}),
+	)
 
 	d_initial == { width: 520.0, height: 280.0 }
 		and d_resized == { width: 960.0, height: 280.0 }
@@ -4824,6 +4879,8 @@ expect {
 		and Str.from_utf8_lossy(fill_hist_wire).contains(size_listener)
 		and Str.from_utf8_lossy(fill_scatter_wire).contains(size_listener)
 		and Str.from_utf8_lossy(fill_area_wire).contains(size_listener)
+		and Str.from_utf8_lossy(fill_spark_wire).contains(size_listener)
+		and !Str.from_utf8_lossy(fixed_spark_wire).contains(size_listener)
 }
 
 ## Hidden series and invalid scatter coordinates do not shift keys.

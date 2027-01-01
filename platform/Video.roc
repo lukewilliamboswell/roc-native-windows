@@ -148,24 +148,16 @@ Video := [].{
 				Ignore => []
 				Handle(handler) => [Signals.on("video-status", handler.from_payload_by(Signals.const({}), |_, payload| decode(payload)).lift())]
 			}
+			fit_sig = props.fit.lift().map(fit_word)
 			attrs = [
 				bind,
 				Signals.attr("spec-kind", "video"),
-				Signals.attr("image-fit", "fill"),
+				Signals.attr_s("image-fit", fit_sig),
 				Signals.attr_s("video-play", props.playback.lift().map(|state| if (state == Playing) "true" else "false")),
 				Signals.attr_s("video-muted", props.mute.lift().map(|state| if (state == Muted) "true" else "false")),
 				Signals.attr_s("video-volume", props.volume.lift().map(F32.to_str)),
 				Signals.attr_s("video-rate", props.playback_rate.lift().map(F32.to_str)),
-				Signals.attr_s(
-					"video-fit",
-					props.fit.lift().map(
-						|fit| match fit {
-							Contain => "contain"
-							Cover => "cover"
-							Fill => "fill"
-						},
-					),
-				),
+				Signals.attr_s("video-fit", fit_sig),
 				Signals.attr_s("video-seek", props.seek_request.lift().map(seek_word)),
 			]
 			Signals.element("prim-image", attrs.concat(Primitive.static_layout_attrs(layout)).concat(a11y).concat(status), [attachment])
@@ -239,27 +231,19 @@ Video := [].{
 							),
 						]
 					}
+					fit_sig = p_lift.map(|p| fit_word(p.fit))
 					attrs = [
 						bind,
 						status_attr,
 						Signals.attr("spec-kind", "video"),
-						Signals.attr("image-fit", "fill"),
+						Signals.attr_s("image-fit", fit_sig),
 						Signals.attr_s("layout-w", w_spec.lift()),
 						Signals.attr_s("layout-h", h_spec.lift()),
 						Signals.attr_s("video-play", p_lift.map(|p| if (p.playback == Playing) "true" else "false")),
 						Signals.attr_s("video-muted", p_lift.map(|p| if (p.mute == Muted) "true" else "false")),
 						Signals.attr_s("video-volume", p_lift.map(|p| p.volume.to_str())),
 						Signals.attr_s("video-rate", p_lift.map(|p| p.playback_rate.to_str())),
-						Signals.attr_s(
-							"video-fit",
-							p_lift.map(
-								|p| match p.fit {
-									Contain => "contain"
-									Cover => "cover"
-									Fill => "fill"
-								},
-							),
-						),
+						Signals.attr_s("video-fit", fit_sig),
 						Signals.attr_s("video-seek", p_lift.map(|p| seek_word(p.seek_request))),
 					]
 					Signals.element("prim-image", attrs.concat(a11y), [attachment])
@@ -351,6 +335,13 @@ video_island_cells : {
 }
 video_island_cells = video_island_store.cells()
 
+fit_word : Video.Fit -> Str
+fit_word = |fit| match fit {
+	Contain => "contain"
+	Cover => "cover"
+	Fill => "fill"
+}
+
 seek_word : Video.SeekRequest -> Str
 seek_word = |request| match request {
 	NoSeek => ""
@@ -400,6 +391,9 @@ decode = |payload| match payload.split_on(",") {
 	}
 	_ => crash "invalid video status"
 }
+
+## Fit modes map identically for `image-fit` and `video-fit`.
+expect [fit_word(Contain), fit_word(Cover), fit_word(Fill)] == ["contain", "cover", "fill"]
 
 ## A position retains its sequence even when returning to the start.
 expect seek_word(SeekMs({ sequence: 7, position_ms: 0 })) == "7,0"

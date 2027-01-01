@@ -2558,6 +2558,7 @@ build_header_cells = |props, ctrl_sig, declared_keys, dnd_channel, has_multi_che
 				} else {
 					[]
 				}
+			is_end_align = col.align == End
 			header_label = Signals.element(
 				"prim-text",
 				[
@@ -2566,20 +2567,38 @@ build_header_cells = |props, ctrl_sig, declared_keys, dnd_channel, has_multi_che
 					Signals.attr("text-align", align_word(col.align)),
 					Signals.attr("text-numerals", numerals_word(col.numerals)),
 					Signals.attr("text-wrap", "ellipsis"),
-					Signals.attr("layout-grow", "1"),
+					Signals.attr("layout-shrink", "1"),
 					Signals.attr("layout-min-w", "0"),
 				],
 				[Signals.text_s(col.heading)],
 			)
-			sort_badge = Signals.element(
-				"prim-text",
+			sort_badge_margin = if (is_end_align) "0,4,0,0" else "0,0,0,4"
+			sort_badge = Signals.when(
+				sort_info_sig.map(|info| !info.glyph.is_empty()),
+				|| Signals.element(
+					"prim-text",
+					[
+						Signals.attr("font-family", "Segoe Fluent Icons"),
+						Signals.attr("font-size", "10"),
+						Signals.attr("color", "@grid.header.text"),
+						Signals.attr("layout-margin", sort_badge_margin),
+						Signals.attr("layout-shrink", "0"),
+						Signals.attr("a11y-hidden", "true"),
+					],
+					[Signals.text_s(sort_info_sig.map(|info| if (info.rank.is_empty()) info.glyph else "${info.glyph}${info.rank}"))],
+				),
+				|| Signals.element("prim-box", [Signals.attr("layout-w", "0"), Signals.attr("layout-h", "0")], []),
+			)
+			header_title_group = Signals.element(
+				"prim-box",
 				[
-					Signals.attr("font-family", "Segoe Fluent Icons"),
-					Signals.attr("font-size", "10"),
-					Signals.attr("color", "@grid.header.text"),
-					Signals.attr("a11y-hidden", "true"),
+					Signals.attr("layout-dir", "row"),
+					Signals.attr("layout-align", "center"),
+					Signals.attr("layout-justify", align_word(col.align)),
+					Signals.attr("layout-grow", "1"),
+					Signals.attr("layout-min-w", "0"),
 				],
-				[Signals.text_s(sort_info_sig.map(|info| if (info.rank.is_empty()) info.glyph else "${info.glyph}${info.rank}"))],
+				if (is_end_align) [sort_badge, header_label] else [header_label, sort_badge],
 			)
 			filter_elems =
 				if col.filterable {
@@ -2707,6 +2726,7 @@ build_header_cells = |props, ctrl_sig, declared_keys, dnd_channel, has_multi_che
 				Vertical | Both => "0,1,0,0"
 				NoGridLines | Horizontal => "0"
 			}
+			header_pad = if (col.resizable and props.resizable_columns) "0,4,0,8" else "0,8"
 			header_cell = Signals.element(
 				"prim-box",
 				[
@@ -2714,7 +2734,7 @@ build_header_cells = |props, ctrl_sig, declared_keys, dnd_channel, has_multi_che
 					Signals.attr("spec-col-key", col_key),
 					Signals.attr("layout-dir", "row"),
 					Signals.attr("layout-align", "center"),
-					Signals.attr("layout-pad", "0,4,0,8"),
+					Signals.attr("layout-pad", header_pad),
 					Signals.attr("layout-gap", "4"),
 					Signals.attr("layout-h", "100%"),
 					Signals.attr("layout-min-w", "0"),
@@ -2730,7 +2750,7 @@ build_header_cells = |props, ctrl_sig, declared_keys, dnd_channel, has_multi_che
 					.concat(sticky_a)
 					.concat(click_attrs)
 					.concat(dnd_attrs),
-				[header_label, sort_badge].concat(filter_elems).concat(resize_elems),
+				[header_title_group].concat(filter_elems).concat(resize_elems),
 			)
 			header_cell
 		},

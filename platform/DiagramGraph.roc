@@ -270,7 +270,7 @@ DiagramGraph := [].{
 				Parent(manager) => manager
 			}
 			label = if (branch.disclosure == Closed) "+ ${node.label}" else node.label
-			$cards = $cards.append(Vertex.{ key: node.key, label, detail: node.detail, owner, metrics: Measured({ width: rect.w - 36, height: rect.h - 20 }), position: Pinned({ x: rect.x + rect.w * 0.5, y: rect.y + rect.h * 0.5 }) })
+			$cards = $cards.append(Vertex.{ key: node.key, label, detail: node.detail, owner, metrics: Measured({ width: rect.w - 52, height: rect.h - 20 }), position: Pinned({ x: rect.x + rect.w * 0.5, y: rect.y + rect.h * 0.5 }) })
 			if !owner.is_empty() {
 				key = "reports-to/${node.key}"
 				$edges = $edges.append(Edge.{ key, source: node.key, target: owner })
@@ -604,7 +604,13 @@ DiagramGraph := [].{
 				},
 			),
 		}
-		settings = { ..Layered.default_grouped_settings, direction: if (props.direction == TopDown) Down else Right }
+		spacing = {
+			..Layered.default_grouped_settings.spacing,
+			node_node: 24.0,
+			node_node_between_layers: 44.0,
+			edge_node_between_layers: 16.0,
+		}
+		settings = { ..Layered.default_grouped_settings, direction: if (props.direction == TopDown) Down else Right, spacing }
 		result = match Layered.layout_grouped(input, settings, Layered.default_grouped_run) {
 			Ok(value) => value
 			Err(_) => return Err(Unsatisfiable($order.drop_first(1)))

@@ -332,6 +332,7 @@ Dashboard := [].{
 					{
 						axis: Y,
 						layout: Primitive.Layout.{ dir: Column, align: Center, grow: 1.0, min_h: Px(0.0) },
+						extra_attrs: [Signals.attr("scrollbar-mode", "hidden")],
 					},
 					[nav_items_compact],
 				),
@@ -1211,16 +1212,7 @@ Dashboard := [].{
 				overflow_btn = if overflow_menu_items.is_empty() {
 					[]
 				} else {
-					[
-						FluentOverlays.hosted_uncontrolled_menu_button(
-							Signals.const("..."),
-							{
-								emphasis: Subtle,
-								tooltip: Signals.const("More options"),
-							},
-							overflow_menu_items,
-						),
-					]
+					[command_bar_overflow_button(overflow_menu_items)]
 				}
 				Primitive.static_box(
 					{
@@ -1690,7 +1682,12 @@ Dashboard := [].{
 							value: query_sig,
 							placeholder: props.placeholder,
 							reference: "dashboard-command-palette-input",
-							layout: Primitive.Layout.{ grow: 1.0, min_w: Px(0.0), min_h_token: "@size.control-h" },
+							layout: Primitive.Layout.{
+								grow: 1.0,
+								min_w: Px(0.0),
+								min_h_token: "@size.control-h",
+								pad: Primitive.Edges.{ top: 5.0, right: 6.0, bottom: 6.0, left: 2.0 },
+							},
 							style: {
 								color_token: "@text.primary",
 								placeholder_color_token: "@field.placeholder",
@@ -5272,6 +5269,79 @@ command_item_to_menu = |item| match item {
 	})
 	Separator => MenuSeparator
 }
+
+command_bar_overflow_button : List(FluentOverlays.MenuItem(ctx)) -> Elem(ctx)
+command_bar_overflow_button = |items| Signals.state(
+	Bool.False,
+	|local| {
+		open_sig = local.signal()
+		on_click = local.set_value(|open, _| !open)
+		on_key = local.set_value(
+			|open, ev| match ev {
+				Ok(key_ev) if FluentOverlays.is_menu_open_key(key_ev) => Bool.True
+				_ => open
+			},
+		)
+		on_a11y = local.set_value(|open, ev| FluentOverlays.apply_menu_button_a11y_action(open, Bool.True, ev))
+		on_dismiss = local.set_value(|_, _| Bool.False)
+		menu = FluentOverlays.hosted_menu_surface(
+			{
+				reference: "",
+				open: open_sig,
+				on_dismiss,
+				label: Signals.const("More options"),
+				placement: BottomStart,
+			},
+			lift_menu_items(items),
+		)
+		Primitive.static_box(
+			{
+				layout: Primitive.Layout.{
+					dir: Row,
+					align: Center,
+					justify: Center,
+					min_w: Px(32.0),
+					min_h_token: "@size.control-h",
+					pad: Primitive.Edges.{ top: 4.0, right: 8.0, bottom: 4.0, left: 8.0 },
+					shrink: 0.0,
+				},
+				paint: Primitive.Paint.{
+					fill_token: "@subtle.transparent",
+					hover_fill: "@subtle.secondary",
+					pressed_fill: "@subtle.tertiary",
+					border_token: "@subtle.transparent",
+					focus_border: "@stroke.focus.outer",
+					border_width: Uniform(1.0),
+					radius: 4.0,
+					cursor: Pointer,
+					transitions: [{ prop: "fill", duration_ms: FluentTokens.brush_transition_ms, ease: EaseOut }],
+				},
+				a11y: Primitive.A11y.{
+					role: Role(Button),
+					name: "More options",
+					description: "More options",
+					actions: [Click, Focus],
+				},
+				input: {
+					focusable: Focusable,
+					capture_pointer: CaptureOnPress,
+					on_click: OnClick(on_click),
+					on_key_down: Handle(on_key),
+					on_a11y_action: Handle(on_a11y),
+				},
+				extra_attrs: [
+					Signals.attr("spec-kind", "menu-button"),
+					Signals.attr("tooltip", "More options"),
+					Signals.attr_s("a11y-expanded", open_sig.map(bool_word)),
+				],
+			},
+			[
+				glyph_elem(More, 14.0, "@text.primary"),
+				menu,
+			],
+		)
+	},
+)
 
 render_command_bar_item : Dashboard.CommandBarItem(ctx), [LabelRight, LabelCollapsed] -> Elem(ctx)
 render_command_bar_item = |item, label_pos| match item {
