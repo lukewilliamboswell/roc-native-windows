@@ -218,20 +218,49 @@ impl<T: Destroy + Send + 'static> KindTable<T> {
             } else {
                 self.spec.per_owner_cap
             };
+            let pending = self.pending_for(&meta, owner, 1);
+            drop(meta);
+            let kind = self.spec.kind.0;
+            crate::trace_step(
+                "handle_table",
+                &format!("kind-{kind}"),
+                "mintRefused",
+                || format!("{limit}"),
+            );
             return Err(Refused::AtCap {
-                pending: self.pending_for(&meta, owner, 1),
+                pending,
                 limit,
                 resource,
             });
         }
         let Some(index) = self.take_slot(&mut meta) else {
+            drop(meta);
+            let limit = self.spec.global_cap;
+            let kind = self.spec.kind.0;
+            crate::trace_step(
+                "handle_table",
+                &format!("kind-{kind}"),
+                "mintRefused",
+                || format!("{limit}"),
+            );
             return Err(Refused::AtCap {
                 pending: false,
-                limit: self.spec.global_cap,
+                limit,
                 resource,
             });
         };
-        Ok(self.place(&mut meta, index, owner, resource))
+        let token = self.place(&mut meta, index, owner, resource);
+        drop(meta);
+        let kind = self.spec.kind.0;
+        let owner_code = match owner {
+            Owner::Page => 0,
+            Owner::Request(_) => 1,
+            Owner::Attempt(_) => 2,
+        };
+        crate::trace_step("handle_table", &format!("kind-{kind}"), "mint", || {
+            format!("{} {kind} {owner_code}", token.index())
+        });
+        Ok(token)
     }
 
     /// Check that `token` names a live resource of this kind whose owner
@@ -356,13 +385,48 @@ impl<T: Destroy + Send + 'static> KindTable<T> {
                         meta.owners.remove(&from);
                     }
                 }
-                return Ok(self.place(&mut meta, fresh, to, resource));
+                let sent = self.place(&mut meta, fresh, to, resource);
+                drop(meta);
+                let kind = self.spec.kind.0;
+                let owner_code = match to {
+                    Owner::Page => 0,
+                    Owner::Request(_) => 1,
+                    Owner::Attempt(_) => 2,
+                };
+                crate::trace_step("handle_table", &format!("kind-{kind}"), "send", || {
+                    format!("{} {kind} {owner_code}", sent.index())
+                });
+                return Ok(sent);
             }
         };
         let Some(fresh) = self.take_slot(&mut meta) else {
+            drop(meta);
+            let kind = self.spec.kind.0;
+            let owner_code = match to {
+                Owner::Page => 0,
+                Owner::Request(_) => 1,
+                Owner::Attempt(_) => 2,
+            };
+            crate::trace_step(
+                "handle_table",
+                &format!("kind-{kind}"),
+                "sendRefused",
+                || format!("{} {kind} {owner_code}", token.index()),
+            );
             return Err(SendRefused::AtCap);
         };
-        Ok(self.place(&mut meta, fresh, to, resource))
+        let sent = self.place(&mut meta, fresh, to, resource);
+        drop(meta);
+        let kind = self.spec.kind.0;
+        let owner_code = match to {
+            Owner::Page => 0,
+            Owner::Request(_) => 1,
+            Owner::Attempt(_) => 2,
+        };
+        crate::trace_step("handle_table", &format!("kind-{kind}"), "send", || {
+            format!("{} {kind} {owner_code}", sent.index())
+        });
+        Ok(sent)
     }
 
     /// Charge `bytes` of the resources' own buffers against the kind's
@@ -467,6 +531,21 @@ impl<T: Destroy + Send + 'static> KindOps for KindTable<T> {
                     meta.owners.remove(&owner);
                 }
             }
+        }
+        drop(meta);
+        if destroyed {
+            let kind = self.spec.kind.0;
+            let owner_code = match owner {
+                Owner::Page => 0,
+                Owner::Request(_) => 1,
+                Owner::Attempt(_) => 2,
+            };
+            crate::trace_step(
+                "handle_table",
+                &format!("kind-{kind}"),
+                "releaseUnsent",
+                || format!("{index} {kind} {owner_code}"),
+            );
         }
         destroyed
     }

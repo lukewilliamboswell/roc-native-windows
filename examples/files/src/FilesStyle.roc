@@ -1,4 +1,4 @@
-import pf.Ui
+import pf.SignalsUi as Ui
 
 ## "Darkroom": graphite surfaces and a safelight orange, so scans and photos
 ## sit on a neutral dark ground. The main and comparison windows share it.

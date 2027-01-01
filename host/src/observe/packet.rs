@@ -35,6 +35,8 @@ pub(crate) enum Family {
     PreemptTicker,
     WorkerBudget,
     ArenaReleased,
+    SpecRule,
+    Transition,
 }
 
 impl Family {
@@ -60,6 +62,8 @@ impl Family {
         Family::PreemptTicker,
         Family::WorkerBudget,
         Family::ArenaReleased,
+        Family::SpecRule,
+        Family::Transition,
     ];
 
     /// The `measurement_status.family` and `gaps.family` name.
@@ -86,6 +90,8 @@ impl Family {
             Family::PreemptTicker => "preempt_ticker",
             Family::WorkerBudget => "worker_budget",
             Family::ArenaReleased => "arena_released",
+            Family::SpecRule => "spec_rules",
+            Family::Transition => "transitions",
         }
     }
 
@@ -101,6 +107,7 @@ impl Family {
             | Family::Finding
             | Family::Log
             | Family::SpecStep
+            | Family::SpecRule
             | Family::AllocTotal
             | Family::WorkerJob
             | Family::PreemptTicker => Detail::Summary,
@@ -108,7 +115,8 @@ impl Family {
             | Family::Span
             | Family::Input
             | Family::WorkerBudget
-            | Family::ArenaReleased => Detail::Standard,
+            | Family::ArenaReleased
+            | Family::Transition => Detail::Standard,
             Family::Message
             | Family::NativeCall
             | Family::Command
@@ -118,11 +126,12 @@ impl Family {
     }
 
     /// Whether the family goes to the summary lane, which detail floods
-    /// cannot fill. Every summary family does, and so do effects: a few
-    /// rows per effect, and the only record of which job a worker thread's
-    /// time and allocation went to.
+    /// cannot fill. Every summary family does, and so do effects and
+    /// transitions: a few rows per effect or state transition, including
+    /// those emitted from parked worker-pool or background threads whose
+    /// thread-local detail chunks would otherwise remain unsubmitted at stop.
     pub(crate) fn lossless(self) -> bool {
-        self.detail() == Detail::Summary || self == Family::Effect
+        self.detail() == Detail::Summary || matches!(self, Family::Effect | Family::Transition)
     }
 }
 
@@ -133,6 +142,8 @@ pub(crate) enum TickKind {
     Deliver,
     Paint,
     Other,
+    Scroll,
+    Show,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,7 +151,7 @@ pub(crate) enum TickKind {
 pub(crate) enum TurnKind {
     Mount,
     Event,
-    Files,
+    Handles,
     EffectAnswer,
     Opportunity,
     Private,
@@ -166,6 +177,14 @@ pub(crate) enum EffectEvent {
     Delivered,
     Cancelled,
     TimedOut,
+    Waiting,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum TransitionKind {
+    Step,
+    Snapshot,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,6 +286,38 @@ pub(crate) struct Turn {
     pub(crate) alloc_bytes: u64,
     pub(crate) alloc_calls: u64,
     pub(crate) coalesced: bool,
+    pub(crate) engine_ticks: u64,
+    pub(crate) apply_ticks: u64,
+    pub(crate) answers: u32,
+    pub(crate) effects_started: u32,
+    pub(crate) effects_start: u64,
+    pub(crate) readers_tested: u32,
+}
+
+impl Default for Turn {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            tick: 0,
+            kind: TurnKind::Event,
+            start: 0,
+            end: 0,
+            node: 0,
+            handler: 0,
+            effect_id: 0,
+            payload_bytes: 0,
+            command_bytes: 0,
+            alloc_bytes: 0,
+            alloc_calls: 0,
+            coalesced: false,
+            engine_ticks: 0,
+            apply_ticks: 0,
+            answers: 0,
+            effects_started: 0,
+            effects_start: 0,
+            readers_tested: 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -490,6 +541,30 @@ pub(crate) struct SpecStep {
     pub(crate) passed: bool,
 }
 
+/// One spec rule (`spec_rules` row), encoded as `most.to_bits()` for lossless
+/// binary transport and `Eq` compatibility.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SpecRule {
+    pub(crate) rule: String,
+    pub(crate) place: String,
+    pub(crate) measure: String,
+    pub(crate) most_bits: u64,
+    pub(crate) fix: String,
+}
+
+/// One Quint capture-replay transition (`transitions` row).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Transition {
+    pub(crate) seq: u64,
+    pub(crate) at: u64,
+    pub(crate) turn_id: u64,
+    pub(crate) kind: TransitionKind,
+    pub(crate) model: String,
+    pub(crate) instance: String,
+    pub(crate) action: String,
+    pub(crate) args: String,
+}
+
 /// Everything a producer can record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Record {
@@ -519,6 +594,7 @@ pub(crate) enum Record {
     },
     Log {
         at: u64,
+        turn_id: u64,
         level: LogLevel,
         text: String,
     },
@@ -566,6 +642,8 @@ pub(crate) enum Record {
     PreemptTicker(PreemptTicker),
     WorkerBudget(WorkerBudget),
     ArenaReleased(ArenaReleased),
+    SpecRule(SpecRule),
+    Transition(Transition),
 }
 
 impl Record {
@@ -592,6 +670,8 @@ impl Record {
             Record::PreemptTicker(_) => Family::PreemptTicker,
             Record::WorkerBudget(_) => Family::WorkerBudget,
             Record::ArenaReleased(_) => Family::ArenaReleased,
+            Record::SpecRule(_) => Family::SpecRule,
+            Record::Transition(_) => Family::Transition,
         }
     }
 }
@@ -614,11 +694,18 @@ macro_rules! codes {
     };
 }
 
-codes!(TickKind { Poll = "poll", Deliver = "deliver", Paint = "paint", Other = "other" });
+codes!(TickKind {
+    Poll = "poll",
+    Deliver = "deliver",
+    Paint = "paint",
+    Other = "other",
+    Scroll = "scroll",
+    Show = "show",
+});
 codes!(TurnKind {
     Mount = "mount",
     Event = "event",
-    Files = "files",
+    Handles = "handles",
     EffectAnswer = "effect-answer",
     Opportunity = "opportunity",
     Private = "private",
@@ -638,6 +725,11 @@ codes!(EffectEvent {
     Delivered = "delivered",
     Cancelled = "cancelled",
     TimedOut = "timed-out",
+    Waiting = "waiting",
+});
+codes!(TransitionKind {
+    Step = "step",
+    Snapshot = "snapshot",
 });
 codes!(LogLevel { Dbg = "dbg", Expect = "expect", Crash = "crash", Notice = "notice" });
 codes!(AllocKind { Alloc = "alloc", Realloc = "realloc", Free = "free" });
@@ -753,6 +845,12 @@ pub(crate) fn encode_into(record: &Record, out: &mut [u8]) -> Option<usize> {
             w.u64(turn.alloc_bytes);
             w.u64(turn.alloc_calls);
             w.bool(turn.coalesced);
+            w.u64(turn.engine_ticks);
+            w.u64(turn.apply_ticks);
+            w.u32(turn.answers);
+            w.u32(turn.effects_started);
+            w.u64(turn.effects_start);
+            w.u32(turn.readers_tested);
         }
         Record::Sync(sync) => encode_sync(&mut w, sync, false),
         Record::SyncMount(sync) => encode_sync(&mut w, sync, true),
@@ -774,8 +872,14 @@ pub(crate) fn encode_into(record: &Record, out: &mut [u8]) -> Option<usize> {
             w.u64(*value);
             w.u64(*per_node);
         }
-        Record::Log { at, level, text } => {
+        Record::Log {
+            at,
+            turn_id,
+            level,
+            text,
+        } => {
             w.u64(*at);
+            w.u64(*turn_id);
             w.u8(*level as u8);
             w.str(truncated(text, LOG_TEXT_LIMIT));
         }
@@ -973,6 +1077,23 @@ pub(crate) fn encode_into(record: &Record, out: &mut [u8]) -> Option<usize> {
             w.u64(released.usable_bytes);
             w.u64(released.blocks);
         }
+        Record::SpecRule(rule) => {
+            w.str(&rule.rule);
+            w.str(&rule.place);
+            w.str(&rule.measure);
+            w.u64(rule.most_bits);
+            w.str(&rule.fix);
+        }
+        Record::Transition(tr) => {
+            w.u64(tr.seq);
+            w.u64(tr.at);
+            w.u64(tr.turn_id);
+            w.u8(tr.kind as u8);
+            w.str(&tr.model);
+            w.str(&tr.instance);
+            w.str(&tr.action);
+            w.str(&tr.args);
+        }
     }
     let len = w.pos;
     if !w.fits || len > usize::from(u16::MAX) {
@@ -1040,6 +1161,12 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<(Record, usize)> {
             alloc_bytes: r.u64()?,
             alloc_calls: r.u64()?,
             coalesced: r.bool()?,
+            engine_ticks: r.u64()?,
+            apply_ticks: r.u64()?,
+            answers: r.u32()?,
+            effects_started: r.u32()?,
+            effects_start: r.u64()?,
+            readers_tested: r.u32()?,
         }),
         Family::Sync => {
             let sync = Sync {
@@ -1081,6 +1208,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<(Record, usize)> {
         },
         Family::Log => Record::Log {
             at: r.u64()?,
+            turn_id: r.u64()?,
             level: LogLevel::from_code(r.u8()?)?,
             text: r.string()?,
         },
@@ -1256,6 +1384,23 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<(Record, usize)> {
             job_id: r.u64()?,
             usable_bytes: r.u64()?,
             blocks: r.u64()?,
+        }),
+        Family::SpecRule => Record::SpecRule(SpecRule {
+            rule: r.string()?,
+            place: r.string()?,
+            measure: r.string()?,
+            most_bits: r.u64()?,
+            fix: r.string()?,
+        }),
+        Family::Transition => Record::Transition(Transition {
+            seq: r.u64()?,
+            at: r.u64()?,
+            turn_id: r.u64()?,
+            kind: TransitionKind::from_code(r.u8()?)?,
+            model: r.string()?,
+            instance: r.string()?,
+            action: r.string()?,
+            args: r.string()?,
         }),
     };
     r.bytes.is_empty().then_some((record, len))
@@ -1475,6 +1620,12 @@ pub(crate) mod tests {
                 alloc_bytes: 28,
                 alloc_calls: 29,
                 coalesced: true,
+                engine_ticks: 30,
+                apply_ticks: 31,
+                answers: 3,
+                effects_started: 2,
+                effects_start: 21,
+                readers_tested: 4,
             }),
             Record::Sync(Sync {
                 id: 30,
@@ -1513,6 +1664,7 @@ pub(crate) mod tests {
             },
             Record::Log {
                 at: 45,
+                turn_id: 20,
                 level: LogLevel::Expect,
                 text: "expect failed: 1 == 2".into(),
             },
@@ -1680,6 +1832,23 @@ pub(crate) mod tests {
                 usable_bytes: 128,
                 blocks: 129,
             }),
+            Record::SpecRule(SpecRule {
+                rule: "limit".into(),
+                place: "growth 1".into(),
+                measure: "alloc-calls".into(),
+                most_bits: 1.25_f64.to_bits(),
+                fix: "fixed-work".into(),
+            }),
+            Record::Transition(Transition {
+                seq: 130,
+                at: 131,
+                turn_id: 20,
+                kind: TransitionKind::Step,
+                model: "effect_records".into(),
+                instance: "main".into(),
+                action: "complete".into(),
+                args: "59 1 0".into(),
+            }),
         ]
     }
 
@@ -1721,6 +1890,7 @@ pub(crate) mod tests {
         let text = "\u{e9}".repeat(LOG_TEXT_LIMIT);
         let record = Record::Log {
             at: 1,
+            turn_id: 0,
             level: LogLevel::Dbg,
             text,
         };

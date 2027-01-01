@@ -120,6 +120,12 @@ impl App {
         }
     }
 
+    pub(super) fn release_drag_for_unlisten(&mut self, key: Key) {
+        if self.input.captured.is_some_and(|drag| drag.key == key) {
+            self.release_drag();
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn has_captured_drag(&self) -> bool {
         self.input.captured.is_some()

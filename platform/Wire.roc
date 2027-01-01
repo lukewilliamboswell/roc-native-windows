@@ -1,12 +1,16 @@
 import engine.Wire as SharedWire
-import FileWire
 import engine.WireCodec
+import FileWire
 
-## Encode and decode typed values that cross between an app and its workers.
+## Encode and decode typed values that cross between an app and its workers,
+## and between TEA parents and Signals islands.
+##
+## **When to use:** You pass structured values across `Worker` requests or
+## `Tea.island` boundaries via `Wire.Sendable`.
+## **Where to start:** Derive `encoder_for : _` and `parser_for : _` on your
+## nominal types, or use `Wire.Bytes` for bulk byte buffers.
 Wire := [].{
 
-	# TODO(roc-lang/roc#13022): derivation needs the canonical format path until
-	# https://github.com/roc-lang/roc/issues/13022 is fixed.
 	## Types that can cross between instances, with derived or handwritten
 	## codecs. Functions and absent codecs are compile errors.
 	a.Sendable :
@@ -14,10 +18,6 @@ Wire := [].{
 			a.encoder_for : WireCodec.Format -> (a, Enc(Scope) -> Try(Enc(Scope), [])),
 			a.parser_for : WireCodec.Format -> (State(Scope) -> Try({ value : a, rest : State(Scope) }, Error)),
 		]
-
-	## The format passed to a handwritten codec. Use its hooks to write an
-	## item or to advance the cursor returned by the preceding read.
-	Format : WireCodec.Format
 
 	## The opaque item writer a handwritten encoder receives and returns.
 	Enc(scope) : WireCodec.Enc(scope)
@@ -54,5 +54,4 @@ Wire := [].{
 	## the input buffer. An empty Bytes is a CBOR byte string; an ordinary
 	## empty derived list is an array, so the two types are distinct at empty.
 	Bytes : SharedWire.Bytes
-
 }

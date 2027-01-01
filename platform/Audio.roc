@@ -1,6 +1,6 @@
 import engine.EngineHost
 import AudioHost
-import Engine
+import Effect
 import FileInternal
 import ServiceWire
 
@@ -8,13 +8,13 @@ import ServiceWire
 ##
 ## **When to use:** Play music, sound effects or generated audio.
 ## **Where to start:** Add `Grants.audio` and call `Audio.open` on a packaged
-## asset or an `Engine.File`. For generated audio, add `Grants.workers` too
+## asset or an `Files.File`. For generated audio, add `Grants.workers` too
 ## and write PCM blocks from a `Worker.task`.
 Audio := [].{
 
 	## AssetSource takes a declared asset alias. FileSource reads only
 	## the granted range, including when the file is a slice.
-	Source : [AssetSource(Str), FileSource(Engine.File)]
+	Source : [AssetSource(Str), FileSource(FileInternal.File)]
 
 	## Unsupported includes missing Windows codecs and unseekable media.
 	OpenError : [NotGranted, Unreadable, Unsupported, Unavailable, Refused]
@@ -31,7 +31,7 @@ Audio := [].{
 	## Open stopped. Decoding uses Windows Media Foundation and the
 	## codecs installed for the current user. Output follows the default
 	## multimedia endpoint until set_device selects an explicit device.
-	open : Source -> Engine.Ask(Track, OpenError)
+	open : Source -> Effect.Ask(Track, OpenError)
 	open = |source| {
 		request = match source {
 			AssetSource(alias) => { payload: ServiceWire.put_str([], alias), handles: [] }
@@ -40,7 +40,7 @@ Audio := [].{
 				{ payload: ServiceWire.put_u64(ServiceWire.put_u64([], start), len), handles: [FileInternal.blob_handle(file)] }
 			}
 		}
-		EngineHost.service_ask(
+		Effect.ask(
 			{ kind: 340, payload: request.payload, handles: request.handles, policy: once, local_refusal: None },
 			|outcome| match outcome {
 				Answered({ tag: 340, handles: [token], payload: [] }) => Ok({ handle: token })
@@ -54,27 +54,27 @@ Audio := [].{
 	}
 
 	## Start or resume. An ended track plays again from the start.
-	play : Track -> Engine.Command
+	play : Track -> Effect.Command
 	play = |track| control(track, [0])
 
 	## Hold the current position.
-	pause : Track -> Engine.Command
+	pause : Track -> Effect.Command
 	pause = |track| control(track, [1])
 
 	## Stop and rewind.
-	stop : Track -> Engine.Command
+	stop : Track -> Effect.Command
 	stop = |track| control(track, [2])
 
 	## Move to an absolute time, clamped to the track's duration.
-	seek : Track, { position_ms : U64 } -> Engine.Command
+	seek : Track, { position_ms : U64 } -> Effect.Command
 	seek = |track, { position_ms }| control(track, ServiceWire.put_u64([3], position_ms))
 
 	## Set linear gain, clamped to 0 through 1. Nonfinite values silence output.
-	set_volume : Track, F32 -> Engine.Command
+	set_volume : Track, F32 -> Effect.Command
 	set_volume = |track, gain| control(track, ServiceWire.put_u32([4], gain.to_bits()))
 
 	## Silence or restore the track without changing its gain.
-	set_mute : Track, [Muted, Unmuted] -> Engine.Command
+	set_mute : Track, [Muted, Unmuted] -> Effect.Command
 	set_mute = |track, mute| control(
 		track,
 		[
@@ -94,12 +94,12 @@ Audio := [].{
 
 	## Switch outputs. A missing endpoint reports DeviceLost until it
 	## returns or a different output is selected.
-	set_device : Track, Output -> Engine.Command
+	set_device : Track, Output -> Effect.Command
 	set_device = |track, output| control(track, ServiceWire.put_str([6], device_id(output)))
 
 	## Enumerate the current active render endpoints.
-	list_devices : {} -> Engine.Ask(List(Device), [NotGranted, Unavailable, Refused])
-	list_devices = |_| EngineHost.service_ask(
+	list_devices : {} -> Effect.Ask(List(Device), [NotGranted, Unavailable, Refused])
+	list_devices = |_| Effect.ask(
 		{ kind: 342, payload: [], handles: [], policy: once, local_refusal: None },
 		|outcome| match outcome {
 			Answered({ tag: 342, payload, handles: [] }) => Ok(decode_devices(payload) ?? crash "contract: invalid audio devices")
@@ -116,10 +116,10 @@ Audio := [].{
 	## Position and total duration in milliseconds.
 	PlaybackState : { status : Status, position_ms : U64, duration_ms : U64 }
 
-	## Subscribe with Engine.watch_latest. Answers on state changes
+	## Subscribe with `Signals.watch_latest` or `Tea.sub`. Answers on state changes
 	## and about every 100 ms while playing.
-	watch_playback : Track -> Engine.Ask(PlaybackState, [Refused])
-	watch_playback = |track| EngineHost.service_ask(
+	watch_playback : Track -> Effect.Ask(PlaybackState, [Refused])
+	watch_playback = |track| Effect.ask(
 		{ kind: 341, payload: [], handles: [track.handle], policy: { dispose: Cancel, supersede: Cancel, keep_current: Forbid, delivery: Subscription, exclusive: 0 }, local_refusal: None },
 		|outcome| match outcome {
 			Answered({ tag: 341, payload, handles: [] }) => Ok(decode_state(payload) ?? crash "contract: invalid playback state")
@@ -135,8 +135,8 @@ Audio := [].{
 
 	## Subscribe to playback plus up to 1,024 samples about every 50 ms.
 	## Use watch_playback when you only need the clock and transport state.
-	watch_waveform : Track -> Engine.Ask(Waveform, [Refused])
-	watch_waveform = |track| EngineHost.service_ask(
+	watch_waveform : Track -> Effect.Ask(Waveform, [Refused])
+	watch_waveform = |track| Effect.ask(
 		{ kind: 341, payload: [1], handles: [track.handle], policy: { dispose: Cancel, supersede: Cancel, keep_current: Forbid, delivery: Subscription, exclusive: 0 }, local_refusal: None },
 		|outcome| match outcome {
 			Answered({ tag: 341, payload, handles: [] }) => Ok(decode_waveform(payload) ?? crash "contract: invalid audio waveform")
@@ -195,11 +195,11 @@ Audio := [].{
 	}
 }
 
-once : EngineHost.ServicePolicy
+once : Effect.Policy
 once = { dispose: Cancel, supersede: Cancel, keep_current: Allow, delivery: OneShot, exclusive: 0 }
 
-control : Audio.Track, List(U8) -> Engine.Command
-control = |track, payload| EngineHost.service_command({ kind: 343, payload, handles: [track.handle] })
+control : Audio.Track, List(U8) -> Effect.Command
+control = |track, payload| Effect.service_command({ kind: 343, payload, handles: [track.handle] })
 
 device_id : Audio.Output -> Str
 device_id = |output| match output {

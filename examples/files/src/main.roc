@@ -3,21 +3,23 @@ app [grants, main] { logic: "../logic/main.roc", pf: platform "../../../platform
 import FilesStyle
 import logic.Inspector
 import pf.Dashboard
-import pf.Engine exposing [Elem, File, HandlerOf, Signal]
-import pf.Files
+import pf.Effect
+import pf.Files exposing [File]
 import pf.Format
 import pf.Grants
 import pf.Print
+import pf.Program
+import pf.Signals as Engine exposing [Elem, HandlerOf, Signal]
+import pf.SignalsUi as Ui
 import pf.SingleInstance
-import pf.Ui
 
-main : Engine.Program(_)
+main : Program.Program(_)
 main = Engine.program_store(
 	{ launch_files: AcceptLaunchFiles },
 	|boot| store_with_boot(boot).sending([
 		cells.preview_focus.sent_by(
 			Engine.on_post(
-				|_| [Engine.command(Focus("comparison-divider"))],
+				|_| [Effect.command(Focus("comparison-divider"))],
 				Engine.react(|_, _| []),
 			),
 		),
@@ -76,7 +78,7 @@ store_with_boot = |boot| {
 		Ok(first) => {
 			notice = if (refused > 0) { text: "${refused.to_str()} launch files could not be opened.", severity: Warning } else no_notice
 			(
-				Ui.Selection.Selected("1"),
+				Selected("1"),
 				Inspector.update(Inspector.idle, Choose(first.name(), first.size())),
 				Set.empty().insert(group_key(file_type(first))),
 				notice,
@@ -85,7 +87,7 @@ store_with_boot = |boot| {
 		Err(_) => {
 			notice = if (refused > 0) { text: "${refused.to_str()} launch files could not be opened.", severity: Warning } else no_notice
 			display = if (refused > 0) Inspector.update(Inspector.idle, Refused) else Inspector.idle
-			(Ui.Selection.NoSelection, display, Set.empty(), notice)
+			(NoSelection, display, Set.empty(), notice)
 		}
 	}
 	Engine.store(
@@ -106,7 +108,7 @@ store_with_boot = |boot| {
 			detail: Engine.cell("preview"),
 			grouped: Engine.cell(Bool.False),
 			tree_columns: Engine.cell(Bool.False),
-			group_selection: Engine.cell(Ui.Selection.NoSelection),
+			group_selection: Engine.cell(NoSelection),
 			expanded: Engine.cell(initial_expanded),
 			folder: Engine.cell(no_folder),
 			reading_folder: Engine.cell(Bool.False),
@@ -123,7 +125,7 @@ store = Engine.store(
 	{
 		queue: Engine.table(Engine.Table.empty({})),
 		next_key: Engine.cell(1.U64),
-		selected: Engine.cell(Ui.Selection.NoSelection),
+		selected: Engine.cell(NoSelection),
 		display: Engine.cell(Inspector.idle),
 		copy_status: Engine.cell(""),
 		preview_bytes: Engine.cell(NoPreview),
@@ -136,7 +138,7 @@ store = Engine.store(
 		detail: Engine.cell("preview"),
 		grouped: Engine.cell(Bool.False),
 		tree_columns: Engine.cell(Bool.False),
-		group_selection: Engine.cell(Ui.Selection.NoSelection),
+		group_selection: Engine.cell(NoSelection),
 		expanded: Engine.cell(Set.empty()),
 		folder: Engine.cell(no_folder),
 		reading_folder: Engine.cell(Bool.False),
@@ -801,7 +803,7 @@ is_photo = |selection| match selection {
 	Selected(file) => ["png", "jpeg", "jpg", "bmp"].contains(Inspector.extension(file.name()))
 }
 
-photo_requests : Selection -> List(Engine.Ask(Ui.Raster, Ui.RasterError))
+photo_requests : Selection -> List(Effect.Ask(Ui.Raster, Ui.RasterError))
 photo_requests = |selection| match selection {
 	Selected(file) if is_photo(selection) => [Ui.decode_image(file)]
 	_ => []
@@ -1183,7 +1185,7 @@ select = |queue, selection| {
 	[cells.selected.set(selection), cells.preview_bytes.set(NoPreview), cells.photo.set(Waiting), cells.copy_status.set(""), change(action)]
 }
 
-receive : U64, Engine.Received -> List(Engine.Write(_))
+receive : U64, Files.Received -> List(Engine.Write(_))
 receive = |base, { files, refused }| {
 	if files.is_empty() and refused == 0 {
 		[]
@@ -1271,7 +1273,7 @@ set_queue = |base, files, empty_action| {
 	}
 }
 
-read_outcome : Try(List(U8), Engine.FileError) -> Inspector.ReadOutcome
+read_outcome : Try(List(U8), _) -> Inspector.ReadOutcome
 read_outcome = |result| match result {
 	Ok(bytes) => Bytes(bytes)
 	Err(err) => Failed(Str.inspect(err))
@@ -1300,4 +1302,4 @@ empty_queue = |action| [
 
 expect extension_badge("inspection.png") == "PNG" and extension_badge(".profile") == ""
 expect Format.bytes(72, {}) == "72 B"
-expect Engine.mounts(main) > 0
+expect Program.mounts(main) > 0

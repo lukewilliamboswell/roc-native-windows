@@ -2,13 +2,14 @@ app [grants, main] { logic: "../logic/main.roc", pf: platform "../../../platform
 
 import Screen
 import logic.VtGrid
-import pf.Advanced exposing [Wire]
 import pf.Canvas
 import pf.Clipboard
-import pf.Engine exposing [Elem, Signal]
 import pf.Grants
+import pf.Program
 import pf.Pty
-import pf.Ui
+import pf.Signals as Engine exposing [Elem, Signal]
+import pf.SignalsUi as Ui
+import pf.Wire
 import pf.Worker
 
 grants = Grants.use([
@@ -18,7 +19,7 @@ grants = Grants.use([
 	Grants.clipboard_read,
 ])
 
-main : Engine.Program(_)
+main : Program.Program(_)
 main = Engine.program_store({}, |_| store, |_| view()).with_workers([
 	launch.registration(),
 	output.registration(),
@@ -424,7 +425,7 @@ sidebar = |workspace| {
 						],
 					),
 				},
-				Ui.options([PowerShell, CommandPrompt, Wsl].map(|profile| Ui.Choice.{ key: profile_name(profile), label: profile_name(profile) })),
+				Ui.options([PowerShell, CommandPrompt, Wsl].map(|profile| { key: profile_name(profile), label: profile_name(profile) })),
 			),
 			Ui.button(
 				"New tab",

@@ -6,7 +6,7 @@ builds the host and stages its link inputs.
 ```powershell
 blueprint run bundle
 cd tests/native-input
-roc ../../cli/windows.roc -- test
+roc ../../cli/main.roc -- test
 ```
 
 On macOS or Linux, use `test --check` to check Roc source and spec syntax.

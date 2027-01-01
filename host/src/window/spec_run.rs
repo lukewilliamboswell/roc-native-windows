@@ -6,7 +6,10 @@ use crate::capture::{self, Recorder};
 use crate::civil::{Kind as CivilKind, Value as CivilValue};
 use crate::controls::progress::Progress;
 use crate::effects::SpecOptions;
-use crate::spec::plan::{Locator, MAX_PLAN_BYTES, Mode, PROTOCOL, Plan, Step, valid_file_name};
+use crate::spec::plan::{
+    Locator, MAX_PLAN_BYTES, Mode, PROTOCOL, Plan, SizesSpec, SpecRuleDef, Step,
+    format_growth_expectation, valid_file_name,
+};
 use crate::surface_input::Phase;
 use crate::surfaces::{OwnedWindow, SurfaceRegistry};
 use crate::wire::{Key, Kind};
@@ -39,7 +42,13 @@ pub(super) fn run(window: OwnedWindow, plan_path: &Path) -> Result<()> {
     let workspace = plan_path
         .parent()
         .ok_or("spec plan needs a parent directory")?;
-    let (options, size, io) = read_setup(&plan, workspace, &output)?;
+    let SetupConfig {
+        options,
+        size,
+        io,
+        spec_source,
+        rules,
+    } = read_setup(&plan, workspace, &output)?;
     crate::spec::io::install(io)?;
     let failure_picture =
         std::env::var("ROC_WINDOWS_SPEC_FAILURE_SCREENSHOT").is_ok_and(|value| value == "1");
@@ -54,11 +63,29 @@ pub(super) fn run(window: OwnedWindow, plan_path: &Path) -> Result<()> {
         }
     };
     let mut capture = Capture::new(&recording, &plan.mode, output)?;
-    capture.ledger.spec = std::env::var("ROC_WINDOWS_SPEC_FILE")
-        .ok()
-        .filter(|file| !file.is_empty())
+    if crate::observe::on() {
+        for rule in &rules {
+            crate::observe::emit(crate::observe::Record::SpecRule(crate::observe::SpecRule {
+                rule: rule.rule.clone(),
+                place: rule.place.clone(),
+                measure: rule.measure.clone(),
+                most_bits: rule.most.to_bits(),
+                fix: rule.fix.clone(),
+            }));
+        }
+    }
+    capture.ledger.spec = spec_source
+        .as_ref()
+        .map(|(file, _)| file.clone())
+        .or_else(|| {
+            std::env::var("ROC_WINDOWS_SPEC_FILE")
+                .ok()
+                .filter(|file| !file.is_empty())
+        })
         .unwrap_or_else(|| plan.name.to_owned());
-    capture.ledger.test = plan.name.to_owned();
+    capture.ledger.test = spec_source
+        .map(|(_, test)| test)
+        .unwrap_or_else(|| plan.name.to_owned());
     hide_initial_scrollbar(window.0);
     size_window(window.0, size)?;
     mount(window, Some(options))?;
@@ -93,12 +120,13 @@ pub(super) fn run(window: OwnedWindow, plan_path: &Path) -> Result<()> {
         // await-work right after another step extends that step, so the
         // reading covers the input and all the work it started, however
         // worker timing splits it between the two steps.
+        let is_expectation = matches!(step.command, "expect-work" | "expect-growth");
         let extends = step.command == "await-work" && measuring;
-        if step.command != "expect-work" && !extends {
+        if !is_expectation && !extends {
             crate::work::mark();
             capture.ledger.mark(step);
         }
-        measuring = step.command != "expect-work";
+        measuring = !is_expectation;
         let result = perform(&mut windows, step, &mut capture, started)
             .and_then(|()| pump(&mut windows, &mut capture, started))
             .and_then(|()| crate::spec::io::check_failure())
@@ -151,11 +179,15 @@ fn read_path(var: &str) -> Result<PathBuf> {
         .ok_or_else(|| format!("{var} must be an absolute path"))
 }
 
-fn read_setup(
-    plan: &Plan<'_>,
-    workspace: &Path,
-    output: &Path,
-) -> Result<(SpecOptions, (i32, i32), crate::spec::io::SpecIo)> {
+struct SetupConfig {
+    options: SpecOptions,
+    size: (i32, i32),
+    io: crate::spec::io::SpecIo,
+    spec_source: Option<(String, String)>,
+    rules: Vec<SpecRuleDef>,
+}
+
+fn read_setup(plan: &Plan<'_>, workspace: &Path, output: &Path) -> Result<SetupConfig> {
     let demo = plan.mode == Mode::Demo;
     let mut io = crate::spec::io::SpecIo::new(crate::spec::io::recording_requested());
     io.allow_recording(crate::spec::io::recording_allowed_hosts());
@@ -176,6 +208,8 @@ fn read_setup(
         launch_files: Vec::new(),
     };
     let mut size = (640, 520);
+    let mut spec_source: Option<(String, String)> = None;
+    let mut rules: Vec<SpecRuleDef> = Vec::new();
     for step in plan
         .steps
         .iter()
@@ -188,7 +222,26 @@ fn read_setup(
         {
             continue;
         }
+        if let Some(rule) = SpecRuleDef::from_setup(step.command, &step.args).map_err(parse)? {
+            rules.push(rule);
+            continue;
+        }
         match (step.command, step.args.as_slice()) {
+            ("setup-spec-source", [file, test_name]) => {
+                spec_source = Some(((*file).to_owned(), (*test_name).to_owned()));
+            }
+            ("setup-size", [key, value]) => {
+                if key.is_empty() || value.parse::<u64>().is_err() {
+                    return Err(step.problem("setup-size expects a key and numeric size"));
+                }
+                options.local.push(((*key).into(), (*value).into()));
+            }
+            ("setup-sizes", args) => {
+                let parsed = SizesSpec::parse(args).map_err(parse)?;
+                options
+                    .local
+                    .push((parsed.key.into(), parsed.small.to_string()));
+            }
             ("setup-initial-time", [value]) => {
                 options.initial_time = number(value).map_err(parse)?
             }
@@ -249,7 +302,13 @@ fn read_setup(
             _ => return Err(step.problem("unknown setup or invalid arguments")),
         }
     }
-    Ok((options, size, io))
+    Ok(SetupConfig {
+        options,
+        size,
+        io,
+        spec_source,
+        rules,
+    })
 }
 
 /// A new WS_VSCROLL window shows its scrollbar until a range is set. Give
@@ -664,6 +723,23 @@ fn perform(
                 capture.ledger.record(&work, triples, checked.is_ok());
             }
             checked
+        }
+        ("expect-growth", args) => {
+            pump(windows, capture, started)?;
+            let begin = Instant::now();
+            while !windows.exited
+                && !with_app(|app| Ok(app.rasters.ready() && app.buffers.ready()))?
+                && begin.elapsed() < WORK_LIMIT
+            {
+                settle();
+                pump(windows, capture, started)?;
+            }
+            let expectation = format_growth_expectation(args)?;
+            let work = crate::work::since_mark();
+            if crate::observe::on() {
+                capture.ledger.record(&work, &[expectation.as_str()], true);
+            }
+            Ok(())
         }
         ("screenshot", [stem]) => {
             capture.screenshot(windows.default.ok_or("no live window to capture")?, stem)
@@ -2839,7 +2915,9 @@ mod tests {
         .join("\0");
         plan_text.push('\0');
         let plan = Plan::read(&plan_text).unwrap();
-        let (options, _, _) = read_setup(&plan, Path::new("."), Path::new(".")).unwrap();
+        let options = read_setup(&plan, Path::new("."), Path::new("."))
+            .unwrap()
+            .options;
         assert_eq!(options.machine_id.as_deref(), Some("spec-machine-b"));
 
         let mut empty_text = [

@@ -1,9 +1,10 @@
 import FixedPoint
-import Engine exposing [Elem, HandlerOf, Signal]
 import FluentControls
 import FluentOverlays
 import FormsValidation
 import Primitive
+import Program
+import Signals exposing [Elem, HandlerOf, Signal]
 import System
 
 ## Platform-private typed numeric input (`number_box`), exact fixed-point
@@ -153,9 +154,9 @@ FormsNumber := [].{
 		label_visibility : FluentControls.LabelVisibility ?? Visible,
 		kind : NumberKind ?? Int,
 		format : NumberFormat ?? Grouped,
-		locale : Signal(ctx, LocaleNumberSpec) ?? Engine.const(LocaleNumberSpec.en_us),
-		min : Signal(ctx, NumberSelection) ?? Engine.const(NoNumber),
-		max : Signal(ctx, NumberSelection) ?? Engine.const(NoNumber),
+		locale : Signal(ctx, LocaleNumberSpec) ?? Signals.const(LocaleNumberSpec.en_us),
+		min : Signal(ctx, NumberSelection) ?? Signals.const(NoNumber),
+		max : Signal(ctx, NumberSelection) ?? Signals.const(NoNumber),
 		small_change : NumberValue ?? IntVal(1),
 		large_change : NumberValue ?? IntVal(10),
 		clamp_policy : ClampPolicy ?? Clamp,
@@ -165,10 +166,10 @@ FormsNumber := [].{
 		select_on_focus : Bool ?? Bool.True,
 		step_on_wheel : Bool ?? Bool.True,
 		placeholder : Str ?? "",
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
 		read_only : Bool ?? Bool.False,
 		required : Bool ?? Bool.False,
-		feedback : Signal(ctx, FluentControls.Feedback) ?? Engine.const(Clear),
+		feedback : Signal(ctx, FluentControls.Feedback) ?? Signals.const(Clear),
 		width : FluentControls.SizeSpec ?? Fill,
 		reference : Str ?? "",
 		a11y_labelled_by : Str ?? "",
@@ -415,7 +416,7 @@ FormsNumber := [].{
 	## a11y role, `Up`/`Down`/`PageUp`/`PageDown` and focused wheel stepping,
 	## optional `Inline`/`Compact` spin buttons, and arithmetic expression commit.
 	number_box : Signal(ctx, NumberSelection), NumberBoxProps(ctx) -> Elem(ctx)
-	number_box = |value, props| Engine.state(
+	number_box = |value, props| Signals.state(
 		initial_number_local,
 		|local| {
 			value_l = value.lift()
@@ -435,16 +436,16 @@ FormsNumber := [].{
 				min: min_l,
 				max: max_l,
 				enabled: enabled_l,
-			}.Engine.Signal
+			}.Signals.Signal
 
-			display = { state, value: value_l, locale: locale_l }.Engine.Signal.map(
+			display = { state, value: value_l, locale: locale_l }.Signals.Signal.map(
 				|{ state: s, value: cur, locale }| match active_number_draft(s, cur) {
 					Dirty(text) => text
 					Clean => FormsNumber.format_number_selection(cur, props.format, locale)
 				},
 			)
-			draft_err = { state, value: value_l }.Engine.Signal.map(|{ state: s, value: cur }| active_number_error(s, cur))
-			effective_feedback = { draft_err, feedback: feedback_l }.Engine.Signal.map(
+			draft_err = { state, value: value_l }.Signals.Signal.map(|{ state: s, value: cur }| active_number_error(s, cur))
+			effective_feedback = { draft_err, feedback: feedback_l }.Signals.Signal.map(
 				|{ draft_err: derr, feedback }| match derr {
 					Invalid(e) => Invalid(FormsNumber.number_error_message(e))
 					Valid => feedback
@@ -596,7 +597,7 @@ FormsNumber := [].{
 						capture_pointer: CaptureOnPress,
 						on_click: OnClick(on_press),
 					},
-					extra_attrs: [Engine.attr_presence("cursor", enabled_l.map(|en| if (en) Present("pointer") else Absent))],
+					extra_attrs: [Signals.attr_presence("cursor", enabled_l.map(|en| if (en) Present("pointer") else Absent))],
 				},
 				[
 					Primitive.static_text_literal(
@@ -630,9 +631,9 @@ FormsNumber := [].{
 			compact_flyout = match props.spin_buttons {
 				Compact => FluentOverlays.hosted_flyout(
 					{
-						open: { s: state, en: enabled_l }.Engine.Signal.map(|{ s, en }| s.focused and en and !props.read_only),
+						open: { s: state, en: enabled_l }.Signals.Signal.map(|{ s, en }| s.focused and en and !props.read_only),
 						on_dismiss: local.update(|s| { ..s, focused: Bool.False }),
-						label: Engine.const("Step value"),
+						label: Signals.const("Step value"),
 						placement: RightStart,
 						pad: Primitive.edges_all(4.0),
 						min_w: Px(36.0),
@@ -651,17 +652,17 @@ FormsNumber := [].{
 			}
 
 			has_visible_label = match props.label_visibility {
-				AccessibleOnly => Engine.const(Bool.False)
+				AccessibleOnly => Signals.const(Bool.False)
 				Visible => label_l.map(|l| !l.is_empty())
 			}
 			label_id = label_l.map(|l| FluentControls.text_field_a11y_id(l, "num-label"))
 			fb_id = label_l.map(|l| FluentControls.text_field_a11y_id(l, "num-feedback"))
 			labelled_by = if !props.a11y_labelled_by.is_empty() {
-				Engine.const(Present(props.a11y_labelled_by))
+				Signals.const(Present(props.a11y_labelled_by))
 			} else {
-				{ label: label_l, label_id }.Engine.Signal.map(|{ label: name, label_id: lid }| if (name.is_empty()) Absent else Present(lid))
+				{ label: label_l, label_id }.Signals.Signal.map(|{ label: name, label_id: lid }| if (name.is_empty()) Absent else Present(lid))
 			}
-			described_by = { has_fb, fb_id }.Engine.Signal.map(
+			described_by = { has_fb, fb_id }.Signals.Signal.map(
 				|{ has_fb: active, fb_id: fid }|
 					if !props.a11y_described_by.is_empty() and active {
 						Present("${props.a11y_described_by} ${fid}")
@@ -675,10 +676,10 @@ FormsNumber := [].{
 			)
 			blur_attrs = match props.on_blur {
 				NoHandler => []
-				Handle(h) => [Engine.on("blur", h.lift().from_payload_by(Engine.const({}), |_, _| {}))]
+				Handle(h) => [Signals.on("blur", h.lift().from_payload_by(Signals.const({}), |_, _| {}))]
 			}
 
-			field_ctx = { focused: state.map(|s| s.focused), enabled: enabled_l, feedback: effective_feedback }.Engine.Signal
+			field_ctx = { focused: state.map(|s| s.focused), enabled: enabled_l, feedback: effective_feedback }.Signals.Signal
 			box_border = field_ctx.map(
 				|{ focused: f, enabled, feedback }|
 					if !enabled {
@@ -728,17 +729,17 @@ FormsNumber := [].{
 			Primitive.static_box(
 				{
 					layout: FluentControls.control_width_layout(props.width),
-					extra_attrs: [Engine.attr("spec-kind", "number-box")],
+					extra_attrs: [Signals.attr("spec-kind", "number-box")],
 				},
 				[
-					Engine.when(
+					Signals.when(
 						has_visible_label,
 						|| Primitive.static_text(
 							label_l,
 							{
 								layout: { layout_margin: Primitive.Edges.{ bottom: 4.0 } },
 								style: { text_style: "body", text_tone: "primary", disabled_color: "@text.disabled", wrap: Wrap },
-								extra_attrs: [Engine.attr_s("a11y-id", label_id)],
+								extra_attrs: [Signals.attr_s("a11y-id", label_id)],
 							},
 						),
 						|| Primitive.static_box({ layout: { w: Px(0.0), h: Px(0.0) } }, []),
@@ -754,7 +755,7 @@ FormsNumber := [].{
 								radius: 4.0,
 								clip: Bool.True,
 							},
-							extra_attrs: [Engine.attr_s("border-color", box_border)],
+							extra_attrs: [Signals.attr_s("border-color", box_border)],
 						},
 						[
 							Primitive.static_box(
@@ -792,15 +793,15 @@ FormsNumber := [].{
 										on_wheel,
 										reference: props.reference,
 										extra_attrs: [
-											Engine.attr_presence("a11y-name", label_l.map(|l| if (l.is_empty()) Absent else Present(l))),
-											Engine.attr_presence("a11y-disabled", enabled_l.map(|en| if (en) Absent else Present("true"))),
-											Engine.attr_presence("a11y-invalid", is_invalid.map(|bad| if (bad) Present("true") else Absent)),
-											Engine.attr_presence("a11y-labelled-by", labelled_by),
-											Engine.attr_presence("a11y-described-by", described_by),
-											Engine.attr_presence("a11y-value-now", val_now_attr),
-											Engine.attr_presence("a11y-value-min", val_min_attr),
-											Engine.attr_presence("a11y-value-max", val_max_attr),
-											Engine.attr_s("a11y-value-text", display),
+											Signals.attr_presence("a11y-name", label_l.map(|l| if (l.is_empty()) Absent else Present(l))),
+											Signals.attr_presence("a11y-disabled", enabled_l.map(|en| if (en) Absent else Present("true"))),
+											Signals.attr_presence("a11y-invalid", is_invalid.map(|bad| if (bad) Present("true") else Absent)),
+											Signals.attr_presence("a11y-labelled-by", labelled_by),
+											Signals.attr_presence("a11y-described-by", described_by),
+											Signals.attr_presence("a11y-value-now", val_now_attr),
+											Signals.attr_presence("a11y-value-min", val_min_attr),
+											Signals.attr_presence("a11y-value-max", val_max_attr),
+											Signals.attr_s("a11y-value-text", display),
 										].concat(blur_attrs),
 									}),
 									inline_steppers,
@@ -810,8 +811,8 @@ FormsNumber := [].{
 								{
 									layout: { pos: Absolute, inset: Primitive.Insets.{ bottom: Px(0.0), left: Px(0.0), right: Px(0.0) } },
 									extra_attrs: [
-										Engine.attr_s("layout-h", bottom_h),
-										Engine.attr_s("fill", bottom_fill),
+										Signals.attr_s("layout-h", bottom_h),
+										Signals.attr_s("fill", bottom_fill),
 									],
 								},
 								[],
@@ -819,7 +820,7 @@ FormsNumber := [].{
 						],
 					),
 					compact_flyout,
-					Engine.when(
+					Signals.when(
 						has_fb,
 						|| Primitive.static_text(
 							fb_msg,
@@ -827,10 +828,10 @@ FormsNumber := [].{
 								layout: { layout_margin: Primitive.Edges.{ top: 4.0 } },
 								style: { text_style: "caption", align: Start, wrap: Wrap },
 								extra_attrs: [
-									Engine.attr_s("color", effective_feedback.map(|fb| FluentControls.feedback_color_token(fb))),
-									Engine.attr_s("a11y-role", effective_feedback.map(|fb| Primitive.encode_role(FluentControls.feedback_a11y_role(fb)))),
-									Engine.attr_s("a11y-live", effective_feedback.map(|fb| Primitive.encode_live(FluentControls.feedback_a11y_live(fb)))),
-									Engine.attr_s("a11y-id", fb_id),
+									Signals.attr_s("color", effective_feedback.map(|fb| FluentControls.feedback_color_token(fb))),
+									Signals.attr_s("a11y-role", effective_feedback.map(|fb| Primitive.encode_role(FluentControls.feedback_a11y_role(fb)))),
+									Signals.attr_s("a11y-live", effective_feedback.map(|fb| Primitive.encode_live(FluentControls.feedback_a11y_live(fb)))),
+									Signals.attr_s("a11y-id", fb_id),
 								],
 							},
 						),
@@ -1486,14 +1487,14 @@ expect {
 	clamped = FormsNumber.step_number(Number(IntVal(10)), IntVal(1), 1, Int, lo, hi, Clamp)
 	wrapped = FormsNumber.step_number(Number(IntVal(10)), IntVal(1), 1, Int, lo, hi, Wrap)
 	rejected = FormsNumber.step_number(Number(IntVal(0)), IntVal(1), -1, Int, lo, hi, RejectOutOfRange)
-	bytes = Engine.mounts(
-		Engine.program(
-			|| Engine.state(
+	bytes = Program.mounts(
+		Signals.program(
+			|| Signals.state(
 				Number(DecVal(FormsNumber.Decimal.{ unscaled: 12500, scale: 2 })),
 				|local| FormsNumber.number_box(
 					local.signal(),
 					{
-						label: Engine.const("Unit Price"),
+						label: Signals.const("Unit Price"),
 						kind: Decimal({ scale: 2, rounding: HalfEven }),
 						format: Currency({}),
 						accepts_expression: Bool.True,
@@ -1511,9 +1512,9 @@ expect {
 
 ## Narrow `number_box` with `Inline`, `Compact`, and `Hidden` spin buttons mounts cleanly.
 expect {
-	bytes = Engine.mounts(
-		Engine.program(
-			|| Engine.state(
+	bytes = Program.mounts(
+		Signals.program(
+			|| Signals.state(
 				Number(IntVal(42)),
 				|local| Primitive.static_box(
 					{ layout: { dir: Row, gap: 8.0, w: Px(240.0) } },
@@ -1521,7 +1522,7 @@ expect {
 						FormsNumber.number_box(
 							local.signal(),
 							{
-								label: Engine.const("Inline narrow"),
+								label: Signals.const("Inline narrow"),
 								spin_buttons: Inline,
 								width: Fixed(80),
 								on_change: local.set_value(|_, v| v),
@@ -1530,7 +1531,7 @@ expect {
 						FormsNumber.number_box(
 							local.signal(),
 							{
-								label: Engine.const("Compact stepper"),
+								label: Signals.const("Compact stepper"),
 								spin_buttons: Compact,
 								width: Fixed(72),
 								on_change: local.set_value(|_, v| v),

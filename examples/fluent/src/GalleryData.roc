@@ -1,8 +1,9 @@
 import pf.Charts
 import pf.Dashboard
+import pf.FluentDataGrid
 import pf.Format
 import pf.Forms
-import pf.Ui
+import pf.SignalsUi as Ui
 
 ## Pure data, curated Fluent 2 palettes, category metadata, search filtering,
 ## collection sorting, drag-reorder helpers, command palette entries, chart
@@ -737,7 +738,7 @@ GalleryData := [].{
 		}
 	}
 
-	apply_metric_edit : MetricRow, Ui.CellEdit -> MetricRow
+	apply_metric_edit : MetricRow, { draft : Str } -> MetricRow
 	apply_metric_edit = |row, edit| match parse_score(edit.draft) {
 		Ok(score) => { ..row, score, feedback: Clear }
 		Err(EmptyDraft) => { ..row, feedback: Invalid("Enter a score from 0 to 100") }
@@ -746,7 +747,7 @@ GalleryData := [].{
 	}
 
 	## Numeric sort key for Engine.QueryPlan supporting Asc/Desc on Component, Category, and Score.
-	metric_sort_key : MetricRow, Ui.MultiSort -> I64
+	metric_sort_key : MetricRow, FluentDataGrid.MultiSort -> I64
 	metric_sort_key = |row, terms| match terms.first() {
 		Ok({ column: "score", direction: Asc }) => row.score.to_i64()
 		Ok({ column: "score", direction: Desc }) => 0 - row.score.to_i64()

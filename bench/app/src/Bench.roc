@@ -1,9 +1,10 @@
+import pf.App
 import pf.Canvas
 import pf.Charts
-import pf.Engine
 import pf.Format
 import pf.GeoMap
-import pf.Ui
+import pf.Signals as Engine
+import pf.SignalsUi as Ui
 
 ## The benchmark's configuration and the pure edits its commands make.
 ##
@@ -160,8 +161,8 @@ Bench := [].{
 		{ scenario, size: requested.max(1).min(limit(scenario)) }
 	}
 
-	from_boot : Engine.Boot -> Config
-	from_boot = |boot| parse(Engine.boot_storage(boot, scenario_key), Engine.boot_storage(boot, size_key))
+	from_boot : App.Boot -> Config
+	from_boot = |boot| parse(App.boot_storage(boot, scenario_key), App.boot_storage(boot, size_key))
 
 	name : Scenario -> Str
 	name = |scenario| names.find_first(|(_, value)| value == scenario).map_ok(|(known, _)| known) ?? "breadth"

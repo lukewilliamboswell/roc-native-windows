@@ -679,7 +679,7 @@ then run this command.
 
 [source,powershell]
 ----
-roc ../../cli/windows.roc -- record-fixtures tests/specs/everything.scm
+roc ../../cli/main.roc -- record-fixtures tests/specs/everything.scm
 ----
 
 Only the named programs run and only the named endpoints are reached. Any

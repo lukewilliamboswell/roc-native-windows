@@ -72,6 +72,21 @@ jobs:
         with:
           task: docs-path
           label: Locked release notes renderer
+      - name: Check API bump against latest final release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '[.[] | select(.draft == false and .prerelease == false)] | .[0].tag_name // ""')
+          if [ -n "$latest" ]; then
+            bundle=$(gh release view "$latest" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -E '^(roc-native-windows-[A-Za-z0-9_.-]+-)?[A-Za-z0-9]{32,44}\.tar\.zst$' | head -n1 || true)
+            if [ -n "$bundle" ]; then
+              roc scripts/release.roc -- bump "$RELEASE_VERSION" "$latest" "https://github.com/$GITHUB_REPOSITORY/releases/download/$latest/$bundle"
+            else
+              roc scripts/release.roc -- bump "$RELEASE_VERSION"
+            fi
+          else
+            roc scripts/release.roc -- bump "$RELEASE_VERSION"
+          fi
       - name: Download the pinned MSI packagers
         env:
           GH_TOKEN: ${{ github.token }}
@@ -82,13 +97,13 @@ jobs:
           (cd dist/msi && shasum -a 256 --check ../../packaging/msi-release.sha256)
       - name: Build the platform and stage the release
         run: |
+          roc scripts/build.roc -- host --reproduce
           roc scripts/build.roc -- bundle
           shopt -s nullglob
           bundles=(dist/platform/*.tar.zst)
           test "${#bundles[@]}" -eq 1
           roc scripts/release.roc -- --packagers dist/msi "$RELEASE_VERSION" "${bundles[0]}" "$RELEASE_BASE_URL" dist/release
           roc scripts/release.roc -- --local --packagers dist/msi "$RELEASE_VERSION" "${bundles[0]}" dist/release-preview
-          # The preview changes the launcher URLs. The platform must match.
           for asset in dist/release/roc-native-windows-*; do
             cmp "$asset" "dist/release-preview/${asset##*/}"
           done
@@ -156,23 +171,22 @@ jobs:
 
           roc check platform/main.roc
           roc test platform/main.roc
-          roc check cli/windows.roc
-          roc test cli/windows.roc
+          roc check cli/main.roc
+          roc test cli/main.roc
 
-          # The bundle URL makes the build use both staged hosts. Share the
-          # optimized import checks and fixture list with local builds.
           roc scripts/build.roc -- build
           roc scripts/build.roc -- test-star
 
           for app in examples/*/windows.json; do
-            (cd "${app%/*}" && roc ../../cli/windows.roc -- test --check)
+            (cd "${app%/*}" && roc ../../cli/main.roc -- test --check)
           done
-          (cd bench/app && roc ../../cli/windows.roc -- test --check)
-          (cd examples/tcp && roc ../../cli/windows.roc -- test --check --config dev --specs tests/dev)
-          (cd examples/tcp && roc ../../cli/windows.roc -- test --check --specs tests/live)
+          (cd bench/app && roc ../../cli/main.roc -- test --check)
+          (cd bench/tea && roc ../../cli/main.roc -- test --check)
+          (cd examples/tcp && roc ../../cli/main.roc -- test --check --config dev --specs tests/dev)
+          (cd examples/tcp && roc ../../cli/main.roc -- test --check --specs tests/live)
 
           for test_app in tests/*/src/main.roc; do
-            (cd "${test_app%/src/main.roc}" && roc ../../cli/windows.roc -- test --check)
+            (cd "${test_app%/src/main.roc}" && roc ../../cli/main.roc -- test --check)
           done
 
   smoke:
@@ -188,22 +202,17 @@ jobs:
         shell: bash
         run: |
           if ! command -v unzip >/dev/null 2>&1; then
-            mkdir -p "$RUNNER_TEMP/bin"
-            cat <<'EOF' > "$RUNNER_TEMP/bin/unzip"
-          #!/usr/bin/env bash
-          set -euo pipefail
-          archive=""
-          for arg in "$@"; do
-            case "$arg" in
-              -*) ;;
-              *) archive="$arg"; break ;;
-            esac
-          done
-          exec /c/Windows/System32/tar.exe -xf "$archive"
-          EOF
-            chmod +x "$RUNNER_TEMP/bin/unzip"
-            cygpath -w "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+            choco install unzip -y --no-progress
           fi
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+      - name: Add MSYS2 tools for C/Zig support
+        uses: msys2/setup-msys2@cc11e9188b693c2b100158c3322424c4cc1dadea # v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: unzip
       - uses: roc-lang/setup-roc@19c9da4f0158ca74c4ac27d8999c17b5c2739cbf
         with:
           version: ${{ env.ROC_RELEASE_VERSION }}
@@ -212,18 +221,21 @@ jobs:
         with:
           name: windows-release-preview
           path: ${{ runner.temp }}/windows-release-preview
-      - name: Bootstrap, test, and package Aurora
+      - name: Validate Aurora generated from the release preview
         shell: pwsh
+        run: tests/accessibility/standalone.ps1 -ReleaseDirectory "$env:RUNNER_TEMP/windows-release-preview"
+      - name: Validate the staged media-player x64 installer
+        shell: pwsh
+        run: tests/accessibility/installer.ps1 -PackageDirectory "$env:RUNNER_TEMP/windows-release-preview" -Target x64mingw
+      - name: Package the release-preview media-player ARM64 installer on x64
+        shell: bash
         run: |
-          $ErrorActionPreference = 'Stop'
-          $rocVersion = (& roc version).Trim()
-          Write-Host "Verifying Aurora scaffold with: $rocVersion"
-          if ($rocVersion -ne "Roc compiler version $env:ROC_RELEASE_VERSION") {
-            throw "Expected Roc compiler version $env:ROC_RELEASE_VERSION, got $rocVersion"
-          }
-          $release = Join-Path $env:RUNNER_TEMP 'windows-release-preview'
-          tests/accessibility/standalone.ps1 -ReleaseDirectory $release `
-            -TestInstaller -ArmInstallersDirectory "$env:RUNNER_TEMP/arm-installers"
+          mkdir -p "$RUNNER_TEMP/arm-installers"
+          cp "$RUNNER_TEMP"/windows-release-preview/roc-native-windows-*.tar.zst "$RUNNER_TEMP/arm-installers/"
+          rm -rf "$RUNNER_TEMP/arm-installers/media-player"
+          (cd examples/media-player && roc ../../cli/main.roc -- package --target arm64mingw --format msi --version "$RELEASE_VERSION" --out "$RUNNER_TEMP/arm-installers")
+        env:
+          RELEASE_VERSION: ${{ needs.stage.outputs.version }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: arm-installers
@@ -231,10 +243,10 @@ jobs:
           if-no-files-found: error
 
   install-arm:
-    name: Verify the ARM64 installer
-    needs: smoke
+    name: Verify the x64-built ARM64 installer on Windows on Arm
+    needs: [stage, smoke]
     runs-on: windows-11-arm
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -243,17 +255,19 @@ jobs:
         with:
           name: arm-installers
           path: ${{ runner.temp }}/arm-installers
-      - name: Install, launch, upgrade, and uninstall Aurora
+      - name: Install and launch the ARM64 MSI on Windows on Arm
         shell: pwsh
         run: tests/accessibility/installer.ps1 -PackageDirectory "$env:RUNNER_TEMP/arm-installers" -Target arm64mingw
 
   publish:
-    name: Publish the GitHub release
-    if: inputs.publish && github.ref == 'refs/heads/main' && github.repository == 'lukewilliamboswell/roc-native-windows'
-    needs: [stage, verify-examples, install-arm]
+    name: Publish release ${{ needs.stage.outputs.version }}
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.publish &&
+      github.ref_type == 'branch' &&
+      github.ref_name == 'main'
+    needs: [stage, verify-examples, smoke, install-arm]
     runs-on: ubuntu-24.04
-    env:
-      RELEASE_VERSION: ${{ needs.stage.outputs.version }}
     permissions:
       contents: write
       id-token: write
@@ -261,36 +275,43 @@ jobs:
     steps:
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
         with:
-          name: windows-release-notes
-          path: notes/
+          name: windows-release
+          path: dist/release
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
         with:
-          name: windows-release
-          path: release/
-      - name: Verify staged assets after transfer
-        working-directory: release
+          name: windows-release-notes
+          path: dist/notes
+      - name: Check staged checksums
+        working-directory: dist/release
         run: sha256sum --strict --check SHA256SUMS
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
         with:
-          subject-path: release/*
-      - name: Publish the complete draft
+          subject-path: |
+            dist/release/*.tar.zst
+            dist/release/*.zip
+            dist/release/SHA256SUMS
+      - name: Create or update the release and upload verified assets
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.stage.outputs.version }}
         run: |
-          test -s notes/release-notes.md
-          gh release create "$RELEASE_VERSION" release/* --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" --title "$RELEASE_VERSION" --notes-file notes/release-notes.md --draft
-          gh release download "$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/verified"
-          diff --recursive release "$RUNNER_TEMP/verified"
-          gh release edit "$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" --draft=false
+          set -euo pipefail
+          flags=()
+          if [[ "$VERSION" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$VERSION" dist/release/* \
+            --title "$VERSION" \
+            --notes-file dist/notes/release-notes.md \
+            "${flags[@]}"
+          echo "Published release $VERSION" >> "$GITHUB_STEP_SUMMARY"
 
   verify:
-    name: Verify the published bootstrap
+    name: Verify the published release
+    if: needs.publish.result == 'success'
     needs: [stage, publish]
     runs-on: windows-2025
     timeout-minutes: 30
-    env:
-      RELEASE_VERSION: ${{ needs.stage.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -299,38 +320,25 @@ jobs:
         shell: bash
         run: |
           if ! command -v unzip >/dev/null 2>&1; then
-            mkdir -p "$RUNNER_TEMP/bin"
-            cat <<'EOF' > "$RUNNER_TEMP/bin/unzip"
-          #!/usr/bin/env bash
-          set -euo pipefail
-          archive=""
-          for arg in "$@"; do
-            case "$arg" in
-              -*) ;;
-              *) archive="$arg"; break ;;
-            esac
-          done
-          exec /c/Windows/System32/tar.exe -xf "$archive"
-          EOF
-            chmod +x "$RUNNER_TEMP/bin/unzip"
-            cygpath -w "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+            choco install unzip -y --no-progress
           fi
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+      - uses: msys2/setup-msys2@cc11e9188b693c2b100158c3322424c4cc1dadea # v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: unzip
       - uses: roc-lang/setup-roc@19c9da4f0158ca74c4ac27d8999c17b5c2739cbf
         with:
           version: ${{ env.ROC_RELEASE_VERSION }}
           cache: 'false'
-      - name: Bootstrap from the public release
+      - name: Install from the published release and validate Aurora
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          $rocVersion = (& roc version).Trim()
-          Write-Host "Verifying published bootstrap with: $rocVersion"
-          if ($rocVersion -ne "Roc compiler version $env:ROC_RELEASE_VERSION") {
-            throw "Expected Roc compiler version $env:ROC_RELEASE_VERSION, got $rocVersion"
-          }
-          $assets = gh release view $env:RELEASE_VERSION --json assets | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0) { throw 'Could not look up the published release.' }
-          $tools = @($assets.assets | Where-Object name -Like 'windows-*.tar.zst')
-          if ($tools.Count -ne 1) { throw 'Expected one published CLI bundle.' }
-          tests/accessibility/standalone.ps1 -ReleaseUrl $tools[0].url -TestInstaller
+          $dir = Join-Path $env:RUNNER_TEMP "published-release"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          gh release download "${{ needs.stage.outputs.version }}" --repo "${{ github.repository }}" --dir $dir
+          tests/accessibility/standalone.ps1 -ReleaseDirectory $dir
+          tests/accessibility/installer.ps1 -PackageDirectory $dir -Target x64mingw

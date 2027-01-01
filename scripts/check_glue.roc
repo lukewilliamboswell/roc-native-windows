@@ -5,6 +5,7 @@ app [main!] {
 }
 
 import cli.Cmd
+import cli.Duration
 import cli.OsStr
 import cli.Path
 import cli.Random
@@ -96,7 +97,7 @@ check! = |roc, spec, update| {
 
 generate! : Str, Str, Str, Bool => Try({}, CheckError)
 generate! = |roc, spec, dir, update| {
-	command = Cmd.new(OsStr.from_str(roc)).args(["glue", spec, dir, "platform/main.roc"].map(OsStr.from_str))
+	command = Cmd.new(OsStr.from_str(roc)).args(["glue", spec, dir, "platform/main.roc"].map(OsStr.from_str)).timeout(Duration.seconds(60))
 	result = command.inherit_stdio().run!() ? |error| InvokeGlueFailed({ roc, detail: Str.inspect(error) })
 	if result.status != Exited(0) {
 		return Err(GlueExited({ roc, status: Str.inspect(result.status) }))

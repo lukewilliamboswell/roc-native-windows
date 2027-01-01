@@ -2,7 +2,7 @@ import engine.EngineHost
 import engine.WireCodec
 import DeviceHost
 import DeviceWire
-import Engine
+import Effect
 import HandleWire
 import ServiceWire
 
@@ -137,8 +137,8 @@ Serial := [].{
 		Ok(Port.({ handle: EngineHost.handle_from_box(DeviceHost.boxed!(token)) }))
 	}
 
-	## Watch arrivals and removals with `Engine.watch_latest`. Each event names a COM port.
-	watch_devices : {} -> Engine.Ask(Change, WatchError)
+	## Watch arrivals and removals with `Signals.watch_latest` or `Tea.sub`. Each event names a COM port.
+	watch_devices : {} -> Effect.Ask(Change, WatchError)
 	watch_devices = |_| DeviceWire.watch(320)
 }
 

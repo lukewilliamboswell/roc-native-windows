@@ -1,10 +1,11 @@
 import engine.EngineHost
 import AdvancedPrimitives
-import Engine exposing [Attr, Elem, HandlerOf, Signal]
 import FluentControls
 import FluentLayout
 import FluentTokens
 import Primitive
+import Program
+import Signals exposing [Attr, Elem, HandlerOf, Signal]
 import SystemFacts
 
 ## Pure-Roc Fluent 2 virtualized collection controls: report-style `list_view`,
@@ -240,9 +241,9 @@ FluentCollections := [].{
 		selection : ListSelectionProps(ctx),
 		on_activate : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
 		on_row_hover : [Ignore, Handle(HandlerOf(ctx, [NoHover, Hovered(Str)]))] ?? Ignore,
-		sort : Signal(ctx, ColumnSort) ?? Engine.const(Unsorted),
+		sort : Signal(ctx, ColumnSort) ?? Signals.const(Unsorted),
 		on_sort : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
 		visible_rows : U32 ?? 8,
 		height : ControlHeight ?? AutoRows,
 		density : Density ?? Standard,
@@ -256,7 +257,7 @@ FluentCollections := [].{
 		selected : Signal(ctx, Selection),
 		on_select : HandlerOf(ctx, Selection),
 		on_toggle : HandlerOf(ctx, TreeExpansion),
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
 		visible_rows : U32 ?? 8,
 		height : ControlHeight ?? AutoRows,
 		density : Density ?? Standard,
@@ -271,9 +272,9 @@ FluentCollections := [].{
 		on_select : HandlerOf(ctx, Selection),
 		on_toggle : HandlerOf(ctx, TreeExpansion),
 		on_activate : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
-		sort : Signal(ctx, ColumnSort) ?? Engine.const(Unsorted),
+		sort : Signal(ctx, ColumnSort) ?? Signals.const(Unsorted),
 		on_sort : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
 		visible_rows : U32 ?? 8,
 		height : ControlHeight ?? AutoRows,
 		density : Density ?? Standard,
@@ -379,26 +380,26 @@ FluentCollections := [].{
 		row_keys_sig = items.map(extract_list_row_keys)
 		spec_selected_sig = match props.selection {
 			SingleSelect({ selected, .. }) =>
-				{ sel: selected, keys: row_keys_sig }.Engine.Signal.map(
+				{ sel: selected, keys: row_keys_sig }.Signals.Signal.map(
 					|{ sel, keys }| match sel {
 						Selected(k) if keys.contains(k) => k
 						_ => ""
 					},
 				)
 			MultiSelect({ selected, .. }) =>
-				{ sel: selected, keys: row_keys_sig }.Engine.Signal.map(
+				{ sel: selected, keys: row_keys_sig }.Signals.Signal.map(
 					|{ sel, keys }| Str.join_with(keys.keep_if(|k| sel.contains(k)), ","),
 				)
 		}
 		clear_attr = match props.selection {
 			SingleSelect({ on_select, .. }) =>
-				Engine.on("spec-select-clear", on_select.from_payload_by(Engine.const({}), |_, _| NoSelection))
+				Signals.on("spec-select-clear", on_select.from_payload_by(Signals.const({}), |_, _| NoSelection))
 			MultiSelect({ on_select, .. }) =>
-				Engine.on("spec-select-clear", on_select.from_payload_by(Engine.const({}), |_, _| Set.empty()))
+				Signals.on("spec-select-clear", on_select.from_payload_by(Signals.const({}), |_, _| Set.empty()))
 		}
 		root_layout = collection_root_layout(props.height)
 
-		viewport = Engine.state(
+		viewport = Signals.state(
 			AdvancedPrimitives.VirtualViewport.init({ initial_count: 48 }),
 			|vp| {
 				items_l = items.lift()
@@ -414,15 +415,15 @@ FluentCollections := [].{
 						[build_column_header_bar(props.columns, tracks, total_min_w, sort_l, props.on_sort, enabled_l)]
 					}
 
-				window_slice = { items: items_l, v: vp.signal() }.Engine.Signal.map(
+				window_slice = { items: items_l, v: vp.signal() }.Signals.Signal.map(
 					|{ items: all_items, v }| {
 						win = v.window()
 						all_items.sublist({ start: win.start, len: win.count })
 					},
 				)
 
-				rows_elem = Engine.each(
-					window_slice.map(|slice| Engine.Rows.distinct(slice, list_item_key)),
+				rows_elem = Signals.each(
+					window_slice.map(|slice| Signals.Rows.distinct(slice, list_item_key)),
 					|row_ref| {
 						item_sig = row_ref.item()
 						is_group_sig = item_sig.map(
@@ -431,15 +432,15 @@ FluentCollections := [].{
 								ListRow(_) => Bool.False
 							},
 						)
-						Engine.element(
+						Signals.element(
 							"prim-box",
 							[
-								Engine.attr("layout-w", "100%"),
-								Engine.attr("layout-min-w", total_min_w.to_str()),
-								Engine.attr("layout-h", row_h.to_str()),
+								Signals.attr("layout-w", "100%"),
+								Signals.attr("layout-min-w", total_min_w.to_str()),
+								Signals.attr("layout-h", row_h.to_str()),
 							],
 							[
-								Engine.when(
+								Signals.when(
 									is_group_sig,
 									|| {
 										g_key = item_sig.map(list_item_key)
@@ -449,32 +450,32 @@ FluentCollections := [].{
 												ListRow(_) => ""
 											},
 										)
-										Engine.element(
+										Signals.element(
 											"prim-box",
 											[
-												Engine.attr("spec-kind", "list-group"),
-												Engine.attr_s("spec-row-key", g_key),
-												Engine.attr("layout-dir", "row"),
-												Engine.attr("layout-align", "center"),
-												Engine.attr("layout-pad", "0,12"),
-												Engine.attr("layout-h", row_h.to_str()),
-												Engine.attr("layout-w", "100%"),
-												Engine.attr("layout-min-w", total_min_w.to_str()),
-												Engine.attr("fill", "@grid.header.bg"),
-												Engine.attr("border-color", "@grid.line"),
-												Engine.attr("border-width", "0,0,1,0"),
-												Engine.attr("a11y-role", "group"),
-												Engine.attr_s("a11y-name", g_label),
+												Signals.attr("spec-kind", "list-group"),
+												Signals.attr_s("spec-row-key", g_key),
+												Signals.attr("layout-dir", "row"),
+												Signals.attr("layout-align", "center"),
+												Signals.attr("layout-pad", "0,12"),
+												Signals.attr("layout-h", row_h.to_str()),
+												Signals.attr("layout-w", "100%"),
+												Signals.attr("layout-min-w", total_min_w.to_str()),
+												Signals.attr("fill", "@grid.header.bg"),
+												Signals.attr("border-color", "@grid.line"),
+												Signals.attr("border-width", "0,0,1,0"),
+												Signals.attr("a11y-role", "group"),
+												Signals.attr_s("a11y-name", g_label),
 											],
 											[
-												Engine.element(
+												Signals.element(
 													"prim-text",
 													[
-														Engine.attr("text-style", "caption-strong"),
-														Engine.attr("color", "@grid.header.text"),
-														Engine.attr("text-wrap", "ellipsis"),
+														Signals.attr("text-style", "caption-strong"),
+														Signals.attr("color", "@grid.header.text"),
+														Signals.attr("text-wrap", "ellipsis"),
 													],
-													[Engine.text_s(g_label)],
+													[Signals.text_s(g_label)],
 												),
 											],
 										)
@@ -493,26 +494,26 @@ FluentCollections := [].{
 										)
 										r_selected = match props.selection {
 											SingleSelect({ selected, .. }) =>
-												{ rk: r_key, sel: selected.lift().lift_row() }.Engine.Signal.map(
+												{ rk: r_key, sel: selected.lift().lift_row() }.Signals.Signal.map(
 													|{ rk, sel }| match sel {
 														Selected(s) => s == rk
 														NoSelection => Bool.False
 													},
 												)
 											MultiSelect({ selected, .. }) =>
-												{ rk: r_key, sel: selected.lift().lift_row() }.Engine.Signal.map(
+												{ rk: r_key, sel: selected.lift().lift_row() }.Signals.Signal.map(
 													|{ rk, sel }| sel.contains(rk),
 												)
 										}
 										make_sel_handler = || match props.selection {
 											SingleSelect({ on_select, .. }) =>
 												on_select.lift().lift_row().from_payload_by(
-													{ rk: r_key, on: enabled_l.lift_row() }.Engine.Signal,
+													{ rk: r_key, on: enabled_l.lift_row() }.Signals.Signal,
 													|{ rk, on }, _| if (on) Selected(rk) else NoSelection,
 												)
 											MultiSelect({ selected, on_select }) =>
 												on_select.lift().lift_row().from_payload_by(
-													{ rk: r_key, cur: selected.lift().lift_row(), on: enabled_l.lift_row() }.Engine.Signal,
+													{ rk: r_key, cur: selected.lift().lift_row(), on: enabled_l.lift_row() }.Signals.Signal,
 													|{ rk, cur, on }, _|
 														if !on {
 															cur
@@ -526,7 +527,7 @@ FluentCollections := [].{
 										r_dblclick_attrs = match props.on_activate {
 											Ignore => []
 											Handle(act) => [
-												Engine.on(
+												Signals.on(
 													"double-click",
 													act.lift().lift_row().from_payload_by(r_key, |rk, _| rk),
 												),
@@ -535,7 +536,7 @@ FluentCollections := [].{
 										r_hover_attrs = match props.on_row_hover {
 											Ignore => []
 											Handle(hov) => [
-												Engine.on(
+												Signals.on(
 													"hover-change",
 													hov.lift().lift_row().from_payload_by(
 														r_key,
@@ -545,25 +546,25 @@ FluentCollections := [].{
 											]
 										}
 										r_cells = build_list_row_cells(props.columns, props.cell_font, item_sig, r_selected, is_table)
-										Engine.element(
+										Signals.element(
 											"prim-box",
 											[
-												Engine.attr("spec-kind", "list-row"),
-												Engine.attr_s("spec-row-key", r_key),
-												Engine.attr("layout-display", "grid"),
-												Engine.attr("layout-grid-tracks", tracks),
-												Engine.attr("layout-h", row_h.to_str()),
-												Engine.attr("layout-w", "100%"),
-												Engine.attr("layout-min-w", total_min_w.to_str()),
-												Engine.attr_s("fill", r_selected.map(|on| if (on) "@grid.row.selected" else "@grid.row.bg")),
-												Engine.attr("hover-fill", "@grid.row.hover"),
-												Engine.attr("cursor", "pointer"),
-												Engine.attr("a11y-role", if (is_table) "row" else "list-item"),
-												Engine.attr_s("a11y-name", r_name),
-												Engine.attr_s("a11y-selected", r_selected.map(bool_word)),
-												Engine.attr("a11y-actions", "select,click"),
-												Engine.on_click(make_sel_handler()),
-												Engine.on("a11y-select", make_sel_handler()),
+												Signals.attr("spec-kind", "list-row"),
+												Signals.attr_s("spec-row-key", r_key),
+												Signals.attr("layout-display", "grid"),
+												Signals.attr("layout-grid-tracks", tracks),
+												Signals.attr("layout-h", row_h.to_str()),
+												Signals.attr("layout-w", "100%"),
+												Signals.attr("layout-min-w", total_min_w.to_str()),
+												Signals.attr_s("fill", r_selected.map(|on| if (on) "@grid.row.selected" else "@grid.row.bg")),
+												Signals.attr("hover-fill", "@grid.row.hover"),
+												Signals.attr("cursor", "pointer"),
+												Signals.attr("a11y-role", if (is_table) "row" else "list-item"),
+												Signals.attr_s("a11y-name", r_name),
+												Signals.attr_s("a11y-selected", r_selected.map(bool_word)),
+												Signals.attr("a11y-actions", "select,click"),
+												Signals.on_click(make_sel_handler()),
+												Signals.on("a11y-select", make_sel_handler()),
 											]
 												.concat(r_dblclick_attrs)
 												.concat(r_hover_attrs),
@@ -579,10 +580,10 @@ FluentCollections := [].{
 				vp_key_attrs = {
 					nav_attr = match props.selection {
 						SingleSelect({ selected, on_select }) =>
-							Engine.on(
+							Signals.on(
 								"key-down",
 								on_select.lift().from_payload_by(
-									{ keys: row_keys_l, sel: selected.lift(), on: enabled_l }.Engine.Signal,
+									{ keys: row_keys_l, sel: selected.lift(), on: enabled_l }.Signals.Signal,
 									|{ keys, sel, on }, payload| {
 										if !on {
 											return sel
@@ -607,10 +608,10 @@ FluentCollections := [].{
 								),
 							)
 						MultiSelect({ selected, on_select }) =>
-							Engine.on(
+							Signals.on(
 								"key-down",
 								on_select.lift().from_payload_by(
-									{ keys: row_keys_l, sel: selected.lift(), on: enabled_l }.Engine.Signal,
+									{ keys: row_keys_l, sel: selected.lift(), on: enabled_l }.Signals.Signal,
 									|{ keys, sel, on }, payload| {
 										if !on {
 											return sel
@@ -636,7 +637,7 @@ FluentCollections := [].{
 					act_attrs = match props.on_activate {
 						Ignore => []
 						Handle(act) => [
-							Engine.on(
+							Signals.on(
 								"collection-activate",
 								act.lift().from_payload_by(spec_selected_l, |sel_key, _| sel_key),
 							),
@@ -652,7 +653,7 @@ FluentCollections := [].{
 					{
 						axis: Y,
 						scrollbar: Gutter,
-						row_height: Engine.const(row_h),
+						row_height: Signals.const(row_h),
 						window_start: vp.signal().map(|v| v.window_start()),
 						overscan: 6,
 						total_count: ExplicitCount(items_l.map(List.len)),
@@ -671,9 +672,9 @@ FluentCollections := [].{
 							},
 						),
 						extra_attrs: [
-							Engine.attr("spec-kind", "collection-viewport"),
-							Engine.attr("focusable", "true"),
-							Engine.attr("layout-grid-sync", "true"),
+							Signals.attr("spec-kind", "collection-viewport"),
+							Signals.attr("focusable", "true"),
+							Signals.attr("layout-grid-sync", "true"),
 						].concat(vp_key_attrs),
 					},
 					header_elems.append(rows_elem),
@@ -683,24 +684,24 @@ FluentCollections := [].{
 
 		var $root_attrs = Primitive.static_layout_attrs(root_layout)
 		$root_attrs = $root_attrs.concat([
-			Engine.attr("spec-kind", "list-view"),
-			Engine.attr("density", collection_density_word(props.density)),
-			Engine.attr_s("spec-label", props.label),
-			Engine.attr_s("spec-selected", spec_selected_sig),
-			Engine.attr_s("spec-sort", props.sort.map(FluentCollections.sort_word)),
-			Engine.attr("a11y-role", if (is_table) "table" else "list"),
-			Engine.attr_presence("a11y-name", props.label.map(non_empty_presence)),
-			Engine.attr_presence("a11y-disabled", props.enabled.map(disabled_presence)),
-			Engine.attr_s("a11y-row-count", row_keys_sig.map(|keys| keys.len().to_str())),
-			Engine.attr("a11y-col-count", props.columns.len().max(1).to_str()),
+			Signals.attr("spec-kind", "list-view"),
+			Signals.attr("density", collection_density_word(props.density)),
+			Signals.attr_s("spec-label", props.label),
+			Signals.attr_s("spec-selected", spec_selected_sig),
+			Signals.attr_s("spec-sort", props.sort.map(FluentCollections.sort_word)),
+			Signals.attr("a11y-role", if (is_table) "table" else "list"),
+			Signals.attr_presence("a11y-name", props.label.map(non_empty_presence)),
+			Signals.attr_presence("a11y-disabled", props.enabled.map(disabled_presence)),
+			Signals.attr_s("a11y-row-count", row_keys_sig.map(|keys| keys.len().to_str())),
+			Signals.attr("a11y-col-count", props.columns.len().max(1).to_str()),
 			clear_attr,
 		])
 		if is_multi {
-			$root_attrs = $root_attrs.append(Engine.attr("a11y-multiselectable", "true"))
+			$root_attrs = $root_attrs.append(Signals.attr("a11y-multiselectable", "true"))
 		}
 		$root_attrs = $root_attrs.concat(props.extra_attrs)
 
-		Engine.element("prim-box", $root_attrs, [viewport])
+		Signals.element("prim-box", $root_attrs, [viewport])
 	}
 
 	## Pure-Roc virtualized Fluent 2 `tree_view` built on
@@ -716,46 +717,46 @@ FluentCollections := [].{
 		visible_rows_sig = flat_sig.map(|f| f.visible)
 		spec_expanded_keys_sig = flat_sig.map(|f| f.expanded_keys)
 		spec_all_keys_sig = flat_sig.map(|f| f.all_keys)
-		spec_selected_sig = { sel: props.selected, rows: visible_rows_sig }.Engine.Signal.map(
+		spec_selected_sig = { sel: props.selected, rows: visible_rows_sig }.Signals.Signal.map(
 			|{ sel, rows }| match sel {
 				Selected(k) if rows.any(|r| r.row.key == k) => k
 				_ => ""
 			},
 		)
 		root_layout = collection_root_layout(props.height)
-		clear_attr = Engine.on(
+		clear_attr = Signals.on(
 			"spec-select-clear",
-			props.on_select.from_payload_by(Engine.const({}), |_, _| NoSelection),
+			props.on_select.from_payload_by(Signals.const({}), |_, _| NoSelection),
 		)
 
-		viewport = Engine.state(
+		viewport = Signals.state(
 			AdvancedPrimitives.VirtualViewport.init({ initial_count: 48 }),
 			|vp| {
 				selected_l = props.selected.lift()
 				enabled_l = props.enabled.lift()
 				visible_rows_l = visible_rows_sig.lift()
 
-				window_slice = { rows: visible_rows_l, v: vp.signal() }.Engine.Signal.map(
+				window_slice = { rows: visible_rows_l, v: vp.signal() }.Signals.Signal.map(
 					|{ rows, v }| {
 						win = v.window()
 						rows.sublist({ start: win.start, len: win.count })
 					},
 				)
 
-				rows_elem = Engine.each(
-					window_slice.map(|slice| Engine.Rows.distinct(slice, |entry| entry.row.key)),
+				rows_elem = Signals.each(
+					window_slice.map(|slice| Signals.Rows.distinct(slice, |entry| entry.row.key)),
 					|row_ref| {
 						entry_sig = row_ref.item()
 						r_key = entry_sig.map(|e| e.row.key)
 						r_label = entry_sig.map(|e| e.label)
-						r_selected = { rk: r_key, sel: selected_l.lift_row() }.Engine.Signal.map(
+						r_selected = { rk: r_key, sel: selected_l.lift_row() }.Signals.Signal.map(
 							|{ rk, sel }| match sel {
 								Selected(s) => s == rk
 								NoSelection => Bool.False
 							},
 						)
 						make_r_sel = || props.on_select.lift().lift_row().from_payload_by(
-							{ rk: r_key, on: enabled_l.lift_row() }.Engine.Signal,
+							{ rk: r_key, on: enabled_l.lift_row() }.Signals.Signal,
 							|{ rk, on }, _| if (on) Selected(rk) else NoSelection,
 						)
 						r_toggle_click = props.on_toggle.lift().lift_row().from_payload_by(
@@ -774,84 +775,84 @@ FluentCollections := [].{
 							|rk, _| { key: rk, expansion: Collapsed },
 						)
 
-						indent_elem = Engine.element(
+						indent_elem = Signals.element(
 							"prim-box",
 							[
-								Engine.attr_s("layout-w", entry_sig.map(|e| (e.row.depth * 16).to_str())),
-								Engine.attr("layout-shrink", "0"),
+								Signals.attr_s("layout-w", entry_sig.map(|e| (e.row.depth * 16).to_str())),
+								Signals.attr("layout-shrink", "0"),
 							],
 							[],
 						)
-						chevron_elem = Engine.when(
+						chevron_elem = Signals.when(
 							entry_sig.map(|e| e.row.has_children),
-							|| Engine.element(
+							|| Signals.element(
 								"prim-box",
 								[
-									Engine.attr("layout-w", "24"),
-									Engine.attr("layout-h", "24"),
-									Engine.attr("layout-align", "center"),
-									Engine.attr("layout-justify", "center"),
-									Engine.attr("layout-shrink", "0"),
-									Engine.attr("radius", "4"),
-									Engine.attr("hover-fill", "@subtle.secondary"),
-									Engine.attr("cursor", "pointer"),
-									Engine.attr("a11y-hidden", "true"),
-									Engine.on_click(r_toggle_click),
+									Signals.attr("layout-w", "24"),
+									Signals.attr("layout-h", "24"),
+									Signals.attr("layout-align", "center"),
+									Signals.attr("layout-justify", "center"),
+									Signals.attr("layout-shrink", "0"),
+									Signals.attr("radius", "4"),
+									Signals.attr("hover-fill", "@subtle.secondary"),
+									Signals.attr("cursor", "pointer"),
+									Signals.attr("a11y-hidden", "true"),
+									Signals.on_click(r_toggle_click),
 								],
 								[
-									Engine.element(
+									Signals.element(
 										"prim-text",
 										[
-											Engine.attr("font-family", "Segoe Fluent Icons"),
-											Engine.attr("font-size", "10"),
-											Engine.attr("color", "@text.secondary"),
+											Signals.attr("font-family", "Segoe Fluent Icons"),
+											Signals.attr("font-size", "10"),
+											Signals.attr("color", "@text.secondary"),
 										],
-										[Engine.text_s(entry_sig.map(|e| FluentCollections.tree_chevron_glyph(e.row)))],
+										[Signals.text_s(entry_sig.map(|e| FluentCollections.tree_chevron_glyph(e.row)))],
 									),
 								],
 							),
-							|| Engine.element(
+							|| Signals.element(
 								"prim-box",
 								[
-									Engine.attr("layout-w", "24"),
-									Engine.attr("layout-h", "24"),
-									Engine.attr("layout-shrink", "0"),
-									Engine.attr("pick", "none"),
-									Engine.attr("a11y-hidden", "true"),
+									Signals.attr("layout-w", "24"),
+									Signals.attr("layout-h", "24"),
+									Signals.attr("layout-shrink", "0"),
+									Signals.attr("pick", "none"),
+									Signals.attr("a11y-hidden", "true"),
 								],
 								[],
 							),
 						)
 						icon_elem = render_optional_icon(entry_sig.map(|e| e.icon))
-						pill_elem = Engine.element(
+						pill_elem = Signals.element(
 							"prim-box",
 							[
-								Engine.attr("layout-w", "3"),
-								Engine.attr("layout-h", "16"),
-								Engine.attr("radius", "1.5"),
-								Engine.attr("layout-shrink", "0"),
-								Engine.attr_s("fill", r_selected.map(|on| if (on) "@accent.default" else "#00000000")),
+								Signals.attr("layout-w", "3"),
+								Signals.attr("layout-h", "16"),
+								Signals.attr("radius", "1.5"),
+								Signals.attr("layout-shrink", "0"),
+								Signals.attr_s("fill", r_selected.map(|on| if (on) "@accent.default" else "#00000000")),
 							],
 							[],
 						)
-						label_elem = Engine.element(
+						label_elem = Signals.element(
 							"prim-text",
 							[
-								Engine.attr("text-style", "body"),
-								Engine.attr_s("color", entry_sig.map(|e| tone_token(e.tone))),
-								Engine.attr("text-wrap", "ellipsis"),
-								Engine.attr("layout-grow", "1"),
-								Engine.attr("layout-min-w", "0"),
+								Signals.attr("text-style", "body"),
+								Signals.attr_s("color", entry_sig.map(|e| tone_token(e.tone))),
+								Signals.attr("text-wrap", "ellipsis"),
+								Signals.attr("layout-grow", "1"),
+								Signals.attr("layout-min-w", "0"),
 							],
-							[Engine.text_s(r_label)],
+							[Signals.text_s(r_label)],
 						)
 
-						Engine.element(
+						Signals.element(
 							"prim-box",
 							[
-								Engine.attr("spec-kind", "tree-item"),
-								Engine.attr_s("spec-row-key", r_key),
-								Engine.attr_s(
+								Signals.attr("spec-kind", "tree-item"),
+								Signals.attr_s("spec-row-key", r_key),
+								Signals.attr_s(
 									"spec-expanded",
 									entry_sig.map(
 										|e|
@@ -864,41 +865,41 @@ FluentCollections := [].{
 											},
 									),
 								),
-								Engine.attr("layout-dir", "row"),
-								Engine.attr("layout-align", "center"),
-								Engine.attr("layout-pad", "0,8,0,4"),
-								Engine.attr("layout-gap", "4"),
-								Engine.attr("layout-h", row_h.to_str()),
-								Engine.attr("layout-w", "100%"),
-								Engine.attr("radius", "4"),
-								Engine.attr_s("fill", r_selected.map(|on| if (on) "@grid.row.selected" else "@grid.row.bg")),
-								Engine.attr("hover-fill", "@grid.row.hover"),
-								Engine.attr("cursor", "pointer"),
-								Engine.attr("a11y-role", "tree-item"),
-								Engine.attr_s("a11y-name", r_label),
-								Engine.attr_s("a11y-level", entry_sig.map(|e| (e.row.depth + 1).to_str())),
-								Engine.attr_s("a11y-pos-in-set", entry_sig.map(|e| e.row.position.to_str())),
-								Engine.attr_s("a11y-set-size", entry_sig.map(|e| e.row.set_size.to_str())),
-								Engine.attr_presence(
+								Signals.attr("layout-dir", "row"),
+								Signals.attr("layout-align", "center"),
+								Signals.attr("layout-pad", "0,8,0,4"),
+								Signals.attr("layout-gap", "4"),
+								Signals.attr("layout-h", row_h.to_str()),
+								Signals.attr("layout-w", "100%"),
+								Signals.attr("radius", "4"),
+								Signals.attr_s("fill", r_selected.map(|on| if (on) "@grid.row.selected" else "@grid.row.bg")),
+								Signals.attr("hover-fill", "@grid.row.hover"),
+								Signals.attr("cursor", "pointer"),
+								Signals.attr("a11y-role", "tree-item"),
+								Signals.attr_s("a11y-name", r_label),
+								Signals.attr_s("a11y-level", entry_sig.map(|e| (e.row.depth + 1).to_str())),
+								Signals.attr_s("a11y-pos-in-set", entry_sig.map(|e| e.row.position.to_str())),
+								Signals.attr_s("a11y-set-size", entry_sig.map(|e| e.row.set_size.to_str())),
+								Signals.attr_presence(
 									"a11y-expanded",
 									entry_sig.map(|e| if (e.row.has_children) Present(bool_word(e.row.is_expanded)) else Absent),
 								),
-								Engine.attr_s("a11y-selected", r_selected.map(bool_word)),
-								Engine.attr_s(
+								Signals.attr_s("a11y-selected", r_selected.map(bool_word)),
+								Signals.attr_s(
 									"a11y-actions",
 									entry_sig.map(|e| if (e.row.has_children) "select,click,expand,collapse" else "select,click"),
 								),
-								Engine.on_click(make_r_sel()),
-								Engine.on("a11y-select", make_r_sel()),
-								Engine.on("a11y-expand", r_expand_h),
-								Engine.on("a11y-collapse", r_collapse_h),
+								Signals.on_click(make_r_sel()),
+								Signals.on("a11y-select", make_r_sel()),
+								Signals.on("a11y-expand", r_expand_h),
+								Signals.on("a11y-collapse", r_collapse_h),
 							],
 							[pill_elem, indent_elem, chevron_elem, icon_elem, label_elem],
 						)
 					},
 				)
 
-				tree_nav_ctx = { rows: visible_rows_l, sel: selected_l, on: enabled_l }.Engine.Signal
+				tree_nav_ctx = { rows: visible_rows_l, sel: selected_l, on: enabled_l }.Signals.Signal
 				key_select_h = props.on_select.lift().from_payload_by(
 					tree_nav_ctx,
 					|{ rows, sel, on }, payload| {
@@ -955,7 +956,7 @@ FluentCollections := [].{
 					{
 						axis: Y,
 						scrollbar: Gutter,
-						row_height: Engine.const(row_h),
+						row_height: Signals.const(row_h),
 						window_start: vp.signal().map(|v| v.window_start()),
 						overscan: 6,
 						total_count: ExplicitCount(visible_rows_l.map(List.len)),
@@ -974,11 +975,11 @@ FluentCollections := [].{
 							},
 						),
 						extra_attrs: [
-							Engine.attr("spec-kind", "collection-viewport"),
-							Engine.attr("focusable", "true"),
-							Engine.on("key-down", key_select_h),
-							Engine.on("collection-expand", key_expand_h),
-							Engine.on("collection-collapse", key_collapse_h),
+							Signals.attr("spec-kind", "collection-viewport"),
+							Signals.attr("focusable", "true"),
+							Signals.on("key-down", key_select_h),
+							Signals.on("collection-expand", key_expand_h),
+							Signals.on("collection-collapse", key_collapse_h),
 						],
 					},
 					[rows_elem],
@@ -988,20 +989,20 @@ FluentCollections := [].{
 
 		root_attrs = Primitive.static_layout_attrs(root_layout)
 			.concat([
-				Engine.attr("spec-kind", "tree-view"),
-				Engine.attr("density", collection_density_word(props.density)),
-				Engine.attr_s("spec-label", props.label),
-				Engine.attr_s("spec-selected", spec_selected_sig),
-				Engine.attr_s("spec-expanded-keys", spec_expanded_keys_sig),
-				Engine.attr_s("spec-all-keys", spec_all_keys_sig),
-				Engine.attr("a11y-role", "tree"),
-				Engine.attr_presence("a11y-name", props.label.map(non_empty_presence)),
-				Engine.attr_presence("a11y-disabled", props.enabled.map(disabled_presence)),
+				Signals.attr("spec-kind", "tree-view"),
+				Signals.attr("density", collection_density_word(props.density)),
+				Signals.attr_s("spec-label", props.label),
+				Signals.attr_s("spec-selected", spec_selected_sig),
+				Signals.attr_s("spec-expanded-keys", spec_expanded_keys_sig),
+				Signals.attr_s("spec-all-keys", spec_all_keys_sig),
+				Signals.attr("a11y-role", "tree"),
+				Signals.attr_presence("a11y-name", props.label.map(non_empty_presence)),
+				Signals.attr_presence("a11y-disabled", props.enabled.map(disabled_presence)),
 				clear_attr,
 			])
 			.concat(props.extra_attrs)
 
-		Engine.element("prim-box", root_attrs, [viewport])
+		Signals.element("prim-box", root_attrs, [viewport])
 	}
 
 	## Pure-Roc virtualized multi-column hierarchical `tree_grid` built on
@@ -1018,19 +1019,19 @@ FluentCollections := [].{
 		visible_rows_sig = flat_sig.map(|f| f.visible)
 		spec_expanded_keys_sig = flat_sig.map(|f| f.expanded_keys)
 		spec_all_keys_sig = flat_sig.map(|f| f.all_keys)
-		spec_selected_sig = { sel: props.selected, rows: visible_rows_sig }.Engine.Signal.map(
+		spec_selected_sig = { sel: props.selected, rows: visible_rows_sig }.Signals.Signal.map(
 			|{ sel, rows }| match sel {
 				Selected(k) if rows.any(|r| r.row.key == k) => k
 				_ => ""
 			},
 		)
 		root_layout = collection_root_layout(props.height)
-		clear_attr = Engine.on(
+		clear_attr = Signals.on(
 			"spec-select-clear",
-			props.on_select.from_payload_by(Engine.const({}), |_, _| NoSelection),
+			props.on_select.from_payload_by(Signals.const({}), |_, _| NoSelection),
 		)
 
-		viewport = Engine.state(
+		viewport = Signals.state(
 			AdvancedPrimitives.VirtualViewport.init({ initial_count: 48 }),
 			|vp| {
 				selected_l = props.selected.lift()
@@ -1046,15 +1047,15 @@ FluentCollections := [].{
 						[build_column_header_bar(props.columns, tracks, total_min_w, sort_l, props.on_sort, enabled_l)]
 					}
 
-				window_slice = { rows: visible_rows_l, v: vp.signal() }.Engine.Signal.map(
+				window_slice = { rows: visible_rows_l, v: vp.signal() }.Signals.Signal.map(
 					|{ rows, v }| {
 						win = v.window()
 						rows.sublist({ start: win.start, len: win.count })
 					},
 				)
 
-				rows_elem = Engine.each(
-					window_slice.map(|slice| Engine.Rows.distinct(slice, |entry| entry.row.key)),
+				rows_elem = Signals.each(
+					window_slice.map(|slice| Signals.Rows.distinct(slice, |entry| entry.row.key)),
 					|row_ref| {
 						entry_sig = row_ref.item()
 						r_key = entry_sig.map(|e| e.row.key)
@@ -1064,14 +1065,14 @@ FluentCollections := [].{
 								Err(_) => e.row.key
 							},
 						)
-						r_selected = { rk: r_key, sel: selected_l.lift_row() }.Engine.Signal.map(
+						r_selected = { rk: r_key, sel: selected_l.lift_row() }.Signals.Signal.map(
 							|{ rk, sel }| match sel {
 								Selected(s) => s == rk
 								NoSelection => Bool.False
 							},
 						)
 						make_r_sel = || props.on_select.lift().lift_row().from_payload_by(
-							{ rk: r_key, on: enabled_l.lift_row() }.Engine.Signal,
+							{ rk: r_key, on: enabled_l.lift_row() }.Signals.Signal,
 							|{ rk, on }, _| if (on) Selected(rk) else NoSelection,
 						)
 						r_toggle_click = props.on_toggle.lift().lift_row().from_payload_by(
@@ -1092,17 +1093,17 @@ FluentCollections := [].{
 						r_dblclick_attrs = match props.on_activate {
 							Ignore => []
 							Handle(act) => [
-								Engine.on("double-click", act.lift().lift_row().from_payload_by(r_key, |rk, _| rk)),
+								Signals.on("double-click", act.lift().lift_row().from_payload_by(r_key, |rk, _| rk)),
 							]
 						}
 						r_cells = build_tree_grid_cells(props.columns, props.cell_font, entry_sig, r_selected, r_toggle_click)
 
-						Engine.element(
+						Signals.element(
 							"prim-box",
 							[
-								Engine.attr("spec-kind", "tree-item"),
-								Engine.attr_s("spec-row-key", r_key),
-								Engine.attr_s(
+								Signals.attr("spec-kind", "tree-item"),
+								Signals.attr_s("spec-row-key", r_key),
+								Signals.attr_s(
 									"spec-expanded",
 									entry_sig.map(
 										|e|
@@ -1115,39 +1116,39 @@ FluentCollections := [].{
 											},
 									),
 								),
-								Engine.attr("layout-display", "grid"),
-								Engine.attr("layout-grid-tracks", tracks),
-								Engine.attr("layout-h", row_h.to_str()),
-								Engine.attr("layout-w", "100%"),
-								Engine.attr("layout-min-w", total_min_w.to_str()),
-								Engine.attr_s("fill", r_selected.map(|on| if (on) "@grid.row.selected" else "@grid.row.bg")),
-								Engine.attr("hover-fill", "@grid.row.hover"),
-								Engine.attr("cursor", "pointer"),
-								Engine.attr("a11y-role", "row"),
-								Engine.attr_s("a11y-name", r_name),
-								Engine.attr_s("a11y-level", entry_sig.map(|e| (e.row.depth + 1).to_str())),
-								Engine.attr_s("a11y-pos-in-set", entry_sig.map(|e| e.row.position.to_str())),
-								Engine.attr_s("a11y-set-size", entry_sig.map(|e| e.row.set_size.to_str())),
-								Engine.attr_presence(
+								Signals.attr("layout-display", "grid"),
+								Signals.attr("layout-grid-tracks", tracks),
+								Signals.attr("layout-h", row_h.to_str()),
+								Signals.attr("layout-w", "100%"),
+								Signals.attr("layout-min-w", total_min_w.to_str()),
+								Signals.attr_s("fill", r_selected.map(|on| if (on) "@grid.row.selected" else "@grid.row.bg")),
+								Signals.attr("hover-fill", "@grid.row.hover"),
+								Signals.attr("cursor", "pointer"),
+								Signals.attr("a11y-role", "row"),
+								Signals.attr_s("a11y-name", r_name),
+								Signals.attr_s("a11y-level", entry_sig.map(|e| (e.row.depth + 1).to_str())),
+								Signals.attr_s("a11y-pos-in-set", entry_sig.map(|e| e.row.position.to_str())),
+								Signals.attr_s("a11y-set-size", entry_sig.map(|e| e.row.set_size.to_str())),
+								Signals.attr_presence(
 									"a11y-expanded",
 									entry_sig.map(|e| if (e.row.has_children) Present(bool_word(e.row.is_expanded)) else Absent),
 								),
-								Engine.attr_s("a11y-selected", r_selected.map(bool_word)),
-								Engine.attr_s(
+								Signals.attr_s("a11y-selected", r_selected.map(bool_word)),
+								Signals.attr_s(
 									"a11y-actions",
 									entry_sig.map(|e| if (e.row.has_children) "select,click,expand,collapse" else "select,click"),
 								),
-								Engine.on_click(make_r_sel()),
-								Engine.on("a11y-select", make_r_sel()),
-								Engine.on("a11y-expand", r_expand_h),
-								Engine.on("a11y-collapse", r_collapse_h),
+								Signals.on_click(make_r_sel()),
+								Signals.on("a11y-select", make_r_sel()),
+								Signals.on("a11y-expand", r_expand_h),
+								Signals.on("a11y-collapse", r_collapse_h),
 							].concat(r_dblclick_attrs),
 							r_cells,
 						)
 					},
 				)
 
-				tree_nav_ctx = { rows: visible_rows_l, sel: selected_l, on: enabled_l }.Engine.Signal
+				tree_nav_ctx = { rows: visible_rows_l, sel: selected_l, on: enabled_l }.Signals.Signal
 				key_select_h = props.on_select.lift().from_payload_by(
 					tree_nav_ctx,
 					|{ rows, sel, on }, payload| {
@@ -1172,7 +1173,7 @@ FluentCollections := [].{
 				act_attrs = match props.on_activate {
 					Ignore => []
 					Handle(act) => [
-						Engine.on("collection-activate", act.lift().from_payload_by(spec_selected_l, |k, _| k)),
+						Signals.on("collection-activate", act.lift().from_payload_by(spec_selected_l, |k, _| k)),
 					]
 				}
 
@@ -1183,7 +1184,7 @@ FluentCollections := [].{
 					{
 						axis: Both,
 						scrollbar: Gutter,
-						row_height: Engine.const(row_h),
+						row_height: Signals.const(row_h),
 						window_start: vp.signal().map(|v| v.window_start()),
 						overscan: 6,
 						total_count: ExplicitCount(visible_rows_l.map(List.len)),
@@ -1202,10 +1203,10 @@ FluentCollections := [].{
 							},
 						),
 						extra_attrs: [
-							Engine.attr("spec-kind", "collection-viewport"),
-							Engine.attr("focusable", "true"),
-							Engine.attr("layout-grid-sync", "true"),
-							Engine.on("key-down", key_select_h),
+							Signals.attr("spec-kind", "collection-viewport"),
+							Signals.attr("focusable", "true"),
+							Signals.attr("layout-grid-sync", "true"),
+							Signals.on("key-down", key_select_h),
 						].concat(act_attrs),
 					},
 					header_elems.append(rows_elem),
@@ -1215,23 +1216,23 @@ FluentCollections := [].{
 
 		root_attrs = Primitive.static_layout_attrs(root_layout)
 			.concat([
-				Engine.attr("spec-kind", "tree-grid"),
-				Engine.attr("density", collection_density_word(props.density)),
-				Engine.attr_s("spec-label", props.label),
-				Engine.attr_s("spec-selected", spec_selected_sig),
-				Engine.attr_s("spec-sort", props.sort.map(FluentCollections.sort_word)),
-				Engine.attr_s("spec-expanded-keys", spec_expanded_keys_sig),
-				Engine.attr_s("spec-all-keys", spec_all_keys_sig),
-				Engine.attr("a11y-role", "tree-grid"),
-				Engine.attr_presence("a11y-name", props.label.map(non_empty_presence)),
-				Engine.attr_presence("a11y-disabled", props.enabled.map(disabled_presence)),
-				Engine.attr_s("a11y-row-count", visible_rows_sig.map(|rows| rows.len().to_str())),
-				Engine.attr("a11y-col-count", props.columns.len().max(1).to_str()),
+				Signals.attr("spec-kind", "tree-grid"),
+				Signals.attr("density", collection_density_word(props.density)),
+				Signals.attr_s("spec-label", props.label),
+				Signals.attr_s("spec-selected", spec_selected_sig),
+				Signals.attr_s("spec-sort", props.sort.map(FluentCollections.sort_word)),
+				Signals.attr_s("spec-expanded-keys", spec_expanded_keys_sig),
+				Signals.attr_s("spec-all-keys", spec_all_keys_sig),
+				Signals.attr("a11y-role", "tree-grid"),
+				Signals.attr_presence("a11y-name", props.label.map(non_empty_presence)),
+				Signals.attr_presence("a11y-disabled", props.enabled.map(disabled_presence)),
+				Signals.attr_s("a11y-row-count", visible_rows_sig.map(|rows| rows.len().to_str())),
+				Signals.attr("a11y-col-count", props.columns.len().max(1).to_str()),
 				clear_attr,
 			])
 			.concat(props.extra_attrs)
 
-		Engine.element("prim-box", root_attrs, [viewport])
+		Signals.element("prim-box", root_attrs, [viewport])
 	}
 
 	# --- Pure helpers (exported for unit testing) ---
@@ -1645,7 +1646,7 @@ encode_column_tracks : List(FluentCollections.Column) -> Str
 encode_column_tracks = |columns| encode_column_tracks_with(columns, Bool.False)
 
 build_column_header_bar :
-	List(FluentCollections.Column), Str, F32, Signal(Engine.In(ctx, s), FluentCollections.ColumnSort), [Ignore, Handle(HandlerOf(ctx, Str))], Signal(Engine.In(ctx, s), Bool) -> Elem(Engine.In(ctx, s))
+	List(FluentCollections.Column), Str, F32, Signal(Signals.In(ctx, s), FluentCollections.ColumnSort), [Ignore, Handle(HandlerOf(ctx, Str))], Signal(Signals.In(ctx, s), Bool) -> Elem(Signals.In(ctx, s))
 build_column_header_bar = |columns, tracks, total_min_w, sort_l, on_sort, enabled_l| {
 	sortable = match on_sort {
 		Handle(_) => Bool.True
@@ -1659,15 +1660,15 @@ build_column_header_bar = |columns, tracks, total_min_w, sort_l, on_sort, enable
 		click_attrs = match on_sort {
 			Ignore => []
 			Handle(handler) => [
-				Engine.on_click(
+				Signals.on_click(
 					handler.lift().from_payload_by(
 						enabled_l,
 						|on, _| if (on) col_key else "",
 					),
 				),
-				Engine.attr("cursor", "pointer"),
-				Engine.attr("hover-fill", "@grid.header.hover"),
-				Engine.attr("pressed-fill", "@grid.header.pressed"),
+				Signals.attr("cursor", "pointer"),
+				Signals.attr("hover-fill", "@grid.header.hover"),
+				Signals.attr("pressed-fill", "@grid.header.pressed"),
 			]
 		}
 		a11y_sort = sort_l.map(
@@ -1679,79 +1680,79 @@ build_column_header_bar = |columns, tracks, total_min_w, sort_l, on_sort, enable
 		)
 		glyph_sig = sort_l.map(|s| FluentCollections.header_sort_glyph(col_key, s))
 		is_start_align = col.align == Start
-		header_cell = Engine.element(
+		header_cell = Signals.element(
 			"prim-box",
 			[
-				Engine.attr("spec-kind", "collection-column-header"),
-				Engine.attr("spec-col-key", col_key),
-				Engine.attr("layout-dir", "row"),
-				Engine.attr("layout-align", "center"),
-				Engine.attr("layout-justify", align_word(col.align)),
-				Engine.attr("layout-pad", if (col_idx == 0) "0,8" else "0,4"),
-				Engine.attr("layout-h", "100%"),
-				Engine.attr("layout-min-w", "0"),
-				Engine.attr("clip", "true"),
-				Engine.attr("fill", "@grid.header.bg"),
-				Engine.attr("a11y-role", "column-header"),
-				Engine.attr("a11y-name", col.heading),
-				Engine.attr("a11y-col-index", col_idx.to_str()),
-				Engine.attr_s("a11y-sort", a11y_sort),
+				Signals.attr("spec-kind", "collection-column-header"),
+				Signals.attr("spec-col-key", col_key),
+				Signals.attr("layout-dir", "row"),
+				Signals.attr("layout-align", "center"),
+				Signals.attr("layout-justify", align_word(col.align)),
+				Signals.attr("layout-pad", if (col_idx == 0) "0,8" else "0,4"),
+				Signals.attr("layout-h", "100%"),
+				Signals.attr("layout-min-w", "0"),
+				Signals.attr("clip", "true"),
+				Signals.attr("fill", "@grid.header.bg"),
+				Signals.attr("a11y-role", "column-header"),
+				Signals.attr("a11y-name", col.heading),
+				Signals.attr("a11y-col-index", col_idx.to_str()),
+				Signals.attr_s("a11y-sort", a11y_sort),
 			].concat(if (sortable) click_attrs else []),
 			[
-				Engine.element(
+				Signals.element(
 					"prim-text",
 					[
-						Engine.attr("text-style", "caption-strong"),
-						Engine.attr("color", "@grid.header.text"),
-						Engine.attr("text-align", align_word(col.align)),
-						Engine.attr("text-numerals", numerals_word(col.numerals)),
-						Engine.attr("text-wrap", "ellipsis"),
-						Engine.attr(if (is_start_align) "layout-grow" else "layout-shrink", "1"),
-						Engine.attr("layout-min-w", "0"),
+						Signals.attr("text-style", "caption-strong"),
+						Signals.attr("color", "@grid.header.text"),
+						Signals.attr("text-align", align_word(col.align)),
+						Signals.attr("text-numerals", numerals_word(col.numerals)),
+						Signals.attr("text-wrap", "ellipsis"),
+						Signals.attr(if (is_start_align) "layout-grow" else "layout-shrink", "1"),
+						Signals.attr("layout-min-w", "0"),
 					],
-					[Engine.text(col.heading)],
+					[Signals.text(col.heading)],
 				),
-				Engine.when(
+				Signals.when(
 					glyph_sig.map(|g| !g.is_empty()),
-					|| Engine.element(
+					|| Signals.element(
 						"prim-box",
 						[
-							Engine.attr("layout-pad", "0,0,0,4"),
-							Engine.attr("layout-shrink", "0"),
+							Signals.attr("layout-pad", "0,0,0,4"),
+							Signals.attr("layout-shrink", "0"),
 						],
 						[
-							Engine.element(
+							Signals.element(
 								"prim-text",
 								[
-									Engine.attr("font-family", "Segoe Fluent Icons"),
-									Engine.attr("font-size", "10"),
-									Engine.attr("color", "@grid.header.text"),
-									Engine.attr("a11y-hidden", "true"),
+									Signals.attr("font-family", "Segoe Fluent Icons"),
+									Signals.attr("font-size", "10"),
+									Signals.attr("color", "@grid.header.text"),
+									Signals.attr("a11y-hidden", "true"),
 								],
-								[Engine.text_s(glyph_sig)],
+								[Signals.text_s(glyph_sig)],
 							),
 						],
 					),
-					|| Engine.element("prim-box", [Engine.attr("layout-w", "0"), Engine.attr("layout-h", "0")], []),
+					|| Signals.element("prim-box", [Signals.attr("layout-w", "0"), Signals.attr("layout-h", "0")], []),
 				),
 			],
 		)
 		$cells = $cells.append(header_cell)
 		$idx = $idx + 1
 	}
-	Engine.element(
+	Signals.element(
 		"prim-box",
 		[
-			Engine.attr("layout-display", "grid"),
-			Engine.attr("layout-grid-tracks", tracks),
-			Engine.attr("layout-h", header_height.to_str()),
-			Engine.attr("layout-w", "100%"),
-			Engine.attr("layout-min-w", total_min_w.to_str()),
-			Engine.attr("layout-sticky", "top"),
-			Engine.attr("fill", "@grid.header.bg"),
-			Engine.attr("border-color", "@grid.line"),
-			Engine.attr("border-width", "0,0,1,0"),
-			Engine.attr("a11y-role", "header"),
+			Signals.attr("layout-display", "grid"),
+			Signals.attr("layout-grid-tracks", tracks),
+			Signals.attr("layout-h", header_height.to_str()),
+			Signals.attr("layout-w", "100%"),
+			Signals.attr("layout-min-w", total_min_w.to_str()),
+			Signals.attr("layout-sticky", "top"),
+			Signals.attr("fill", "@grid.header.bg"),
+			Signals.attr("border-color", "@grid.line"),
+			Signals.attr("border-width", "0,0,1,0"),
+			Signals.attr("a11y-role", "header"),
 		],
 		$cells,
 	)
@@ -1793,14 +1794,14 @@ build_list_row_cells = |columns, table_font, item_sig, selected_sig, is_table| {
 		)
 		leading_elems =
 			if c_idx == 0 {
-				pill = Engine.element(
+				pill = Signals.element(
 					"prim-box",
 					[
-						Engine.attr("layout-w", "3"),
-						Engine.attr("layout-h", "16"),
-						Engine.attr("radius", "1.5"),
-						Engine.attr("layout-shrink", "0"),
-						Engine.attr_s("fill", selected_sig.map(|on| if (on) "@accent.default" else "#00000000")),
+						Signals.attr("layout-w", "3"),
+						Signals.attr("layout-h", "16"),
+						Signals.attr("radius", "1.5"),
+						Signals.attr("layout-shrink", "0"),
+						Signals.attr_s("fill", selected_sig.map(|on| if (on) "@accent.default" else "#00000000")),
 					],
 					[],
 				)
@@ -1818,30 +1819,30 @@ build_list_row_cells = |columns, table_font, item_sig, selected_sig, is_table| {
 		a11y_attrs =
 			if is_table {
 				[
-					Engine.attr("a11y-role", "cell"),
-					Engine.attr("a11y-col-index", c_idx.to_str()),
-					Engine.attr_s("a11y-value-text", cell_sig.map(|c| c.text)),
+					Signals.attr("a11y-role", "cell"),
+					Signals.attr("a11y-col-index", c_idx.to_str()),
+					Signals.attr_s("a11y-value-text", cell_sig.map(|c| c.text)),
 				]
 			} else {
 				[]
 			}
 		$cells = $cells.append(
-			Engine.element(
+			Signals.element(
 				"prim-box",
 				[
-					Engine.attr("layout-dir", "row"),
-					Engine.attr("layout-align", "center"),
-					Engine.attr("layout-pad", if (c_idx == 0) "0,8,0,4" else "0,4"),
-					Engine.attr("layout-gap", "6"),
-					Engine.attr("layout-w", "100%"),
-					Engine.attr("layout-h", "100%"),
-					Engine.attr("layout-min-w", "0"),
-					Engine.attr("clip", "true"),
-					Engine.attr_s("fill", cell_sig.map(|c| cell_bg_fill_token(c.presentation))),
-					Engine.attr("border-color", "@grid.line"),
-					Engine.attr_s("border-width", cell_sig.map(|c| if (is_heat_presentation(c.presentation)) "0" else "0,0,1,0")),
-					Engine.attr_presence("tooltip", cell_sig.map(|c| non_empty_presence(c.tooltip))),
-					Engine.attr_presence("a11y-description", cell_sig.map(|c| non_empty_presence(c.tooltip))),
+					Signals.attr("layout-dir", "row"),
+					Signals.attr("layout-align", "center"),
+					Signals.attr("layout-pad", if (c_idx == 0) "0,8,0,4" else "0,4"),
+					Signals.attr("layout-gap", "6"),
+					Signals.attr("layout-w", "100%"),
+					Signals.attr("layout-h", "100%"),
+					Signals.attr("layout-min-w", "0"),
+					Signals.attr("clip", "true"),
+					Signals.attr_s("fill", cell_sig.map(|c| cell_bg_fill_token(c.presentation))),
+					Signals.attr("border-color", "@grid.line"),
+					Signals.attr_s("border-width", cell_sig.map(|c| if (is_heat_presentation(c.presentation)) "0" else "0,0,1,0")),
+					Signals.attr_presence("tooltip", cell_sig.map(|c| non_empty_presence(c.tooltip))),
+					Signals.attr_presence("a11y-description", cell_sig.map(|c| non_empty_presence(c.tooltip))),
 				].concat(a11y_attrs),
 				leading_elems.append(cell_text_elem),
 			),
@@ -1852,7 +1853,7 @@ build_list_row_cells = |columns, table_font, item_sig, selected_sig, is_table| {
 }
 
 build_tree_grid_cells :
-	List(FluentCollections.Column), FluentCollections.CellFont, Signal(ctx, FlatTreeGridRow), Signal(ctx, Bool), HandlerOf(ctx, Engine.Click) -> List(Elem(ctx))
+	List(FluentCollections.Column), FluentCollections.CellFont, Signal(ctx, FlatTreeGridRow), Signal(ctx, Bool), HandlerOf(ctx, Signals.Click) -> List(Elem(ctx))
 build_tree_grid_cells = |columns, table_font, entry_sig, selected_sig, toggle_click| {
 	col_list = if (columns.is_empty()) [FluentCollections.Column.{ key: "name", heading: "" }] else columns
 	var $cells = List.with_capacity(col_list.len())
@@ -1862,61 +1863,61 @@ build_tree_grid_cells = |columns, table_font, entry_sig, selected_sig, toggle_cl
 		cell_sig = entry_sig.map(|e| e.cells.get(c_idx) ?? FluentCollections.ListCell.{ text: "" })
 		leading =
 			if c_idx == 0 {
-				pill = Engine.element(
+				pill = Signals.element(
 					"prim-box",
 					[
-						Engine.attr("layout-w", "3"),
-						Engine.attr("layout-h", "16"),
-						Engine.attr("radius", "1.5"),
-						Engine.attr("layout-shrink", "0"),
-						Engine.attr_s("fill", selected_sig.map(|on| if (on) "@accent.default" else "#00000000")),
+						Signals.attr("layout-w", "3"),
+						Signals.attr("layout-h", "16"),
+						Signals.attr("radius", "1.5"),
+						Signals.attr("layout-shrink", "0"),
+						Signals.attr_s("fill", selected_sig.map(|on| if (on) "@accent.default" else "#00000000")),
 					],
 					[],
 				)
-				indent = Engine.element(
+				indent = Signals.element(
 					"prim-box",
 					[
-						Engine.attr_s("layout-w", entry_sig.map(|e| (e.row.depth * 16).to_str())),
-						Engine.attr("layout-shrink", "0"),
+						Signals.attr_s("layout-w", entry_sig.map(|e| (e.row.depth * 16).to_str())),
+						Signals.attr("layout-shrink", "0"),
 					],
 					[],
 				)
-				chevron = Engine.when(
+				chevron = Signals.when(
 					entry_sig.map(|e| e.row.has_children),
-					|| Engine.element(
+					|| Signals.element(
 						"prim-box",
 						[
-							Engine.attr("layout-w", "22"),
-							Engine.attr("layout-h", "22"),
-							Engine.attr("layout-align", "center"),
-							Engine.attr("layout-justify", "center"),
-							Engine.attr("layout-shrink", "0"),
-							Engine.attr("radius", "4"),
-							Engine.attr("hover-fill", "@subtle.secondary"),
-							Engine.attr("cursor", "pointer"),
-							Engine.attr("a11y-hidden", "true"),
-							Engine.on_click(toggle_click),
+							Signals.attr("layout-w", "22"),
+							Signals.attr("layout-h", "22"),
+							Signals.attr("layout-align", "center"),
+							Signals.attr("layout-justify", "center"),
+							Signals.attr("layout-shrink", "0"),
+							Signals.attr("radius", "4"),
+							Signals.attr("hover-fill", "@subtle.secondary"),
+							Signals.attr("cursor", "pointer"),
+							Signals.attr("a11y-hidden", "true"),
+							Signals.on_click(toggle_click),
 						],
 						[
-							Engine.element(
+							Signals.element(
 								"prim-text",
 								[
-									Engine.attr("font-family", "Segoe Fluent Icons"),
-									Engine.attr("font-size", "10"),
-									Engine.attr("color", "@text.secondary"),
+									Signals.attr("font-family", "Segoe Fluent Icons"),
+									Signals.attr("font-size", "10"),
+									Signals.attr("color", "@text.secondary"),
 								],
-								[Engine.text_s(entry_sig.map(|e| FluentCollections.tree_chevron_glyph(e.row)))],
+								[Signals.text_s(entry_sig.map(|e| FluentCollections.tree_chevron_glyph(e.row)))],
 							),
 						],
 					),
-					|| Engine.element(
+					|| Signals.element(
 						"prim-box",
 						[
-							Engine.attr("layout-w", "22"),
-							Engine.attr("layout-h", "22"),
-							Engine.attr("layout-shrink", "0"),
-							Engine.attr("pick", "none"),
-							Engine.attr("a11y-hidden", "true"),
+							Signals.attr("layout-w", "22"),
+							Signals.attr("layout-h", "22"),
+							Signals.attr("layout-shrink", "0"),
+							Signals.attr("pick", "none"),
+							Signals.attr("a11y-hidden", "true"),
 						],
 						[],
 					),
@@ -1926,25 +1927,25 @@ build_tree_grid_cells = |columns, table_font, entry_sig, selected_sig, toggle_cl
 				[]
 			}
 		$cells = $cells.append(
-			Engine.element(
+			Signals.element(
 				"prim-box",
 				[
-					Engine.attr("layout-dir", "row"),
-					Engine.attr("layout-align", "center"),
-					Engine.attr("layout-pad", if (c_idx == 0) "0,8,0,4" else "0,4"),
-					Engine.attr("layout-gap", "4"),
-					Engine.attr("layout-w", "100%"),
-					Engine.attr("layout-h", "100%"),
-					Engine.attr("layout-min-w", "0"),
-					Engine.attr("clip", "true"),
-					Engine.attr_s("fill", cell_sig.map(|c| cell_bg_fill_token(c.presentation))),
-					Engine.attr("border-color", "@grid.line"),
-					Engine.attr_s("border-width", cell_sig.map(|c| if (is_heat_presentation(c.presentation)) "0" else "0,0,1,0")),
-					Engine.attr_presence("tooltip", cell_sig.map(|c| non_empty_presence(c.tooltip))),
-					Engine.attr_presence("a11y-description", cell_sig.map(|c| non_empty_presence(c.tooltip))),
-					Engine.attr("a11y-role", "cell"),
-					Engine.attr("a11y-col-index", c_idx.to_str()),
-					Engine.attr_s("a11y-value-text", cell_sig.map(|c| c.text)),
+					Signals.attr("layout-dir", "row"),
+					Signals.attr("layout-align", "center"),
+					Signals.attr("layout-pad", if (c_idx == 0) "0,8,0,4" else "0,4"),
+					Signals.attr("layout-gap", "4"),
+					Signals.attr("layout-w", "100%"),
+					Signals.attr("layout-h", "100%"),
+					Signals.attr("layout-min-w", "0"),
+					Signals.attr("clip", "true"),
+					Signals.attr_s("fill", cell_sig.map(|c| cell_bg_fill_token(c.presentation))),
+					Signals.attr("border-color", "@grid.line"),
+					Signals.attr_s("border-width", cell_sig.map(|c| if (is_heat_presentation(c.presentation)) "0" else "0,0,1,0")),
+					Signals.attr_presence("tooltip", cell_sig.map(|c| non_empty_presence(c.tooltip))),
+					Signals.attr_presence("a11y-description", cell_sig.map(|c| non_empty_presence(c.tooltip))),
+					Signals.attr("a11y-role", "cell"),
+					Signals.attr("a11y-col-index", c_idx.to_str()),
+					Signals.attr_s("a11y-value-text", cell_sig.map(|c| c.text)),
 				],
 				leading.append(render_styled_cell(cell_sig, col.align, col.numerals, resolve_cell_font(col.font, table_font))),
 			),
@@ -1956,33 +1957,33 @@ build_tree_grid_cells = |columns, table_font, entry_sig, selected_sig, toggle_cl
 
 render_optional_icon : Signal(ctx, Str) -> Elem(ctx)
 render_optional_icon = |icon_sig|
-	Engine.when(
+	Signals.when(
 		icon_sig.map(|s| !s.is_empty()),
-		|| Engine.when(
+		|| Signals.when(
 			icon_sig.map(|s| s.starts_with("glyph:")),
-			|| Engine.element(
+			|| Signals.element(
 				"prim-text",
 				[
-					Engine.attr("font-family", "Segoe Fluent Icons"),
-					Engine.attr("font-size", "14"),
-					Engine.attr("color", "@text.secondary"),
-					Engine.attr("a11y-hidden", "true"),
+					Signals.attr("font-family", "Segoe Fluent Icons"),
+					Signals.attr("font-size", "14"),
+					Signals.attr("color", "@text.secondary"),
+					Signals.attr("a11y-hidden", "true"),
 				],
-				[Engine.text_s(icon_sig.map(|s| s.drop_prefix("glyph:")))],
+				[Signals.text_s(icon_sig.map(|s| s.drop_prefix("glyph:")))],
 			),
-			|| Engine.element(
+			|| Signals.element(
 				"prim-image",
 				[
-					Engine.attr_s("src", icon_sig),
-					Engine.attr("layout-w", "16"),
-					Engine.attr("layout-h", "16"),
-					Engine.attr("layout-shrink", "0"),
-					Engine.attr("a11y-hidden", "true"),
+					Signals.attr_s("src", icon_sig),
+					Signals.attr("layout-w", "16"),
+					Signals.attr("layout-h", "16"),
+					Signals.attr("layout-shrink", "0"),
+					Signals.attr("a11y-hidden", "true"),
 				],
 				[],
 			),
 		),
-		|| Engine.element("prim-box", [Engine.attr("layout-w", "0"), Engine.attr("layout-h", "0")], []),
+		|| Signals.element("prim-box", [Signals.attr("layout-w", "0"), Signals.attr("layout-h", "0")], []),
 	)
 
 resolve_cell_font : FluentCollections.ColumnFont, FluentCollections.CellFont -> FluentCollections.CellFont
@@ -2002,24 +2003,24 @@ collection_density_word = |density| match density {
 
 cell_font_attrs : FluentCollections.CellFont -> List(Attr(ctx))
 cell_font_attrs = |font| match font {
-	Default => [Engine.attr("text-style", "body")]
-	Monospace => [Engine.attr("text-style", "monospace")]
+	Default => [Signals.attr("text-style", "body")]
+	Monospace => [Signals.attr("text-style", "monospace")]
 	PackagedFont(pf) => {
-		var $attrs = [Engine.attr("text-style", "body")]
+		var $attrs = [Signals.attr("text-style", "body")]
 		if !pf.asset.is_empty() {
-			$attrs = $attrs.append(Engine.attr("font-asset", pf.asset))
+			$attrs = $attrs.append(Signals.attr("font-asset", pf.asset))
 		}
 		if !pf.family.is_empty() {
-			$attrs = $attrs.append(Engine.attr("font-family", pf.family))
+			$attrs = $attrs.append(Signals.attr("font-family", pf.family))
 		}
 		if pf.size_scale_pct != 100 {
-			$attrs = $attrs.append(Engine.attr("font-size-scale", FluentLayout.format_size_scale_pct(pf.size_scale_pct)))
+			$attrs = $attrs.append(Signals.attr("font-size-scale", FluentLayout.format_size_scale_pct(pf.size_scale_pct)))
 		}
 		match pf.face {
 			Regular => $attrs
-			Bold => $attrs.append(Engine.attr("font-weight", "700"))
-			Italic => $attrs.append(Engine.attr("text-italic", "true"))
-			BoldItalic => $attrs.append(Engine.attr("font-weight", "700")).append(Engine.attr("text-italic", "true"))
+			Bold => $attrs.append(Signals.attr("font-weight", "700"))
+			Italic => $attrs.append(Signals.attr("text-italic", "true"))
+			BoldItalic => $attrs.append(Signals.attr("font-weight", "700")).append(Signals.attr("text-italic", "true"))
 		}
 	}
 }
@@ -2031,35 +2032,35 @@ render_styled_cell = |cell_sig, align, numerals, font| {
 		Center => "center"
 		End => "end"
 	}
-	Engine.element(
+	Signals.element(
 		"prim-box",
 		[
-			Engine.attr("layout-dir", "row"),
-			Engine.attr("layout-align", "center"),
-			Engine.attr("layout-justify", justify),
-			Engine.attr("layout-grow", "1"),
-			Engine.attr("layout-min-w", "0"),
+			Signals.attr("layout-dir", "row"),
+			Signals.attr("layout-align", "center"),
+			Signals.attr("layout-justify", justify),
+			Signals.attr("layout-grow", "1"),
+			Signals.attr("layout-min-w", "0"),
 		],
 		[
-			Engine.element(
+			Signals.element(
 				"prim-box",
 				[
-					Engine.attr_s("fill", cell_sig.map(|c| pill_fill_token(c.tone, c.presentation))),
-					Engine.attr_s("layout-pad", cell_sig.map(|c| if (c.presentation == Pill) "2,8" else "0")),
-					Engine.attr_s("radius", cell_sig.map(|c| if (c.presentation == Pill) "10" else "0")),
-					Engine.attr("layout-min-w", "0"),
+					Signals.attr_s("fill", cell_sig.map(|c| pill_fill_token(c.tone, c.presentation))),
+					Signals.attr_s("layout-pad", cell_sig.map(|c| if (c.presentation == Pill) "2,8" else "0")),
+					Signals.attr_s("radius", cell_sig.map(|c| if (c.presentation == Pill) "10" else "0")),
+					Signals.attr("layout-min-w", "0"),
 				],
 				[
-					Engine.element(
+					Signals.element(
 						"prim-text",
 						cell_font_attrs(font).concat([
-							Engine.attr_s("color", cell_sig.map(|c| tone_token(c.tone))),
-							Engine.attr("text-align", align_word(align)),
-							Engine.attr("text-numerals", numerals_word(numerals)),
-							Engine.attr("text-wrap", "ellipsis"),
-							Engine.attr("layout-min-w", "0"),
+							Signals.attr_s("color", cell_sig.map(|c| tone_token(c.tone))),
+							Signals.attr("text-align", align_word(align)),
+							Signals.attr("text-numerals", numerals_word(numerals)),
+							Signals.attr("text-wrap", "ellipsis"),
+							Signals.attr("layout-min-w", "0"),
 						]),
-						[Engine.text_s(cell_sig.map(|c| c.text))],
+						[Signals.text_s(cell_sig.map(|c| c.text))],
 					),
 				],
 			),
@@ -2432,11 +2433,11 @@ expect {
 		and FluentCollections.decode_tree_toggle(FluentCollections.encode_tree_toggle({ key: "a", expansion: Expanded })) == { key: "a", expansion: Expanded }
 }
 
-## Pure-Roc virtualized `list_view`, `tree_view`, and `tree_grid` compose and mount cleanly via Engine.mounts.
+## Pure-Roc virtualized `list_view`, `tree_view`, and `tree_grid` compose and mount cleanly via Signals.mounts.
 expect {
-	bytes = Engine.mounts(
-		Engine.program(
-			|| Engine.state(
+	bytes = Program.mounts(
+		Signals.program(
+			|| Signals.state(
 				{ selected: Selected("a"), multi: Set.single("a") },
 				|local| {
 					on_select = local.set_value(|s, selected| { ..s, selected })
@@ -2467,37 +2468,37 @@ expect {
 						{ key: "core", parent: ChildOf("eng"), expanded: Bool.False, cells: [{ text: "Core" }, { text: "18" }] },
 					]
 					Primitive.box(
-						{ layout: Engine.const(Primitive.Layout.{ dir: Column, gap: 12.0 }) },
+						{ layout: Signals.const(Primitive.Layout.{ dir: Column, gap: 12.0 }) },
 						[
 							FluentCollections.list_view(
 								{
-									label: Engine.const("Files"),
+									label: Signals.const("Files"),
 									columns: cols,
 									selection: SingleSelect({ selected, on_select }),
 									on_activate: Handle(on_activate),
-									sort: Engine.const(Ascending("name")),
+									sort: Signals.const(Ascending("name")),
 									on_sort: Handle(on_sort),
 									visible_rows: 6,
 								},
-								Engine.const(list_items),
+								Signals.const(list_items),
 							),
 							FluentCollections.list_view(
 								{
-									label: Engine.const("Multi files"),
+									label: Signals.const("Multi files"),
 									columns: cols,
 									selection: MultiSelect({ selected: multi, on_select: on_multi }),
 									height: Fixed(200),
 									density: Compact,
 								},
-								Engine.const(list_items),
+								Signals.const(list_items),
 							),
 							FluentCollections.tree_view(
-								{ label: Engine.const("Folders"), selected, on_select, on_toggle },
-								Engine.const(tree_items),
+								{ label: Signals.const("Folders"), selected, on_select, on_toggle },
+								Signals.const(tree_items),
 							),
 							FluentCollections.tree_grid(
 								{
-									label: Engine.const("Departments"),
+									label: Signals.const("Departments"),
 									columns: cols,
 									selected,
 									on_select,
@@ -2505,7 +2506,7 @@ expect {
 									on_activate: Handle(on_activate),
 									height: Fill,
 								},
-								Engine.const(tree_grid_nodes),
+								Signals.const(tree_grid_nodes),
 							),
 						],
 					)
@@ -2516,7 +2517,7 @@ expect {
 	bytes > 0
 }
 
-collections_mount_wire_bytes : (() -> Elem(Engine.Root)) -> List(U8)
+collections_mount_wire_bytes : (() -> Elem(Signals.Root)) -> List(U8)
 collections_mount_wire_bytes = |view| {
 	(_, commands, _) = (EngineHost.driver(EngineHost.program_raw({ max_inflight: 0 }, |_| view())).init)([])
 	commands
@@ -2542,33 +2543,33 @@ expect {
 	wide_min_w = columns_min_width_dip(wide_col0, Bool.True)
 
 	leaf_only_tree = collections_mount_wire_bytes(
-		|| Engine.state(
+		|| Signals.state(
 			Selected("leaf"),
 			|sel| FluentCollections.tree_view(
 				{
-					label: Engine.const("Leaves"),
+					label: Signals.const("Leaves"),
 					selected: sel.signal(),
 					on_select: sel.set_value(|_, next| next),
 					on_toggle: sel.set_value(|cur, _| cur),
 				},
-				Engine.const([{ key: "leaf", label: "Only Leaf", parent: Root, expanded: Bool.False }]),
+				Signals.const([{ key: "leaf", label: "Only Leaf", parent: Root, expanded: Bool.False }]),
 			),
 		),
 	)
 	leaf_only_text = Str.from_utf8_lossy(leaf_only_tree)
 
 	branch_and_leaf_tg = collections_mount_wire_bytes(
-		|| Engine.state(
+		|| Signals.state(
 			Selected("eng"),
 			|sel| FluentCollections.tree_grid(
 				{
-					label: Engine.const("Hierarchy"),
+					label: Signals.const("Hierarchy"),
 					columns: cols,
 					selected: sel.signal(),
 					on_select: sel.set_value(|_, next| next),
 					on_toggle: sel.set_value(|cur, _| cur),
 				},
-				Engine.const([
+				Signals.const([
 					{ key: "eng", parent: Root, expanded: Bool.True, cells: [{ text: "Engineering" }, { text: "Dept" }, { text: "42" }] },
 					{ key: "core", parent: ChildOf("eng"), expanded: Bool.False, cells: [{ text: "Core" }, { text: "Team" }, { text: "18" }] },
 				]),
@@ -2578,17 +2579,17 @@ expect {
 	tg_text = Str.from_utf8_lossy(branch_and_leaf_tg)
 
 	leaf_only_tg = collections_mount_wire_bytes(
-		|| Engine.state(
+		|| Signals.state(
 			Selected("core"),
 			|sel| FluentCollections.tree_grid(
 				{
-					label: Engine.const("Leaf grid"),
+					label: Signals.const("Leaf grid"),
 					columns: cols,
 					selected: sel.signal(),
 					on_select: sel.set_value(|_, next| next),
 					on_toggle: sel.set_value(|cur, _| cur),
 				},
-				Engine.const([
+				Signals.const([
 					{ key: "core", parent: Root, expanded: Bool.False, cells: [{ text: "Core" }, { text: "Team" }, { text: "18" }] },
 				]),
 			),
@@ -2615,18 +2616,18 @@ expect {
 ## Heatmap cells (`Heat1..Heat6`) fill the outer cell box edge-to-edge with zero bottom hairline and no pill padding/radius, while `Pill` keeps its rounded badge styling.
 expect {
 	heat_only_wire = collections_mount_wire_bytes(
-		|| Engine.state(
+		|| Signals.state(
 			NoSelection,
 			|sel| FluentCollections.list_view(
 				{
-					label: Engine.const("Heatmap"),
+					label: Signals.const("Heatmap"),
 					columns: [
 						{ key: "slice", heading: "Slice", width: Weighted(2), min_width: 120 },
 						{ key: "wb", heading: "1", width: Weighted(1), min_width: 50, align: End, numerals: Tabular },
 					],
 					selection: SingleSelect({ selected: sel.signal(), on_select: sel.set_value(|_, next| next) }),
 				},
-				Engine.const([
+				Signals.const([
 					ListRow({
 						key: "r0",
 						cells: [
@@ -2664,15 +2665,15 @@ expect {
 	]
 	tracks = encode_column_tracks(cols)
 	lv_wire = collections_mount_wire_bytes(
-		|| Engine.state(
+		|| Signals.state(
 			NoSelection,
 			|sel| FluentCollections.list_view(
 				{
-					label: Engine.const("Files"),
+					label: Signals.const("Files"),
 					columns: cols,
 					selection: SingleSelect({ selected: sel.signal(), on_select: sel.set_value(|_, next| next) }),
 				},
-				Engine.const([
+				Signals.const([
 					ListRow({
 						key: "r0",
 						cells: [
@@ -2694,37 +2695,37 @@ expect {
 ## Table-level `cell_font` applies uniformly across columns (including packaged fonts), while per-column `font` can override it and headers stay `"caption-strong"`.
 expect {
 	default_wire = collections_mount_wire_bytes(
-		|| Engine.state(
+		|| Signals.state(
 			NoSelection,
 			|sel| FluentCollections.list_view(
 				{
-					label: Engine.const("Default font"),
+					label: Signals.const("Default font"),
 					columns: [{ key: "amt", heading: "Amount", width: FitContent, align: End, numerals: Tabular }],
 					selection: SingleSelect({ selected: sel.signal(), on_select: sel.set_value(|_, next| next) }),
 				},
-				Engine.const([ListRow({ key: "r0", cells: [{ text: "$12.50" }] })]),
+				Signals.const([ListRow({ key: "r0", cells: [{ text: "$12.50" }] })]),
 			),
 		),
 	)
 	mono_wire = collections_mount_wire_bytes(
-		|| Engine.state(
+		|| Signals.state(
 			NoSelection,
 			|sel| FluentCollections.list_view(
 				{
-					label: Engine.const("Monospace font"),
+					label: Signals.const("Monospace font"),
 					columns: [{ key: "amt", heading: "Amount", width: FitContent, align: End, numerals: Tabular, font: Monospace }],
 					selection: SingleSelect({ selected: sel.signal(), on_select: sel.set_value(|_, next| next) }),
 				},
-				Engine.const([ListRow({ key: "r0", cells: [{ text: "$12.50" }] })]),
+				Signals.const([ListRow({ key: "r0", cells: [{ text: "$12.50" }] })]),
 			),
 		),
 	)
 	pkg_wire = collections_mount_wire_bytes(
-		|| Engine.state(
+		|| Signals.state(
 			NoSelection,
 			|sel| FluentCollections.list_view(
 				{
-					label: Engine.const("Packaged table font"),
+					label: Signals.const("Packaged table font"),
 					cell_font: PackagedFont({ asset: "fonts/FiraCode-Regular.ttf", family: "Fira Code" }),
 					columns: [
 						{ key: "name", heading: "Name", width: Fill },
@@ -2732,7 +2733,7 @@ expect {
 					],
 					selection: SingleSelect({ selected: sel.signal(), on_select: sel.set_value(|_, next| next) }),
 				},
-				Engine.const([ListRow({ key: "r0", cells: [{ text: "Alpha" }, { text: "12.50" }] })]),
+				Signals.const([ListRow({ key: "r0", cells: [{ text: "Alpha" }, { text: "12.50" }] })]),
 			),
 		),
 	)

@@ -205,6 +205,39 @@ impl Surface {
         self.scene_host.is_some()
     }
 
+    /// Clear per-node scene/tooltip listener state when Roc executes `UNLISTEN`.
+    pub(crate) fn clear_unlistened_scene_state(&mut self, key: Key, event: &str) {
+        let id = host_scene::NodeId(key as u64);
+        match event {
+            "hover-change" | "hover" => {
+                let _ = self.overlays.tooltip_pointer_leave(key);
+                if let Some(host) = &self.scene_host
+                    && let Ok(mut host) = host.inner().try_borrow_mut()
+                {
+                    host.scene_mut().clear_hover_for_node(id);
+                }
+            }
+            "pointer-down" | "pointer-move" | "pointer-up" | "pointer-cancel" | "pointer" => {
+                if let Some(host) = &self.scene_host
+                    && let Ok(mut host) = host.inner().try_borrow_mut()
+                {
+                    host.scene_mut().clear_pointer_for_node(id);
+                }
+            }
+            "focus-change" | "blur" => {
+                let _ = self.overlays.tooltip_blur(key);
+            }
+            "size" => {
+                if let Some(host) = &self.scene_host
+                    && let Ok(mut host) = host.inner().try_borrow_mut()
+                {
+                    host.scene_mut().set_observes_size(id, false);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Compare an incrementally synced surface against a fresh mount of the
     /// same wire tree (used by `ROC_WINDOWS_SPEC_VERIFY=fresh`).
     pub(crate) fn verify_matches(&self, fresh: &Self, tree: &Tree) -> Vec<String> {

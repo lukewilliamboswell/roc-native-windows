@@ -1,6 +1,6 @@
-import engine.EngineHost
-import Engine
+import Effect
 import FluentOverlays
+import Signals
 
 ## Keep an app available in the Windows notification area.
 ##
@@ -20,34 +20,34 @@ Tray := [].{
 
 	## Fluent context menu anchored at the tray icon when `open` is `True`.
 	MenuProps(ctx) := {
-		open : Engine.Signal(ctx, Bool),
-		on_dismiss : Engine.HandlerOf(ctx, {}),
-		label : Engine.Signal(ctx, Str) ?? Engine.const("Tray menu"),
+		open : Signals.Signal(ctx, Bool),
+		on_dismiss : Signals.HandlerOf(ctx, {}),
+		label : Signals.Signal(ctx, Str) ?? Signals.const("Tray menu"),
 		items : List(FluentOverlays.MenuItem(ctx)),
 	}
 
-	## Declarative system tray icon properties attached to `Ui.window`.
+	## Declarative system tray icon properties attached to a window.
 	## Requires `Grants.tray`. `key` defaults to `"main"`, `icon` defaults to
 	## `AppIcon`, and `menu` defaults to `NoMenu`.
 	Props(ctx) := {
 		key : Str ?? "main",
-		icon : Engine.Signal(ctx, IconSource) ?? Engine.const(AppIcon),
-		tooltip : Engine.Signal(ctx, Str),
-		on_event : Engine.HandlerOf(ctx, Event),
+		icon : Signals.Signal(ctx, IconSource) ?? Signals.const(AppIcon),
+		tooltip : Signals.Signal(ctx, Str),
+		on_event : Signals.HandlerOf(ctx, Event),
 		menu : [NoMenu, Menu(MenuProps(ctx))] ?? NoMenu,
 	}
 
-	## Request a clean exit. Requires `Grants.tray`. When an `Engine.guard_leave`
-	## guard is active and the primary window handles `close`, the host restores a
+	## Request a clean exit. Requires `Grants.tray`. When a leave guard
+	## is active and the primary window handles `close`, the host restores a
 	## hidden window and delivers `close-request` so the app can confirm unsaved
 	## changes before calling `Tray.force_quit`.
-	quit : {} -> Engine.Command
-	quit = |_| EngineHost.service_command({ kind: quit_kind, payload: [], handles: [] })
+	quit : {} -> Effect.Command
+	quit = |_| Effect.service_command({ kind: quit_kind, payload: [], handles: [] })
 
 	## Exit immediately without running `close-request` or leave guards. Requires
 	## `Grants.tray`. Call this after confirming unsaved changes with the user.
-	force_quit : {} -> Engine.Command
-	force_quit = |_| EngineHost.service_command({ kind: force_quit_kind, payload: [], handles: [] })
+	force_quit : {} -> Effect.Command
+	force_quit = |_| Effect.service_command({ kind: force_quit_kind, payload: [], handles: [] })
 
 	## Encode an [IconSource] for the host's `tray-icon` wire attribute.
 	encode_icon_source : IconSource -> Str

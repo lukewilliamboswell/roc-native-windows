@@ -158,6 +158,12 @@ impl Surface {
                 }
                 _ => host.sync_wire_tree(tree, scene_root)?,
             };
+            let (created, removed) = {
+                let scene = host.scene_mut();
+                (scene.take_view_creates(), scene.take_view_removes())
+            };
+            crate::work::add(crate::work::Op::ViewCreate, created);
+            crate::work::add(crate::work::Op::ViewRemove, removed);
             if let Some(events) = a11y_events {
                 self.pending_a11y.push(events);
             }

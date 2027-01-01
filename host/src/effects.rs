@@ -1703,11 +1703,13 @@ impl Effects {
 
     fn answer(&self, id: u64, payload: Vec<u8>) {
         // `start` answered without a job: the request is complete.
-        if observe::admits(Detail::Standard)
-            && let Some((request, kind)) = self.request
-            && request == id
-        {
-            note(id, kind, EffectEvent::Completed, payload.len() as u64, "ok");
+        if observe::admits(Detail::Standard) {
+            if let Some((request, kind)) = self.request
+                && request == id
+            {
+                note(id, kind, EffectEvent::Completed, payload.len() as u64, "ok");
+            }
+            record_answer_transitions(id, &payload);
         }
         let _ = self.send.send(Event::Answer {
             id,
@@ -1717,11 +1719,13 @@ impl Effects {
     }
 
     pub(super) fn send_answer(&self, id: u64, record: Vec<u8>, handles: Vec<u64>) -> Result<()> {
-        if observe::admits(Detail::Standard)
-            && let Some((request, kind)) = self.request
-            && request == id
-        {
-            note(id, kind, EffectEvent::Completed, record.len() as u64, "ok");
+        if observe::admits(Detail::Standard) {
+            if let Some((request, kind)) = self.request
+                && request == id
+            {
+                note(id, kind, EffectEvent::Completed, record.len() as u64, "ok");
+            }
+            record_answer_transitions(id, &record);
         }
         if self
             .send
@@ -2048,6 +2052,29 @@ impl Effects {
                 EffectEvent::Requested,
                 reader.rest().len() as u64,
                 "",
+            );
+            let instance = id.to_string();
+            observe::emit_transition_snapshot(
+                "effect_records",
+                &instance,
+                format!("1 {id} {kind}"),
+            );
+            observe::emit_transition_step(
+                "effect_records",
+                &instance,
+                "effect",
+                format!("{id} {kind} 0"),
+            );
+            observe::emit_transition_snapshot(
+                "service_requests",
+                &instance,
+                format!("1 1 {id} {kind} 0 0 0 0"),
+            );
+            observe::emit_transition_step(
+                "service_requests",
+                &instance,
+                "effect",
+                instance.clone(),
             );
             self.remember_kind(id, kind);
         }
@@ -4613,6 +4640,54 @@ fn note(id: u64, kind: u16, event: EffectEvent, bytes: u64, outcome: &'static st
             outcome,
             turn: observe::current_turn(),
         }));
+        let action = match event {
+            EffectEvent::Requested => return,
+            EffectEvent::Waiting | EffectEvent::Queued => "wait",
+            EffectEvent::Started => "startWork",
+            EffectEvent::Progress => "progress",
+            EffectEvent::Completed => "complete",
+            EffectEvent::TimedOut => "timedOut",
+            EffectEvent::Cancelled => "cancelEffect",
+            EffectEvent::Delivered => "resultDelivered",
+        };
+        let code = match outcome {
+            "" | "ok" => 0,
+            "error" => 1,
+            "failed" => 2,
+            "cancelled" => 3,
+            "timed-out" => 4,
+            _ => 5,
+        };
+        let instance = id.to_string();
+        observe::emit_transition_step(
+            "effect_records",
+            &instance,
+            action,
+            format!("{id} {kind} {code}"),
+        );
+        if event == EffectEvent::Cancelled {
+            observe::emit_transition_step(
+                "service_requests",
+                &instance,
+                "cancelEffect",
+                instance.clone(),
+            );
+        }
+    }
+}
+
+fn record_answer_transitions(id: u64, record: &[u8]) {
+    if record.len() >= 8 && record[0] == 32 {
+        let ends = record[1];
+        let tag = u16::from_le_bytes([record[2], record[3]]);
+        let handles = u32::from_le_bytes([record[4], record[5], record[6], record[7]]);
+        let instance = id.to_string();
+        observe::emit_transition_step(
+            "service_requests",
+            &instance,
+            "answer",
+            format!("{id} {tag} {ends} {handles} {id}"),
+        );
     }
 }
 

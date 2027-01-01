@@ -284,7 +284,7 @@ impl GateHook for SchedulerGateHook {
     fn request(&self, _pool_job_id: u64, bytes: usize) -> preempt::GateDecision {
         let now = Instant::now();
         let mut plan = DispatchPlan::default();
-        let decision = {
+        let (decision, requested_want) = {
             let mut inner = CoordInner::lock_err_recover(&self.state.inner);
             let Some(live) = inner.requests.get(&self.effect_id) else {
                 return preempt::GateDecision::Stop(StopCause::Cancelled);
@@ -317,7 +317,7 @@ impl GateHook for SchedulerGateHook {
                 }
             }
 
-            match inner.scheduler.gate(self.effect_id, want, now) {
+            let outcome = match inner.scheduler.gate(self.effect_id, want, now) {
                 scheduler::GateDecision::Grant { .. } => {
                     preempt::GateDecision::Granted(want as usize)
                 }
@@ -341,12 +341,25 @@ impl GateHook for SchedulerGateHook {
                     }
                     preempt::GateDecision::Park
                 }
-            }
+            };
+            (outcome, want)
         };
 
         if !plan.stops.is_empty() {
             execute_plan(&self.state, plan);
         }
+        let code = match decision {
+            preempt::GateDecision::Granted(_) => 0,
+            preempt::GateDecision::Park => 1,
+            preempt::GateDecision::OutOfMemory => 2,
+            preempt::GateDecision::Stop(_) => 3,
+        };
+        observe::emit_transition_step(
+            "worker_scheduler",
+            "main",
+            "gate",
+            format!("{} {requested_want} {code}", self.effect_id),
+        );
         decision
     }
 
@@ -823,6 +836,12 @@ fn handle_attempt_complete(
         note(effect_id, WORKER_KIND, event, bytes, outcome);
     }
     if let Some(row) = worker_job_row {
+        observe::emit_transition_step(
+            "worker_scheduler",
+            "main",
+            "finish",
+            format!("{effect_id} {} {}", row.reserved, row.outcome as u8),
+        );
         observe::emit(observe::Record::WorkerJob(Box::new(row)));
     }
     if let Some(budget) = budget_row {
@@ -1069,7 +1088,20 @@ impl WorkerCoordinator {
         };
 
         if accepted {
+            observe::emit_transition_step(
+                "worker_scheduler",
+                "main",
+                "request",
+                format!("{effect_id} {declared_bytes}"),
+            );
             execute_plan(&self.state, plan);
+        } else {
+            observe::emit_transition_step(
+                "worker_scheduler",
+                "main",
+                "requestRefused",
+                format!("{effect_id} {declared_bytes}"),
+            );
         }
         accepted
     }

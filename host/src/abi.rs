@@ -7,8 +7,8 @@ use crate::effects::{handles, preempt};
 use crate::observe::{self, AllocKind, LogLevel};
 use crate::roc_platform_abi::{
     self as glue, AskForHost as Ask, InitForHost as Step, RocListWith, WorkerRuntimeKept,
-    roc_engine_answer, roc_engine_drop, roc_engine_event, roc_engine_files, roc_engine_init,
-    roc_engine_keys, roc_engine_version,
+    roc_engine_collect, roc_engine_drop, roc_engine_event, roc_engine_handles, roc_engine_init,
+    roc_engine_keys, roc_engine_settle, roc_engine_version,
 };
 use crate::{Event, Result};
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error, realloc};
@@ -292,10 +292,18 @@ pub(crate) unsafe fn roc_engine_ask(
 
 pub(crate) use glue::roc_engine_forget;
 
+#[derive(Default)]
+enum EngineState {
+    #[default]
+    Unmounted,
+    Ready(Step),
+    Collecting(Step),
+}
+
 /// Owns the page's opaque Roc state and the two recyclable list allocations.
 /// Roc takes these allocations by value and returns their replacements.
 #[derive(Default)]
-pub(crate) struct Engine(Option<Step>);
+pub(crate) struct Engine(EngineState);
 
 impl Engine {
     pub(crate) fn declarations() -> Result<Vec<u8>> {
@@ -330,7 +338,7 @@ impl Engine {
     }
 
     pub(crate) fn mount(&mut self, boot: &[u8], launch_handles: &[u64]) -> Vec<u8> {
-        assert!(self.0.is_none());
+        assert!(matches!(self.0, EngineState::Unmounted));
         // SAFETY: The boot payload and staged launch handle list are owned Roc
         // allocations transferred to Roc. The UI thread calls the engine once per turn.
         let step = unsafe {
@@ -343,31 +351,47 @@ impl Engine {
     }
 
     pub(crate) fn event(&mut self, event: Event) -> Result<Vec<u8>> {
-        let Step { state, cmds, work } = self.0.take().ok_or("Roc event before mount")?;
-        // SAFETY: The page's last turn transferred all three allocations to
-        // us. They move into Roc here and are never used afterwards.
-        let step = unsafe {
-            match event {
-                Event::Turn {
-                    node,
-                    handler,
-                    payload,
-                } => roc_engine_event(
-                    state,
-                    cmds,
-                    work,
-                    node,
-                    handler,
-                    RocList::owned_bytes(&payload),
-                ),
-                Event::Files {
-                    node,
-                    handler,
-                    record,
-                    handles: tokens,
-                } => {
-                    let tokens = tokens.take();
-                    roc_engine_files(
+        match event {
+            Event::Answer {
+                id,
+                record,
+                handles: tokens,
+            } => {
+                let tokens = tokens.take();
+                self.collect(id, &record, &tokens)?;
+                self.settle()
+            }
+            Event::Turn {
+                node,
+                handler,
+                payload,
+            } => {
+                let Step { state, cmds, work } = self.take_ready("Roc event")?;
+                // SAFETY: The page's last turn transferred all three allocations to
+                // us. They move into Roc here and are never used afterwards.
+                let step = unsafe {
+                    roc_engine_event(
+                        state,
+                        cmds,
+                        work,
+                        node,
+                        handler,
+                        RocList::owned_bytes(&payload),
+                    )
+                };
+                Ok(self.store(step))
+            }
+            Event::Files {
+                node,
+                handler,
+                record,
+                handles: tokens,
+            } => {
+                let Step { state, cmds, work } = self.take_ready("Roc handles event")?;
+                let tokens = tokens.take();
+                // SAFETY: Same ownership transfer as `roc_engine_event`.
+                let step = unsafe {
+                    roc_engine_handles(
                         state,
                         cmds,
                         work,
@@ -376,37 +400,71 @@ impl Engine {
                         RocList::owned_bytes(&record),
                         handles(RocList::owned_handles(&tokens)),
                     )
-                }
-                Event::Answer {
-                    id,
-                    record,
-                    handles: tokens,
-                } => {
-                    let tokens = tokens.take();
-                    roc_engine_answer(
-                        state,
-                        cmds,
-                        work,
-                        id,
-                        RocList::owned_bytes(&record),
-                        handles(RocList::owned_handles(&tokens)),
-                    )
-                }
+                };
+                Ok(self.store(step))
+            }
+        }
+    }
+
+    pub(crate) fn collect(&mut self, id: u64, record: &[u8], tokens: &[u64]) -> Result<()> {
+        let Step { state, cmds, work } = match std::mem::take(&mut self.0) {
+            EngineState::Ready(step) | EngineState::Collecting(step) => step,
+            EngineState::Unmounted => return Err("Roc answer collect before mount".into()),
+        };
+        // SAFETY: `state`, `record`, and `tokens` move into Roc; `cmds` and `work` stay
+        // owned by the host until `roc_engine_settle` or `roc_engine_drop`.
+        let next_state = unsafe {
+            roc_engine_collect(
+                state,
+                id,
+                RocList::owned_bytes(record),
+                handles(RocList::owned_handles(tokens)),
+            )
+        };
+        self.0 = EngineState::Collecting(Step {
+            state: next_state,
+            cmds,
+            work,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn settle(&mut self) -> Result<Vec<u8>> {
+        let Step { state, cmds, work } = match std::mem::take(&mut self.0) {
+            EngineState::Collecting(step) => step,
+            other => {
+                self.0 = other;
+                return Err("Roc settle without collected answers".into());
             }
         };
+        // SAFETY: `state`, `cmds`, and `work` move back into Roc to produce the settled `Step`.
+        let step = unsafe { roc_engine_settle(state, cmds, work) };
         Ok(self.store(step))
+    }
+
+    fn take_ready(&mut self, op: &str) -> Result<Step> {
+        match std::mem::take(&mut self.0) {
+            EngineState::Ready(step) => Ok(step),
+            other @ EngineState::Collecting(_) => {
+                self.0 = other;
+                Err(format!("{op} while answer batch is still collecting"))
+            }
+            EngineState::Unmounted => Err(format!("{op} before mount")),
+        }
     }
 
     fn store(&mut self, step: Step) -> Vec<u8> {
         let batch = step.cmds.bytes().to_vec();
-        self.0 = Some(step);
+        self.0 = EngineState::Ready(step);
         batch
     }
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        if let Some(Step { state, cmds, work }) = self.0.take() {
+        if let EngineState::Ready(Step { state, cmds, work })
+        | EngineState::Collecting(Step { state, cmds, work }) = std::mem::take(&mut self.0)
+        {
             // SAFETY: Teardown consumes our still-owned state and buffers.
             unsafe { roc_engine_drop(state, cmds, work) };
         }
@@ -675,6 +733,7 @@ fn log(level: LogLevel, text: &str) {
     if observe::on() {
         observe::emit(observe::Record::Log {
             at: crate::work::ticks(),
+            turn_id: observe::current_turn(),
             level,
             text: text.to_owned(),
         });
@@ -1019,5 +1078,21 @@ mod tests {
         );
         let s2 = h2.wait_timeout(Duration::from_secs(2)).expect("h2");
         assert_eq!(s2.outcome, Some(JobOutcome::LostMemory));
+    }
+
+    #[test]
+    fn engine_collect_settle_state_machine_rejects_unmounted_transitions() {
+        let mut engine = Engine::default();
+        assert!(engine.collect(1, &[], &[]).is_err());
+        assert!(engine.settle().is_err());
+        assert!(
+            engine
+                .event(Event::Turn {
+                    node: 0,
+                    handler: 0,
+                    payload: Vec::new(),
+                })
+                .is_err()
+        );
     }
 }

@@ -1,6 +1,6 @@
-import engine.Engine
 import engine.EngineHost
 import Boot
+import Effect
 import ServiceWire
 
 ## Environment facts and media reports are platform services. Their requests use
@@ -45,8 +45,8 @@ Environment := [].{
 	Error : [Refused, TimedOut, Unavailable([Clock, Seed, TimeZone])]
 
 	## Observe the active match state of a declared query.
-	media_changes : Str -> Engine.Ask(Bool, [Refused])
-	media_changes = |query| EngineHost.service_ask(
+	media_changes : Str -> Effect.Ask(Bool, [Refused])
+	media_changes = |query| Effect.ask(
 		{
 			kind: Environment.media_kind,
 			payload: ServiceWire.put_str([], query),
@@ -79,8 +79,8 @@ Environment := [].{
 	}
 
 	## Sample declared environment facts in an ordinary result turn.
-	snapshot : {} -> Engine.Ask(Boot.Facts, Environment.Error)
-	snapshot = |_| EngineHost.service_ask(
+	snapshot : {} -> Effect.Ask(Boot.Facts, Environment.Error)
+	snapshot = |_| Effect.ask(
 		{
 			kind: Environment.snapshot_kind,
 			payload: [],

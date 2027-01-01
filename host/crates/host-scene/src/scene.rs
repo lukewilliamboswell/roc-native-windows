@@ -878,6 +878,8 @@ pub struct Scene {
     virtual_window_shifts: u64,
     sticky_resolves: u64,
     dnd_hit_tests: u64,
+    view_creates: u64,
+    view_removes: u64,
 }
 
 /// Monotonic intrinsic column-width state for one `layout-grid-sync="true"` scope
@@ -992,6 +994,8 @@ impl Scene {
             virtual_window_shifts: 0,
             sticky_resolves: 0,
             dnd_hit_tests: 0,
+            view_creates: 0,
+            view_removes: 0,
         }
     }
 
@@ -1041,6 +1045,54 @@ impl Scene {
     /// Drain the `dnd-hit-test` counter since the last drain.
     pub fn take_dnd_hit_tests(&mut self) -> u64 {
         std::mem::take(&mut self.dnd_hit_tests)
+    }
+
+    /// Drain the `view-create` counter since the last drain.
+    pub fn take_view_creates(&mut self) -> u64 {
+        std::mem::take(&mut self.view_creates)
+    }
+
+    /// Drain the `view-remove` counter since the last drain.
+    pub fn take_view_removes(&mut self) -> u64 {
+        std::mem::take(&mut self.view_removes)
+    }
+
+    /// Clear hover tracking on `id` without emitting a `HoverChange` event (used on `UNLISTEN`).
+    pub fn clear_hover_for_node(&mut self, id: NodeId) {
+        if self.hovered == Some(id) {
+            self.hovered = None;
+        }
+        if self.scrollbar_hover.is_some_and(|(n, _)| n == id) {
+            self.scrollbar_hover = None;
+        }
+        if let Some(node) = self.nodes.get_mut(&id) {
+            node.is_hovered = false;
+        }
+        self.damage.mark_full();
+    }
+
+    /// Clear pointer press/capture tracking on `id` without emitting a `PointerCancel` event (used on `UNLISTEN`).
+    pub fn clear_pointer_for_node(&mut self, id: NodeId) {
+        if self.captured == Some(id) {
+            self.captured = None;
+            self.pending_move = None;
+        }
+        if self.pressed == Some(id) {
+            self.pressed = None;
+        }
+        if self.pan_drag.is_some_and(|(canvas, _)| canvas == id) {
+            self.pan_drag = None;
+        }
+        if self.scrollbar_drag.is_some_and(|d| d.node == id) {
+            self.scrollbar_drag = None;
+        }
+        if self.selection_drag == Some(id) {
+            self.selection_drag = None;
+        }
+        if let Some(node) = self.nodes.get_mut(&id) {
+            node.is_pressed = false;
+        }
+        self.damage.mark_full();
     }
 
     /// Register raw TTF/OTF font bytes into the scene's `FontContext`.
@@ -1274,6 +1326,7 @@ impl Scene {
             self.remove_node(id);
         }
         self.nodes.insert(id, SceneNode::new(id, kind));
+        self.view_creates += 1;
         if self.root.is_none() {
             self.root = Some(id);
         }
@@ -1322,6 +1375,7 @@ impl Scene {
         let Some(removed) = self.nodes.remove(&id) else {
             return;
         };
+        self.view_removes += 1;
         self.synced_grids.remove(&id);
         self.damage.mark_rect(removed.damage_bounds());
 

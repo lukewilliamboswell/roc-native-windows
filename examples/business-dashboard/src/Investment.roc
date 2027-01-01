@@ -2,10 +2,10 @@ import logic.Harbourline
 import Analytics
 import Desk
 import pf.Charts
-import pf.Engine exposing [Elem, Signal]
 import pf.Files
 import pf.Format
-import pf.Ui
+import pf.Signals as Engine exposing [Elem, Signal]
+import pf.SignalsUi as Ui
 import pf.Viz
 
 cells = Desk.cells
@@ -164,7 +164,7 @@ Investment := [].{
 													),
 												},
 											}),
-											|| Viz.view({
+											|| Viz.signals_view({
 												plan,
 												height: Fixed(308),
 												test_id: "exhibit",

@@ -1,5 +1,5 @@
 ; Record with the development variant:
-;   roc ../../cli/windows.roc -- record --config dev tests/specs/demo.scm
+;   roc ../../cli/main.roc -- record --config dev tests/specs/demo.scm
 (demo "Inspect the development build variant"
   (setup (window-size 520 380))
   (steps

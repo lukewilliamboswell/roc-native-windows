@@ -1,0 +1,116 @@
+name: Nightly compatibility
+
+# Verify that the latest final roc-native-windows release still compiles and
+# passes checks under today's Roc nightly compiler. Failures are reported to a
+# single tracked issue via roc-automation/actions/nightly-report.
+
+on:
+  schedule:
+    - cron: '17 13 * * *'
+  workflow_dispatch:
+    inputs:
+      nightly-tag:
+        description: Exact roc-lang/nightlies tag; empty tests the latest
+        type: string
+        default: ''
+      release-tag:
+        description: Release to test; empty tests the latest final release
+        type: string
+        default: ''
+
+permissions: {}
+
+concurrency:
+  group: nightly-compatibility
+  cancel-in-progress: false
+
+jobs:
+  select:
+    name: Select the nightly and the release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      nightly-tag: ${{ steps.select.outputs.nightly-tag }}
+      release-tag: ${{ steps.select.outputs.release-tag }}
+      report: ${{ steps.select.outputs.report }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
+        with:
+          cache: 'true'
+          cache-workload: windows-platform
+      - id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NIGHTLY: ${{ inputs.nightly-tag }}
+          RELEASE: ${{ inputs.release-tag }}
+        run: blueprint run workflow -- select
+
+  test:
+    name: Check release and checkout on Windows with Roc nightly
+    needs: select
+    runs-on: windows-2025
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      outcome: ${{ steps.examples.outcome }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+      - uses: ./.github/actions/setup-roc-tooling
+        with:
+          nightly-tag: ${{ needs.select.outputs.nightly-tag }}
+      - name: Report compiler and host versions
+        run: roc-stable scripts/release.roc -- versions
+      - name: Download the release bundles and examples archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ needs.select.outputs.release-tag }}
+        run: roc-stable scripts/workflow.roc -- download "$env:RELEASE" build/nightly
+      - id: examples
+        name: Build archived examples and run Windows checks on Roc nightly
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/nightly/examples
+          unzip -q "build/nightly/roc-windows-examples-${{ needs.select.outputs.release-tag }}.zip" -d build/nightly/examples
+          mkdir -p dist/platform
+          cp build/nightly/*.tar.zst dist/platform/
+          roc check platform/main.roc
+          roc test platform/main.roc
+          roc check cli/main.roc
+          roc test cli/main.roc
+          roc-stable scripts/build.roc -- --platform --native
+          for app in build/nightly/examples/*/src/main.roc; do
+            roc check "$app"
+          done
+      - name: Fail when nightly compatibility failed
+        if: steps.examples.outcome != 'success'
+        run: exit 1
+
+  report:
+    name: Report nightly outcome
+    if: always() && needs.select.outputs.report == 'true'
+    needs: [select, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - uses: lukewilliamboswell/roc-automation/actions/nightly-report@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
+        with:
+          nightly-tag: ${{ needs.select.outputs.nightly-tag }}
+          release-tag: ${{ needs.select.outputs.release-tag }}
+          outcome: ${{ needs.test.outputs.outcome }}
+          run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          summary-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

@@ -1,4 +1,4 @@
-import pf.Ui
+import pf.SignalsUi as Ui
 
 ## Fluent 2 styling for the vector graphics showcase: Mica backdrop with
 ## rounded window corners and elevated radius-8 cards around each canvas.

@@ -72,11 +72,15 @@ impl Heap {
     /// Declare a kind. Each kind is registered once, by the feature that
     /// owns it; a second registration of a number is a bug.
     pub fn register(&self, table: Arc<dyn KindOps>) {
-        let kind = table.spec().kind;
+        let spec = table.spec();
+        let kind = spec.kind;
         assert!(kind.0 != 0, "kind 0 is never a kind");
         if self.kinds[usize::from(kind.0)].set(table).is_err() {
             panic!("handle kind {} is registered twice", kind.0);
         }
+        crate::trace_snapshot("handle_table", &format!("kind-{}", kind.0), || {
+            format!("{} 0 0 0", spec.global_cap.clamp(1, 4096))
+        });
     }
 
     /// The registered table of `kind`.

@@ -2,25 +2,27 @@ app [grants, main] { logic: "../logic/main.roc", pf: platform "../../../platform
 
 import logic.Browser
 import pf.Dashboard
-import pf.Engine exposing [Elem, Signal]
 import pf.Files
+import pf.FluentDataGrid
 import pf.Format
 import pf.Grants
+import pf.Program
+import pf.Signals as Engine exposing [Elem, Signal]
+import pf.SignalsUi as Ui
 import pf.Sqlite
 import pf.System
-import pf.Ui
 import pf.Worker
 
-main : Engine.Program(_)
+main : Program.Program(_)
 main = Engine.program_store({}, |_| store, |_| view()).with_workers([read_page.registration(), library.registration()])
 
 grants = Grants.use([Grants.files, Grants.sqlite, Grants.workers])
 
-Source : [Opening, Open(Engine.File)]
+Source : [Opening, Open(Files.File)]
 
 Connection : [Fresh, Reuse(Sqlite.Db)]
 
-Read : { file : Engine.File, connection : Connection, draft : Browser.Draft, skip : U64 }
+Read : { file : Files.File, connection : Connection, draft : Browser.Draft, skip : U64 }
 
 Pending : [Idle, Running(Read)]
 
@@ -139,10 +141,10 @@ store = Engine.store(
 		pending: Engine.cell(Idle),
 		draft: Engine.cell(sample),
 		schema: Engine.cell([]),
-		selected: Engine.cell(Ui.Selection.NoSelection),
+		selected: Engine.cell(NoSelection),
 		expanded: Engine.cell(Set.empty()),
 		page: Engine.cell(empty_page),
-		grid: Engine.cell(Ui.GridController.init({ target: "query-results" })),
+		grid: Engine.cell(FluentDataGrid.GridController.init({ target: "query-results" })),
 		rows: Engine.table(empty_rows),
 		first_column: Engine.cell(0.U64),
 		tab: Engine.cell("query"),
@@ -150,7 +152,7 @@ store = Engine.store(
 		export: Engine.cell(""),
 		action: Engine.cell(Load),
 		saved: Engine.cell([]),
-		saved_id: Engine.cell(Ui.Selection.NoSelection),
+		saved_id: Engine.cell(NoSelection),
 		status: Engine.cell("Opening sample.db…"),
 		problem: Engine.cell(""),
 	}.Engine.Cells,
@@ -178,7 +180,7 @@ start = |source, { connection, draft, skip }| match source {
 	]
 }
 
-open_file : Engine.File, Browser.Draft -> List(Engine.Write(_))
+open_file : Files.File, Browser.Draft -> List(Engine.Write(_))
 open_file = |file, draft| [
 	cells.source.set(Open(file)),
 	cells.first_column.set(0),
@@ -199,7 +201,7 @@ show = |{ page, database, schema }| {
 		cells.page.set(page),
 		cells.first_column.set(0),
 		cells.rows.set(table),
-		cells.grid.set(Ui.GridController.init({ target: "query-results" })),
+		cells.grid.set(FluentDataGrid.GridController.init({ target: "query-results" })),
 		cells.status.set("${page.rows.len().to_str()} rows in ${page.elapsed.to_str()} ms"),
 	].concat(
 		match schema {
@@ -562,14 +564,14 @@ result_grid = |width| {
 	first = cells.first_column.signal()
 	headings = cells.page.signal().map(|value| value.columns)
 	columns = List.repeat({}, width).map_with_index(
-		|_, index| Ui.GridColumnDef.{
+		|_, index| FluentDataGrid.GridColumnDef.{
 			key: index.to_str(),
 			heading: headings.map2(first, |names, offset| names.get(offset + index) ?? ""),
 			width: if (width == 6 and index == 2) Fixed(190) else Fill,
 			cell: TextCell({ value: |_, row| row.signal().map2(first.lift_row(), |values, offset| values.get(index + offset) ?? "") }),
 		},
 	)
-	Ui.data_grid({
+	FluentDataGrid.data_grid({
 		id: "results",
 		label: "Query results",
 		controller: cells.grid,

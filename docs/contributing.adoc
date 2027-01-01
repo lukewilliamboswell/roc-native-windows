@@ -707,7 +707,7 @@ example, open PowerShell in its directory and run the launcher.
 [source,powershell]
 ----
 $env:ROC_WINDOWS_SPEC_VERIFY = "fresh"
-roc ../../cli/windows.roc -- test --target x64mingw
+roc ../../cli/main.roc -- test --target x64mingw
 ----
 
 After each step and its message pump, `verify_fresh` in
@@ -826,7 +826,7 @@ On Windows, stage the x64 host in each checkout. From each checkout's
 
 [source,powershell]
 ----
-roc ../../cli/windows.roc -- test --stage-native --skip-expects --profile speed --target x64mingw
+roc ../../cli/main.roc -- test --stage-native --skip-expects --profile speed --target x64mingw
 ----
 
 From the candidate repository root, pass the other checkout's path.
@@ -1082,7 +1082,7 @@ From an example's directory, record its gallery scenario on a Windows desktop.
 
 [source,powershell]
 ----
-roc ../../cli/windows.roc -- record tests/specs/demo.scm --format gif
+roc ../../cli/main.roc -- record tests/specs/demo.scm --format gif
 ----
 
 The command prints its output directory under `build/specs/`. Copy the
@@ -1156,7 +1156,7 @@ packager and run the CLI from the example directory.
 blueprint run packager
 export ROC_WINDOWS_MSI="$PWD/packaging/target/release/roc-windows-msi"
 cd examples/counter
-roc ../../cli/windows.roc -- package --target x64mingw
+roc ../../cli/main.roc -- package --target x64mingw
 ----
 
 [#host-crates]

@@ -1,4 +1,4 @@
-import Engine
+import Effect
 import FileInternal
 import FilesInternal
 
@@ -12,18 +12,18 @@ Files := [].{
 
 	## Open the native Windows file picker programmatically (for toolbar actions,
 	## menus, or keyboard shortcuts). Requires `Grants.files`.
-	pick_files : PickFilesProps -> Engine.Ask(PickFilesResult, [NotGranted, Unavailable, Refused])
+	pick_files : PickFilesProps -> Effect.Ask(PickFilesResult, [NotGranted, Unavailable, Refused])
 	pick_files = FilesInternal.pick_files
 
 	## Open the native Windows folder picker programmatically. Requires `Grants.files`.
-	pick_folder : {} -> Engine.Ask(PickFolderResult, [NotGranted, Unavailable, Refused])
+	pick_folder : {} -> Effect.Ask(PickFolderResult, [NotGranted, Unavailable, Refused])
 	pick_folder = FilesInternal.pick_folder
 
 	## Open the native Windows Save As dialog and write bytes, UTF-8 text, or
 	## an existing file handle to the user-chosen destination. Requires
 	## `Grants.files` and active user-gesture authority. Inline `Bytes` and
 	## `Text` payloads are capped at 64 MiB; `File` streams off the UI thread.
-	save_file : SaveFileProps -> Engine.Ask(SaveResult, SaveError)
+	save_file : SaveFileProps -> Effect.Ask(SaveResult, SaveError)
 	save_file = FilesInternal.save_file
 
 	## Open the native Windows Save As dialog and return a deferred `SaveTarget`
@@ -31,36 +31,36 @@ Files := [].{
 	## Inspect `target.path()`, reject invalid destinations without calling
 	## `target.write(...)`, or call `target.write(...)` to write once. Requires
 	## `Grants.files` and active user-gesture authority.
-	pick_save_file : PickSaveFileProps -> Engine.Ask(PickSaveFileResult, PickSaveFileError)
+	pick_save_file : PickSaveFileProps -> Effect.Ask(PickSaveFileResult, PickSaveFileError)
 	pick_save_file = FilesInternal.pick_save_file
 
 	## Watch exact file paths for modifications, atomic replacements, and
 	## removals, ignoring temporary `~$*` Office lock files. Requires `Grants.files`.
-	watch_paths : WatchPathsProps -> Engine.Ask(WatchEvent, WatchError)
+	watch_paths : WatchPathsProps -> Effect.Ask(WatchEvent, WatchError)
 	watch_paths = FilesInternal.watch_paths
 
 	## Reopen a folder previously persisted with `Folder.bookmark`. Requires `Grants.files`.
-	open_bookmark : Bookmark -> Engine.Ask(Folder, BookmarkError)
+	open_bookmark : Bookmark -> Effect.Ask(Folder, BookmarkError)
 	open_bookmark = FilesInternal.open_bookmark
 
 	## Open a folder at a local drive path (`C:\...`) or UNC path (`\\server\share\...`).
 	## Requires `Grants.files`.
-	open_folder_at : Str -> Engine.Ask(Folder, PathOpenError)
+	open_folder_at : Str -> Effect.Ask(Folder, PathOpenError)
 	open_folder_at = FilesInternal.open_folder_at
 
 	## Open a regular file at a local drive path (`C:\...`) or UNC path (`\\server\share\...`).
 	## Requires `Grants.files`.
-	open_file_at : Str -> Engine.Ask(Engine.File, PathOpenError)
+	open_file_at : Str -> Effect.Ask(File, PathOpenError)
 	open_file_at = FilesInternal.open_file_at
 
 	## Open a packaged asset by its assets.json alias. Requires Grants.files.
-	open_asset : Str -> Engine.Ask(Engine.File, PathOpenError)
+	open_asset : Str -> Effect.Ask(File, PathOpenError)
 	open_asset = |alias| FilesInternal.open_file_at("asset-ref:${alias}")
 
 	## Request the native filesystem path of a held file.
 	## Returns `Err(NotGranted)` without `Grants.files`, and `Err(Unavailable)`
 	## for temporary worker files and decoded rasters.
-	file_path : Engine.File -> Engine.Ask(Str, [NotGranted, Unavailable, Refused])
+	file_path : File -> Effect.Ask(Str, [NotGranted, Unavailable, Refused])
 	file_path = FilesInternal.file_path
 
 	## In a task's job: a new builder for a file the job writes. Append to
@@ -73,8 +73,22 @@ Files := [].{
 	## - `Unreadable`: `From(file)` changed or went away;
 	## - `TooManyHandles`: the job holds as many handles as it may, the
 	##   files it was given included.
-	build! : BuildProps => Try(Engine.Builder, [TooLarge(BuildLimit), Unreadable, TooManyHandles({ limit : U64 })])
+	build! : BuildProps => Try(Builder, [TooLarge(BuildLimit), Unreadable, TooManyHandles({ limit : U64 })])
 	build! = FilesInternal.build!
+
+	## An immutable handle to a file or byte range.
+	File : FileInternal.File
+
+	## Errors returned by `File` read, UTF-8 decoding, and hash operations
+	## (`Unreadable`, `TooLarge`, `InvalidUtf8`, `Unavailable`, `Refused`,
+	## `OutsideFile`).
+	FileError : FileInternal.FileError
+
+	## A file builder inside a worker job.
+	Builder : FileInternal.Builder
+
+	## Files received by a file picker or drop event.
+	Received : FileInternal.Received
 
 	## A chosen directory. The display name omits the location.
 	Folder : FilesInternal.Folder
@@ -245,4 +259,20 @@ expect {
 		_ => Bool.False
 	}
 	png_ok and text_ok
+}
+
+## `Files.FileError` is exposed for app-side error formatters on `File` reads.
+expect {
+	err : Files.FileError
+	err = Unreadable
+	format_err : Files.FileError -> Str
+	format_err = |e| match e {
+		Unreadable => "unreadable"
+		TooLarge => "too-large"
+		InvalidUtf8 => "invalid-utf8"
+		Unavailable => "unavailable"
+		Refused => "refused"
+		OutsideFile => "outside-file"
+	}
+	format_err(err) == "unreadable"
 }

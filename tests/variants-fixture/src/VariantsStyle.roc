@@ -1,4 +1,4 @@
-import pf.Ui
+import pf.SignalsUi as Ui
 
 ## Fluent 2 layout for build variants: Mica backdrop, rounded corners and an elevated card.
 VariantsStyle := {

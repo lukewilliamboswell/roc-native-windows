@@ -1025,3 +1025,91 @@ module worker_scheduler {
       .then(admitFresh(3))
       .expect(and { s.readyStreak == 0, s.phase.get(1) == Ready, allInvariants })
 }
+
+// Capture-replay rules for Windows `WorkerCoordinator` (`host/src/effects/worker_coordinator.rs`):
+// - `request [effect_id, declared_bytes]`
+// - `requestRefused [effect_id, declared_bytes]`
+// - `gate [effect_id, requested_want, code]` (`code`: 0=Granted, 1=Park, 2=OutOfMemory, 3=Stop)
+// - `finish [effect_id, reserved, outcome]` (`outcome`: 0..6 `WorkerOutcome`)
+module worker_scheduler_rules {
+  type LiveJob = { declared: int, reserved: int, parked: bool, evicted: bool }
+  var live: int -> LiveJob
+  var done: Set[int]
+  var refused: int
+
+  action restore(data) = all {
+    data == List(),
+    live' = Map(),
+    done' = Set(),
+    refused' = 0,
+  }
+  def matches(data) = data == List()
+
+  action unchanged = all { live' = live, done' = done, refused' = refused }
+
+  action capture_request(args) = {
+    val id = args[0]
+    val declared = args[1]
+    all {
+      args.length() == 2,
+      id > 0 and declared >= 0,
+      not(id.in(live.keys())) and not(id.in(done)),
+      live' = live.put(id, { declared: declared, reserved: declared, parked: false, evicted: false }),
+      done' = done,
+      refused' = refused,
+    }
+  }
+
+  action capture_requestRefused(args) = {
+    val id = args[0]
+    val declared = args[1]
+    all {
+      args.length() == 2,
+      id > 0 and declared >= 0,
+      not(id.in(live.keys())) and not(id.in(done)),
+      live.keys().size() > 0,
+      unchanged,
+    }
+  }
+
+  action capture_gate(args) = {
+    val id = args[0]
+    val want = args[1]
+    val code = args[2]
+    all {
+      args.length() == 3,
+      id > 0 and want >= 0 and code >= 0 and code <= 3,
+      id.in(live.keys()),
+      val cur = live.get(id)
+      val nextReserved = if (code == 0 and want > cur.reserved) want else cur.reserved
+      live' = live.set(id, { ...cur, reserved: nextReserved, parked: code == 1 }),
+      done' = done,
+      refused' = refused,
+    }
+  }
+
+  action capture_finish(args) = {
+    val id = args[0]
+    val reserved = args[1]
+    val outcome = args[2]
+    all {
+      args.length() == 3,
+      id > 0 and reserved >= 0 and outcome >= 0 and outcome <= 6,
+      id.in(live.keys()),
+      if (outcome == 4) all {
+        live' = live.setBy(id, cur => { ...cur, reserved: reserved, evicted: true, parked: false }),
+        done' = done,
+        refused' = refused,
+      } else all {
+        live' = live.keys().exclude(Set(id)).mapBy(k => live.get(k)),
+        done' = done.union(Set(id)),
+        refused' = refused,
+      },
+    }
+  }
+
+  action checkpoint = all {
+    live.keys().intersect(done) == Set(),
+    unchanged,
+  }
+}

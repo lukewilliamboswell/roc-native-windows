@@ -44,6 +44,7 @@ const NOT_A_STREAM: u8 = 144;
 const TOO_LARGE: u8 = 145;
 
 struct Inner {
+    id: u64,
     delivery: Delivery,
     waiter: Option<Waiter>,
 }
@@ -53,8 +54,14 @@ struct Inner {
 pub(crate) struct Channel(Mutex<Inner>);
 
 impl Channel {
-    pub(crate) fn new(keep: Keep, limits: Limits) -> Arc<Self> {
+    pub(crate) fn open(id: u64, keep: Keep, limits: Limits) -> Arc<Self> {
+        crate::observe::emit_transition_snapshot(
+            "stream_delivery",
+            &format!("stream-{id}"),
+            format!("{} {} 0 0 -1 0", limits.updates, limits.bytes),
+        );
         Arc::new(Self(Mutex::new(Inner {
+            id,
             delivery: Delivery::new(keep, limits),
             waiter: None,
         })))
@@ -67,16 +74,26 @@ impl Channel {
     /// The pump's take: the updates to deliver, in order, after waking a
     /// producer the take made room for.
     fn take(&self) -> Vec<Vec<u8>> {
-        let (taken, waiter) = {
+        let (id, taken, waiter) = {
             let mut inner = self.lock();
+            let id = inner.id;
             let taken = inner.delivery.take();
             let waiter = if taken.wake {
                 inner.waiter.take()
             } else {
                 None
             };
-            (taken, waiter)
+            (id, taken, waiter)
         };
+        if !taken.updates.is_empty() {
+            let bytes: usize = taken.updates.iter().map(Vec::len).sum();
+            crate::observe::emit_transition_step(
+                "stream_delivery",
+                &format!("stream-{id}"),
+                "take",
+                format!("{} {bytes}", taken.updates.len()),
+            );
+        }
         if let Some(waiter) = waiter {
             waiter.fire(WakeCause::Ready);
         }
@@ -113,7 +130,11 @@ fn emit(update: Vec<u8>) -> Result<(), EmitError> {
     };
     // The page may see this update: the job must never run again (D7).
     preempt::mark_active_run();
-    let emitted = channel.lock().delivery.emit(update);
+    let update_len = update.len();
+    let (channel_id, emitted) = {
+        let mut inner = channel.lock();
+        (inner.id, inner.delivery.emit(update))
+    };
     match emitted {
         Emit::Queued => {
             drop(channel);
@@ -126,6 +147,12 @@ fn emit(update: Vec<u8>) -> Result<(), EmitError> {
             Err(EmitError::TooLarge)
         }
         Emit::Held => {
+            crate::observe::emit_transition_step(
+                "stream_delivery",
+                &format!("stream-{channel_id}"),
+                "full",
+                format!("{update_len} 0 0"),
+            );
             // Nothing owned may live on this frame across the park, and a
             // stop that already fired ends the job inside `wait_register`.
             drop(channel);
@@ -205,7 +232,7 @@ pub(crate) struct Streams(HashMap<u64, Arc<Channel>>);
 impl Streams {
     /// Open the delivery queue of streaming request `id`.
     pub(crate) fn open(&mut self, id: u64, keep: Keep) -> Arc<Channel> {
-        let channel = Channel::new(keep, Limits::DEFAULT);
+        let channel = Channel::open(id, keep, Limits::DEFAULT);
         self.0.insert(id, Arc::clone(&channel));
         channel
     }
@@ -242,6 +269,12 @@ impl Streams {
                 inner.delivery.close();
                 inner.waiter.take()
             };
+            crate::observe::emit_transition_step(
+                "stream_delivery",
+                &format!("stream-{id}"),
+                "close",
+                String::new(),
+            );
             // The stop fires the latch; the waiter's references just go.
             drop(waiter);
         }

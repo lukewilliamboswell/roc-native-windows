@@ -1,3 +1,5 @@
+-- Ported from roc-native-windows (Copyright © 2026 Luke Boswell, UPL 1.0).
+
 -- summary.sql: how long do ticks, Roc turns, syncs and paints take, and
 -- how much work does the app send?
 --
@@ -6,20 +8,27 @@
 -- Percentiles are nearest rank: the value at rank ceil(p * n / 100) of
 -- the n values sorted ascending. Times are milliseconds.
 
--- 1. Duration distributions. `paint` is the paint time of each tick that
---    painted, from the summary-level ticks table, so it is there at every
---    detail level.
+-- 1. Duration distributions. Older hosts left paint_ns at zero and
+--    had no status for paint timings. Keep that distinct from no paints.
 WITH
-wanted (family) AS (SELECT 'ticks' UNION ALL SELECT 'turns' UNION ALL SELECT 'syncs'),
+wanted (family) AS (VALUES ('ticks'), ('turns'), ('syncs'), ('paint')),
 evidence AS (
     SELECT
         w.family,
         CASE
-            WHEN m.status = 'complete' THEN 'complete'
-            WHEN m.status = 'partial' THEN 'partial: ' || m.omitted_events || ' omitted'
+            WHEN COALESCE(m.status, CASE WHEN w.family = 'paint' AND COALESCE((SELECT value FROM metadata WHERE key = 'platform'), '') <> 'macos'
+                THEN (SELECT status FROM measurement_status WHERE family = 'ticks') END) = 'complete' THEN 'complete'
+            WHEN COALESCE(m.status, CASE WHEN w.family = 'paint' AND COALESCE((SELECT value FROM metadata WHERE key = 'platform'), '') <> 'macos'
+                THEN (SELECT status FROM measurement_status WHERE family = 'ticks') END) = 'partial'
+                THEN 'partial: ' || COALESCE(m.omitted_events, (SELECT omitted_events FROM measurement_status WHERE family = 'ticks')) || ' omitted'
             ELSE 'not known'
         END AS evidence_status,
-        w.family || '=' || COALESCE(m.status || CASE WHEN m.reason <> '' THEN ' (' || m.reason || ')' ELSE '' END, 'no status row') AS evidence_reason
+        w.family || '=' || COALESCE(m.status || CASE WHEN m.reason <> '' THEN ' (' || m.reason || ')' ELSE '' END,
+            CASE WHEN w.family = 'paint' AND COALESCE((SELECT value FROM metadata WHERE key = 'platform'), '') <> 'macos'
+                 THEN COALESCE((SELECT status || ' (paint_ns from ticks)' FROM measurement_status WHERE family = 'ticks'), 'no status row')
+                 WHEN w.family = 'paint' THEN 'paint timings were not recorded' ELSE 'no status row' END)
+            || CASE WHEN (SELECT value FROM metadata WHERE key = 'pressure') = 'wait'
+             THEN '; lossless recording: timings include producer waits' ELSE '' END AS evidence_reason
     FROM wanted AS w
     LEFT JOIN measurement_status AS m ON m.family = w.family
 ),
@@ -27,7 +36,7 @@ metrics (ord, metric, family) AS (
     SELECT 1, 'tick', 'ticks'
     UNION ALL SELECT 2, 'turn', 'turns'
     UNION ALL SELECT 3, 'sync', 'syncs'
-    UNION ALL SELECT 4, 'paint', 'ticks'
+    UNION ALL SELECT 4, 'paint', 'paint'
 ),
 durations (metric, v) AS (
     SELECT 'tick', end_ns - start_ns FROM ticks
@@ -59,12 +68,12 @@ SELECT
     m.metric,
     e.evidence_status,
     e.evidence_reason,
-    COALESCE(s.n, 0) AS count,
-    ROUND(s.total / 1000000.0, 2) AS total_ms,
-    ROUND(s.p50 / 1000000.0, 2) AS p50_ms,
-    ROUND(s.p95 / 1000000.0, 2) AS p95_ms,
-    ROUND(s.p99 / 1000000.0, 2) AS p99_ms,
-    ROUND(s.max / 1000000.0, 2) AS max_ms
+    CASE WHEN e.evidence_status <> 'not known' THEN COALESCE(s.n, 0) END AS count,
+    CASE WHEN e.evidence_status <> 'not known' THEN ROUND(s.total / 1000000.0, 2) END AS total_ms,
+    CASE WHEN e.evidence_status <> 'not known' THEN ROUND(s.p50 / 1000000.0, 2) END AS p50_ms,
+    CASE WHEN e.evidence_status <> 'not known' THEN ROUND(s.p95 / 1000000.0, 2) END AS p95_ms,
+    CASE WHEN e.evidence_status <> 'not known' THEN ROUND(s.p99 / 1000000.0, 2) END AS p99_ms,
+    CASE WHEN e.evidence_status <> 'not known' THEN ROUND(s.max / 1000000.0, 2) END AS max_ms
 FROM metrics AS m
 JOIN evidence AS e ON e.family = m.family
 LEFT JOIN stats AS s ON s.metric = m.metric
@@ -81,15 +90,33 @@ evidence AS (
             WHEN SUM(m.status = 'partial') > 0 THEN 'partial: ' || SUM(m.omitted_events) || ' omitted'
             ELSE 'complete'
         END AS evidence_status,
-        group_concat(w.family || '=' || COALESCE(m.status || CASE WHEN m.reason <> '' THEN ' (' || m.reason || ')' ELSE '' END, 'no status row'), '; ') AS evidence_reason
+        group_concat(w.family || '=' || COALESCE(m.status || CASE WHEN m.reason <> '' THEN ' (' || m.reason || ')' ELSE '' END, 'no status row'), '; ')
+            || CASE WHEN NOT EXISTS (
+                SELECT 1 FROM measurement_status
+                WHERE family = 'alloc_totals' AND status IN ('complete', 'partial')
+            ) THEN '; allocation totals were not recorded' ELSE '' END
+            || CASE WHEN (SELECT value FROM metadata WHERE key = 'platform') = 'macos'
+                THEN '; raster queue counts were not recorded' ELSE '' END
+            || CASE WHEN (SELECT value FROM metadata WHERE key = 'pressure') = 'wait'
+             THEN '; lossless recording: timings include producer waits' ELSE '' END AS evidence_reason
     FROM wanted AS w
     LEFT JOIN measurement_status AS m ON m.family = w.family
+),
+-- Synchronous ticks in one loop either nest or run end to end. An
+-- enclosing tick accounts for its same-loop children once.
+host_ticks AS (
+    SELECT *, MAX(end_ns) OVER (
+        PARTITION BY thread_id, run_loop_id ORDER BY start_ns, end_ns DESC, id
+        ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+    ) AS preceding_end
+    FROM ticks WHERE kind <> 'poll'
 ),
 span AS (
     SELECT
         MAX(end_ns) - MIN(start_ns) AS ns,
         COUNT(*) AS ticks,
-        SUM(end_ns - start_ns) AS busy_ns,
+        COALESCE((SELECT SUM(MAX(end_ns - start_ns - suspended_ns, 0))
+                  FROM host_ticks WHERE preceding_end IS NULL OR end_ns > preceding_end), 0) AS busy_ns,
         SUM(command_bytes) AS command_bytes,
         SUM(alloc_bytes) AS alloc_bytes,
         SUM(effects_started) AS effects_started,
@@ -108,8 +135,11 @@ SELECT
     turned.coalesced AS coalesced_turns,
     ROUND(turned.turns * 1e9 / NULLIF(span.ns, 0), 2) AS turns_per_s,
     ROUND(span.command_bytes * 1e9 / NULLIF(span.ns, 0), 2) AS command_bytes_per_s,
-    ROUND(span.alloc_bytes * 1e9 / NULLIF(span.ns, 0), 2) AS alloc_bytes_per_s,
+    CASE WHEN EXISTS (
+            SELECT 1 FROM measurement_status
+            WHERE family = 'alloc_totals' AND status IN ('complete', 'partial')
+        ) THEN ROUND(span.alloc_bytes * 1e9 / NULLIF(span.ns, 0), 2) END AS alloc_bytes_per_s,
     span.effects_started,
-    span.rasters_queued,
+    CASE WHEN (SELECT value FROM metadata WHERE key = 'platform') = 'macos' THEN NULL ELSE span.rasters_queued END AS rasters_queued,
     ROUND(100.0 * span.busy_ns / NULLIF(span.ns, 0), 2) AS busy_pct
 FROM evidence AS e, span, turned;

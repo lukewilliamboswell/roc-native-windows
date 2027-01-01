@@ -111,6 +111,8 @@ ops! {
     StickyResolve = "sticky-resolve",
     DndHitTest = "dnd-hit-test",
     RedrawMaterial = "redraw-material",
+    ViewCreate = "view-create",
+    ViewRemove = "view-remove",
 }
 
 const N: usize = Op::ALL.len();
@@ -708,15 +710,31 @@ pub(crate) mod sentry {
         Slow(u64),
     }
 
-    /// Judge one sync: its work, the number of nodes it changed, its
-    /// elapsed performance counter ticks, and whether it changed a
+    /// Judge one sync: its work, the number of nodes it changed and removed,
+    /// its elapsed performance counter ticks, and whether it changed a
     /// window's appearance or the set of windows.
-    pub(crate) fn judge(work: &Work, changed: usize, ticks: u64, restyle: bool) -> Vec<Finding> {
-        let allowed = PER_NODE.saturating_mul(changed.max(1) as u64).max(FLOOR);
+    pub(crate) fn judge(
+        work: &Work,
+        changed: usize,
+        removed: usize,
+        ticks: u64,
+        restyle: bool,
+    ) -> Vec<Finding> {
+        let base_allowed = PER_NODE.saturating_mul(changed.max(1) as u64).max(FLOOR);
+        let remove_allowed = PER_NODE
+            .saturating_mul(changed.saturating_add(removed).max(1) as u64)
+            .max(FLOOR);
         let mut findings: Vec<Finding> = Op::ALL
             .iter()
             .filter(|&&op| judged(op) && !matches!(op, Op::RedrawAllChildren | Op::RedrawBulk))
-            .filter(|&&op| work.get(op) > allowed)
+            .filter(|&&op| {
+                let allowed = if op == Op::ViewRemove {
+                    remove_allowed
+                } else {
+                    base_allowed
+                };
+                work.get(op) > allowed
+            })
             .map(|&op| Finding::PerNode(op, work.get(op)))
             .collect();
         // A backdrop material switch redraws the frame independently of
@@ -943,20 +961,20 @@ mod tests {
         // A one-node change that lays out a thousand nodes.
         let bad = work(&[(Op::LayoutVisit, 1_000), (Op::SetText, 1)]);
         assert_eq!(
-            judge(&bad, 1, 0, false),
+            judge(&bad, 1, 0, 0, false),
             [Finding::PerNode(Op::LayoutVisit, 1_000)]
         );
         // Changing every row of a thousand costs that much and is fine.
-        assert!(judge(&bad, 1_000, 0, false).is_empty());
+        assert!(judge(&bad, 1_000, 0, 0, false).is_empty());
         // A normal one-leaf change.
         let normal = work(&[(Op::SyncVisit, 1), (Op::SetText, 1), (Op::LayoutVisit, 4)]);
-        assert!(judge(&normal, 1, frame / 4, false).is_empty());
+        assert!(judge(&normal, 1, 0, frame / 4, false).is_empty());
         // A whole-window redraw is fine only when the appearance changed.
         let redraw = work(&[(Op::RedrawAllChildren, 1)]);
-        assert_eq!(judge(&redraw, 1, 0, false), [Finding::WholeRedraw(1)]);
-        assert!(judge(&redraw, 1, 0, true).is_empty());
+        assert_eq!(judge(&redraw, 1, 0, 0, false), [Finding::WholeRedraw(1)]);
+        assert!(judge(&redraw, 1, 0, 0, true).is_empty());
         let material = work(&[(Op::RedrawAllChildren, 1), (Op::RedrawMaterial, 1)]);
-        assert!(judge(&material, 1, 0, false).is_empty());
+        assert!(judge(&material, 1, 0, 0, false).is_empty());
         let extra = work(&[
             (Op::RedrawAllChildren, 2),
             (Op::RedrawMaterial, 1),
@@ -964,15 +982,15 @@ mod tests {
             (Op::Paint, 1),
         ]);
         assert_eq!(
-            judge(&extra, 1, 0, false),
+            judge(&extra, 1, 0, 0, false),
             [Finding::WholeRedraw(2), Finding::PaintInSync(1)]
         );
         // Top-level bulk redraws are also flagged as WholeRedraw so nothing
         // can bypass the sentry by suspending/redrawing a top-level HWND.
         let bulk = work(&[(Op::SetRedraw, 2), (Op::RedrawBulk, 1)]);
-        assert_eq!(judge(&bulk, 1, 0, false), [Finding::WholeRedraw(1)]);
+        assert_eq!(judge(&bulk, 1, 0, 0, false), [Finding::WholeRedraw(1)]);
         // Polls and canvas/a11y work counters never trip per-node sync alarms.
-        assert!(judge(&work(&[(Op::PumpTick, 9_999)]), 1, 0, false).is_empty());
+        assert!(judge(&work(&[(Op::PumpTick, 9_999)]), 1, 0, 0, false).is_empty());
         assert!(
             judge(
                 &work(&[
@@ -982,24 +1000,32 @@ mod tests {
                 ]),
                 1,
                 0,
+                0,
                 false
             )
             .is_empty()
         );
+        // ViewRemove scales with (changed + removed).max(1), while all other ops use changed.max(1).
+        let view_remove = work(&[(Op::ViewRemove, 640)]);
+        assert!(judge(&view_remove, 0, 960, 0, false).is_empty());
+        assert_eq!(
+            judge(&view_remove, 0, 0, 0, false),
+            [Finding::PerNode(Op::ViewRemove, 640)]
+        );
         // A paint inside the sync is named however few, unless the
         // appearance changed.
         let paint = work(&[(Op::Paint, 1)]);
-        assert_eq!(judge(&paint, 100, 0, false), [Finding::PaintInSync(1)]);
-        assert!(judge(&paint, 100, 0, true).is_empty());
+        assert_eq!(judge(&paint, 100, 0, 0, false), [Finding::PaintInSync(1)]);
+        assert!(judge(&paint, 100, 0, 0, true).is_empty());
         assert_eq!(
             sentry::describe(&[Finding::PaintInSync(2)], 1),
             "paint=2 inside the sync"
         );
         assert!(matches!(
-            judge(&normal, 1, frame * 2, false).as_slice(),
+            judge(&normal, 1, 0, frame * 2, false).as_slice(),
             [Finding::Slow(_)]
         ));
-        let line = sentry::describe(&judge(&bad, 2, 0, false), 2);
+        let line = sentry::describe(&judge(&bad, 2, 0, 0, false), 2);
         assert_eq!(line, "layout-visit=1000 (500 per changed node)");
     }
 
@@ -1058,5 +1084,22 @@ mod tests {
         assert_eq!(spans.calls(Span::D3d11Init), 1);
         assert_eq!(spans.calls(Span::FontLoad), 1);
         assert_eq!(spans.calls(Span::ShaderBake), 1);
+    }
+
+    #[test]
+    fn view_create_and_view_remove_round_trip() {
+        assert_eq!(Op::parse("view-create"), Some(Op::ViewCreate));
+        assert_eq!(Op::parse("view-remove"), Some(Op::ViewRemove));
+        assert!(Op::names().contains("view-create"));
+        assert!(Op::names().contains("view-remove"));
+
+        let mut scene = host_scene::Scene::new();
+        scene.create_node(host_scene::NodeId(1), host_scene::NodeKind::Box);
+        scene.create_node(host_scene::NodeId(2), host_scene::NodeKind::Text);
+        scene.remove_node(host_scene::NodeId(2));
+        assert_eq!(scene.take_view_creates(), 2);
+        assert_eq!(scene.take_view_removes(), 1);
+        assert_eq!(scene.take_view_creates(), 0);
+        assert_eq!(scene.take_view_removes(), 0);
     }
 }

@@ -1,26 +1,29 @@
 app [grants, main] { pf: platform "../../../platform/main.roc" }
 
+import pf.App
 import pf.Clipboard
-import pf.Engine exposing [Elem]
+import pf.Effect
 import pf.Files
 import pf.Grants
 import pf.Notifications
 import pf.Print
+import pf.Program
+import pf.Signals as Engine exposing [Elem, Signal]
+import pf.SignalsUi as Ui
 import pf.SingleInstance
 import pf.Tray
-import pf.Ui
 
 ## Internal desktop integration test fixture exercising Window placement &
 ## minimize-to-tray, Tray icon & quit, Notifications, Print, and SingleInstance
 ## with Boot Section 16 launch URLs and launch files.
-main : Engine.Program(_)
+main : Program.Program(_)
 main = Engine.program_store(
 	{
 		url_schemes: ["rnw-test"],
 		launch_files: AcceptLaunchFiles,
 	},
 	|boot| {
-		boot_url_text = match Engine.boot_url(boot) {
+		boot_url_text = match App.boot_url(boot) {
 			Ok(url) => url
 			Err(NoUrl) => "none"
 		}
@@ -116,7 +119,7 @@ store_with_boot = |boot_url_text, boot_files_text| Engine.store(
 		save_write_req: Engine.cell(no_save_req),
 		verify_absent_req: Engine.cell(no_absent_req),
 		save_result: Engine.cell("idle"),
-		tree_selected: Engine.cell(Ui.Selection.NoSelection),
+		tree_selected: Engine.cell(NoSelection),
 		tree_expanded: Engine.cell(Set.empty()),
 	}.Engine.Cells,
 )
@@ -284,8 +287,8 @@ view = || {
 					cells.quit_mode.signal(),
 					|mode| match mode {
 						StayOpen => []
-						SoftQuit => [Engine.command(Tray.quit({}))]
-						ForceQuit => [Engine.command(Tray.force_quit({}))]
+						SoftQuit => [Effect.command(Tray.quit({}))]
+						ForceQuit => [Effect.command(Tray.force_quit({}))]
 					},
 					Engine.ignore({}),
 				),
@@ -424,7 +427,7 @@ view = || {
 						e: cells.folder_entries.signal(),
 						s: cells.folder_subdirs.signal(),
 						w: cells.folder_walk.signal(),
-					}.Engine.Signal.map(|{ e, s, w }| "${e};${s};${w}"),
+					}.Signal.map(|{ e, s, w }| "${e};${s};${w}"),
 				),
 				labelled_text("save-result", cells.save_result.signal()),
 				Engine.element(

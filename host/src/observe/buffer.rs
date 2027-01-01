@@ -17,11 +17,15 @@
 //! record is an encode into memory the thread owns, with no lock. Only
 //! swapping a full chunk for a free one takes the pool lock.
 //!
-//! Nothing here waits for the writer or for I/O: when a lane is full, the
-//! record is counted as lost, per thread and family, and the writer later
-//! turns the count into a `gaps` row.
+//! When `Pressure::Drop` (the default) is active, full lanes shed records
+//! without waiting and count them as lost per thread and family so the
+//! writer turns them into `gaps` rows. When `Pressure::Wait` (`lossless`)
+//! is active, producers wait on a condition variable until the writer
+//! recycles detail chunks or drains the summary lane (or closes the
+//! session at shutdown).
 
 use super::Ending;
+use super::config::Pressure;
 use super::packet::{self, Family, Record};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -287,9 +291,13 @@ pub(crate) struct Shared {
     pub(crate) generation: u64,
     /// The detail lane's most chunks.
     pub(crate) chunks: usize,
+    pressure: Pressure,
     pool: Mutex<Pool>,
     wake: Condvar,
+    pool_space: Condvar,
     summary: Mutex<Lane>,
+    summary_space: Condvar,
+    summary_full: AtomicBool,
     samples: Mutex<VecDeque<Sample>>,
     samples_lost: AtomicU64,
     threads: Mutex<Vec<Arc<ThreadEntry>>>,
@@ -300,12 +308,20 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    /// A detail lane of at most `chunks` chunks, and a summary lane.
+    /// A detail lane of at most `chunks` chunks, and a summary lane,
+    /// dropping records when full.
     pub(crate) fn new(chunks: usize) -> Shared {
+        Self::with_pressure(chunks, Pressure::Drop)
+    }
+
+    /// A detail lane of at most `chunks` chunks and a summary lane with
+    /// the given backpressure policy (`Drop` or `Wait`).
+    pub(crate) fn with_pressure(chunks: usize, pressure: Pressure) -> Shared {
         static GENERATIONS: AtomicU64 = AtomicU64::new(1);
         Shared {
             generation: GENERATIONS.fetch_add(1, Ordering::Relaxed),
             chunks: chunks.max(1),
+            pressure,
             pool: Mutex::new(Pool {
                 free: Vec::new(),
                 allocated: 0,
@@ -314,10 +330,13 @@ impl Shared {
                 stop: None,
             }),
             wake: Condvar::new(),
+            pool_space: Condvar::new(),
             summary: Mutex::new(Lane {
                 buffer: Summaries::new(),
                 closed: false,
             }),
+            summary_space: Condvar::new(),
+            summary_full: AtomicBool::new(false),
             samples: Mutex::new(VecDeque::new()),
             samples_lost: AtomicU64::new(0),
             threads: Mutex::new(Vec::new()),
@@ -362,24 +381,37 @@ impl Shared {
         }
     }
 
-    /// Append a summary record to the lane, or count it as lost.
+    /// Append a summary record to the lane, waiting for the writer under
+    /// `Pressure::Wait` or counting it as lost under `Pressure::Drop`.
     fn push_summary(&self, entry: &ThreadEntry, record: &Record, family: Family) {
         let mut guard = lock(&self.summary);
-        let lane = &mut *guard;
-        let start = lane.buffer.len;
-        let encoded = match lane.buffer.data.get_mut(start + FRAME..) {
-            Some(room) if !lane.closed => packet::encode_into(record, room),
-            _ => None,
-        };
-        let Some(len) = encoded else {
-            drop(guard);
-            return self.lose(Some(entry), family);
-        };
-        lane.buffer.data[start..start + FRAME].copy_from_slice(&entry.id.to_le_bytes());
-        lane.buffer.len = start + FRAME + len;
-        let len = lane.buffer.len;
-        drop(guard);
-        self.summary_high_water.fetch_max(len, Ordering::Relaxed);
+        loop {
+            if guard.closed {
+                drop(guard);
+                return self.lose(Some(entry), family);
+            }
+            let start = guard.buffer.len;
+            if let Some(room) = guard.buffer.data.get_mut(start + FRAME..)
+                && let Some(len) = packet::encode_into(record, room)
+            {
+                guard.buffer.data[start..start + FRAME].copy_from_slice(&entry.id.to_le_bytes());
+                guard.buffer.len = start + FRAME + len;
+                let len = guard.buffer.len;
+                drop(guard);
+                self.summary_high_water.fetch_max(len, Ordering::Relaxed);
+                return;
+            }
+            if self.pressure != Pressure::Wait || start == 0 {
+                drop(guard);
+                return self.lose(Some(entry), family);
+            }
+            self.summary_full.store(true, Ordering::Release);
+            self.wake.notify_one();
+            guard = self
+                .summary_space
+                .wait(guard)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
     }
 
     /// Sampler: queue a sample for the writer, dropping the oldest when
@@ -419,7 +451,12 @@ impl Shared {
     /// Writer: swap the lane's records into `spare`, which must be empty.
     pub(crate) fn take_summaries(&self, spare: &mut Summaries) {
         debug_assert!(spare.is_empty() && spare.data.len() == SUMMARY_BYTES);
-        std::mem::swap(&mut lock(&self.summary).buffer, spare);
+        {
+            let mut lane = lock(&self.summary);
+            std::mem::swap(&mut lane.buffer, spare);
+            self.summary_full.store(false, Ordering::Release);
+        }
+        self.summary_space.notify_all();
     }
 
     /// Hand in a full chunk (if any) and, when `want`, take a free one.
@@ -435,7 +472,20 @@ impl Shared {
             Some(_) => false,
             None => true,
         };
-        if !want || pool.closed || self.available(&pool) == 0 {
+        if !want {
+            return (accepted, None);
+        }
+        while !pool.closed && self.available(&pool) == 0 {
+            if self.pressure != Pressure::Wait {
+                return (accepted, None);
+            }
+            self.wake.notify_one();
+            pool = self
+                .pool_space
+                .wait(pool)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        if pool.closed || self.available(&pool) == 0 {
             return (accepted, None);
         }
         let fresh = pool.free.pop();
@@ -470,7 +520,10 @@ impl Shared {
     /// then take at most `most` chunks, oldest first.
     pub(crate) fn wait(&self, timeout: Duration, most: usize) -> Wake {
         let mut pool = lock(&self.pool);
-        if pool.ready.is_empty() && pool.stop.is_none() {
+        if pool.ready.is_empty()
+            && pool.stop.is_none()
+            && !self.summary_full.load(Ordering::Acquire)
+        {
             pool = self
                 .wake
                 .wait_timeout(pool, timeout)
@@ -489,20 +542,34 @@ impl Shared {
     /// Writer: refuse further records and take the last ready chunks.
     /// The summary lane's last records are then taken as usual.
     pub(crate) fn close(&self) -> Vec<Chunk> {
-        lock(&self.summary).closed = true;
+        {
+            let mut summary = lock(&self.summary);
+            summary.closed = true;
+            self.summary_full.store(false, Ordering::Release);
+        }
+        self.summary_space.notify_all();
         let mut pool = lock(&self.pool);
         pool.closed = true;
-        pool.ready.drain(..).collect()
+        let remaining = pool.ready.drain(..).collect();
+        drop(pool);
+        self.pool_space.notify_all();
+        self.wake.notify_all();
+        remaining
     }
 
     /// Writer: return written chunks to the free list.
     pub(crate) fn recycle(&self, chunks: Vec<Chunk>) {
+        if chunks.is_empty() {
+            return;
+        }
         let mut pool = lock(&self.pool);
         for mut chunk in chunks {
             chunk.len = 0;
             chunk.thread = 0;
             pool.free.push(chunk);
         }
+        drop(pool);
+        self.pool_space.notify_all();
     }
 
     /// Ask the writer to finish.
@@ -1003,16 +1070,7 @@ mod tests {
                         id: id + 1,
                         tick: id,
                         kind: packet::TurnKind::Event,
-                        start: 0,
-                        end: 0,
-                        node: 0,
-                        handler: 0,
-                        effect_id: 0,
-                        payload_bytes: 0,
-                        command_bytes: 0,
-                        alloc_bytes: 0,
-                        alloc_calls: 0,
-                        coalesced: false,
+                        ..Turn::default()
                     }));
                     emit(&Record::Sync(packet::Sync {
                         id: id + 2,
@@ -1109,5 +1167,99 @@ mod tests {
         flush_current();
         assert_eq!(decode_all(&shared.close()).len(), 1);
         assert_eq!(summaries(&shared).len(), 1);
+    }
+
+    /// Under `Pressure::Wait`, overflowing a tiny detail pool blocks until
+    /// the writer recycles chunks instead of dropping records.
+    #[test]
+    fn pressure_wait_detail_burst_waits_for_recycle_and_loses_zero() {
+        use std::sync::atomic::AtomicBool;
+        let _session = crate::observe::tests::session_lock();
+        let shared = Arc::new(Shared::with_pressure(2, Pressure::Wait));
+        install(shared.clone());
+
+        let stop_writer = Arc::new(AtomicBool::new(false));
+        let writer_shared = shared.clone();
+        let writer_stop = stop_writer.clone();
+        let writer = std::thread::spawn(move || {
+            let mut decoded = 0u64;
+            while !writer_stop.load(Ordering::Acquire) {
+                let wake = writer_shared.wait(Duration::from_millis(5), 2);
+                decoded += decode_all(&wake.chunks).len() as u64;
+                writer_shared.recycle(wake.chunks);
+            }
+            decoded
+        });
+
+        const SPANS: u64 = 20_000;
+        let producer = std::thread::spawn(move || {
+            for n in 0..SPANS {
+                emit(&span(n));
+            }
+            flush_current();
+        });
+        producer.join().unwrap();
+        uninstall(shared.generation);
+        stop_writer.store(true, Ordering::Release);
+        shared.request_stop(Ending::Normal);
+        let written = writer.join().unwrap();
+        let remaining = decode_all(&shared.close()).len() as u64;
+
+        assert_eq!(shared.omitted(Family::Span), 0);
+        assert_eq!(written + remaining, SPANS);
+    }
+
+    /// Under `Pressure::Wait`, filling the summary lane waits for
+    /// `take_summaries` instead of dropping summary/transition rows.
+    #[test]
+    fn pressure_wait_summary_burst_waits_for_drain_and_loses_zero() {
+        use crate::observe::packet::{Transition, TransitionKind};
+        use std::sync::atomic::AtomicBool;
+        let _session = crate::observe::tests::session_lock();
+        let shared = Arc::new(Shared::with_pressure(2, Pressure::Wait));
+        install(shared.clone());
+
+        let stop_writer = Arc::new(AtomicBool::new(false));
+        let writer_shared = shared.clone();
+        let writer_stop = stop_writer.clone();
+        let writer = std::thread::spawn(move || {
+            let mut spare = Summaries::new();
+            let mut count = 0u64;
+            while !writer_stop.load(Ordering::Acquire) {
+                let _wake = writer_shared.wait(Duration::from_millis(5), 2);
+                writer_shared.take_summaries(&mut spare);
+                count += spare.records().count() as u64;
+                spare.clear();
+            }
+            count
+        });
+
+        // 700 x ~16 KiB = ~11.2 MiB > 8 MiB `SUMMARY_BYTES`, forcing backpressure.
+        const TRANSITIONS: u64 = 700;
+        let payload = "x".repeat(16 * 1024);
+        let producer = std::thread::spawn(move || {
+            for seq in 1..=TRANSITIONS {
+                emit(&Record::Transition(Transition {
+                    seq,
+                    at: seq,
+                    turn_id: 0,
+                    kind: TransitionKind::Step,
+                    model: "effect_records".into(),
+                    instance: "42".into(),
+                    action: "effect".into(),
+                    args: payload.clone(),
+                }));
+            }
+        });
+        producer.join().unwrap();
+        uninstall(shared.generation);
+        stop_writer.store(true, Ordering::Release);
+        shared.request_stop(Ending::Normal);
+        let written = writer.join().unwrap();
+        let _ = shared.close();
+        let remaining = summaries(&shared).len() as u64;
+
+        assert_eq!(shared.omitted(Family::Transition), 0);
+        assert_eq!(written + remaining, TRANSITIONS);
     }
 }

@@ -1,7 +1,8 @@
-import Engine exposing [Elem, HandlerOf, Signal]
 import FluentControls
 import FormsValidation
 import Primitive
+import Program
+import Signals exposing [Elem, HandlerOf, Signal]
 
 ## Platform-private pattern-masked text input (`masked_text_field`), mask
 ## pattern compiler (`compile_mask`), built-in presets, and caret-preserving
@@ -232,10 +233,10 @@ FormsMask := [].{
 		placeholder : Str ?? "",
 		show_prompt_when_focused : Bool ?? Bool.False,
 		emit_formatted : Bool ?? Bool.False,
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
 		read_only : Bool ?? Bool.False,
 		required : Bool ?? Bool.False,
-		feedback : Signal(ctx, FluentControls.Feedback) ?? Engine.const(Clear),
+		feedback : Signal(ctx, FluentControls.Feedback) ?? Signals.const(Clear),
 		width : FluentControls.SizeSpec ?? Fill,
 		reference : Str ?? "",
 		a11y_labelled_by : Str ?? "",
@@ -249,7 +250,7 @@ FormsMask := [].{
 	## `selection-change` for mid-string editing, literal-skipping `Backspace`,
 	## and formatted or unformatted paste.
 	masked_text_field : Signal(ctx, Str), MaskedTextFieldProps(ctx) -> Elem(ctx)
-	masked_text_field = |value, props| Engine.state(
+	masked_text_field = |value, props| Signals.state(
 		{ focused: Bool.False, caret: 0.U64, requested_caret: Unset },
 		|local| {
 			value_l = value.lift()
@@ -259,11 +260,11 @@ FormsMask := [].{
 			on_change_l = props.on_change.lift()
 			state = local.signal()
 
-			current_result = { value: value_l, s: state }.Engine.Signal.map(
+			current_result = { value: value_l, s: state }.Signals.Signal.map(
 				|{ value: v, s }| FormsMask.apply_mask(props.pattern, v, props.show_prompt_when_focused and s.focused),
 			)
 			display = current_result.map(|r| r.display)
-			reading = { current: current_result, s: state, enabled: enabled_l }.Engine.Signal
+			reading = { current: current_result, s: state, enabled: enabled_l }.Signals.Signal
 
 			reconcile = |r, next_text|
 				FormsMask.reconcile_mask_edit(
@@ -307,24 +308,24 @@ FormsMask := [].{
 			submit_attrs = FluentControls.submit_attrs(current_result, props.on_submit)
 			blur_attrs = match props.on_blur {
 				NoHandler => []
-				Handle(h) => [Engine.on("blur", h.lift().from_payload_by(Engine.const({}), |_, _| {}))]
+				Handle(h) => [Signals.on("blur", h.lift().from_payload_by(Signals.const({}), |_, _| {}))]
 			}
 
 			is_invalid = feedback_l.map(|fb| FluentControls.is_feedback_invalid(fb))
 			has_fb = feedback_l.map(|fb| FluentControls.has_feedback(fb))
 			fb_msg = feedback_l.map(|fb| FluentControls.feedback_message(fb))
 			has_visible_label = match props.label_visibility {
-				AccessibleOnly => Engine.const(Bool.False)
+				AccessibleOnly => Signals.const(Bool.False)
 				Visible => label_l.map(|l| !l.is_empty())
 			}
 			label_id = label_l.map(|l| FluentControls.text_field_a11y_id(l, "mask-label"))
 			fb_id = label_l.map(|l| FluentControls.text_field_a11y_id(l, "mask-feedback"))
 			labelled_by = if !props.a11y_labelled_by.is_empty() {
-				Engine.const(Present(props.a11y_labelled_by))
+				Signals.const(Present(props.a11y_labelled_by))
 			} else {
-				{ label: label_l, label_id }.Engine.Signal.map(|{ label: name, label_id: lid }| if (name.is_empty()) Absent else Present(lid))
+				{ label: label_l, label_id }.Signals.Signal.map(|{ label: name, label_id: lid }| if (name.is_empty()) Absent else Present(lid))
 			}
-			described_by = { has_fb, fb_id }.Engine.Signal.map(
+			described_by = { has_fb, fb_id }.Signals.Signal.map(
 				|{ has_fb: active, fb_id: fid }|
 					if !props.a11y_described_by.is_empty() and active {
 						Present("${props.a11y_described_by} ${fid}")
@@ -337,7 +338,7 @@ FormsMask := [].{
 					},
 			)
 
-			field_ctx = { focused: state.map(|s| s.focused), enabled: enabled_l, feedback: feedback_l }.Engine.Signal
+			field_ctx = { focused: state.map(|s| s.focused), enabled: enabled_l, feedback: feedback_l }.Signals.Signal
 			box_border = field_ctx.map(
 				|{ focused: f, enabled, feedback }|
 					if !enabled {
@@ -369,17 +370,17 @@ FormsMask := [].{
 			Primitive.static_box(
 				{
 					layout: FluentControls.control_width_layout(props.width),
-					extra_attrs: [Engine.attr("spec-kind", "masked-text-field")],
+					extra_attrs: [Signals.attr("spec-kind", "masked-text-field")],
 				},
 				[
-					Engine.when(
+					Signals.when(
 						has_visible_label,
 						|| Primitive.static_text(
 							label_l,
 							{
 								layout: { layout_margin: Primitive.Edges.{ bottom: 4.0 } },
 								style: { text_style: "body", text_tone: "primary", disabled_color: "@text.disabled", wrap: Wrap },
-								extra_attrs: [Engine.attr_s("a11y-id", label_id)],
+								extra_attrs: [Signals.attr_s("a11y-id", label_id)],
 							},
 						),
 						|| Primitive.static_box({ layout: { w: Px(0.0), h: Px(0.0) } }, []),
@@ -395,7 +396,7 @@ FormsMask := [].{
 								radius: 4.0,
 								clip: Bool.True,
 							},
-							extra_attrs: [Engine.attr_s("border-color", box_border)],
+							extra_attrs: [Signals.attr_s("border-color", box_border)],
 						},
 						[
 							Primitive.static_text_edit({
@@ -427,26 +428,26 @@ FormsMask := [].{
 								on_selection_change: Handle(on_selection_change),
 								reference: props.reference,
 								extra_attrs: [
-									Engine.attr_presence("a11y-name", label_l.map(|l| if (l.is_empty()) Absent else Present(l))),
-									Engine.attr_presence("a11y-disabled", enabled_l.map(|en| if (en) Absent else Present("true"))),
-									Engine.attr_presence("a11y-invalid", is_invalid.map(|bad| if (bad) Present("true") else Absent)),
-									Engine.attr_presence("a11y-labelled-by", labelled_by),
-									Engine.attr_presence("a11y-described-by", described_by),
+									Signals.attr_presence("a11y-name", label_l.map(|l| if (l.is_empty()) Absent else Present(l))),
+									Signals.attr_presence("a11y-disabled", enabled_l.map(|en| if (en) Absent else Present("true"))),
+									Signals.attr_presence("a11y-invalid", is_invalid.map(|bad| if (bad) Present("true") else Absent)),
+									Signals.attr_presence("a11y-labelled-by", labelled_by),
+									Signals.attr_presence("a11y-described-by", described_by),
 								].concat(blur_attrs).concat(submit_attrs),
 							}),
 							Primitive.static_box(
 								{
 									layout: { pos: Absolute, inset: Primitive.Insets.{ bottom: Px(0.0), left: Px(0.0), right: Px(0.0) } },
 									extra_attrs: [
-										Engine.attr_s("layout-h", bottom_h),
-										Engine.attr_s("fill", bottom_fill),
+										Signals.attr_s("layout-h", bottom_h),
+										Signals.attr_s("fill", bottom_fill),
 									],
 								},
 								[],
 							),
 						],
 					),
-					Engine.when(
+					Signals.when(
 						has_fb,
 						|| Primitive.static_text(
 							fb_msg,
@@ -454,10 +455,10 @@ FormsMask := [].{
 								layout: { layout_margin: Primitive.Edges.{ top: 4.0 } },
 								style: { text_style: "caption", align: Start, wrap: Wrap },
 								extra_attrs: [
-									Engine.attr_s("color", feedback_l.map(|fb| FluentControls.feedback_color_token(fb))),
-									Engine.attr_s("a11y-role", feedback_l.map(|fb| Primitive.encode_role(FluentControls.feedback_a11y_role(fb)))),
-									Engine.attr_s("a11y-live", feedback_l.map(|fb| Primitive.encode_live(FluentControls.feedback_a11y_live(fb)))),
-									Engine.attr_s("a11y-id", fb_id),
+									Signals.attr_s("color", feedback_l.map(|fb| FluentControls.feedback_color_token(fb))),
+									Signals.attr_s("a11y-role", feedback_l.map(|fb| Primitive.encode_role(FluentControls.feedback_a11y_role(fb)))),
+									Signals.attr_s("a11y-live", feedback_l.map(|fb| Primitive.encode_live(FluentControls.feedback_a11y_live(fb)))),
+									Signals.attr_s("a11y-id", fb_id),
 								],
 							},
 						),
@@ -692,14 +693,14 @@ expect {
 
 ## `masked_text_field` mounts cleanly with `selection-range` and `selection-change` wired.
 expect {
-	bytes = Engine.mounts(
-		Engine.program(
-			|| Engine.state(
+	bytes = Program.mounts(
+		Signals.program(
+			|| Signals.state(
 				"5551234567",
 				|local| FormsMask.masked_text_field(
 					local.signal(),
 					{
-						label: Engine.const("Phone"),
+						label: Signals.const("Phone"),
 						pattern: FormsMask.mask_us_phone,
 						on_change: local.set_value(|_, v| v),
 					},

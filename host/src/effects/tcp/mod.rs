@@ -422,7 +422,14 @@ extern "C" fn roc_tcp_connect(request: RocList) -> RocList {
         unsafe { request.release_bytes() };
         reserve(SHORT);
         match answer {
-            Ok(token) => encode(Ok(&token.to_le_bytes())),
+            Ok(token) => {
+                crate::observe::emit_transition_snapshot(
+                    "tcp_connection",
+                    &format!("tcp-{token}"),
+                    "65536 1048576 0 0 0 0 0 0 0 0 0".into(),
+                );
+                encode(Ok(&token.to_le_bytes()))
+            }
             Err(failure) => encode(Err(failure)),
         }
     })
@@ -459,11 +466,36 @@ fn read(token: u64, kind: ReadKind) -> RocList {
             // Reserve for the answer with nothing owned on the stack (Rules
             // R2, R3): the bytes wait in the connection meanwhile.
             let len = bytes.len();
+            let instance = format!("tcp-{token}");
+            match kind {
+                ReadKind::Bytes(_) => {
+                    crate::observe::emit_transition_step(
+                        "tcp_connection",
+                        &instance,
+                        "received",
+                        format!("{len} 0 0"),
+                    );
+                }
+                ReadKind::Line => {
+                    crate::observe::emit_transition_step(
+                        "tcp_connection",
+                        &instance,
+                        "lines",
+                        format!("{len}"),
+                    );
+                }
+            }
             conn::stash(token, bytes);
             reserve(len + 1);
             encode(Ok(&conn::unstash(token)))
         }
         Err(failure) => {
+            crate::observe::emit_transition_step(
+                "tcp_connection",
+                &format!("tcp-{token}"),
+                "fails",
+                String::new(),
+            );
             reserve(SHORT);
             encode(Err(failure))
         }
@@ -500,6 +532,21 @@ extern "C" fn roc_tcp_write(token: u64, bytes: RocList) -> RocList {
         );
         // SAFETY: Roc transferred one reference to the bytes.
         unsafe { bytes.release_bytes() };
+        if answer.is_ok() {
+            crate::observe::emit_transition_step(
+                "tcp_connection",
+                &format!("tcp-{token}"),
+                "sent",
+                format!("{len}"),
+            );
+        } else {
+            crate::observe::emit_transition_step(
+                "tcp_connection",
+                &format!("tcp-{token}"),
+                "fails",
+                String::new(),
+            );
+        }
         reserve(SHORT);
         encode(answer.map(|()| &[][..]))
     })
@@ -534,6 +581,14 @@ extern "C" fn roc_tcp_close(token: u64) -> RocList {
                 conn::close(token)
             },
         );
+        if answer.is_ok() {
+            crate::observe::emit_transition_step(
+                "tcp_connection",
+                &format!("tcp-{token}"),
+                "close",
+                String::new(),
+            );
+        }
         reserve(SHORT);
         encode(answer.map(|()| &[][..]))
     })

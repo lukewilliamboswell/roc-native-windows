@@ -1,9 +1,10 @@
-import Engine exposing [Elem, HandlerOf, Signal]
 import FluentControls
 import FluentOverlays
 import FluentPickers
 import FormsValidation
 import Primitive
+import Program
+import Signals exposing [Elem, HandlerOf, Signal]
 
 ## Platform-private date-range and date-time pickers: `DateRange`, 8 built-in
 ## `DateRangePreset`s (handling leap years and quarter boundaries), single- or
@@ -86,8 +87,8 @@ FormsDateRange := [].{
 		label_visibility : FluentControls.LabelVisibility ?? Visible,
 		value : Signal(ctx, DateRangeSelection),
 		today : Signal(ctx, FluentPickers.CivilDate),
-		min : Signal(ctx, FluentPickers.DateLimit) ?? Engine.const(NoLimit),
-		max : Signal(ctx, FluentPickers.DateLimit) ?? Engine.const(NoLimit),
+		min : Signal(ctx, FluentPickers.DateLimit) ?? Signals.const(NoLimit),
+		max : Signal(ctx, FluentPickers.DateLimit) ?? Signals.const(NoLimit),
 		min_span_days : U32 ?? 1,
 		max_span_days : [NoMaxSpan, MaxDays(U32)] ?? NoMaxSpan,
 		is_date_disabled : (FluentPickers.CivilDate -> Bool) ?? |_| Bool.False,
@@ -96,9 +97,9 @@ FormsDateRange := [].{
 		calendar_layout : DateRangeCalendarLayout ?? AutoResponsive,
 		show_clear : Bool ?? Bool.True,
 		placeholder : Str ?? "YYYY-MM-DD – YYYY-MM-DD",
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
 		required : Bool ?? Bool.False,
-		feedback : Signal(ctx, FluentControls.Feedback) ?? Engine.const(Clear),
+		feedback : Signal(ctx, FluentControls.Feedback) ?? Signals.const(Clear),
 		width : FluentControls.SizeSpec ?? Fill,
 		reference : Str ?? "",
 		on_change : HandlerOf(ctx, DateRangeSelection),
@@ -109,9 +110,9 @@ FormsDateRange := [].{
 		label : Signal(ctx, Str),
 		label_visibility : FluentControls.LabelVisibility ?? Visible,
 		value : Signal(ctx, DateTimeSelection),
-		now : Signal(ctx, DateTimeSelection) ?? Engine.const(NoDateTime),
-		min : Signal(ctx, FluentPickers.DateLimit) ?? Engine.const(NoLimit),
-		max : Signal(ctx, FluentPickers.DateLimit) ?? Engine.const(NoLimit),
+		now : Signal(ctx, DateTimeSelection) ?? Signals.const(NoDateTime),
+		min : Signal(ctx, FluentPickers.DateLimit) ?? Signals.const(NoLimit),
+		max : Signal(ctx, FluentPickers.DateLimit) ?? Signals.const(NoLimit),
 		is_date_disabled : (FluentPickers.CivilDate -> Bool) ?? |_| Bool.False,
 		first_day_of_week : FluentPickers.Weekday ?? Sunday,
 		minute_increment : U8 ?? 1,
@@ -120,9 +121,9 @@ FormsDateRange := [].{
 		use_24_hour : Bool ?? Bool.True,
 		show_clear : Bool ?? Bool.True,
 		placeholder : Str ?? "YYYY-MM-DD HH:MM",
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
 		required : Bool ?? Bool.False,
-		feedback : Signal(ctx, FluentControls.Feedback) ?? Engine.const(Clear),
+		feedback : Signal(ctx, FluentControls.Feedback) ?? Signals.const(Clear),
 		width : FluentControls.SizeSpec ?? Fill,
 		reference : Str ?? "",
 		on_change : HandlerOf(ctx, DateTimeSelection),
@@ -262,7 +263,7 @@ FormsDateRange := [].{
 	## calendar, hover range preview, `first_day_of_week`, blackout dates, and
 	## `Clear`/`Apply` actions.
 	date_range_picker : DateRangePickerProps(ctx) -> Elem(ctx)
-	date_range_picker = |props| Engine.state(
+	date_range_picker = |props| Signals.state(
 		{
 			open: Bool.False,
 			draft: Clean,
@@ -278,15 +279,15 @@ FormsDateRange := [].{
 			enabled_l = props.enabled.lift()
 			feedback_l = props.feedback.lift()
 			on_change_l = props.on_change.lift()
-			bounds = { min: props.min.lift(), max: props.max.lift() }.Engine.Signal.map(|{ min, max }| FluentPickers.date_bounds(min, max))
+			bounds = { min: props.min.lift(), max: props.max.lift() }.Signals.Signal.map(|{ min, max }| FluentPickers.date_bounds(min, max))
 			state = local.signal()
-			reading = { s: state, val: value_l, today: today_l, bounds, en: enabled_l }.Engine.Signal
+			reading = { s: state, val: value_l, today: today_l, bounds, en: enabled_l }.Signals.Signal
 
 			is_disabled = props.is_date_disabled
 			first_wd = props.first_day_of_week
-			open_sig = { s: state, en: enabled_l }.Engine.Signal.map(|{ s, en }| s.open and en)
+			open_sig = { s: state, en: enabled_l }.Signals.Signal.map(|{ s, en }| s.open and en)
 
-			display = { s: state, val: value_l }.Engine.Signal.map(
+			display = { s: state, val: value_l }.Signals.Signal.map(
 				|{ s, val }| match s.draft {
 					Dirty(text) if s.draft_base == val => text
 					_ =>
@@ -297,7 +298,7 @@ FormsDateRange := [].{
 				},
 			)
 
-			active_preview = { s: state, val: value_l }.Engine.Signal.map(
+			active_preview = { s: state, val: value_l }.Signals.Signal.map(
 				|{ s, val }| match s.picking {
 					PickingEnd({ anchor, hover }) =>
 						match hover {
@@ -407,14 +408,14 @@ FormsDateRange := [].{
 			on_apply =
 				on_change_l
 					.from_payload_by(
-						{ preview: active_preview, val: value_l }.Engine.Signal,
+						{ preview: active_preview, val: value_l }.Signals.Signal,
 						|{ preview, .. }, _| preview,
 					)
 					.also(local.update(|s| { ..s, open: Bool.False, draft: Clean, picking: Idle }))
 
 			on_clear =
 				on_change_l
-					.from_payload_by(Engine.const({}), |_, _| NoRange)
+					.from_payload_by(Signals.const({}), |_, _| NoRange)
 					.also(local.update(|s| { ..s, open: Bool.False, draft: Clean, pending: NoRange, picking: Idle }))
 
 			preset_btn = |preset| {
@@ -453,7 +454,7 @@ FormsDateRange := [].{
 			label_id = label_l.map(|l| FluentControls.text_field_a11y_id(l, "drange-label"))
 			fb_id = label_l.map(|l| FluentControls.text_field_a11y_id(l, "drange-feedback"))
 			has_visible_label = match props.label_visibility {
-				AccessibleOnly => Engine.const(Bool.False)
+				AccessibleOnly => Signals.const(Bool.False)
 				Visible => label_l.map(|l| !l.is_empty())
 			}
 
@@ -461,17 +462,17 @@ FormsDateRange := [].{
 				{
 					layout: FluentControls.control_width_layout(props.width),
 					a11y: { role: Role(Group) },
-					extra_attrs: [Engine.attr("spec-kind", "date-range-picker")],
+					extra_attrs: [Signals.attr("spec-kind", "date-range-picker")],
 				},
 				[
-					Engine.when(
+					Signals.when(
 						has_visible_label,
 						|| Primitive.static_text(
 							label_l,
 							{
 								layout: { layout_margin: Primitive.Edges.{ bottom: 4.0 } },
 								style: { text_style: "body", text_tone: "primary", disabled_color: "@text.disabled", wrap: Wrap },
-								extra_attrs: [Engine.attr_s("a11y-id", label_id)],
+								extra_attrs: [Signals.attr_s("a11y-id", label_id)],
 							},
 						),
 						|| empty_box({}),
@@ -508,9 +509,9 @@ FormsDateRange := [].{
 								on_key_down: Handle(on_key),
 								reference: props.reference,
 								extra_attrs: [
-									Engine.attr_presence("a11y-name", label_l.map(|l| if (l.is_empty()) Absent else Present(l))),
-									Engine.attr_presence("a11y-disabled", enabled_l.map(|en| if (en) Absent else Present("true"))),
-									Engine.attr_presence("a11y-invalid", is_invalid.map(|bad| if (bad) Present("true") else Absent)),
+									Signals.attr_presence("a11y-name", label_l.map(|l| if (l.is_empty()) Absent else Present(l))),
+									Signals.attr_presence("a11y-disabled", enabled_l.map(|en| if (en) Absent else Present("true"))),
+									Signals.attr_presence("a11y-invalid", is_invalid.map(|bad| if (bad) Present("true") else Absent)),
 								],
 							}),
 							Primitive.static_box(
@@ -519,7 +520,7 @@ FormsDateRange := [].{
 									paint: { fill_token: "@subtle.transparent", hover_fill: "@subtle.secondary", pressed_fill: "@subtle.tertiary", radius: 4.0, cursor: Pointer },
 									a11y: { role: Role(Button), name: "Choose date range" },
 									input: { focusable: FocusableS(enabled_l), capture_pointer: CaptureOnPress, on_click: OnClick(on_toggle) },
-									extra_attrs: [Engine.attr_s("a11y-expanded", open_sig.map(|o| if (o) "true" else "false"))],
+									extra_attrs: [Signals.attr_s("a11y-expanded", open_sig.map(|o| if (o) "true" else "false"))],
 								},
 								[
 									Primitive.static_text_literal(
@@ -536,11 +537,11 @@ FormsDateRange := [].{
 						{
 							open: open_sig,
 							on_dismiss,
-							label: Engine.const("Date range calendar"),
+							label: Signals.const("Date range calendar"),
 							placement: BottomStart,
 							max_w: Px(760.0),
 						},
-						Engine.when(
+						Signals.when(
 							open_sig,
 							|| {
 								calendars_row = match props.calendar_layout {
@@ -628,8 +629,8 @@ FormsDateRange := [].{
 														Primitive.static_box(
 															{ layout: { dir: Row, justify: Between, align: Center, pad: Primitive.Edges.{ top: 6.0, right: 8.0, left: 8.0 } } },
 															[
-																FluentControls.hosted_button(Engine.const("Prev"), { on_press: on_prev, emphasis: Subtle }),
-																FluentControls.hosted_button(Engine.const("Next"), { on_press: on_next, emphasis: Subtle }),
+																FluentControls.hosted_button(Signals.const("Prev"), { on_press: on_prev, emphasis: Subtle }),
+																FluentControls.hosted_button(Signals.const("Next"), { on_press: on_next, emphasis: Subtle }),
 															],
 														),
 														calendars_row,
@@ -645,8 +646,8 @@ FormsDateRange := [].{
 												Primitive.static_box(
 													{ layout: { dir: Row, gap: 6.0 } },
 													[
-														if (props.show_clear) FluentControls.hosted_button(Engine.const("Clear"), { on_press: on_clear, emphasis: Subtle }) else empty_box({}),
-														FluentControls.hosted_button(Engine.const("Apply"), { on_press: on_apply, emphasis: Accent }),
+														if (props.show_clear) FluentControls.hosted_button(Signals.const("Clear"), { on_press: on_clear, emphasis: Subtle }) else empty_box({}),
+														FluentControls.hosted_button(Signals.const("Apply"), { on_press: on_apply, emphasis: Accent }),
 													],
 												),
 											],
@@ -657,7 +658,7 @@ FormsDateRange := [].{
 							|| empty_box({}),
 						),
 					),
-					Engine.when(
+					Signals.when(
 						has_fb,
 						|| Primitive.static_text(
 							fb_msg,
@@ -665,10 +666,10 @@ FormsDateRange := [].{
 								layout: { layout_margin: Primitive.Edges.{ top: 4.0 } },
 								style: { text_style: "caption", align: Start, wrap: Wrap },
 								extra_attrs: [
-									Engine.attr_s("color", feedback_l.map(|fb| FluentControls.feedback_color_token(fb))),
-									Engine.attr_s("a11y-role", feedback_l.map(|fb| Primitive.encode_role(FluentControls.feedback_a11y_role(fb)))),
-									Engine.attr_s("a11y-live", feedback_l.map(|fb| Primitive.encode_live(FluentControls.feedback_a11y_live(fb)))),
-									Engine.attr_s("a11y-id", fb_id),
+									Signals.attr_s("color", feedback_l.map(|fb| FluentControls.feedback_color_token(fb))),
+									Signals.attr_s("a11y-role", feedback_l.map(|fb| Primitive.encode_role(FluentControls.feedback_a11y_role(fb)))),
+									Signals.attr_s("a11y-live", feedback_l.map(|fb| Primitive.encode_live(FluentControls.feedback_a11y_live(fb)))),
+									Signals.attr_s("a11y-id", fb_id),
 								],
 							},
 						),
@@ -682,7 +683,7 @@ FormsDateRange := [].{
 	## Combined Fluent 2 `DateTimePicker` (`YYYY-MM-DD HH:MM` / `HH:MM:SS`) with a
 	## unified two-pane flyout (calendar + time columns) and atomic `Now`/`Clear`/`Apply`.
 	date_time_picker : DateTimePickerProps(ctx) -> Elem(ctx)
-	date_time_picker = |props| Engine.state(
+	date_time_picker = |props| Signals.state(
 		{
 			open: Bool.False,
 			draft: Clean,
@@ -698,15 +699,15 @@ FormsDateRange := [].{
 			enabled_l = props.enabled.lift()
 			feedback_l = props.feedback.lift()
 			on_change_l = props.on_change.lift()
-			bounds = { min: props.min.lift(), max: props.max.lift() }.Engine.Signal.map(|{ min, max }| FluentPickers.date_bounds(min, max))
+			bounds = { min: props.min.lift(), max: props.max.lift() }.Signals.Signal.map(|{ min, max }| FluentPickers.date_bounds(min, max))
 			state = local.signal()
-			reading = { s: state, val: value_l, now: now_l, bounds, en: enabled_l }.Engine.Signal
+			reading = { s: state, val: value_l, now: now_l, bounds, en: enabled_l }.Signals.Signal
 
 			is_disabled = props.is_date_disabled
 			first_wd = props.first_day_of_week
-			open_sig = { s: state, en: enabled_l }.Engine.Signal.map(|{ s, en }| s.open and en)
+			open_sig = { s: state, en: enabled_l }.Signals.Signal.map(|{ s, en }| s.open and en)
 
-			display = { s: state, val: value_l }.Engine.Signal.map(
+			display = { s: state, val: value_l }.Signals.Signal.map(
 				|{ s, val }| match s.draft {
 					Dirty(text) if s.draft_base == val => text
 					_ =>
@@ -798,13 +799,13 @@ FormsDateRange := [].{
 					.also(local.update(|s| { ..s, open: Bool.False, draft: Clean }))
 			on_clear =
 				on_change_l
-					.from_payload_by(Engine.const({}), |_, _| NoDateTime)
+					.from_payload_by(Signals.const({}), |_, _| NoDateTime)
 					.also(local.update(|s| { ..s, open: Bool.False, draft: Clean }))
 
 			pane_view = state.map(|s| s.view)
 			pane_title = pane_view.map(|v| "${FluentPickers.month_name(v.month)} ${v.year.to_str()}")
 			day_cell = |idx| {
-				cell_info = { s: state, b: bounds }.Engine.Signal.map(
+				cell_info = { s: state, b: bounds }.Signals.Signal.map(
 					|{ s, b }| {
 						cell = FluentPickers.grid_cell_with_start(s.view, first_wd, idx)
 						match FluentPickers.CivilDate.from_parts({ year: cell.year, month: cell.month, day: cell.day }) {
@@ -822,8 +823,8 @@ FormsDateRange := [].{
 						paint: { radius: 18.0 },
 						input: { capture_pointer: CaptureOnPress, on_click: OnClick(on_pick_day(idx)) },
 						extra_attrs: [
-							Engine.attr_s("fill", cell_info.map(|c| if (c.sel) "@accent.default" else "@subtle.transparent")),
-							Engine.attr_presence("cursor", cell_info.map(|c| if (c.ok) Present("pointer") else Absent)),
+							Signals.attr_s("fill", cell_info.map(|c| if (c.sel) "@accent.default" else "@subtle.transparent")),
+							Signals.attr_presence("cursor", cell_info.map(|c| if (c.ok) Present("pointer") else Absent)),
 						],
 					},
 					[
@@ -831,7 +832,7 @@ FormsDateRange := [].{
 							cell_info.map(|c| c.label),
 							{
 								style: { text_style: "body", align: Center, wrap: NoWrap, numerals: Tabular },
-								extra_attrs: [Engine.attr_s("color", cell_info.map(|c| if (!c.ok) "@text.disabled" else if (c.sel) "@text.on-accent" else "@text.primary"))],
+								extra_attrs: [Signals.attr_s("color", cell_info.map(|c| if (!c.ok) "@text.disabled" else if (c.sel) "@text.on-accent" else "@text.primary"))],
 							},
 						),
 					],
@@ -855,9 +856,9 @@ FormsDateRange := [].{
 				Primitive.static_box(
 					{ layout: { dir: Column, align: Center, gap: 4.0, w: Px(52.0) } },
 					[
-						FluentControls.hosted_button(Engine.const("+"), { on_press: on_step_time(col, 1), emphasis: Subtle }),
+						FluentControls.hosted_button(Signals.const("+"), { on_press: on_step_time(col, 1), emphasis: Subtle }),
 						Primitive.static_text(cur_text, { style: { text_style: "body-strong", text_tone: "primary", align: Center, numerals: Tabular } }),
-						FluentControls.hosted_button(Engine.const("-"), { on_press: on_step_time(col, -1), emphasis: Subtle }),
+						FluentControls.hosted_button(Signals.const("-"), { on_press: on_step_time(col, -1), emphasis: Subtle }),
 					],
 				)
 			}
@@ -867,7 +868,7 @@ FormsDateRange := [].{
 			label_id = label_l.map(|l| FluentControls.text_field_a11y_id(l, "dt-label"))
 			fb_id = label_l.map(|l| FluentControls.text_field_a11y_id(l, "dt-feedback"))
 			has_visible_label = match props.label_visibility {
-				AccessibleOnly => Engine.const(Bool.False)
+				AccessibleOnly => Signals.const(Bool.False)
 				Visible => label_l.map(|l| !l.is_empty())
 			}
 
@@ -875,17 +876,17 @@ FormsDateRange := [].{
 				{
 					layout: FluentControls.control_width_layout(props.width),
 					a11y: { role: Role(Group) },
-					extra_attrs: [Engine.attr("spec-kind", "date-time-picker")],
+					extra_attrs: [Signals.attr("spec-kind", "date-time-picker")],
 				},
 				[
-					Engine.when(
+					Signals.when(
 						has_visible_label,
 						|| Primitive.static_text(
 							label_l,
 							{
 								layout: { layout_margin: Primitive.Edges.{ bottom: 4.0 } },
 								style: { text_style: "body", text_tone: "primary", disabled_color: "@text.disabled", wrap: Wrap },
-								extra_attrs: [Engine.attr_s("a11y-id", label_id)],
+								extra_attrs: [Signals.attr_s("a11y-id", label_id)],
 							},
 						),
 						|| empty_box({}),
@@ -922,9 +923,9 @@ FormsDateRange := [].{
 								on_key_down: Handle(on_key),
 								reference: props.reference,
 								extra_attrs: [
-									Engine.attr_presence("a11y-name", label_l.map(|l| if (l.is_empty()) Absent else Present(l))),
-									Engine.attr_presence("a11y-disabled", enabled_l.map(|en| if (en) Absent else Present("true"))),
-									Engine.attr_presence("a11y-invalid", is_invalid.map(|bad| if (bad) Present("true") else Absent)),
+									Signals.attr_presence("a11y-name", label_l.map(|l| if (l.is_empty()) Absent else Present(l))),
+									Signals.attr_presence("a11y-disabled", enabled_l.map(|en| if (en) Absent else Present("true"))),
+									Signals.attr_presence("a11y-invalid", is_invalid.map(|bad| if (bad) Present("true") else Absent)),
 								],
 							}),
 							Primitive.static_box(
@@ -933,7 +934,7 @@ FormsDateRange := [].{
 									paint: { fill_token: "@subtle.transparent", hover_fill: "@subtle.secondary", pressed_fill: "@subtle.tertiary", radius: 4.0, cursor: Pointer },
 									a11y: { role: Role(Button), name: "Choose date and time" },
 									input: { focusable: FocusableS(enabled_l), capture_pointer: CaptureOnPress, on_click: OnClick(on_toggle) },
-									extra_attrs: [Engine.attr_s("a11y-expanded", open_sig.map(|o| if (o) "true" else "false"))],
+									extra_attrs: [Signals.attr_s("a11y-expanded", open_sig.map(|o| if (o) "true" else "false"))],
 								},
 								[
 									Primitive.static_text_literal(
@@ -950,11 +951,11 @@ FormsDateRange := [].{
 						{
 							open: open_sig,
 							on_dismiss,
-							label: Engine.const("Date and time picker"),
+							label: Signals.const("Date and time picker"),
 							placement: BottomStart,
 							max_w: Px(560.0),
 						},
-						Engine.when(
+						Signals.when(
 							open_sig,
 							|| Primitive.static_box(
 								{ layout: { dir: Column } },
@@ -968,9 +969,9 @@ FormsDateRange := [].{
 													Primitive.static_box(
 														{ layout: { dir: Row, justify: Between, align: Center } },
 														[
-															FluentControls.hosted_button(Engine.const("Prev"), { on_press: on_prev, emphasis: Subtle }),
+															FluentControls.hosted_button(Signals.const("Prev"), { on_press: on_prev, emphasis: Subtle }),
 															Primitive.static_text(pane_title, { style: { text_style: "body-strong", text_tone: "primary", wrap: NoWrap } }),
-															FluentControls.hosted_button(Engine.const("Next"), { on_press: on_next, emphasis: Subtle }),
+															FluentControls.hosted_button(Signals.const("Next"), { on_press: on_next, emphasis: Subtle }),
 														],
 													),
 												].concat(cal_rows),
@@ -986,12 +987,12 @@ FormsDateRange := [].{
 									Primitive.static_box(
 										{ layout: { dir: Row, justify: Between, align: Center, gap: 8.0, pad: Primitive.edges_xy(10.0, 8.0) } },
 										[
-											FluentControls.hosted_button(Engine.const("Now"), { on_press: on_now, emphasis: Subtle }),
+											FluentControls.hosted_button(Signals.const("Now"), { on_press: on_now, emphasis: Subtle }),
 											Primitive.static_box(
 												{ layout: { dir: Row, gap: 6.0 } },
 												[
-													if (props.show_clear) FluentControls.hosted_button(Engine.const("Clear"), { on_press: on_clear, emphasis: Subtle }) else empty_box({}),
-													FluentControls.hosted_button(Engine.const("Apply"), { on_press: on_apply, emphasis: Accent }),
+													if (props.show_clear) FluentControls.hosted_button(Signals.const("Clear"), { on_press: on_clear, emphasis: Subtle }) else empty_box({}),
+													FluentControls.hosted_button(Signals.const("Apply"), { on_press: on_apply, emphasis: Accent }),
 												],
 											),
 										],
@@ -1001,7 +1002,7 @@ FormsDateRange := [].{
 							|| empty_box({}),
 						),
 					),
-					Engine.when(
+					Signals.when(
 						has_fb,
 						|| Primitive.static_text(
 							fb_msg,
@@ -1009,10 +1010,10 @@ FormsDateRange := [].{
 								layout: { layout_margin: Primitive.Edges.{ top: 4.0 } },
 								style: { text_style: "caption", align: Start, wrap: Wrap },
 								extra_attrs: [
-									Engine.attr_s("color", feedback_l.map(|fb| FluentControls.feedback_color_token(fb))),
-									Engine.attr_s("a11y-role", feedback_l.map(|fb| Primitive.encode_role(FluentControls.feedback_a11y_role(fb)))),
-									Engine.attr_s("a11y-live", feedback_l.map(|fb| Primitive.encode_live(FluentControls.feedback_a11y_live(fb)))),
-									Engine.attr_s("a11y-id", fb_id),
+									Signals.attr_s("color", feedback_l.map(|fb| FluentControls.feedback_color_token(fb))),
+									Signals.attr_s("a11y-role", feedback_l.map(|fb| Primitive.encode_role(FluentControls.feedback_a11y_role(fb)))),
+									Signals.attr_s("a11y-live", feedback_l.map(|fb| Primitive.encode_live(FluentControls.feedback_a11y_live(fb)))),
+									Signals.attr_s("a11y-id", fb_id),
 								],
 							},
 						),
@@ -1035,12 +1036,12 @@ range_day_cell_view : {
 	first_wd : FluentPickers.Weekday,
 	is_disabled : FluentPickers.CivilDate -> Bool,
 	idx : U64,
-	on_click : HandlerOf(ctx, Engine.Click),
+	on_click : HandlerOf(ctx, Signals.Click),
 	on_hover : HandlerOf(ctx, Bool),
 } -> Elem(ctx)
 range_day_cell_view = |cfg| {
 	check_dis = cfg.is_disabled
-	cell_info = { v: cfg.pane_view, b: cfg.bounds, preview: cfg.active_preview, t: cfg.today }.Engine.Signal.map(
+	cell_info = { v: cfg.pane_view, b: cfg.bounds, preview: cfg.active_preview, t: cfg.today }.Signals.Signal.map(
 		|{ v, b, preview, t }| {
 			cell = FluentPickers.grid_cell_with_start(v, cfg.first_wd, cfg.idx)
 			match FluentPickers.CivilDate.from_parts({ year: cell.year, month: cell.month, day: cell.day }) {
@@ -1067,7 +1068,7 @@ range_day_cell_view = |cfg| {
 				on_hover_change: Handle(cfg.on_hover),
 			},
 			extra_attrs: [
-				Engine.attr_s(
+				Signals.attr_s(
 					"fill",
 					cell_info.map(
 						|c|
@@ -1080,8 +1081,8 @@ range_day_cell_view = |cfg| {
 							},
 					),
 				),
-				Engine.attr_presence("cursor", cell_info.map(|c| if (c.enabled) Present("pointer") else Absent)),
-				Engine.attr_presence("a11y-disabled", cell_info.map(|c| if (c.enabled) Absent else Present("true"))),
+				Signals.attr_presence("cursor", cell_info.map(|c| if (c.enabled) Present("pointer") else Absent)),
+				Signals.attr_presence("a11y-disabled", cell_info.map(|c| if (c.enabled) Absent else Present("true"))),
 			],
 		},
 		[
@@ -1090,7 +1091,7 @@ range_day_cell_view = |cfg| {
 				{
 					style: { text_style: "body", align: Center, wrap: NoWrap, numerals: Tabular },
 					extra_attrs: [
-						Engine.attr_s(
+						Signals.attr_s(
 							"color",
 							cell_info.map(
 								|c|
@@ -1120,7 +1121,7 @@ range_month_pane_view : {
 	active_preview : Signal(ctx, FormsDateRange.DateRangeSelection),
 	today : Signal(ctx, FluentPickers.CivilDate),
 	is_disabled : FluentPickers.CivilDate -> Bool,
-	on_day_click : I64, U64 -> HandlerOf(ctx, Engine.Click),
+	on_day_click : I64, U64 -> HandlerOf(ctx, Signals.Click),
 	on_day_hover : I64, U64 -> HandlerOf(ctx, Bool),
 } -> Elem(ctx)
 range_month_pane_view = |cfg| {
@@ -1246,32 +1247,32 @@ expect {
 ## `date_range_picker` mounts cleanly across `AutoResponsive`, `DualMonth`, and `SingleMonth` layouts.
 expect {
 	d = |y, m, day| FluentPickers.CivilDate.{ year: y, month: m, day }
-	bytes = Engine.mounts(
-		Engine.program(
-			|| Engine.state(
+	bytes = Program.mounts(
+		Signals.program(
+			|| Signals.state(
 				NoRange,
 				|local| Primitive.static_box(
 					{ layout: { dir: Column, gap: 8.0 } },
 					[
 						FormsDateRange.date_range_picker({
-							label: Engine.const("Report period"),
+							label: Signals.const("Report period"),
 							value: local.signal(),
-							today: Engine.const(d(2026, 12, 9)),
+							today: Signals.const(d(2026, 12, 9)),
 							first_day_of_week: Monday,
 							calendar_layout: AutoResponsive,
 							on_change: local.set_value(|_, rng| rng),
 						}),
 						FormsDateRange.date_range_picker({
-							label: Engine.const("Dual period"),
+							label: Signals.const("Dual period"),
 							value: local.signal(),
-							today: Engine.const(d(2026, 12, 9)),
+							today: Signals.const(d(2026, 12, 9)),
 							calendar_layout: DualMonth,
 							on_change: local.set_value(|_, rng| rng),
 						}),
 						FormsDateRange.date_range_picker({
-							label: Engine.const("Single period"),
+							label: Signals.const("Single period"),
 							value: local.signal(),
-							today: Engine.const(d(2026, 12, 9)),
+							today: Signals.const(d(2026, 12, 9)),
 							calendar_layout: SingleMonth,
 							on_change: local.set_value(|_, rng| rng),
 						}),
@@ -1283,14 +1284,14 @@ expect {
 	bytes > 0
 }
 
-## `date_time_picker` mounts cleanly via `Engine.mounts`.
+## `date_time_picker` mounts cleanly via `Signals.mounts`.
 expect {
-	bytes = Engine.mounts(
-		Engine.program(
-			|| Engine.state(
+	bytes = Program.mounts(
+		Signals.program(
+			|| Signals.state(
 				NoDateTime,
 				|local| FormsDateRange.date_time_picker({
-					label: Engine.const("Scheduled at"),
+					label: Signals.const("Scheduled at"),
 					value: local.signal(),
 					precision: Seconds,
 					on_change: local.set_value(|_, dt| dt),

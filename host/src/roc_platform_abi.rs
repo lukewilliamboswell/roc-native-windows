@@ -1743,15 +1743,15 @@ pub struct GrantHostTcpArgs {
 
 // Platform Type Aliases
 
-pub type AnswerForHost = AnonStruct53cd6a0d412acc58;
 pub type AskForHostArg0 = WorkerRuntimeKept;
 pub type AskForHost = AnonStruct7a0276c81cf30b48;
 pub type AskForHostHeld = WorkerRuntimeKept;
 pub type EventForHost = AnonStruct53cd6a0d412acc58;
-pub type FilesForHost = AnonStruct53cd6a0d412acc58;
 pub type ForgetForHostArg0 = WorkerRuntimeKept;
+pub type HandlesForHost = AnonStruct53cd6a0d412acc58;
 pub type InitForHost = AnonStruct53cd6a0d412acc58;
 pub type PrepareForHost = WorkerRuntimeKept;
+pub type SettleForHost = AnonStruct53cd6a0d412acc58;
 
 // Generated Refcount Helpers
 
@@ -2441,11 +2441,11 @@ pub fn make_roc_host(env: *mut c_void) -> RocHost {
 
 #[allow(improper_ctypes)]
 unsafe extern "C" {
-    /// Entrypoint: answer_for_host
-    pub fn roc_engine_answer(arg0: RocBox, arg1: RocListWith<u8, false>, arg2: RocListWith<u8, false>, arg3: u64, arg4: RocListWith<u8, false>, arg5: RocList<*mut u64>) -> AnonStruct53cd6a0d412acc58;
-
     /// Entrypoint: ask_for_host!
     pub fn roc_engine_ask(arg0: *mut WorkerRuntimeKept, arg1: RocListWith<u8, false>, arg2: RocList<*mut u64>) -> AnonStruct7a0276c81cf30b48;
+
+    /// Entrypoint: collect_for_host
+    pub fn roc_engine_collect(arg0: RocBox, arg1: u64, arg2: RocListWith<u8, false>, arg3: RocList<*mut u64>) -> RocBox;
 
     /// Entrypoint: drop_for_host
     pub fn roc_engine_drop(arg0: RocBox, arg1: RocListWith<u8, false>, arg2: RocListWith<u8, false>);
@@ -2453,11 +2453,11 @@ unsafe extern "C" {
     /// Entrypoint: event_for_host
     pub fn roc_engine_event(arg0: RocBox, arg1: RocListWith<u8, false>, arg2: RocListWith<u8, false>, arg3: u32, arg4: u32, arg5: RocListWith<u8, false>) -> AnonStruct53cd6a0d412acc58;
 
-    /// Entrypoint: files_for_host
-    pub fn roc_engine_files(arg0: RocBox, arg1: RocListWith<u8, false>, arg2: RocListWith<u8, false>, arg3: u32, arg4: u32, arg5: RocListWith<u8, false>, arg6: RocList<*mut u64>) -> AnonStruct53cd6a0d412acc58;
-
     /// Entrypoint: forget_for_host
     pub fn roc_engine_forget(arg0: *mut WorkerRuntimeKept);
+
+    /// Entrypoint: handles_for_host
+    pub fn roc_engine_handles(arg0: RocBox, arg1: RocListWith<u8, false>, arg2: RocListWith<u8, false>, arg3: u32, arg4: u32, arg5: RocListWith<u8, false>, arg6: RocList<*mut u64>) -> AnonStruct53cd6a0d412acc58;
 
     /// Entrypoint: init_for_host!
     pub fn roc_engine_init(arg0: RocListWith<u8, false>, arg1: RocList<*mut u64>) -> AnonStruct53cd6a0d412acc58;
@@ -2470,6 +2470,9 @@ unsafe extern "C" {
 
     /// Entrypoint: register_for_host!
     pub fn roc_engine_register() -> RocListWith<u8, false>;
+
+    /// Entrypoint: settle_for_host
+    pub fn roc_engine_settle(arg0: RocBox, arg1: RocListWith<u8, false>, arg2: RocListWith<u8, false>) -> AnonStruct53cd6a0d412acc58;
 
     /// Entrypoint: version_for_host
     pub fn roc_engine_version() -> u32;

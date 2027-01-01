@@ -1,7 +1,9 @@
-import pf.Ui
+import pf.FluentDataGrid
+import pf.Forms
+import pf.SignalsUi as Ui
 
 Stock := [].{
-	Item : { name : Str, expected : U64, counted : U64, feedback : Ui.Feedback }
+	Item : { name : Str, expected : U64, counted : U64, feedback : Forms.Feedback }
 	Count : { expected : U64, counted : U64 }
 	Summary : { matched : U64, short : U64, surplus : U64 }
 	CountError : [OutOfRange]
@@ -27,13 +29,13 @@ Stock := [].{
 		_ => Err(OutOfRange)
 	}
 
-	recount : Item, Ui.CellEdit -> Item
+	recount : Item, { draft : Str } -> Item
 	recount = |item, { draft }| match parse_count(draft) {
 		Ok(counted) => { ..item, counted, feedback: Clear }
 		Err(err) => { ..item, feedback: Invalid(Stock.format_count_error(err)) }
 	}
 
-	paste : List({ key : U64, row : Item }), Ui.GridPaste -> Try(List({ key : U64, row : Item }), PasteError)
+	paste : List({ key : U64, row : Item }), FluentDataGrid.GridPaste -> Try(List({ key : U64, row : Item }), PasteError)
 	paste = |visible, batch| {
 		if (batch.columns != ["counted"]) return Err(WrongColumn)
 		var $changes = []
@@ -61,7 +63,7 @@ Stock := [].{
 			Critical
 		}
 
-	variance_presentation : Item -> Ui.CellPresentation
+	variance_presentation : Item -> FluentDataGrid.CellPresentation
 	variance_presentation = |item|
 		if item.counted == item.expected {
 			Plain

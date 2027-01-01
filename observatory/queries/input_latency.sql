@@ -1,112 +1,38 @@
--- input_latency.sql: how long after a key press or click did the window
--- show its result?
---
---   sqlite3 -readonly -header -column cap.db < observatory/queries/input_latency.sql
---
--- Needs --host-observe-detail=standard or full. Each input row follows
--- one input message from the moment the UI thread received it, through
--- the Roc turn it caused and the sync that applied that turn, to the end
--- of the next paint. Times are from receipt. An input that caused no
--- turn, or whose result never painted (a hidden window), has no time for
--- the later stages. Percentiles are nearest rank.
+-- Input delivered to the host, with time to each recorded milestone.
+-- The queue uses the event's uptime timestamp at millisecond precision.
+-- Turn, sync and pass times start at the host's receipt of the event.
 
--- 1. Latency by message and stage.
 WITH
-wanted (family) AS (SELECT 'input'),
+event_type (msg, name) AS (
+    VALUES (1, 'leftMouseDown'), (2, 'leftMouseUp'), (3, 'rightMouseDown'), (4, 'rightMouseUp'),
+           (5, 'mouseMoved'), (6, 'leftMouseDragged'), (7, 'rightMouseDragged'),
+           (8, 'mouseEntered'), (9, 'mouseExited'), (10, 'keyDown'), (11, 'keyUp'),
+           (12, 'flagsChanged'), (22, 'scrollWheel'), (25, 'otherMouseDown'),
+           (26, 'otherMouseUp'), (27, 'otherMouseDragged'),
+           (256, 'WM_KEYDOWN'), (257, 'WM_KEYUP'), (258, 'WM_CHAR'),
+           (260, 'WM_SYSKEYDOWN'), (261, 'WM_SYSKEYUP'),
+           (512, 'WM_MOUSEMOVE'), (513, 'WM_LBUTTONDOWN'), (514, 'WM_LBUTTONUP'),
+           (515, 'WM_LBUTTONDBLCLK'), (516, 'WM_RBUTTONDOWN'), (517, 'WM_RBUTTONUP'),
+           (522, 'WM_MOUSEWHEEL'), (526, 'WM_MOUSEHWHEEL')
+),
 evidence AS (
     SELECT
-        CASE
-            WHEN SUM(m.status IS NULL OR m.status NOT IN ('complete', 'partial')) > 0 THEN 'not known'
-            WHEN SUM(m.status = 'partial') > 0 THEN 'partial: ' || SUM(m.omitted_events) || ' omitted'
-            ELSE 'complete'
-        END AS evidence_status,
-        group_concat(w.family || '=' || COALESCE(m.status || CASE WHEN m.reason <> '' THEN ' (' || m.reason || ')' ELSE '' END, 'no status row'), '; ') AS evidence_reason
-    FROM wanted AS w
-    LEFT JOIN measurement_status AS m ON m.family = w.family
-),
-named AS (
-    SELECT
-        i.*,
-        CASE i.msg
-            WHEN 256 THEN 'WM_KEYDOWN'
-            WHEN 257 THEN 'WM_KEYUP'
-            WHEN 258 THEN 'WM_CHAR'
-            WHEN 260 THEN 'WM_SYSKEYDOWN'
-            WHEN 261 THEN 'WM_SYSKEYUP'
-            WHEN 512 THEN 'WM_MOUSEMOVE'
-            WHEN 513 THEN 'WM_LBUTTONDOWN'
-            WHEN 514 THEN 'WM_LBUTTONUP'
-            WHEN 515 THEN 'WM_LBUTTONDBLCLK'
-            WHEN 516 THEN 'WM_RBUTTONDOWN'
-            WHEN 517 THEN 'WM_RBUTTONUP'
-            WHEN 522 THEN 'WM_MOUSEWHEEL'
-            WHEN 526 THEN 'WM_MOUSEHWHEEL'
-            ELSE 'msg ' || i.msg
-        END AS message
-    FROM input AS i
-),
-stages (message, ord, stage, v) AS (
-    SELECT message, 1, 'to turn end', turn_end_ns - received_ns FROM named WHERE turn_end_ns IS NOT NULL
-    UNION ALL SELECT message, 2, 'to sync end', sync_end_ns - received_ns FROM named WHERE sync_end_ns IS NOT NULL
-    UNION ALL SELECT message, 3, 'to paint', painted_ns - received_ns FROM named WHERE painted_ns IS NOT NULL
-),
-ranked AS (
-    SELECT
-        message, ord, stage, v,
-        ROW_NUMBER() OVER (PARTITION BY message, stage ORDER BY v) AS rn,
-        COUNT(*) OVER (PARTITION BY message, stage) AS n
-    FROM stages
-),
-report AS (
-    SELECT
-        r.message,
-        r.ord,
-        r.stage,
-        (SELECT COUNT(*) FROM named AS n WHERE n.message = r.message) AS inputs,
-        MAX(r.n) AS measured,
-        ROUND(MAX(CASE WHEN r.rn = (r.n * 50 + 99) / 100 THEN r.v END) / 1000000.0, 2) AS p50_ms,
-        ROUND(MAX(CASE WHEN r.rn = (r.n * 95 + 99) / 100 THEN r.v END) / 1000000.0, 2) AS p95_ms,
-        ROUND(MAX(r.v) / 1000000.0, 2) AS max_ms
-    FROM ranked AS r
-    GROUP BY r.message, r.ord, r.stage
+        COALESCE(m.status, 'not known') AS evidence_status,
+        COALESCE(NULLIF(m.reason, ''), 'No input measurement status.')
+            || CASE WHEN (SELECT value FROM metadata WHERE key = 'pressure') = 'wait'
+                THEN ' Lossless recording includes producer waits.' ELSE '' END AS evidence_reason
+    FROM (SELECT 1)
+    LEFT JOIN measurement_status AS m ON m.family = 'input'
 )
-SELECT e.evidence_status, e.evidence_reason, r.message, r.stage, r.inputs, r.measured, r.p50_ms, r.p95_ms, r.max_ms
+SELECT e.evidence_status, e.evidence_reason,
+       i.id, i.window_id, COALESCE(t.name, CAST(i.msg AS TEXT)) AS event_type,
+       ROUND(i.received_ns / 1000000.0, 2) AS received_ms,
+       ROUND(((SELECT CAST(value AS INTEGER) FROM metadata WHERE key = 'clock_origin_ns')
+              + i.received_ns - i.os_time_ms * 1000000) / 1000000.0, 2) AS queue_ms,
+       i.turn_id, ROUND((i.turn_end_ns - i.received_ns) / 1000000.0, 2) AS turn_ms,
+       i.sync_id, ROUND((i.sync_end_ns - i.received_ns) / 1000000.0, 2) AS sync_ms,
+       ROUND((i.painted_ns - i.received_ns) / 1000000.0, 2) AS painted_ms
 FROM evidence AS e
-LEFT JOIN report AS r ON 1
-ORDER BY r.message, r.ord;
-
--- 2. The 20 slowest inputs to paint, with the turn each caused.
-WITH
-wanted (family) AS (SELECT 'input' UNION ALL SELECT 'turns'),
-evidence AS (
-    SELECT
-        CASE
-            WHEN SUM(m.status IS NULL OR m.status NOT IN ('complete', 'partial')) > 0 THEN 'not known'
-            WHEN SUM(m.status = 'partial') > 0 THEN 'partial: ' || SUM(m.omitted_events) || ' omitted'
-            ELSE 'complete'
-        END AS evidence_status,
-        group_concat(w.family || '=' || COALESCE(m.status || CASE WHEN m.reason <> '' THEN ' (' || m.reason || ')' ELSE '' END, 'no status row'), '; ') AS evidence_reason
-    FROM wanted AS w
-    LEFT JOIN measurement_status AS m ON m.family = w.family
-),
-report AS (
-    SELECT
-        i.id AS input_id,
-        i.msg,
-        ROUND(i.received_ns / 1000000.0, 2) AS received_ms,
-        ROUND((i.turn_end_ns - i.received_ns) / 1000000.0, 2) AS to_turn_end_ms,
-        ROUND((i.sync_end_ns - i.received_ns) / 1000000.0, 2) AS to_sync_end_ms,
-        ROUND((i.painted_ns - i.received_ns) / 1000000.0, 2) AS to_paint_ms,
-        CASE WHEN t.id IS NULL THEN NULL ELSE t.kind || ' ' || t.node || '/' || t.handler END AS turn,
-        ROUND((t.end_ns - t.start_ns) / 1000000.0, 2) AS turn_ms,
-        i.sync_id
-    FROM input AS i
-    LEFT JOIN turns AS t ON t.id = i.turn_id
-    WHERE i.painted_ns IS NOT NULL
-    ORDER BY i.painted_ns - i.received_ns DESC
-    LIMIT 20
-)
-SELECT e.evidence_status, e.evidence_reason, r.*
-FROM evidence AS e
-LEFT JOIN report AS r ON 1
-ORDER BY r.to_paint_ms DESC;
+LEFT JOIN input AS i ON 1
+LEFT JOIN event_type AS t ON t.msg = i.msg
+ORDER BY i.received_ns, i.id;

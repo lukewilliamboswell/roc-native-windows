@@ -4,3 +4,98 @@
 // When cutting a release, fold these entries into the versioned notes.
 
 See link:0.5.0.adoc[the 0.5.0 release notes] for changes in that version.
+
+== Migration notes
+
+=== CLI entrypoint rename and modular commands
+
+In source checkouts, `cli/windows.roc` is now `cli/main.roc`. Update local scripts
+and test commands run from an app directory to invoke `roc ../../cli/main.roc -- ...`.
+Installed projects still use `roc run windows`.
+
+The modular CLI adds these commands and flags:
+
+* `run` builds and launches an app directly (`--target`, `--profile`, `--config`,
+  `--observe`, and `--platform`).
+* `observe` reads and judges Observatory SQLite captures (`--list`, `compare`,
+  `growth`, `--seq SEQ`, `--judge`, and all 19 queries).
+* `star` builds and runs an app's `tests/star/` suites (`--check`, `--growth`,
+  and `--time <seconds>`).
+* `--platform PATH_OR_URL` overrides the platform path or bundle URL across
+  `init`, `build`, `run`, `dev`, `test`, and `package`.
+* `ci package` and `ci release` handle CI packaging and release publishing from
+  workflow environment variables.
+
+=== Remove constructor syntax on transparent type aliases
+
+`Choice`, `Selection`, `Progress`, and `WindowTitle` are transparent type
+aliases rather than nominal opaque types, so `Type.(...)` constructor syntax
+does not compile for them. Pass their record or tag values directly:
+
+* `Choice` (`{ key : Str, label : Str }`): pass `{ key: "low", label: "Low" }`
+  instead of `Choice.({ key: "low", label: "Low" })`.
+* `Selection` (`Look.WinSelection : [NoSelection, Selected(Str)]`): pass
+  `NoSelection` or `Selected(key)` instead of `Selection.(...)`.
+* `Progress` (`[Idle, Indeterminate, Determinate({ completed : U64, total : U64 })]`):
+  pass `Idle`, `Indeterminate`, or `Determinate({ completed, total })` instead of
+  `Progress.(...)`.
+* `WindowTitle` (`Look.WinWindowTitle : [AppTitle, Title(Str)]`): pass `AppTitle`
+  or `Title("My App")` instead of `WindowTitle.(...)`.
+
+=== Handle `CopyResult.NotAllowed`
+
+`Look.CopyResult` (re-exported as `SignalsUi.CopyResult` and `TeaUi.CopyResult`)
+is `[Copied, NotGranted, NotAllowed, Unavailable, InvalidText, TooLarge]`.
+Update exhaustive matches on `copy_button` and `copy_html_button` `on_result`
+handlers to handle `NotAllowed` (`CopyResult.NotAllowed`).
+
+=== Import `Files.FileError` directly
+
+`platform/Files.roc` now re-exports `FileError`
+(`[Unreadable, TooLarge, InvalidUtf8, Unavailable, Refused, OutsideFile]`).
+Functions that format failures from `Files.File.read_bytes`
+(`Effect.Ask(List(U8), Files.FileError)`) or `read_utf8` can type their
+argument as `Files.FileError` instead of repeating the tag union.
+
+=== Set `test_id` without raw `"prim-box"` containers
+
+`StackProps` (used by `vstack` and `hstack`) and `PanelProps` (used by `panel`)
+now accept `test_id : Str ?? ""` in both `SignalsUi` and `TeaUi`. For any
+other element, wrap it with `SignalsUi.test_id : Str, Elem(ctx) -> Elem(ctx)` or
+`TeaUi.test_id : Str, View(msg) -> View(msg)`:
+
+[source,roc]
+----
+SignalsUi.vstack(
+    { test_id: "root-stack" },
+    [
+        SignalsUi.panel(
+            { test_id: "card-panel" },
+            SignalsUi.test_id("status-badge", SignalsUi.badge(Signals.const("OK"), {})),
+        ),
+    ],
+)
+----
+
+When the ID string is empty, `test_id` returns the child unchanged. You no
+longer need raw `"prim-box"` wrappers for spec locators.
+
+=== TEA + Signals architecture and `test --observe`
+
+Apps can now choose either reactive signals (`Signals` and `SignalsUi`) or pure
+Elm Architecture state (`Tea` and `TeaUi`, with `Tea.program`,
+`Tea.program_with`, `Tea.program_boot`, and `Tea.program_storage`), or embed a
+`Signals` store inside a TEA view with `Tea.island`, `Tea.island_store`, and
+`Tea.island_from_program` over `Wire.Sendable` props and events. Both frontends
+compile to `Program.Program(state)` (`Program.Driver(state)` and
+`Program.HostDriver(state)`).
+
+Platform and gate tooling upgrades include `roc-signals` `0.12.0-rc1`,
+`roc-blueprint` `0.16.0` with `roc-policy`, and `UPSTREAM_COMPILER_BUGS.md`
+`TODO(name)` checks in `blueprint run check -- --smoke` and
+`blueprint run check`.
+
+Under `test --observe`, completeness, SQLite integrity, `expect-work`,
+`expect-growth`, stopped-app, and spec-rule checks run on all build profiles.
+Wall-clock timing freeze budgets (`judge_freezes`) are enforced on `--profile speed`
+and `--profile size` builds and skipped on unoptimized `--profile dev` runs.

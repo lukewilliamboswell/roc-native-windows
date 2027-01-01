@@ -1,9 +1,9 @@
 import logic.Harbourline exposing [Game, Plan, Report]
 import Desk
 import Outlook
-import pf.Engine exposing [Elem, Signal]
+import pf.Signals as Engine exposing [Elem, Signal]
 import pf.Format
-import pf.Ui
+import pf.SignalsUi as Ui
 import pf.Viz
 
 cells = Desk.cells
@@ -184,7 +184,7 @@ decisions = || {
 			game.map(
 				|g| {
 					available = Harbourline.initiatives.keep_if(|i| !g.funded.contains(i.key) or (g.finished and g.history.last().map_ok(|r| r.plan.project) == Ok(i.key)))
-					[Ui.Choice.{ key: "none", label: "Hold capital" }].concat(available.map(|i| Ui.Choice.{ key: i.key, label: "${i.name}  ·  ${Operations.money(i.cost)}" }))
+					[{ key: "none", label: "Hold capital" }].concat(available.map(|i| { key: i.key, label: "${i.name}  ·  ${Operations.money(i.cost)}" }))
 				},
 			),
 		),
@@ -228,7 +228,7 @@ demand = || {
 			],
 		),
 		Ui.text_with("Orders by week  ·  Dashed forecast and 80% range  ·  Red line shows this week’s capacity", { style: Caption, tone: SecondaryText }),
-		Engine.when(cells.breakpoint.signal().map(|bp| bp == Compact), || Ui.text(report.map(|r| "Demand range    ${number(r.low)} to ${number(r.high)} pallets")), || Viz.view({ plan: forecast, test_id: "demand", reference: "demand", height: Fixed(185), selection: Controlled({ value: selection, on_change: Engine.handle(|pick| [cells.week.set(pick)]) }) })),
+		Engine.when(cells.breakpoint.signal().map(|bp| bp == Compact), || Ui.text(report.map(|r| "Demand range    ${number(r.low)} to ${number(r.high)} pallets")), || Viz.signals_view({ plan: forecast, test_id: "demand", reference: "demand", height: Fixed(185), selection: Controlled({ value: selection, on_change: Engine.handle(|pick| [cells.week.set(pick)]) }) })),
 		Ui.status_text(
 			{ selection, report, game: cells.game.signal(), outlook: cells.outlook.signal() }.Signal.map(
 				|s| {
@@ -274,12 +274,12 @@ depots = || {
 							},
 						),
 					},
-					Ui.options_s(report.map(|r| r.routes.map(|item| Ui.Choice.{ key: item.key, label: item.name }))),
+					Ui.options_s(report.map(|r| r.routes.map(|item| { key: item.key, label: item.name }))),
 				),
 			],
 		),
 		Ui.text_with("Delivered / ordered pallets  ·  The vertical mark shows available spaces at each depot.", { style: Caption, tone: SecondaryText }),
-		Engine.when(cells.breakpoint.signal().map(|bp| bp == Compact), || Ui.text(route.map(|r| "${number(r.delivered)} delivered of ${number(r.demand)} ordered")), || Viz.view({ plan: report.map(Outlook.route_plot), test_id: "routes", reference: "routes", height: Fixed(135), selection: Controlled({ value: selection, on_change: Engine.handle(|pick| [cells.route.set(Entity(Viz.key(pick)))]) }) })),
+		Engine.when(cells.breakpoint.signal().map(|bp| bp == Compact), || Ui.text(route.map(|r| "${number(r.delivered)} delivered of ${number(r.demand)} ordered")), || Viz.signals_view({ plan: report.map(Outlook.route_plot), test_id: "routes", reference: "routes", height: Fixed(135), selection: Controlled({ value: selection, on_change: Engine.handle(|pick| [cells.route.set(Entity(Viz.key(pick)))]) }) })),
 		Ui.divider({}),
 		Ui.status_text(route.map(|r| "${r.lane}    ·    ${number(r.capacity)} spaces    ·    ${number(r.losses)} lost    ·    ${Operations.money(r.profit)} profit"), { text: { numerals: Tabular } }),
 	])

@@ -1,4 +1,4 @@
-import pf.Ui
+import pf.SignalsUi as Ui
 
 ## Fluent 2 layout tokens on the 4/8/12/16/24 DIP grid.
 ## Cards sit as rounded Elevated layers with Subtle hairline strokes over

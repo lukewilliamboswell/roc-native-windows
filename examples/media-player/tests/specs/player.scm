@@ -1,5 +1,6 @@
 (test "Play, pause, seek, switch tracks and run a virtual tone"
   (setup (window-size 1160 760))
+  (expect-jobs :cancelled 4)
   (steps
     (await-work)
     (expect-visible (within (test-id "deck") (text "Polymorphic Defunctionalization")))

@@ -2,6 +2,7 @@
 (test "stop the bundled tool part way"
   (setup
     (process-fixture (asset "progress") "tests/fixtures/progress.run"))
+  (expect-jobs :cancelled 1)
   (steps
     (click (button "Run tool"))
     (await-work)

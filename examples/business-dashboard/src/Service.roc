@@ -1,11 +1,11 @@
-import pf.Engine exposing [Elem, Signal]
 import pf.Canvas
 import pf.Diagrams
-import pf.Viz
-import pf.Ui
-import pf.Worker
 import pf.Format
+import pf.Signals as Engine exposing [Elem, Signal]
+import pf.SignalsUi as Ui
 import pf.System
+import pf.Viz
+import pf.Worker
 import Order
 
 import logic.Harbourline exposing [Report]
@@ -135,7 +135,7 @@ Service := [].{
 							],
 						),
 						Ui.text_with(page.map(Order.note), { style: Caption, tone: SecondaryText }),
-						Engine.when(narrow, || Ui.text_with("Select a row below for full details. Widen this window to see the diagram.", { style: BodyStrong }), || Viz.view({ plan, selection: Controlled({ value: current, on_change: Engine.handle(|pick| [cells.picked.set(pick)]) }), height: Fixed(336), reference: "dispatch", test_id: "workflow" })),
+						Engine.when(narrow, || Ui.text_with("Select a row below for full details. Widen this window to see the diagram.", { style: BodyStrong }), || Viz.signals_view({ plan, selection: Controlled({ value: current, on_change: Engine.handle(|pick| [cells.picked.set(pick)]) }), height: Fixed(336), reference: "dispatch", test_id: "workflow" })),
 					],
 				),
 			),

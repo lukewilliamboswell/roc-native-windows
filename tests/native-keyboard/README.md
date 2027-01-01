@@ -21,7 +21,7 @@ and check that selecting and cancelling both return focus to the opener.
 
 ```powershell
 Push-Location tests/todos-fixture
-try { roc ../../cli/windows.roc -- build --target x64mingw }
+try { roc ../../cli/main.roc -- build --target x64mingw }
 finally { Pop-Location }
 if ($LASTEXITCODE -ne 0) { throw "Todos build failed with exit code $LASTEXITCODE" }
 zig cc -target x86_64-windows-gnu -O2 tests/native-keyboard/calendar.c -luser32 -o build/native-keyboard/calendar.exe

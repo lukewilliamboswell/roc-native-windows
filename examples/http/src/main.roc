@@ -1,14 +1,19 @@
 app [grants, main] { pf: platform "../../../platform/main.roc" }
 
 import HttpStyle
+import pf.App
 import pf.Dashboard
-import pf.Engine exposing [Elem, Signal]
+import pf.Effect
 import pf.Format
 import pf.Grants
+import pf.Http
+import pf.Program
+import pf.Signals as Engine exposing [Elem, Signal]
+import pf.SignalsUi as Ui
+import pf.Storage
 import pf.System
-import pf.Ui
 
-main : Engine.Program(_)
+main : Program.Program(_)
 main = Engine.program_store(
 	{ url_schemes: ["roc-http"], storage_keys: ["window-placement"] },
 	|boot| store_with_boot(boot),
@@ -37,7 +42,7 @@ initial_error_announce : Ui.AnnouncementEvent
 initial_error_announce = { seq: 0, text: "", politeness: Assertive, kind: ActionAborted, activity: "http-error" }
 
 store_with_boot = |boot| {
-	boot_url = match Engine.boot_url(boot) {
+	boot_url = match App.boot_url(boot) {
 		Ok(raw) => raw
 		Err(NoUrl) => ""
 	}
@@ -139,9 +144,9 @@ encode_placement = |p| {
 	"${p.x.to_str()},${p.y.to_str()},${p.width.to_str()},${p.height.to_str()},${mode},${p.dpi.to_str()}"
 }
 
-startup_from_boot : Engine.Boot -> Ui.WindowStartup
+startup_from_boot : App.Boot -> Ui.WindowStartup
 startup_from_boot = |boot|
-	match Engine.boot_storage(boot, "window-placement") {
+	match App.boot_storage(boot, "window-placement") {
 		Ok(raw) => match Ui.decode_window_placement(raw) {
 			Ok(p) => {
 				position: At({ x: p.x, y: p.y }),
@@ -153,11 +158,11 @@ startup_from_boot = |boot|
 		Err(_) => {}
 	}
 
-view : Engine.Boot -> Elem(Engine.StoreRoot(_))
+view : App.Boot -> Elem(Engine.StoreRoot(_))
 view = |boot| {
 	design = HttpStyle.{}
 	request = cells.request.signal()
-	progress = request.map(|pending| if (pending.phase != Idle) Ui.Progress.Indeterminate else Ui.Progress.Idle)
+	progress = request.map(|pending| if (pending.phase != Idle) Indeterminate else Idle)
 	is_fetching = request.map(|pending| pending.phase != Idle)
 	url = cells.url.signal()
 	start = { url, previous: request }.Signal.map(|{ url: typed, previous }| { url: typed.trim(), serial: previous.serial + 1, phase: Starting })
@@ -413,7 +418,7 @@ view = |boot| {
 			),
 			Engine.watch(
 				cells.saved_placement.signal(),
-				|encoded| if (encoded.is_empty()) [] else [Engine.command(Engine.storage_set(Local, { key: "window-placement", value: encoded }))],
+				|encoded| if (encoded.is_empty()) [] else [Effect.command(Storage.set(Local, { key: "window-placement", value: encoded }))],
 				Engine.ignore({}),
 			),
 			Engine.watch_latest(
@@ -438,7 +443,7 @@ view = |boot| {
 			Engine.watch_latest(
 				request,
 				|r| match r.phase {
-					Fetching(_) => [Engine.http({ url: r.url, timeout: Ms(15_000), cache: NoStore })]
+					Fetching(_) => [Http.http({ url: r.url, timeout: Ms(15_000), cache: NoStore })]
 					_ => []
 				},
 				Engine.react(answered),
@@ -507,7 +512,7 @@ copy_result_message = |result| match result {
 	Unavailable => "Clipboard is busy; try again."
 }
 
-answered : Request, Try(Engine.Response, Engine.HttpFailure) -> List(Engine.Write(_))
+answered : Request, Try(Http.Response, Http.HttpFailure) -> List(Engine.Write(_))
 answered = |request, result| {
 	transfer = match result {
 		Ok(response) => Received({ status: response.status, size: response.body.count_utf8_bytes(), preview: preview(response.body) })
@@ -579,4 +584,4 @@ expect copy_result_message(Copied) == "Request details copied."
 expect parse_deep_link_url("roc-http://inspect?url=https://example.test/api") == Ok("https://example.test/api")
 expect parse_deep_link_url("https://example.com") == Err(NoTarget)
 expect encode_placement({ x: 40, y: 50, width: 640, height: 520, mode: Normal, dpi: 96 }) == "40,50,640,520,normal,96"
-expect Engine.mounts(main) > 0
+expect Program.mounts(main) > 0

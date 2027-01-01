@@ -1,8 +1,10 @@
-import Engine exposing [Elem, HandlerOf, Signal]
+import Effect
 import FluentControls
 import FluentOverlays
 import FluentPickers
 import Primitive
+import Program
+import Signals exposing [Elem, HandlerOf, Signal]
 
 ## Platform-private form validation pipeline: Roc record-builder applicative
 ## `Check(a)`, built-in field validators, per-field `FieldState` and `FormMeta`
@@ -364,7 +366,7 @@ FormsValidation := [].{
 		is_eq : _
 	}
 
-	## Form-level interaction & submit-focus tracking bag stored in an `Engine.cell` or `Engine.state`.
+	## Form-level interaction & submit-focus tracking bag stored in an `Signals.cell` or `Signals.state`.
 	FormMeta := {
 		fields : List(FieldTrack),
 		submit_attempts : U64,
@@ -454,34 +456,34 @@ FormsValidation := [].{
 	## Zero-visual effect site that scrolls to and focuses the first invalid field
 	## whenever `target.seq` advances with a non-empty `reference`.
 	focus_first_invalid : Signal(ctx, { seq : U64, reference : Str }) -> Elem(ctx)
-	focus_first_invalid = |target| Engine.watch_changes(
+	focus_first_invalid = |target| Signals.watch_changes(
 		target,
 		|{ seq, reference }|
 			if seq == 0 or reference.is_empty() {
 				[]
 			} else {
 				[
-					Engine.command(Engine.scroll_into_view(reference, { block: Nearest, inline: Nearest, behavior: Smooth })),
-					Engine.command(Focus(reference)),
+					Effect.command(Signals.scroll_into_view(reference, { block: Nearest, inline: Nearest, behavior: Smooth })),
+					Effect.command(Focus(reference)),
 				]
 			},
-		Engine.ignore({}),
+		Signals.ignore({}),
 	)
 
 	## Keep the platform's native leave guard active while `is_dirty` is `True`.
 	dirty_guard : Signal(ctx, Bool) -> Elem(ctx)
-	dirty_guard = |is_dirty| Engine.guard_leave(is_dirty)
+	dirty_guard = |is_dirty| Signals.guard_leave(is_dirty)
 
 	## Props for `FormsValidation.unsaved_changes_dialog`.
 	UnsavedChangesDialogProps(ctx) := {
 		open : Signal(ctx, Bool),
-		title : Signal(ctx, Str) ?? Engine.const("Unsaved changes"),
-		message : Signal(ctx, Str) ?? Engine.const("You have unsaved changes. Save before closing?"),
-		save_label : Signal(ctx, Str) ?? Engine.const("Save"),
-		discard_label : Signal(ctx, Str) ?? Engine.const("Don't save"),
-		cancel_label : Signal(ctx, Str) ?? Engine.const("Cancel"),
-		on_save : [NoSave, Handle(HandlerOf(ctx, Engine.Click))] ?? NoSave,
-		on_discard : HandlerOf(ctx, Engine.Click),
+		title : Signal(ctx, Str) ?? Signals.const("Unsaved changes"),
+		message : Signal(ctx, Str) ?? Signals.const("You have unsaved changes. Save before closing?"),
+		save_label : Signal(ctx, Str) ?? Signals.const("Save"),
+		discard_label : Signal(ctx, Str) ?? Signals.const("Don't save"),
+		cancel_label : Signal(ctx, Str) ?? Signals.const("Cancel"),
+		on_save : [NoSave, Handle(HandlerOf(ctx, Signals.Click))] ?? NoSave,
+		on_discard : HandlerOf(ctx, Signals.Click),
 		on_cancel : HandlerOf(ctx, {}),
 	}
 
@@ -489,7 +491,7 @@ FormsValidation := [].{
 	## route-navigation prompts.
 	unsaved_changes_dialog : UnsavedChangesDialogProps(ctx) -> Elem(ctx)
 	unsaved_changes_dialog = |props| {
-		cancel_click = props.on_cancel.from_payload_by(Engine.const({}), |_, _| {})
+		cancel_click = props.on_cancel.from_payload_by(Signals.const({}), |_, _| {})
 		save_btn = match props.on_save {
 			NoSave => []
 			Handle(on_save) => [
@@ -705,11 +707,11 @@ expect {
 		and !m_sub2.reset().is_dirty()
 }
 
-## `focus_first_invalid`, `dirty_guard`, and `unsaved_changes_dialog` mount cleanly via `Engine.mounts`.
+## `focus_first_invalid`, `dirty_guard`, and `unsaved_changes_dialog` mount cleanly via `Signals.mounts`.
 expect {
-	bytes = Engine.mounts(
-		Engine.program(
-			|| Engine.state(
+	bytes = Program.mounts(
+		Signals.program(
+			|| Signals.state(
 				{ dirty: Bool.True, open: Bool.True, focus: { seq: 0.U64, reference: "" } },
 				|local| Primitive.static_box(
 					{},

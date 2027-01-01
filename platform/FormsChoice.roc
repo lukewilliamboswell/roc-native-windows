@@ -1,11 +1,14 @@
-import Engine exposing [Elem, HandlerOf, Signal]
+import Clock
+import Effect
 import FluentControls
 import FluentOverlays
 import IconInternal
 import Primitive
+import Program
+import Signals exposing [Elem, HandlerOf, Signal]
 
 ## Platform-private searchable lookup & multi-select token controls:
-## `LookupOption`, local prefix/substring/fuzzy matcher, `Engine.watch_latest`
+## `LookupOption`, local prefix/substring/fuzzy matcher, `Signals.watch_latest`
 ## debounced async lookup, `auto_suggest_box`, `searchable_combo_box`, and
 ## `tag_picker` with inline chips, Backspace removal, and delimiter paste splitting.
 FormsChoice := [].{
@@ -40,11 +43,11 @@ FormsChoice := [].{
 	AsyncSource(k) := {
 		debounce_ms : U32 ?? 150,
 		min_chars : U32 ?? 1,
-		fetch : Str -> Engine.Ask(List(LookupOption(k)), Str),
+		fetch : Str -> Effect.Ask(List(LookupOption(k)), Str),
 		empty_prompt : Str ?? "Type to search...",
 	}
 
-	## Local synchronous options or async debounced lookup via `Engine.watch_latest`.
+	## Local synchronous options or async debounced lookup via `Signals.watch_latest`.
 	SuggestionSource(ctx, k) : [
 		Local(LocalSource(ctx, k)),
 		Async(AsyncSource(k)),
@@ -98,9 +101,9 @@ FormsChoice := [].{
 		update_text_on_select : Bool ?? Bool.True,
 		clearable : Bool ?? Bool.True,
 		no_results_text : Str ?? "No results found",
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
 		required : Bool ?? Bool.False,
-		feedback : Signal(ctx, FluentControls.Feedback) ?? Engine.const(Clear),
+		feedback : Signal(ctx, FluentControls.Feedback) ?? Signals.const(Clear),
 		width : FluentControls.SizeSpec ?? Fill,
 		reference : Str ?? "",
 		a11y_labelled_by : Str ?? "",
@@ -115,15 +118,15 @@ FormsChoice := [].{
 		label : Signal(ctx, Str),
 		label_visibility : FluentControls.LabelVisibility ?? Visible,
 		selected : Signal(ctx, ComboSelection(k)),
-		selected_label : Signal(ctx, Str) ?? Engine.const(""),
+		selected_label : Signal(ctx, Str) ?? Signals.const(""),
 		source : SuggestionSource(ctx, k),
 		placeholder : Str ?? "Select...",
 		clearable : Bool ?? Bool.True,
 		open_on_focus : Bool ?? Bool.False,
 		no_results_text : Str ?? "No matching options",
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
 		required : Bool ?? Bool.False,
-		feedback : Signal(ctx, FluentControls.Feedback) ?? Engine.const(Clear),
+		feedback : Signal(ctx, FluentControls.Feedback) ?? Signals.const(Clear),
 		width : FluentControls.SizeSpec ?? Fill,
 		reference : Str ?? "",
 		a11y_labelled_by : Str ?? "",
@@ -144,9 +147,9 @@ FormsChoice := [].{
 		max_tags : [Unlimited, Max(U32)] ?? Unlimited,
 		backspace_mode : BackspaceTagMode ?? SelectThenDelete,
 		collapse_unfocused : Bool ?? Bool.False,
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
 		required : Bool ?? Bool.False,
-		feedback : Signal(ctx, FluentControls.Feedback) ?? Engine.const(Clear),
+		feedback : Signal(ctx, FluentControls.Feedback) ?? Signals.const(Clear),
 		width : FluentControls.SizeSpec ?? Fill,
 		reference : Str ?? "",
 		a11y_labelled_by : Str ?? "",
@@ -358,11 +361,11 @@ FormsChoice := [].{
 	# --- Interactive Controls ---
 
 	## Fluent 2 `AutoSuggestBox` with local fuzzy/prefix/substring filtering or
-	## `Engine.watch_latest` debounced async lookup, a floating flyout popup,
+	## `Signals.watch_latest` debounced async lookup, a floating flyout popup,
 	## `a11y-controls`/`a11y-active-descendant`, and `Up`/`Down`/`Enter`/`Escape`
 	## keyboard navigation.
 	auto_suggest_box : AutoSuggestBoxProps(ctx, k) -> Elem(ctx)
-	auto_suggest_box = |props| Engine.state(
+	auto_suggest_box = |props| Signals.state(
 		{
 			open: Bool.False,
 			focused: Bool.False,
@@ -400,13 +403,13 @@ FormsChoice := [].{
 				lift_options: |sig| sig.lift(),
 			})
 
-			open_sig = { s: state, en: enabled_l }.Engine.Signal.map(|{ s, en }| s.open and en)
+			open_sig = { s: state, en: enabled_l }.Signals.Signal.map(|{ s, en }| s.open and en)
 			reading = {
 				s: state,
 				val: value_l,
 				opts: options_sig,
 				en: enabled_l,
-			}.Engine.Signal
+			}.Signals.Signal
 
 			on_edit_input =
 				on_input_l
@@ -515,18 +518,18 @@ FormsChoice := [].{
 
 			on_clear =
 				on_input_l
-					.from_payload_by(Engine.const({}), |_, _| "")
+					.from_payload_by(Signals.const({}), |_, _| "")
 					.also(local.update(|s| { ..s, open: Bool.False, active: NoActive }))
 			on_dismiss = local.update(|s| { ..s, open: Bool.False, active: NoActive })
 
 			list_id = label_l.map(|l| FluentControls.text_field_a11y_id(l, "suggest-list"))
-			active_desc = { list_id, s: state }.Engine.Signal.map(
+			active_desc = { list_id, s: state }.Signals.Signal.map(
 				|{ list_id: lid, s }| match s.active {
 					NoActive => Absent
 					Active(idx) => Present("${lid}-opt-${idx.to_str()}")
 				},
 			)
-			controls_attr = { list_id, open: open_sig }.Engine.Signal.map(
+			controls_attr = { list_id, open: open_sig }.Signals.Signal.map(
 				|{ list_id: lid, open }| if (open) Present(lid) else Absent,
 			)
 
@@ -536,7 +539,7 @@ FormsChoice := [].{
 			label_id = label_l.map(|l| FluentControls.text_field_a11y_id(l, "suggest-label"))
 			fb_id = label_l.map(|l| FluentControls.text_field_a11y_id(l, "suggest-feedback"))
 			has_visible_label = match props.label_visibility {
-				AccessibleOnly => Engine.const(Bool.False)
+				AccessibleOnly => Signals.const(Bool.False)
 				Visible => label_l.map(|l| !l.is_empty())
 			}
 
@@ -552,8 +555,8 @@ FormsChoice := [].{
 				)
 			}
 
-			show_clear = { v: value_l, en: enabled_l }.Engine.Signal.map(|{ v, en }| props.clearable and en and !v.is_empty())
-			clear_btn = Engine.when(
+			show_clear = { v: value_l, en: enabled_l }.Signals.Signal.map(|{ v, en }| props.clearable and en and !v.is_empty())
+			clear_btn = Signals.when(
 				show_clear,
 				|| icon_button("\u(E894)", "Clear", on_clear),
 				|| empty_box(),
@@ -571,17 +574,17 @@ FormsChoice := [].{
 			Primitive.static_box(
 				{
 					layout: FluentControls.control_width_layout(props.width),
-					extra_attrs: [Engine.attr("spec-kind", "auto-suggest-box")],
+					extra_attrs: [Signals.attr("spec-kind", "auto-suggest-box")],
 				},
 				[
-					Engine.when(
+					Signals.when(
 						has_visible_label,
 						|| Primitive.static_text(
 							label_l,
 							{
 								layout: { layout_margin: Primitive.Edges.{ bottom: 4.0 } },
 								style: { text_style: "body", text_tone: "primary", disabled_color: "@text.disabled", wrap: Wrap },
-								extra_attrs: [Engine.attr_s("a11y-id", label_id)],
+								extra_attrs: [Signals.attr_s("a11y-id", label_id)],
 							},
 						),
 						|| empty_box(),
@@ -618,12 +621,12 @@ FormsChoice := [].{
 								on_key_down: Handle(on_key_down),
 								reference: props.reference,
 								extra_attrs: [
-									Engine.attr_presence("a11y-name", label_l.map(|l| if (l.is_empty()) Absent else Present(l))),
-									Engine.attr_presence("a11y-disabled", enabled_l.map(|en| if (en) Absent else Present("true"))),
-									Engine.attr_presence("a11y-invalid", is_invalid.map(|bad| if (bad) Present("true") else Absent)),
-									Engine.attr_s("a11y-expanded", open_sig.map(|o| if (o) "true" else "false")),
-									Engine.attr_presence("a11y-controls", controls_attr),
-									Engine.attr_presence("a11y-active-descendant", active_desc),
+									Signals.attr_presence("a11y-name", label_l.map(|l| if (l.is_empty()) Absent else Present(l))),
+									Signals.attr_presence("a11y-disabled", enabled_l.map(|en| if (en) Absent else Present("true"))),
+									Signals.attr_presence("a11y-invalid", is_invalid.map(|bad| if (bad) Present("true") else Absent)),
+									Signals.attr_s("a11y-expanded", open_sig.map(|o| if (o) "true" else "false")),
+									Signals.attr_presence("a11y-controls", controls_attr),
+									Signals.attr_presence("a11y-active-descendant", active_desc),
 								],
 							}),
 							clear_btn,
@@ -634,7 +637,7 @@ FormsChoice := [].{
 						{
 							open: open_sig,
 							on_dismiss,
-							label: Engine.const("Suggestions"),
+							label: Signals.const("Suggestions"),
 							placement: BottomStart,
 						},
 						popup_content,
@@ -650,7 +653,7 @@ FormsChoice := [].{
 	## and revert on `Escape` or blur.
 	searchable_combo_box : SearchableComboBoxProps(ctx, k) -> Elem(ctx)
 		where [k.is_eq : k, k -> Bool]
-	searchable_combo_box = |props| Engine.state(
+	searchable_combo_box = |props| Signals.state(
 		{
 			open: Bool.False,
 			focused: Bool.False,
@@ -687,7 +690,7 @@ FormsChoice := [].{
 				lift_options: |sig| sig.lift(),
 			})
 
-			resolved_label = { sel: selected_l, fallback: selected_label_l, opts: options_sig }.Engine.Signal.map(
+			resolved_label = { sel: selected_l, fallback: selected_label_l, opts: options_sig }.Signals.Signal.map(
 				|{ sel, fallback, opts }| match sel {
 					NoSelection => ""
 					Selected(key) =>
@@ -697,11 +700,11 @@ FormsChoice := [].{
 						}
 				},
 			)
-			display = { s: state, resolved: resolved_label }.Engine.Signal.map(
+			display = { s: state, resolved: resolved_label }.Signals.Signal.map(
 				|{ s, resolved }| if (s.filtering) s.query else resolved,
 			)
-			open_sig = { s: state, en: enabled_l }.Engine.Signal.map(|{ s, en }| s.open and en)
-			reading = { s: state, sel: selected_l, opts: options_sig, en: enabled_l }.Engine.Signal
+			open_sig = { s: state, en: enabled_l }.Signals.Signal.map(|{ s, en }| s.open and en)
+			reading = { s: state, sel: selected_l, opts: options_sig, en: enabled_l }.Signals.Signal
 
 			on_edit_input = local.set_value(|s, text| { ..s, open: Bool.True, filtering: Bool.True, query: text, active: NoActive })
 			on_focus_change = local.set_value(
@@ -765,49 +768,49 @@ FormsChoice := [].{
 
 			on_clear =
 				on_select_l
-					.from_payload_by(Engine.const({}), |_, _| NoSelection)
+					.from_payload_by(Signals.const({}), |_, _| NoSelection)
 					.also(local.update(|s| { ..s, open: Bool.False, filtering: Bool.False, query: "", active: NoActive }))
 			on_toggle = local.set_value_by(enabled_l, |s, en, _| if (en) { ..s, open: !s.open, active: NoActive } else s)
 			on_dismiss = local.update(|s| { ..s, open: Bool.False, filtering: Bool.False, query: "", active: NoActive })
 
 			list_id = label_l.map(|l| FluentControls.text_field_a11y_id(l, "scombo-list"))
-			active_desc = { list_id, s: state }.Engine.Signal.map(
+			active_desc = { list_id, s: state }.Signals.Signal.map(
 				|{ list_id: lid, s }| match s.active {
 					NoActive => Absent
 					Active(idx) => Present("${lid}-opt-${idx.to_str()}")
 				},
 			)
-			controls_attr = { list_id, open: open_sig }.Engine.Signal.map(|{ list_id: lid, open }| if (open) Present(lid) else Absent)
+			controls_attr = { list_id, open: open_sig }.Signals.Signal.map(|{ list_id: lid, open }| if (open) Present(lid) else Absent)
 			is_invalid = feedback_l.map(|fb| FluentControls.is_feedback_invalid(fb))
 			has_fb = feedback_l.map(|fb| FluentControls.has_feedback(fb))
 			fb_msg = feedback_l.map(|fb| FluentControls.feedback_message(fb))
 			label_id = label_l.map(|l| FluentControls.text_field_a11y_id(l, "scombo-label"))
 			fb_id = label_l.map(|l| FluentControls.text_field_a11y_id(l, "scombo-feedback"))
 			has_visible_label = match props.label_visibility {
-				AccessibleOnly => Engine.const(Bool.False)
+				AccessibleOnly => Signals.const(Bool.False)
 				Visible => label_l.map(|l| !l.is_empty())
 			}
 			blur_attrs = match props.on_blur {
 				NoHandler => []
-				Handle(h) => [Engine.on("blur", h.lift().from_payload_by(Engine.const({}), |_, _| {}))]
+				Handle(h) => [Signals.on("blur", h.lift().from_payload_by(Signals.const({}), |_, _| {}))]
 			}
 
-			show_clear = { sel: selected_l, en: enabled_l }.Engine.Signal.map(|{ sel, en }| props.clearable and en and sel != NoSelection)
+			show_clear = { sel: selected_l, en: enabled_l }.Signals.Signal.map(|{ sel, en }| props.clearable and en and sel != NoSelection)
 
 			Primitive.static_box(
 				{
 					layout: FluentControls.control_width_layout(props.width),
-					extra_attrs: [Engine.attr("spec-kind", "searchable-combo-box")],
+					extra_attrs: [Signals.attr("spec-kind", "searchable-combo-box")],
 				},
 				[
-					Engine.when(
+					Signals.when(
 						has_visible_label,
 						|| Primitive.static_text(
 							label_l,
 							{
 								layout: { layout_margin: Primitive.Edges.{ bottom: 4.0 } },
 								style: { text_style: "body", text_tone: "primary", disabled_color: "@text.disabled", wrap: Wrap },
-								extra_attrs: [Engine.attr_s("a11y-id", label_id)],
+								extra_attrs: [Signals.attr_s("a11y-id", label_id)],
 							},
 						),
 						|| empty_box(),
@@ -844,15 +847,15 @@ FormsChoice := [].{
 								on_key_down: Handle(on_key_down),
 								reference: props.reference,
 								extra_attrs: [
-									Engine.attr_presence("a11y-name", label_l.map(|l| if (l.is_empty()) Absent else Present(l))),
-									Engine.attr_presence("a11y-disabled", enabled_l.map(|en| if (en) Absent else Present("true"))),
-									Engine.attr_presence("a11y-invalid", is_invalid.map(|bad| if (bad) Present("true") else Absent)),
-									Engine.attr_s("a11y-expanded", open_sig.map(|o| if (o) "true" else "false")),
-									Engine.attr_presence("a11y-controls", controls_attr),
-									Engine.attr_presence("a11y-active-descendant", active_desc),
+									Signals.attr_presence("a11y-name", label_l.map(|l| if (l.is_empty()) Absent else Present(l))),
+									Signals.attr_presence("a11y-disabled", enabled_l.map(|en| if (en) Absent else Present("true"))),
+									Signals.attr_presence("a11y-invalid", is_invalid.map(|bad| if (bad) Present("true") else Absent)),
+									Signals.attr_s("a11y-expanded", open_sig.map(|o| if (o) "true" else "false")),
+									Signals.attr_presence("a11y-controls", controls_attr),
+									Signals.attr_presence("a11y-active-descendant", active_desc),
 								].concat(blur_attrs),
 							}),
-							Engine.when(show_clear, || icon_button("\u(E894)", "Clear selection", on_clear), || empty_box()),
+							Signals.when(show_clear, || icon_button("\u(E894)", "Clear selection", on_clear), || empty_box()),
 							icon_button("\u(E70D)", "Open options", on_toggle),
 						],
 					),
@@ -860,7 +863,7 @@ FormsChoice := [].{
 						{
 							open: open_sig,
 							on_dismiss,
-							label: Engine.const("Options"),
+							label: Signals.const("Options"),
 							placement: BottomStart,
 						},
 						suggestion_popup_list({
@@ -884,7 +887,7 @@ FormsChoice := [].{
 	## popup list.
 	tag_picker : TagPickerProps(ctx, k) -> Elem(ctx)
 		where [k.is_eq : k, k -> Bool]
-	tag_picker = |props| Engine.state(
+	tag_picker = |props| Signals.state(
 		{
 			open: Bool.False,
 			focused: Bool.False,
@@ -920,11 +923,11 @@ FormsChoice := [].{
 				lift_options: |sig| sig.lift(),
 			})
 			# Exclude already-selected keys from the suggestion popup.
-			options_sig = { opts: raw_options_sig, sel: selected_l }.Engine.Signal.map(
+			options_sig = { opts: raw_options_sig, sel: selected_l }.Signals.Signal.map(
 				|{ opts, sel }| opts.drop_if(|o| sel.any(|tag| tag.key == o.key)),
 			)
-			open_sig = { s: state, en: enabled_l }.Engine.Signal.map(|{ s, en }| s.open and en)
-			reading = { s: state, sel: selected_l, opts: options_sig, en: enabled_l }.Engine.Signal
+			open_sig = { s: state, en: enabled_l }.Signals.Signal.map(|{ s, en }| s.open and en)
+			reading = { s: state, sel: selected_l, opts: options_sig, en: enabled_l }.Signals.Signal
 
 			add_option = |cur_tags, opt| {
 				at_cap = match props.max_tags {
@@ -1030,24 +1033,24 @@ FormsChoice := [].{
 			on_focus_change = local.set_value(|s, focused| { ..s, focused, open: if (focused) s.open else Bool.False, chip_focus: NoChipFocus })
 
 			list_id = label_l.map(|l| FluentControls.text_field_a11y_id(l, "tag-list"))
-			active_desc = { list_id, s: state }.Engine.Signal.map(
+			active_desc = { list_id, s: state }.Signals.Signal.map(
 				|{ list_id: lid, s }| match s.active {
 					NoActive => Absent
 					Active(idx) => Present("${lid}-opt-${idx.to_str()}")
 				},
 			)
-			controls_attr = { list_id, open: open_sig }.Engine.Signal.map(|{ list_id: lid, open }| if (open) Present(lid) else Absent)
+			controls_attr = { list_id, open: open_sig }.Signals.Signal.map(|{ list_id: lid, open }| if (open) Present(lid) else Absent)
 			is_invalid = feedback_l.map(|fb| FluentControls.is_feedback_invalid(fb))
 			has_fb = feedback_l.map(|fb| FluentControls.has_feedback(fb))
 			fb_msg = feedback_l.map(|fb| FluentControls.feedback_message(fb))
 			label_id = label_l.map(|l| FluentControls.text_field_a11y_id(l, "tag-label"))
 			fb_id = label_l.map(|l| FluentControls.text_field_a11y_id(l, "tag-feedback"))
 			has_visible_label = match props.label_visibility {
-				AccessibleOnly => Engine.const(Bool.False)
+				AccessibleOnly => Signals.const(Bool.False)
 				Visible => label_l.map(|l| !l.is_empty())
 			}
 
-			indexed_tags = { tags: selected_l, focus: state.map(|s| s.chip_focus) }.Engine.Signal.map(
+			indexed_tags = { tags: selected_l, focus: state.map(|s| s.chip_focus) }.Signals.Signal.map(
 				|{ tags, focus }| {
 					var $out = List.with_capacity(tags.len())
 					var $i = 0.U64
@@ -1059,12 +1062,12 @@ FormsChoice := [].{
 				},
 			)
 
-			chips_list = Engine.each(
-				indexed_tags.map(|items| Engine.Rows.distinct(items, |entry| "${entry.idx.to_str()}-${entry.tag.label}")),
+			chips_list = Signals.each(
+				indexed_tags.map(|items| Signals.Rows.distinct(items, |entry| "${entry.idx.to_str()}-${entry.tag.label}")),
 				|row| {
 					item = row.item()
 					on_remove = on_change_l.lift_row().from_payload_by(
-						{ sel: selected_l.lift_row(), item }.Engine.Signal,
+						{ sel: selected_l.lift_row(), item }.Signals.Signal,
 						|{ sel, item: it }, _| remove_at(sel, it.idx),
 					)
 					Primitive.static_box(
@@ -1084,7 +1087,7 @@ FormsChoice := [].{
 							},
 							a11y: { role: Role(ListItem) },
 							extra_attrs: [
-								Engine.attr_s("border-color", item.map(|it| if (it.highlighted) "@accent.default" else "@stroke.control.default")),
+								Signals.attr_s("border-color", item.map(|it| if (it.highlighted) "@accent.default" else "@stroke.control.default")),
 							],
 						},
 						[
@@ -1092,7 +1095,7 @@ FormsChoice := [].{
 								item.map(|it| it.tag.label),
 								{ style: { text_style: "caption", text_tone: "primary", wrap: NoWrap } },
 							),
-							Engine.when(
+							Signals.when(
 								item.map(|it| it.tag.removable),
 								|| Primitive.static_box(
 									{
@@ -1100,7 +1103,7 @@ FormsChoice := [].{
 										paint: { fill_token: "@subtle.transparent", hover_fill: "@subtle.secondary", radius: 3.0, cursor: Pointer },
 										a11y: { role: Role(Button) },
 										input: { capture_pointer: CaptureOnPress, on_click: OnClick(on_remove) },
-										extra_attrs: [Engine.attr_s("a11y-name", item.map(|it| "Remove ${it.tag.label}"))],
+										extra_attrs: [Signals.attr_s("a11y-name", item.map(|it| "Remove ${it.tag.label}"))],
 									},
 									[
 										Primitive.static_text_literal(
@@ -1118,7 +1121,7 @@ FormsChoice := [].{
 
 			blur_attrs = match props.on_blur {
 				NoHandler => []
-				Handle(h) => [Engine.on("blur", h.lift().from_payload_by(Engine.const({}), |_, _| {}))]
+				Handle(h) => [Signals.on("blur", h.lift().from_payload_by(Signals.const({}), |_, _| {}))]
 			}
 
 			Primitive.static_box(
@@ -1126,19 +1129,19 @@ FormsChoice := [].{
 					layout: FluentControls.control_width_layout(props.width),
 					a11y: { role: Role(Group) },
 					extra_attrs: [
-						Engine.attr("spec-kind", "tag-picker"),
-						Engine.attr_presence("a11y-name", label_l.map(|l| if (l.is_empty()) Absent else Present(l))),
+						Signals.attr("spec-kind", "tag-picker"),
+						Signals.attr_presence("a11y-name", label_l.map(|l| if (l.is_empty()) Absent else Present(l))),
 					],
 				},
 				[
-					Engine.when(
+					Signals.when(
 						has_visible_label,
 						|| Primitive.static_text(
 							label_l,
 							{
 								layout: { layout_margin: Primitive.Edges.{ bottom: 4.0 } },
 								style: { text_style: "body", text_tone: "primary", disabled_color: "@text.disabled", wrap: Wrap },
-								extra_attrs: [Engine.attr_s("a11y-id", label_id)],
+								extra_attrs: [Signals.attr_s("a11y-id", label_id)],
 							},
 						),
 						|| empty_box(),
@@ -1183,12 +1186,12 @@ FormsChoice := [].{
 								on_key_down: Handle(on_key_down),
 								reference: props.reference,
 								extra_attrs: [
-									Engine.on_paste_text(on_paste),
-									Engine.attr_presence("a11y-name", label_l.map(|l| if (l.is_empty()) Absent else Present(l))),
-									Engine.attr_presence("a11y-disabled", enabled_l.map(|en| if (en) Absent else Present("true"))),
-									Engine.attr_presence("a11y-invalid", is_invalid.map(|bad| if (bad) Present("true") else Absent)),
-									Engine.attr_presence("a11y-controls", controls_attr),
-									Engine.attr_presence("a11y-active-descendant", active_desc),
+									Signals.on_paste_text(on_paste),
+									Signals.attr_presence("a11y-name", label_l.map(|l| if (l.is_empty()) Absent else Present(l))),
+									Signals.attr_presence("a11y-disabled", enabled_l.map(|en| if (en) Absent else Present("true"))),
+									Signals.attr_presence("a11y-invalid", is_invalid.map(|bad| if (bad) Present("true") else Absent)),
+									Signals.attr_presence("a11y-controls", controls_attr),
+									Signals.attr_presence("a11y-active-descendant", active_desc),
 								].concat(blur_attrs),
 							}),
 						],
@@ -1197,7 +1200,7 @@ FormsChoice := [].{
 						{
 							open: open_sig,
 							on_dismiss,
-							label: Engine.const("Tag suggestions"),
+							label: Signals.const("Tag suggestions"),
 							placement: BottomStart,
 						},
 						suggestion_popup_list({
@@ -1221,7 +1224,7 @@ FormsChoice := [].{
 empty_box : () -> Elem(ctx)
 empty_box = || Primitive.static_box({ layout: { w: Px(0.0), h: Px(0.0) } }, [])
 
-icon_button : Str, Str, HandlerOf(ctx, Engine.Click) -> Elem(ctx)
+icon_button : Str, Str, HandlerOf(ctx, Signals.Click) -> Elem(ctx)
 icon_button = |glyph, name, on_press| Primitive.static_box(
 	{
 		layout: { dir: Stack, align: Center, justify: Center, w: Px(28.0), h: Px(24.0), layout_margin: Primitive.Edges.{ right: 2.0 }, shrink: 0.0 },
@@ -1238,7 +1241,7 @@ icon_button = |glyph, name, on_press| Primitive.static_box(
 )
 
 feedback_caption : Signal(ctx, Bool), Signal(ctx, Str), Signal(ctx, FluentControls.Feedback), Signal(ctx, Str) -> Elem(ctx)
-feedback_caption = |has_fb, msg, fb_sig, fb_id| Engine.when(
+feedback_caption = |has_fb, msg, fb_sig, fb_id| Signals.when(
 	has_fb,
 	|| Primitive.static_text(
 		msg,
@@ -1246,10 +1249,10 @@ feedback_caption = |has_fb, msg, fb_sig, fb_id| Engine.when(
 			layout: { layout_margin: Primitive.Edges.{ top: 4.0 } },
 			style: { text_style: "caption", align: Start, wrap: Wrap },
 			extra_attrs: [
-				Engine.attr_s("color", fb_sig.map(|fb| FluentControls.feedback_color_token(fb))),
-				Engine.attr_s("a11y-role", fb_sig.map(|fb| Primitive.encode_role(FluentControls.feedback_a11y_role(fb)))),
-				Engine.attr_s("a11y-live", fb_sig.map(|fb| Primitive.encode_live(FluentControls.feedback_a11y_live(fb)))),
-				Engine.attr_s("a11y-id", fb_id),
+				Signals.attr_s("color", fb_sig.map(|fb| FluentControls.feedback_color_token(fb))),
+				Signals.attr_s("a11y-role", fb_sig.map(|fb| Primitive.encode_role(FluentControls.feedback_a11y_role(fb)))),
+				Signals.attr_s("a11y-live", fb_sig.map(|fb| Primitive.encode_live(FluentControls.feedback_a11y_live(fb)))),
+				Signals.attr_s("a11y-id", fb_id),
 			],
 		},
 	),
@@ -1264,24 +1267,24 @@ placeholder_key_or_first = |opts| match opts.first() {
 
 wire_suggestion_source = |cfg| match cfg.source {
 	Local(src) => {
-		opts = { q: cfg.query, all: (cfg.lift_options)(src.options) }.Engine.Signal.map(
+		opts = { q: cfg.query, all: (cfg.lift_options)(src.options) }.Signals.Signal.map(
 			|{ q, all }| FormsChoice.filter_options(q, all, src.filter, src.max_results),
 		)
-		(opts, [], Engine.const(Bool.False))
+		(opts, [], Signals.const(Bool.False))
 	}
 	Async(src) => {
-		debounce_site = Engine.watch_latest(
+		debounce_site = Signals.watch_latest(
 			cfg.query,
 			|q|
 				if FluentControls.count_unicode_scalars(q.trim()) < src.min_chars.to_u64() {
 					[]
 				} else {
-					[Engine.timer(src.debounce_ms)]
+					[Clock.timer(src.debounce_ms)]
 				},
 			cfg.on_debounced,
 		)
 		fetch_fn = src.fetch
-		fetch_site = Engine.watch_latest(
+		fetch_site = Signals.watch_latest(
 			cfg.debounced_query,
 			|q|
 				if FluentControls.count_unicode_scalars(q.trim()) < src.min_chars.to_u64() {
@@ -1304,7 +1307,7 @@ suggestion_popup_list : {
 	on_pick : HandlerOf(ctx, U64),
 } -> Elem(ctx)
 suggestion_popup_list = |cfg| {
-	indexed = { opts: cfg.options, active: cfg.active }.Engine.Signal.map(
+	indexed = { opts: cfg.options, active: cfg.active }.Signals.Signal.map(
 		|{ opts, active }| {
 			var $rows = List.with_capacity(opts.len())
 			var $i = 0.U64
@@ -1341,24 +1344,24 @@ suggestion_popup_list = |cfg| {
 			axis: Y,
 			layout: { dir: Column, w: Px(320.0), max_h: Px(374.0), pad: Primitive.edges_all(4.0) },
 			a11y: { role: Role(ListBox) },
-			extra_attrs: [Engine.attr_s("a11y-id", cfg.list_id)],
+			extra_attrs: [Signals.attr_s("a11y-id", cfg.list_id)],
 		},
 		[
-			Engine.when(
+			Signals.when(
 				cfg.loading,
 				|| Primitive.static_box({ layout: { dir: Column, w: Pct(100.0) } }, [shimmer_row(), shimmer_row(), shimmer_row()]),
-				|| Engine.when(
+				|| Signals.when(
 					has_rows,
-					|| Engine.each(
-						indexed.map(|items| Engine.Rows.distinct(items, |r| "${r.idx.to_str()}-${r.label}")),
+					|| Signals.each(
+						indexed.map(|items| Signals.Rows.distinct(items, |r| "${r.idx.to_str()}-${r.label}")),
 						|row| {
 							entry = row.item()
-							opt_id = { lid: cfg.list_id.lift_row(), e: entry }.Engine.Signal.map(|{ lid, e }| "${lid}-opt-${e.idx.to_str()}")
+							opt_id = { lid: cfg.list_id.lift_row(), e: entry }.Signals.Signal.map(|{ lid, e }| "${lid}-opt-${e.idx.to_str()}")
 							on_row_click = cfg.on_pick.lift_row().from_payload_by(entry, |e, _| e.idx)
 							Primitive.static_box(
 								{ layout: { dir: Column, w: Pct(100.0) } },
 								[
-									Engine.when(
+									Signals.when(
 										entry.map(|e| !e.group.is_empty()),
 										|| Primitive.static_text(
 											entry.map(|e| e.group),
@@ -1389,12 +1392,12 @@ suggestion_popup_list = |cfg| {
 												on_click: OnClick(on_row_click),
 											},
 											extra_attrs: [
-												Engine.attr_s("a11y-id", opt_id),
-												Engine.attr_s("a11y-name", entry.map(|e| e.label)),
-												Engine.attr_s("a11y-selected", entry.map(|e| if (e.highlighted) "true" else "false")),
-												Engine.attr_presence("a11y-disabled", entry.map(|e| if (e.enabled) Absent else Present("true"))),
-												Engine.attr_s("fill", entry.map(|e| if (e.highlighted) "@subtle.secondary" else "@subtle.transparent")),
-												Engine.attr_presence("cursor", entry.map(|e| if (e.enabled) Present("pointer") else Absent)),
+												Signals.attr_s("a11y-id", opt_id),
+												Signals.attr_s("a11y-name", entry.map(|e| e.label)),
+												Signals.attr_s("a11y-selected", entry.map(|e| if (e.highlighted) "true" else "false")),
+												Signals.attr_presence("a11y-disabled", entry.map(|e| if (e.enabled) Absent else Present("true"))),
+												Signals.attr_s("fill", entry.map(|e| if (e.highlighted) "@subtle.secondary" else "@subtle.transparent")),
+												Signals.attr_presence("cursor", entry.map(|e| if (e.enabled) Present("pointer") else Absent)),
 											],
 										},
 										[
@@ -1402,10 +1405,10 @@ suggestion_popup_list = |cfg| {
 												entry.map(|e| e.label),
 												{
 													style: { text_style: "body", wrap: NoWrap },
-													extra_attrs: [Engine.attr_s("color", entry.map(|e| if (e.enabled) "@text.primary" else "@text.disabled"))],
+													extra_attrs: [Signals.attr_s("color", entry.map(|e| if (e.enabled) "@text.primary" else "@text.disabled"))],
 												},
 											),
-											Engine.when(
+											Signals.when(
 												entry.map(|e| !e.subtitle.is_empty()),
 												|| Primitive.static_text(
 													entry.map(|e| e.subtitle),
@@ -1621,45 +1624,45 @@ expect {
 		and bs_imm.items.map(|t| t.key) == ["fin"]
 }
 
-## `auto_suggest_box`, `searchable_combo_box`, and `tag_picker` mount cleanly via `Engine.mounts`.
+## `auto_suggest_box`, `searchable_combo_box`, and `tag_picker` mount cleanly via `Signals.mounts`.
 expect {
 	opts = [
 		FormsChoice.LookupOption.{ key: "a", label: "Alpha", subtitle: "First", group: "Greek" },
 		FormsChoice.LookupOption.{ key: "b", label: "Beta", subtitle: "Second", group: "Greek" },
 	]
-	bytes = Engine.mounts(
-		Engine.program(
-			|| Engine.state(
+	bytes = Program.mounts(
+		Signals.program(
+			|| Signals.state(
 				{ q: "", sel: NoSelection, tags: [] },
 				|local| Primitive.static_box(
 					{ layout: { dir: Column, gap: 8.0 } },
 					[
 						FormsChoice.auto_suggest_box({
-							label: Engine.const("Search"),
+							label: Signals.const("Search"),
 							value: local.signal().map(|s| s.q),
-							source: Local({ options: Engine.const(opts) }),
+							source: Local({ options: Signals.const(opts) }),
 							on_input: local.set_value(|s, q| { ..s, q }),
 							on_submit: local.set_value(|s, _| s),
 						}),
 						FormsChoice.searchable_combo_box({
-							label: Engine.const("Account"),
+							label: Signals.const("Account"),
 							selected: local.signal().map(|s| s.sel),
-							source: Local({ options: Engine.const(opts) }),
+							source: Local({ options: Signals.const(opts) }),
 							on_select: local.set_value(|s, sel| { ..s, sel }),
 						}),
 						FormsChoice.tag_picker({
-							label: Engine.const("Tags"),
+							label: Signals.const("Tags"),
 							selected: local.signal().map(|s| s.tags),
-							source: Local({ options: Engine.const(opts) }),
+							source: Local({ options: Signals.const(opts) }),
 							on_change: local.set_value(|s, tags| { ..s, tags }),
 						}),
 						FormsChoice.auto_suggest_box({
-							label: Engine.const("Remote lookup"),
+							label: Signals.const("Remote lookup"),
 							value: local.signal().map(|s| s.q),
 							source: Async({
 								debounce_ms: 120,
 								min_chars: 2,
-								fetch: |_| Engine.again({}).map(|_| Ok(opts)),
+								fetch: |_| Signals.again({}).map(|_| Ok(opts)),
 							}),
 							on_input: local.set_value(|s, q| { ..s, q }),
 							on_submit: local.set_value(|s, _| s),

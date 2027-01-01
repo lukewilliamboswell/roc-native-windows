@@ -1,5 +1,4 @@
-import engine.EngineHost
-import Engine
+import Effect
 import JobInputHost
 import ServiceWire
 import WaitHost
@@ -114,8 +113,8 @@ System := [].{
 	}
 
 	## Sample Windows' monotonic millisecond clock.
-	monotonic : {} -> Engine.Ask(Mark, Failure)
-	monotonic = |_| EngineHost.service_ask(
+	monotonic : {} -> Effect.Ask(Mark, Failure)
+	monotonic = |_| Effect.ask(
 		{
 			kind: monotonic_kind,
 			payload: [],
@@ -127,8 +126,8 @@ System := [].{
 	)
 
 	## Read Windows' current user format locale and time zone name.
-	regional_settings : {} -> Engine.Ask(RegionalSettings, RegionalFailure)
-	regional_settings = |_| EngineHost.service_ask(
+	regional_settings : {} -> Effect.Ask(RegionalSettings, RegionalFailure)
+	regional_settings = |_| Effect.ask(
 		{
 			kind: regional_kind,
 			payload: [],
@@ -142,8 +141,8 @@ System := [].{
 	## Read Windows' current user locale formatting conventions (`GetLocaleInfoEx`),
 	## including numeric separators, digit grouping, currency formatting, negative
 	## sign, list/CSV separator, and short date/time patterns.
-	locale_info : {} -> Engine.Ask(LocaleInfo, RegionalFailure)
-	locale_info = |_| EngineHost.service_ask(
+	locale_info : {} -> Effect.Ask(LocaleInfo, RegionalFailure)
+	locale_info = |_| Effect.ask(
 		{
 			kind: locale_info_kind,
 			payload: [],
@@ -155,7 +154,7 @@ System := [].{
 	)
 
 	## Format up to 64 signed Unix millisecond values in Windows regional settings.
-	format_timestamps : List(I64), TimestampProps -> Engine.Ask(List(FormattedTime), FormatFailure)
+	format_timestamps : List(I64), TimestampProps -> Effect.Ask(List(FormattedTime), FormatFailure)
 	format_timestamps = |instants, { zone, date }| {
 		too_many = instants.len() > 64
 		payload = if too_many {
@@ -168,7 +167,7 @@ System := [].{
 			head = ServiceWire.put_u32([zone_byte, date_byte], instants.len().to_u32_wrap())
 			instants.fold(head, ServiceWire.put_i64)
 		}
-		EngineHost.service_ask(
+		Effect.ask(
 			{
 				kind: format_time_kind,
 				payload,
@@ -181,8 +180,8 @@ System := [].{
 	}
 
 	## Draw up to 65,536 fresh bytes from Windows CNG. Zero yields an empty list.
-	secure_random : U64 -> Engine.Ask(List(U8), RandomFailure)
-	secure_random = |count| EngineHost.service_ask(
+	secure_random : U64 -> Effect.Ask(List(U8), RandomFailure)
+	secure_random = |count| Effect.ask(
 		{
 			kind: 21,
 			payload: if (count > 65_536) [] else ServiceWire.put_u64([1], count),
@@ -231,8 +230,8 @@ System := [].{
 	## Windows' `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid` (opened
 	## with `KEY_READ | KEY_WOW64_64KEY` so 32-bit and 64-bit views match).
 	## Returns `Unavailable` if the registry value cannot be read.
-	machine_id : {} -> Engine.Ask(Str, Failure)
-	machine_id = |_| EngineHost.service_ask(
+	machine_id : {} -> Effect.Ask(Str, Failure)
+	machine_id = |_| Effect.ask(
 		{
 			kind: machine_id_kind,
 			payload: [],
@@ -259,10 +258,10 @@ machine_id_kind = 61
 locale_info_kind : U16
 locale_info_kind = 62
 
-one_shot_policy : EngineHost.ServicePolicy
+one_shot_policy : Effect.Policy
 one_shot_policy = { dispose: Cancel, supersede: Cancel, keep_current: Allow, delivery: OneShot, exclusive: 0 }
 
-read_monotonic : EngineHost.ServiceOutcome -> Try(System.Mark, System.Failure)
+read_monotonic : Effect.Outcome -> Try(System.Mark, System.Failure)
 read_monotonic = |outcome| match outcome {
 	Answered({ tag: 44, payload: [0, .. as rest], handles: [] }) if rest.len() == 8 =>
 		Ok(System.Mark.(ServiceWire.get_u64(rest, 0) ?? crash "contract: malformed monotonic result"))
@@ -317,7 +316,7 @@ job_monotonic = |answer| match answer {
 		}
 }
 
-read_regional : EngineHost.ServiceOutcome -> Try(System.RegionalSettings, System.RegionalFailure)
+read_regional : Effect.Outcome -> Try(System.RegionalSettings, System.RegionalFailure)
 read_regional = |outcome| match outcome {
 	Answered({ tag: 45, payload: [0, .. as rest], handles: [] }) =>
 		Ok(decode_regional(rest) ?? crash "contract: malformed regional settings result")
@@ -339,7 +338,7 @@ decode_regional = |bytes| {
 	Ok({ format_locale: locale, zone: if (zone.is_empty()) UnnamedZone else WindowsZone(zone) })
 }
 
-read_formatted_times : EngineHost.ServiceOutcome -> Try(List(System.FormattedTime), System.FormatFailure)
+read_formatted_times : Effect.Outcome -> Try(List(System.FormattedTime), System.FormatFailure)
 read_formatted_times = |outcome| match outcome {
 	LocalRefused([3]) | Answered({ tag: 46, payload: [3], handles: [] }) => Err(TooLarge)
 	Answered({ tag: 46, payload: [0, .. as rest], handles: [] }) =>
@@ -368,7 +367,7 @@ decode_formatted_times = |bytes| {
 	Ok($parts)
 }
 
-read_random : EngineHost.ServiceOutcome -> Try(List(U8), System.RandomFailure)
+read_random : Effect.Outcome -> Try(List(U8), System.RandomFailure)
 read_random = |outcome| match outcome {
 	Answered({ tag: 28, payload, handles: [] }) => Ok(payload)
 	LocalRefused([2]) | Answered({ tag: 30, payload: [2], handles: [] }) => Err(TooLarge)
@@ -377,7 +376,7 @@ read_random = |outcome| match outcome {
 	_ => crash "contract: secure random received an unrelated result"
 }
 
-read_machine_id : EngineHost.ServiceOutcome -> Try(Str, System.Failure)
+read_machine_id : Effect.Outcome -> Try(Str, System.Failure)
 read_machine_id = |outcome| match outcome {
 	Answered({ tag: 86, payload: [0, .. as rest], handles: [] }) =>
 		Ok(decode_machine_id(rest) ?? crash "contract: malformed machine id result")
@@ -395,7 +394,7 @@ decode_machine_id = |bytes| {
 	Ok(fingerprint)
 }
 
-read_locale_info : EngineHost.ServiceOutcome -> Try(System.LocaleInfo, System.RegionalFailure)
+read_locale_info : Effect.Outcome -> Try(System.LocaleInfo, System.RegionalFailure)
 read_locale_info = |outcome| match outcome {
 	Answered({ tag: 87, payload: [0, .. as rest], handles: [] }) =>
 		Ok(decode_locale_info(rest) ?? crash "contract: malformed locale info result")

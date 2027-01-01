@@ -35,8 +35,9 @@ mod writer;
 #[allow(unused_imports)]
 pub(crate) use packet::{
     AllocKind, AllocTotal, ArenaReleased, Effect, EffectEvent, Family, FindingKind, Input,
-    LogLevel, PreemptTicker, Record, ReleasedBy, SliceEndReason, SpanRecord, SpecStep, Sync, Tick,
-    TickKind, Turn, TurnKind, WaitReason, WorkerBudget, WorkerJob, WorkerOutcome, WorkerSlice,
+    LogLevel, PreemptTicker, Record, ReleasedBy, SliceEndReason, SpanRecord, SpecRule, SpecStep,
+    Sync, Tick, TickKind, Transition, TransitionKind, Turn, TurnKind, WaitReason, WorkerBudget,
+    WorkerJob, WorkerOutcome, WorkerSlice,
 };
 
 pub(crate) use config::Config;
@@ -78,6 +79,7 @@ impl Detail {
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static DETAIL: AtomicU8 = AtomicU8::new(Detail::Summary as u8);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_TRANSITION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Whether a session is recording. One relaxed load.
 #[inline(always)]
@@ -96,6 +98,52 @@ pub(crate) fn admits(detail: Detail) -> bool {
 #[inline]
 pub(crate) fn next_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Monotonic sequence number for `transitions` rows.
+#[inline]
+pub(crate) fn next_transition_seq() -> u64 {
+    NEXT_TRANSITION_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Highest transition sequence number allocated in the active session (`0` if none).
+#[inline]
+pub(crate) fn last_transition_seq() -> u64 {
+    NEXT_TRANSITION_SEQ
+        .load(Ordering::Acquire)
+        .saturating_sub(1)
+}
+
+/// Emit a Quint capture-replay transition step if recording at `Standard` or higher detail.
+#[inline]
+pub(crate) fn emit_transition_step(model: &str, instance: &str, action: &str, args: String) {
+    if !admits(Detail::Standard) {
+        return;
+    }
+    emit_transition(TransitionKind::Step, model, instance, action, args);
+}
+
+/// Emit a Quint capture-replay initial snapshot if recording at `Standard` or higher detail.
+#[inline]
+pub(crate) fn emit_transition_snapshot(model: &str, instance: &str, args: String) {
+    if !admits(Detail::Standard) {
+        return;
+    }
+    emit_transition(TransitionKind::Snapshot, model, instance, "", args);
+}
+
+#[cold]
+fn emit_transition(kind: TransitionKind, model: &str, instance: &str, action: &str, args: String) {
+    emit(Record::Transition(Transition {
+        seq: next_transition_seq(),
+        at: crate::work::ticks(),
+        turn_id: current_turn(),
+        kind,
+        model: model.to_owned(),
+        instance: instance.to_owned(),
+        action: action.to_owned(),
+        args,
+    }));
 }
 
 /// Record one event, if a session is recording at its family's detail.
@@ -556,12 +604,16 @@ pub(crate) fn start(config: Config) -> Result<PathBuf, String> {
     if current.is_some() {
         return Err("a session is already recording".into());
     }
-    let shared = Arc::new(buffer::Shared::new(config.chunks()));
+    let shared = Arc::new(buffer::Shared::with_pressure(
+        config.chunks(),
+        config.pressure,
+    ));
     let path = config.path.clone();
     let detail = config.detail;
     let alloc_sample = config.alloc_sample;
     let writer = writer::spawn(config, shared.clone())?;
     buffer::install(shared.clone());
+    NEXT_TRANSITION_SEQ.store(1, Ordering::Relaxed);
     DETAIL.store(detail as u8, Ordering::Relaxed);
     set_alloc_sample(alloc_sample);
     ACTIVE.store(true, Ordering::Release);
@@ -844,6 +896,10 @@ pub(crate) mod tests {
                             id: next_id(),
                             ..input
                         }),
+                        Record::Transition(tr) => Record::Transition(Transition {
+                            seq: next_transition_seq(),
+                            ..tr
+                        }),
                         other => other,
                     })
                 })
@@ -895,6 +951,7 @@ pub(crate) mod tests {
             stop(Ending::Normal);
             emit(Record::Log {
                 at: 0,
+                turn_id: 0,
                 level: LogLevel::Notice,
                 text: "late".into(),
             });
@@ -1032,12 +1089,14 @@ pub(crate) mod tests {
             ] {
                 assert!(summary.contains(part), "{part:?} missing from:\n{summary}");
             }
-            assert_eq!(meta(&db, "schema_version"), "3");
+            assert_eq!(meta(&db, "schema_version"), "15");
+            assert_eq!(meta(&db, "platform"), "windows");
             assert_eq!(meta(&db, "clean_shutdown"), "1");
             assert_eq!(meta(&db, "final_state"), "complete");
             assert_eq!(meta(&db, "ending"), "normal");
             assert_eq!(meta(&db, "detail_effective"), "full");
             assert_eq!(meta(&db, "path"), path.display().to_string());
+            assert_eq!(meta(&db, "nodes_kept"), "0");
             // Recording is process-wide, so other tests running in parallel
             // may emit records this session counts as lost at stop. Losses
             // on this test's own threads are checked through `gaps` above.
@@ -1052,7 +1111,7 @@ pub(crate) mod tests {
             assert_eq!(
                 count(
                     &db,
-                    "SELECT count(*) FROM measurement_status WHERE status NOT IN ('complete', 'partial', 'unavailable')"
+                    "SELECT count(*) FROM measurement_status WHERE status NOT IN ('complete', 'partial', 'not_recorded', 'unavailable')"
                 ),
                 0
             );
@@ -1152,9 +1211,9 @@ pub(crate) mod tests {
                 let expected = match family.as_str() {
                     "gpu_timing" => "unavailable",
                     "effects" | "spans" | "input" | "messages" | "native_calls" | "commands"
-                    | "allocations" | "worker_slices" | "worker_budget" | "arena_released" => {
-                        "not_recorded"
-                    }
+                    | "allocations" | "worker_slices" | "worker_budget" | "arena_released"
+                    | "transitions" | "main_thread" | "input_waits" | "request_work"
+                    | "idle_work" | "surface_frames" => "not_recorded",
                     _ => "complete",
                 };
                 assert_eq!(status, expected, "{family}");
@@ -1599,6 +1658,225 @@ pub(crate) mod tests {
                     "missing span {span_name}"
                 );
             }
+        }
+
+        #[test]
+        fn schema_v15_tables_transitions_and_spec_rules_round_trip() {
+            let _session = session_lock();
+            let Some(dir) = scratch("v15") else {
+                return;
+            };
+            let path = dir.join("capture.db");
+            start(Config::new(path.clone(), Detail::Standard)).unwrap();
+            name_thread("ui");
+
+            emit(Record::SpecRule(SpecRule {
+                rule: "limit".into(),
+                place: "growth 1".into(),
+                measure: "alloc-calls".into(),
+                most_bits: 1.25_f64.to_bits(),
+                fix: "fixed-work".into(),
+            }));
+            // Exercise global removed-node tracking inside `session_lock()`
+            // while unit-test `Tree::new()` trees stay isolated.
+            {
+                use crate::wire_builder::Commands;
+                let mut tree = crate::wire::Tree::with_global_removed_counter();
+                Commands::new()
+                    .element(1, 0, 0, "prim-box")
+                    .apply(&mut tree)
+                    .unwrap();
+                Commands::new().remove(1).apply(&mut tree).unwrap();
+                let _changes = tree.take_changes();
+            }
+            emit_transition_snapshot("effect_records", "42", "1 42 8".into());
+            emit_transition_step("effect_records", "42", "effect", "42 8 0".into());
+            emit_transition_step("effect_records", "42", "complete", "42 8 0".into());
+            flush_thread();
+            stop(Ending::Normal);
+
+            let db = reopen(&path);
+            assert_eq!(meta(&db, "schema_version"), "15");
+            assert_eq!(meta(&db, "platform"), "windows");
+            assert_eq!(meta(&db, "nodes_removed"), "1");
+            assert_eq!(meta(&db, "nodes_kept"), "0");
+            assert_eq!(meta(&db, "stopped_seq"), "3");
+            assert!(meta(&db, "work_counters").contains("view-create"));
+            assert!(meta(&db, "work_counters").contains("view-remove"));
+            assert_eq!(count(&db, "SELECT count(*) FROM spec_rules"), 1);
+            assert_eq!(count(&db, "SELECT count(*) FROM transitions"), 3);
+            assert_eq!(count(&db, "SELECT count(*) FROM recorder_counters"), 9);
+            let tr_status = db
+                .query_rows(
+                    "SELECT status FROM measurement_status WHERE family = 'transitions'",
+                    1,
+                )
+                .unwrap();
+            assert_eq!(tr_status[0][0].as_deref(), Some("complete"));
+            for family in [
+                "main_thread",
+                "input_waits",
+                "request_work",
+                "idle_work",
+                "surface_frames",
+            ] {
+                let status = db
+                    .query_rows(
+                        &format!("SELECT status FROM measurement_status WHERE family = '{family}'"),
+                        1,
+                    )
+                    .unwrap();
+                assert_eq!(status[0][0].as_deref(), Some("not_recorded"), "{family}");
+            }
+        }
+
+        #[test]
+        fn transitions_from_parked_worker_threads_never_drop_on_stop() {
+            let _session = session_lock();
+            let Some(dir) = scratch("parked-transitions") else {
+                return;
+            };
+            let path = dir.join("capture.db");
+            start(Config::new(path.clone(), Detail::Standard)).unwrap();
+
+            let (emitted_tx, emitted_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            // Worker thread emits transitions without calling `flush_thread()`
+            // and stays parked until after `stop(Ending::Normal)` finishes.
+            let worker = std::thread::Builder::new()
+                .name("roc-effect".into())
+                .spawn(move || {
+                    emit_transition_snapshot("handles", "main", "0".into());
+                    emit_transition_step("handles", "main", "alloc", "1 1".into());
+                    emit_transition_step("handles", "main", "retire", "1 1".into());
+                    emitted_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                })
+                .unwrap();
+
+            emitted_rx.recv().unwrap();
+            stop(Ending::Normal);
+            release_tx.send(()).unwrap();
+            worker.join().unwrap();
+
+            let db = reopen(&path);
+            assert_eq!(count(&db, "SELECT count(*) FROM transitions"), 3);
+            assert_eq!(
+                count(
+                    &db,
+                    "SELECT count(*) FROM gaps WHERE family = 'transitions'"
+                ),
+                0
+            );
+            let tr_status = db
+                .query_rows(
+                    "SELECT status, rows_recorded, omitted_events, dropped FROM measurement_status WHERE family = 'transitions'",
+                    4,
+                )
+                .unwrap();
+            assert_eq!(
+                tr_status,
+                vec![vec![
+                    Some("complete".into()),
+                    Some("3".into()),
+                    Some("0".into()),
+                    Some("0".into()),
+                ]]
+            );
+            assert_eq!(meta(&db, "stopped_seq"), "3");
+        }
+
+        #[test]
+        fn summary_detail_keeps_transitions_not_recorded() {
+            let _session = session_lock();
+            let Some(dir) = scratch("summary-transitions") else {
+                return;
+            };
+            let path = dir.join("capture.db");
+            start(Config::new(path.clone(), Detail::Summary)).unwrap();
+            emit_transition_snapshot("handles", "main", "0".into());
+            emit_transition_step("handles", "main", "alloc", "1 1".into());
+            flush_thread();
+            stop(Ending::Normal);
+
+            let db = reopen(&path);
+            assert_eq!(count(&db, "SELECT count(*) FROM transitions"), 0);
+            let tr_status = db
+                .query_rows(
+                    "SELECT status FROM measurement_status WHERE family = 'transitions'",
+                    1,
+                )
+                .unwrap();
+            assert_eq!(tr_status[0][0].as_deref(), Some("not_recorded"));
+        }
+
+        #[test]
+        fn pressure_wait_lossless_detail_and_summary_burst_drops_nothing_in_sqlite() {
+            let _session = session_lock();
+            let Some(dir) = scratch("lossless-sqlite") else {
+                return;
+            };
+            let path = dir.join("capture.db");
+            let mut config = Config::new(path.clone(), Detail::Full);
+            config.pressure = config::Pressure::Wait;
+            // 1 MiB pool = 16 chunks; write >2 MiB of spans to exercise wait-on-recycle.
+            config.buffer_mib = 1;
+            start(config).unwrap();
+
+            const SPANS: i64 = 50_000;
+            let producer = std::thread::Builder::new()
+                .name("observe-lossless-producer".into())
+                .spawn(|| {
+                    for n in 0..SPANS {
+                        emit(Record::Span(SpanRecord {
+                            span: crate::work::Span::Apply,
+                            start: n as u64,
+                            end: (n + 1) as u64,
+                            depth: 0,
+                            arg: n as u64,
+                        }));
+                    }
+                    emit_transition_snapshot("effect_records", "7", "1 7 8".into());
+                    emit_transition_step("effect_records", "7", "effect", "7 8 0".into());
+                    flush_thread();
+                })
+                .unwrap();
+            producer.join().unwrap();
+            stop(Ending::Normal);
+
+            let db = reopen(&path);
+            assert_eq!(meta(&db, "pressure"), "wait");
+            let mine =
+                "thread_id IN (SELECT id FROM threads WHERE name = 'observe-lossless-producer')";
+            assert_eq!(
+                count(&db, &format!("SELECT count(*) FROM gaps WHERE {mine}")),
+                0
+            );
+            assert_eq!(
+                count(&db, &format!("SELECT count(*) FROM spans WHERE {mine}")),
+                SPANS
+            );
+            assert_eq!(
+                count(
+                    &db,
+                    &format!("SELECT count(*) FROM transitions WHERE {mine}")
+                ),
+                2
+            );
+            let tr_status = db
+                .query_rows(
+                    "SELECT status, rows_recorded, omitted_events FROM measurement_status WHERE family = 'transitions'",
+                    3,
+                )
+                .unwrap();
+            assert_eq!(
+                tr_status,
+                vec![vec![
+                    Some("complete".into()),
+                    Some("2".into()),
+                    Some("0".into()),
+                ]]
+            );
         }
     }
 }

@@ -3,17 +3,22 @@ import engine.EngineHost
 import Canvas
 import ChartCore
 import ChartPicks
-import FluentTokens
-import PlotFrame
-import ComparisonPlots
-import Viz
-import Engine exposing [Elem, HandlerOf, Signal]
+import FluentLayout
 import FluentOverlays
+import FluentTokens
 import Format
 import Geometry
+import Look
+import PlotFrame
+import ComparisonPlots
 import Primitive
+import Program
+import Signals exposing [Elem, HandlerOf, Signal]
+import SignalsUi
 import SystemFacts
-import Ui
+import Tea
+import TeaUi
+import Viz
 
 ## Draw charts in Fluent 2 controls or share a chart plan with other views.
 ##
@@ -42,6 +47,20 @@ Charts := [].{
 
 	## List steps in calculation order. Set `decimals` to the number of fractional digits in the displayed amount.
 	BridgeProps : ComparisonPlots.BridgeProps
+
+	## Signal-context display properties for [Charts.signals_view].
+	Props(ctx) : Viz.Props(ctx)
+
+	## TEA display properties for [Charts.tea_view].
+	TeaProps(msg) : Viz.TeaProps(msg)
+
+	## Render a chart [Viz.Plan] inside a Signals UI view.
+	signals_view : Props(ctx) -> Elem(ctx)
+	signals_view = Viz.signals_view
+
+	## Render a pure chart [Viz.Plan] inside a TEA `view`.
+	tea_view : Viz.Plan, TeaProps(msg) -> TeaUi.View(msg)
+	tea_view = Viz.tea_view
 
 	## Prepare a keyed paired-dot comparison for Viz.view or Viz.svg.
 	dumbbell : PairProps -> Try(Viz.Plan, ComparisonError)
@@ -100,9 +119,9 @@ Charts := [].{
 		on_brush : [NoHandler, Handle(HandlerOf(ctx, ChartCore.BrushRange))] ?? NoHandler,
 
 		## Increment when the underlying observations or group membership change.
-		revision : Signal(ctx, U64) ?? Engine.const(0),
+		revision : Signal(ctx, U64) ?? Signals.const(0),
 		on_select_mark : [NoHandler, Handle(HandlerOf(ctx, Try(Viz.Pick, ActivationError)))] ?? NoHandler,
-		locale : Signal(ctx, Format.LocaleInfo) ?? Engine.const(Format.en_us),
+		locale : Signal(ctx, Format.LocaleInfo) ?? Signals.const(Format.en_us),
 		a11y_threshold : U32 ?? 500,
 		reference : Str ?? "",
 		test_id : Str ?? "",
@@ -120,14 +139,14 @@ Charts := [].{
 	## Props for [Charts.sparkline].
 	SparklineProps(ctx) := {
 		values : Signal(ctx, List(F64)),
-		width : Ui.Width ?? Fixed(96),
+		width : Look.Width ?? Fixed(96),
 		height : U32 ?? 28,
 		color_token : Str ?? "@viz.5",
 		area_fill : Bool ?? Bool.True,
 		show_last_dot : Bool ?? Bool.True,
 		curve : ChartCore.CurveKind ?? LinearCurve,
 		reference_value : [NoRef, Ref(F64)] ?? NoRef,
-		description : Ui.GraphicDescription(ctx) ?? Decorative,
+		description : FluentLayout.GraphicDescription(ctx) ?? Decorative,
 	}
 
 	## Compact inline trend line with optional vertical alpha gradient fill,
@@ -151,7 +170,7 @@ Charts := [].{
 				Primitive.LayerProps.{
 					key: "spark-area",
 					kind: Shapes(computed.map(|c| c.area_geom)),
-					fill_gradient: FillGradient(Engine.const(Gradient(grad))),
+					fill_gradient: FillGradient(Signals.const(Gradient(grad))),
 				},
 			)
 		}
@@ -166,8 +185,8 @@ Charts := [].{
 							y: computed.map(|c| c.ref_y),
 							runs: computed.map(|c| c.ref_runs),
 						}),
-						stroke: Same(Engine.const(Token("@viz.axis"))),
-						stroke_width: Same(Engine.const(1.0)),
+						stroke: Same(Signals.const(Token("@viz.axis"))),
+						stroke_width: Same(Signals.const(1.0)),
 						dash: [3.0, 2.0],
 					},
 				)
@@ -177,8 +196,8 @@ Charts := [].{
 			Primitive.LayerProps.{
 				key: "spark-line",
 				kind: Shapes(computed.map(|c| c.line_geom)),
-				stroke: Same(Engine.const(Token(props.color_token))),
-				stroke_width: Same(Engine.const(1.5)),
+				stroke: Same(Signals.const(Token(props.color_token))),
+				stroke_width: Same(Signals.const(1.5)),
 				cap: Round,
 				join: Round,
 			},
@@ -188,13 +207,13 @@ Charts := [].{
 				Primitive.LayerProps.{
 					key: "spark-last",
 					kind: Symbols({
-						symbol: Engine.const(InlineGeometry(Geometry.unit_circle)),
+						symbol: Signals.const(InlineGeometry(Geometry.unit_circle)),
 						x: computed.map(|c| c.last_x),
 						y: computed.map(|c| c.last_y),
-						size: Same(Engine.const(4.0)),
+						size: Same(Signals.const(4.0)),
 						size_space: Screen,
 					}),
-					fill: Same(Engine.const(Token(props.color_token))),
+					fill: Same(Signals.const(Token(props.color_token))),
 				},
 			)
 		}
@@ -203,7 +222,7 @@ Charts := [].{
 				description: props.description,
 				width: props.width,
 				height: Fixed(props.height),
-				world: Engine.const(Canvas.world_rect(0.0, 0.0, w_dip, h_dip)),
+				world: Signals.const(Canvas.world_rect(0.0, 0.0, w_dip, h_dip)),
 				fit: Fill,
 			},
 			$layers,
@@ -213,12 +232,12 @@ Charts := [].{
 	## Props for [Charts.spark_bar].
 	SparkBarProps(ctx) := {
 		values : Signal(ctx, List(F64)),
-		width : Ui.Width ?? Fixed(96),
+		width : Look.Width ?? Fixed(96),
 		height : U32 ?? 28,
 		color_token : Str ?? "@viz.5",
 		highlight_max : Bool ?? Bool.False,
 		gap_dip : F32 ?? 1.5,
-		description : Ui.GraphicDescription(ctx) ?? Decorative,
+		description : FluentLayout.GraphicDescription(ctx) ?? Decorative,
 	}
 
 	## Compact vertical mini-bar strip with an optional accent highlight on the
@@ -233,7 +252,7 @@ Charts := [].{
 				description: props.description,
 				width: props.width,
 				height: Fixed(props.height),
-				world: Engine.const(Canvas.world_rect(0.0, 0.0, w_dip, h_dip)),
+				world: Signals.const(Canvas.world_rect(0.0, 0.0, w_dip, h_dip)),
 				fit: Fill,
 			},
 			[
@@ -257,7 +276,7 @@ Charts := [].{
 		value : Signal(ctx, F64),
 		target : Signal(ctx, F64),
 		ranges : List(F64),
-		width : Ui.Width ?? Fill,
+		width : Look.Width ?? Fill,
 		height : U32 ?? 24,
 		tone_token : Str ?? "@viz.5",
 		label : Signal(ctx, Str),
@@ -269,7 +288,7 @@ Charts := [].{
 	bullet_chart = |props| {
 		w_dip = width_dip_hint(props.width, 200.0)
 		h_dip = props.height.max(14).to_f32()
-		state = { val: props.value, tgt: props.target }.Engine.Signal.map(
+		state = { val: props.value, tgt: props.target }.Signals.Signal.map(
 			|{ val, tgt }| compute_bullet(val, tgt, props.ranges, w_dip, h_dip, props.tone_token),
 		)
 		Canvas.view(
@@ -277,7 +296,7 @@ Charts := [].{
 				description: Described({ label: props.label }),
 				width: props.width,
 				height: Fixed(props.height),
-				world: Engine.const(Canvas.world_rect(0.0, 0.0, w_dip, h_dip)),
+				world: Signals.const(Canvas.world_rect(0.0, 0.0, w_dip, h_dip)),
 				fit: Fill,
 			},
 			[
@@ -285,9 +304,9 @@ Charts := [].{
 					key: "bullet-ranges",
 					kind: Rects({
 						x: state.map(|s| s.range_x),
-						y: Same(Engine.const(2.0)),
+						y: Same(Signals.const(2.0)),
 						w: PerMark(state.map(|s| s.range_w)),
-						h: Same(Engine.const((h_dip - 4.0).max(4.0))),
+						h: Same(Signals.const((h_dip - 4.0).max(4.0))),
 					}),
 					fill: PerMark(state.map(|s| s.range_fills)),
 					rect_radius: 2.0,
@@ -295,23 +314,23 @@ Charts := [].{
 				Primitive.LayerProps.{
 					key: "bullet-value",
 					kind: Rects({
-						x: Engine.const([0.0]),
-						y: Same(Engine.const(h_dip * 0.28)),
+						x: Signals.const([0.0]),
+						y: Same(Signals.const(h_dip * 0.28)),
 						w: PerMark(state.map(|s| [s.val_w])),
-						h: Same(Engine.const((h_dip * 0.44).max(4.0))),
+						h: Same(Signals.const((h_dip * 0.44).max(4.0))),
 					}),
-					fill: Same(Engine.const(Token(props.tone_token))),
+					fill: Same(Signals.const(Token(props.tone_token))),
 					rect_radius: 1.5,
 				},
 				Primitive.LayerProps.{
 					key: "bullet-target",
 					kind: Lines({
 						x: state.map(|s| [s.tgt_x, s.tgt_x]),
-						y: Engine.const([2.0, (h_dip - 2.0).max(2.0)]),
-						runs: Engine.const([2.U32]),
+						y: Signals.const([2.0, (h_dip - 2.0).max(2.0)]),
+						runs: Signals.const([2.U32]),
 					}),
-					stroke: Same(Engine.const(Token("@viz.title"))),
-					stroke_width: Same(Engine.const(2.0)),
+					stroke: Same(Signals.const(Token("@viz.title"))),
+					stroke_width: Same(Signals.const(2.0)),
 				},
 			],
 		)
@@ -321,10 +340,10 @@ Charts := [].{
 	MiniHistogramProps(ctx) := {
 		values : Signal(ctx, List(F64)),
 		bins : U64 ?? 12,
-		width : Ui.Width ?? Fixed(120),
+		width : Look.Width ?? Fixed(120),
 		height : U32 ?? 32,
 		color_token : Str ?? "@viz.5",
-		description : Ui.GraphicDescription(ctx) ?? Decorative,
+		description : FluentLayout.GraphicDescription(ctx) ?? Decorative,
 	}
 
 	## Compact distribution preview built on `Charts.Core.histogram_bins`.
@@ -346,11 +365,11 @@ Charts := [].{
 	## Props for [Charts.win_loss_bars].
 	WinLossProps(ctx) := {
 		values : Signal(ctx, List(F64)),
-		width : Ui.Width ?? Fixed(96),
+		width : Look.Width ?? Fixed(96),
 		height : U32 ?? 24,
 		positive_token : Str ?? "@viz.positive",
 		negative_token : Str ?? "@viz.negative",
-		description : Ui.GraphicDescription(ctx) ?? Decorative,
+		description : FluentLayout.GraphicDescription(ctx) ?? Decorative,
 	}
 
 	## Equal-height gain/loss bars straddling a center zero baseline.
@@ -365,19 +384,19 @@ Charts := [].{
 				description: props.description,
 				width: props.width,
 				height: Fixed(props.height),
-				world: Engine.const(Canvas.world_rect(0.0, 0.0, w_dip, h_dip)),
+				world: Signals.const(Canvas.world_rect(0.0, 0.0, w_dip, h_dip)),
 				fit: Fill,
 			},
 			[
 				Primitive.LayerProps.{
 					key: "win-loss-zero",
 					kind: Lines({
-						x: Engine.const([0.0, w_dip]),
-						y: Engine.const([mid_y, mid_y]),
-						runs: Engine.const([2.U32]),
+						x: Signals.const([0.0, w_dip]),
+						y: Signals.const([mid_y, mid_y]),
+						runs: Signals.const([2.U32]),
 					}),
-					stroke: Same(Engine.const(Token("@viz.axis"))),
-					stroke_width: Same(Engine.const(1.0)),
+					stroke: Same(Signals.const(Token("@viz.axis"))),
+					stroke_width: Same(Signals.const(1.0)),
 				},
 				Primitive.LayerProps.{
 					key: "win-loss-bars",
@@ -435,9 +454,9 @@ Charts := [].{
 	## Props for [Charts.line_chart].
 	LineChartProps(ctx) := {
 		series : Signal(ctx, List(LineSeries)),
-		description : Ui.GraphicDescription(ctx),
-		width : Ui.Width ?? Fill,
-		height : Ui.SizeSpec ?? Fixed(280),
+		description : FluentLayout.GraphicDescription(ctx),
+		width : Look.Width ?? Fill,
+		height : Look.SizeSpec ?? Fixed(280),
 		x_scale : [NumericX, TimeX] ?? NumericX,
 		y_scale : [LinearY, LogY] ?? LinearY,
 		x_title : Str ?? "",
@@ -446,7 +465,7 @@ Charts := [].{
 		decimate : DecimatePolicy ?? AutoDecimate,
 		reference_lines : List(ReferenceLine) ?? [],
 		reference_bands : List(ReferenceBand) ?? [],
-		visibility : Signal(ctx, ChartCore.SeriesVisibility) ?? Engine.const(ChartCore.SeriesVisibility.all_visible),
+		visibility : Signal(ctx, ChartCore.SeriesVisibility) ?? Signals.const(ChartCore.SeriesVisibility.all_visible),
 		behavior : ChartBehavior(ctx) ?? {},
 		extra_layers : List(ExtraLayer(ctx)) ?? [],
 	}
@@ -466,7 +485,7 @@ Charts := [].{
 		if !needs_responsive_size(props.width, props.height) {
 			frame = make_frame(width_dip_hint(props.width, 640.0), height_dip_hint(props.height, 280.0))
 			build_line_chart_view(
-				Engine.const(frame),
+				Signals.const(frame),
 				NoHandler,
 				props.series,
 				props.visibility,
@@ -485,7 +504,7 @@ Charts := [].{
 				extra_specs,
 			)
 		} else {
-			Engine.state(
+			Signals.state(
 				initial_chart_size,
 				|sz| {
 					frame_sig = sz.signal().map(
@@ -526,16 +545,16 @@ Charts := [].{
 	## Props for [Charts.area_chart].
 	AreaChartProps(ctx) := {
 		series : Signal(ctx, List(LineSeries)),
-		description : Ui.GraphicDescription(ctx),
-		width : Ui.Width ?? Fill,
-		height : Ui.SizeSpec ?? Fixed(280),
+		description : FluentLayout.GraphicDescription(ctx),
+		width : Look.Width ?? Fill,
+		height : Look.SizeSpec ?? Fixed(280),
 		x_scale : [NumericX, TimeX] ?? NumericX,
 		stack : AreaStack ?? OverlapArea,
 		gradient_fill : Bool ?? Bool.True,
 		curve : ChartCore.CurveKind ?? LinearCurve,
 		x_title : Str ?? "",
 		y_title : Str ?? "",
-		visibility : Signal(ctx, ChartCore.SeriesVisibility) ?? Engine.const(ChartCore.SeriesVisibility.all_visible),
+		visibility : Signal(ctx, ChartCore.SeriesVisibility) ?? Signals.const(ChartCore.SeriesVisibility.all_visible),
 		behavior : ChartBehavior(ctx) ?? {},
 		extra_layers : List(ExtraLayer(ctx)) ?? [],
 	}
@@ -554,7 +573,7 @@ Charts := [].{
 		if !needs_responsive_size(props.width, props.height) {
 			frame = make_frame(width_dip_hint(props.width, 640.0), height_dip_hint(props.height, 280.0))
 			build_area_chart_view(
-				Engine.const(frame),
+				Signals.const(frame),
 				NoHandler,
 				props.series,
 				props.visibility,
@@ -571,7 +590,7 @@ Charts := [].{
 				extra_specs,
 			)
 		} else {
-			Engine.state(
+			Signals.state(
 				initial_chart_size,
 				|sz| {
 					frame_sig = sz.signal().map(
@@ -624,19 +643,19 @@ Charts := [].{
 	BarChartProps(ctx) := {
 		## Highlight a full row for Entity or one series within that row for Part.
 		highlight : [NoHighlight, Highlight(Signal(ctx, Viz.Pick))] ?? NoHighlight,
-		category_keys : Signal(ctx, List(Str)) ?? Engine.const([]),
+		category_keys : Signal(ctx, List(Str)) ?? Signals.const([]),
 		categories : Signal(ctx, List(Str)),
 		series : Signal(ctx, List(BarSeries)),
-		description : Ui.GraphicDescription(ctx),
-		width : Ui.Width ?? Fill,
-		height : Ui.SizeSpec ?? Fixed(280),
+		description : FluentLayout.GraphicDescription(ctx),
+		width : Look.Width ?? Fill,
+		height : Look.SizeSpec ?? Fixed(280),
 		orientation : BarOrientation ?? VerticalBars,
 		layout : BarLayout ?? GroupedBars,
 		corner_radius : F32 ?? 3.0,
 		show_value_labels : Bool ?? Bool.False,
 		x_title : Str ?? "",
 		y_title : Str ?? "",
-		visibility : Signal(ctx, ChartCore.SeriesVisibility) ?? Engine.const(ChartCore.SeriesVisibility.all_visible),
+		visibility : Signal(ctx, ChartCore.SeriesVisibility) ?? Signals.const(ChartCore.SeriesVisibility.all_visible),
 		behavior : ChartBehavior(ctx) ?? {},
 		extra_layers : List(ExtraLayer(ctx)) ?? [],
 	}
@@ -650,7 +669,7 @@ Charts := [].{
 		if !needs_responsive_size(props.width, props.height) {
 			frame = make_frame(width_dip_hint(props.width, 640.0), height_dip_hint(props.height, 280.0))
 			build_bar_chart_view(
-				Engine.const(frame),
+				Signals.const(frame),
 				NoHandler,
 				props.categories,
 				props.category_keys,
@@ -670,7 +689,7 @@ Charts := [].{
 				extra_specs,
 			)
 		} else {
-			Engine.state(
+			Signals.state(
 				initial_chart_size,
 				|sz| {
 					frame_sig = sz.signal().map(
@@ -715,9 +734,9 @@ Charts := [].{
 	## Props for [Charts.histogram].
 	HistogramProps(ctx) := {
 		values : Signal(ctx, List(F64)),
-		description : Ui.GraphicDescription(ctx),
-		width : Ui.Width ?? Fill,
-		height : Ui.SizeSpec ?? Fixed(260),
+		description : FluentLayout.GraphicDescription(ctx),
+		width : Look.Width ?? Fill,
+		height : Look.SizeSpec ?? Fixed(260),
 		binning : ChartCore.BinProps ?? {},
 		metric : HistogramMetric ?? CountMetric,
 		color_token : Str ?? "@viz.5",
@@ -742,7 +761,7 @@ Charts := [].{
 		if !needs_responsive_size(props.width, props.height) {
 			frame = make_frame(width_dip_hint(props.width, 640.0), height_dip_hint(props.height, 260.0))
 			build_histogram_view(
-				Engine.const(frame),
+				Signals.const(frame),
 				NoHandler,
 				props.values,
 				props.description,
@@ -758,7 +777,7 @@ Charts := [].{
 				extra_specs,
 			)
 		} else {
-			Engine.state(
+			Signals.state(
 				initial_chart_size,
 				|sz| {
 					frame_sig = sz.signal().map(
@@ -816,15 +835,15 @@ Charts := [].{
 	## Props for [Charts.scatter_plot].
 	ScatterPlotProps(ctx) := {
 		series : Signal(ctx, List(ScatterSeries)),
-		description : Ui.GraphicDescription(ctx),
-		width : Ui.Width ?? Fill,
-		height : Ui.SizeSpec ?? Fixed(280),
+		description : FluentLayout.GraphicDescription(ctx),
+		width : Look.Width ?? Fill,
+		height : Look.SizeSpec ?? Fixed(280),
 		point_size_dip : F32 ?? 7.0,
 		show_trendline : Bool ?? Bool.False,
 		show_point_labels : Bool ?? Bool.False,
 		x_title : Str ?? "",
 		y_title : Str ?? "",
-		visibility : Signal(ctx, ChartCore.SeriesVisibility) ?? Engine.const(ChartCore.SeriesVisibility.all_visible),
+		visibility : Signal(ctx, ChartCore.SeriesVisibility) ?? Signals.const(ChartCore.SeriesVisibility.all_visible),
 		behavior : ChartBehavior(ctx) ?? {},
 		extra_layers : List(ExtraLayer(ctx)) ?? [],
 	}
@@ -852,15 +871,15 @@ Charts := [].{
 	## Props for [Charts.bubble_chart].
 	BubbleChartProps(ctx) := {
 		series : Signal(ctx, List(ScatterSeries)),
-		description : Ui.GraphicDescription(ctx),
-		width : Ui.Width ?? Fill,
-		height : Ui.SizeSpec ?? Fixed(280),
+		description : FluentLayout.GraphicDescription(ctx),
+		width : Look.Width ?? Fill,
+		height : Look.SizeSpec ?? Fixed(280),
 		size_range_dip : (F32, F32) ?? (6.0, 26.0),
 		show_trendline : Bool ?? Bool.False,
 		show_point_labels : Bool ?? Bool.False,
 		x_title : Str ?? "",
 		y_title : Str ?? "",
-		visibility : Signal(ctx, ChartCore.SeriesVisibility) ?? Engine.const(ChartCore.SeriesVisibility.all_visible),
+		visibility : Signal(ctx, ChartCore.SeriesVisibility) ?? Signals.const(ChartCore.SeriesVisibility.all_visible),
 		behavior : ChartBehavior(ctx) ?? {},
 		extra_layers : List(ExtraLayer(ctx)) ?? [],
 	}
@@ -903,9 +922,9 @@ Charts := [].{
 	## Props for [Charts.donut_chart].
 	DonutChartProps(ctx) := {
 		slices : Signal(ctx, List(PieSlice)),
-		description : Ui.GraphicDescription(ctx),
-		width : Ui.Width ?? Fill,
-		height : Ui.SizeSpec ?? Fixed(260),
+		description : FluentLayout.GraphicDescription(ctx),
+		width : Look.Width ?? Fill,
+		height : Look.SizeSpec ?? Fixed(260),
 		inner_ratio : F32 ?? 0.62,
 		pad_angle : F32 ?? 0.015,
 		corner_radius : F32 ?? 3.0,
@@ -928,7 +947,7 @@ Charts := [].{
 		if !needs_responsive_size(props.width, props.height) {
 			frame = make_frame(width_dip_hint(props.width, 320.0), height_dip_hint(props.height, 260.0))
 			build_donut_chart_view(
-				Engine.const(frame),
+				Signals.const(frame),
 				NoHandler,
 				props.slices,
 				props.description,
@@ -942,7 +961,7 @@ Charts := [].{
 				extra_specs,
 			)
 		} else {
-			Engine.state(
+			Signals.state(
 				initial_chart_size,
 				|sz| {
 					frame_sig = sz.signal().map(
@@ -973,9 +992,9 @@ Charts := [].{
 	## Props for [Charts.pie_chart].
 	PieChartProps(ctx) := {
 		slices : Signal(ctx, List(PieSlice)),
-		description : Ui.GraphicDescription(ctx),
-		width : Ui.Width ?? Fill,
-		height : Ui.SizeSpec ?? Fixed(260),
+		description : FluentLayout.GraphicDescription(ctx),
+		width : Look.Width ?? Fill,
+		height : Look.SizeSpec ?? Fixed(260),
 		pad_angle : F32 ?? 0.01,
 		behavior : ChartBehavior(ctx) ?? {},
 		extra_layers : List(ExtraLayer(ctx)) ?? [],
@@ -1007,9 +1026,9 @@ Charts := [].{
 		x_labels : Signal(ctx, List(Str)),
 		y_labels : Signal(ctx, List(Str)),
 		cells : Signal(ctx, List(List(F64))),
-		description : Ui.GraphicDescription(ctx),
-		width : Ui.Width ?? Fill,
-		height : Ui.SizeSpec ?? Fixed(280),
+		description : FluentLayout.GraphicDescription(ctx),
+		width : Look.Width ?? Fill,
+		height : Look.SizeSpec ?? Fixed(280),
 		ramp : HeatmapRamp ?? SequentialRamp,
 		show_cell_values : Bool ?? Bool.True,
 		behavior : ChartBehavior(ctx) ?? {},
@@ -1029,7 +1048,7 @@ Charts := [].{
 		if !needs_responsive_size(props.width, props.height) {
 			frame = make_frame(width_dip_hint(props.width, 520.0), height_dip_hint(props.height, 280.0))
 			build_heatmap_view(
-				Engine.const(frame),
+				Signals.const(frame),
 				NoHandler,
 				props.x_labels,
 				props.y_labels,
@@ -1043,7 +1062,7 @@ Charts := [].{
 				extra_specs,
 			)
 		} else {
-			Engine.state(
+			Signals.state(
 				initial_chart_size,
 				|sz| {
 					frame_sig = sz.signal().map(
@@ -1088,9 +1107,9 @@ Charts := [].{
 	## Props for [Charts.waterfall_chart].
 	WaterfallProps(ctx) := {
 		steps : Signal(ctx, List(WaterfallStep)),
-		description : Ui.GraphicDescription(ctx),
-		width : Ui.Width ?? Fill,
-		height : Ui.SizeSpec ?? Fixed(280),
+		description : FluentLayout.GraphicDescription(ctx),
+		width : Look.Width ?? Fill,
+		height : Look.SizeSpec ?? Fixed(280),
 		show_connectors : Bool ?? Bool.True,
 		show_value_labels : Bool ?? Bool.True,
 		y_title : Str ?? "",
@@ -1111,7 +1130,7 @@ Charts := [].{
 		if !needs_responsive_size(props.width, props.height) {
 			frame = make_frame(width_dip_hint(props.width, 640.0), height_dip_hint(props.height, 280.0))
 			build_waterfall_view(
-				Engine.const(frame),
+				Signals.const(frame),
 				NoHandler,
 				props.steps,
 				props.description,
@@ -1124,7 +1143,7 @@ Charts := [].{
 				extra_specs,
 			)
 		} else {
-			Engine.state(
+			Signals.state(
 				initial_chart_size,
 				|sz| {
 					frame_sig = sz.signal().map(
@@ -1216,9 +1235,9 @@ Charts := [].{
 	## Props for [Charts.box_plot].
 	BoxPlotProps(ctx) := {
 		groups : Signal(ctx, List(BoxGroup)),
-		description : Ui.GraphicDescription(ctx),
-		width : Ui.Width ?? Fill,
-		height : Ui.SizeSpec ?? Fixed(280),
+		description : FluentLayout.GraphicDescription(ctx),
+		width : Look.Width ?? Fill,
+		height : Look.SizeSpec ?? Fixed(280),
 		show_outliers : Bool ?? Bool.True,
 		y_title : Str ?? "",
 		behavior : ChartBehavior(ctx) ?? {},
@@ -1238,7 +1257,7 @@ Charts := [].{
 		if !needs_responsive_size(props.width, props.height) {
 			frame = make_frame(width_dip_hint(props.width, 640.0), height_dip_hint(props.height, 280.0))
 			build_box_plot_view(
-				Engine.const(frame),
+				Signals.const(frame),
 				NoHandler,
 				props.groups,
 				props.description,
@@ -1250,7 +1269,7 @@ Charts := [].{
 				extra_specs,
 			)
 		} else {
-			Engine.state(
+			Signals.state(
 				initial_chart_size,
 				|sz| {
 					frame_sig = sz.signal().map(
@@ -1303,9 +1322,9 @@ Charts := [].{
 	GanttProps(ctx) := {
 		tasks : Signal(ctx, List(GanttTask)),
 		dependencies : List(GanttDependency) ?? [],
-		description : Ui.GraphicDescription(ctx),
-		width : Ui.Width ?? Fill,
-		height : Ui.SizeSpec ?? Fixed(280),
+		description : FluentLayout.GraphicDescription(ctx),
+		width : Look.Width ?? Fill,
+		height : Look.SizeSpec ?? Fixed(280),
 		behavior : ChartBehavior(ctx) ?? {},
 		extra_layers : List(ExtraLayer(ctx)) ?? [],
 	}
@@ -1323,7 +1342,7 @@ Charts := [].{
 		if !needs_responsive_size(props.width, props.height) {
 			frame = make_frame(width_dip_hint(props.width, 640.0), height_dip_hint(props.height, 280.0))
 			build_gantt_view(
-				Engine.const(frame),
+				Signals.const(frame),
 				NoHandler,
 				props.tasks,
 				props.dependencies,
@@ -1334,7 +1353,7 @@ Charts := [].{
 				extra_specs,
 			)
 		} else {
-			Engine.state(
+			Signals.state(
 				initial_chart_size,
 				|sz| {
 					frame_sig = sz.signal().map(
@@ -1389,14 +1408,14 @@ Charts := [].{
 		render_item = |item_entry| {
 			item_sig = item_entry.item()
 			vis_sig = props.visibility.lift_row()
-			is_vis = { item: item_sig, vis: vis_sig }.Engine.Signal.map(
+			is_vis = { item: item_sig, vis: vis_sig }.Signals.Signal.map(
 				|{ item, vis }| vis.is_visible(item.key),
 			)
 			on_click = props.on_toggle.lift_row().from_payload_by(item_sig, |item, _| item.key)
 			swatch = Primitive.box(
 				{
-					layout: Engine.const(Primitive.Layout.{ w: Px(10.0), h: Px(10.0) }),
-					paint: { item: item_sig, vis: is_vis }.Engine.Signal.map(
+					layout: Signals.const(Primitive.Layout.{ w: Px(10.0), h: Px(10.0) }),
+					paint: { item: item_sig, vis: is_vis }.Signals.Signal.map(
 						|{ item, vis }| Primitive.Paint.{
 							fill_token: item.token,
 							radius: if (item.marker == CircleMarker) 5.0 else 2.0,
@@ -1419,9 +1438,9 @@ Charts := [].{
 			)
 			Primitive.box(
 				{
-					layout: Engine.const(Primitive.Layout.{ dir: Row, align: Center, gap: 6.0, pad: Primitive.edges_xy(8.0, 4.0) }),
-					paint: Engine.const(Primitive.Paint.{ radius: 4.0, cursor: Pointer, hover_fill: "@subtle.secondary" }),
-					a11y: { item: item_sig, vis: is_vis }.Engine.Signal.map(
+					layout: Signals.const(Primitive.Layout.{ dir: Row, align: Center, gap: 6.0, pad: Primitive.edges_xy(8.0, 4.0) }),
+					paint: Signals.const(Primitive.Paint.{ radius: 4.0, cursor: Pointer, hover_fill: "@subtle.secondary" }),
+					a11y: { item: item_sig, vis: is_vis }.Signals.Signal.map(
 						|{ item, vis }| Primitive.A11y.{
 							role: Role(Button),
 							name: item.label,
@@ -1429,26 +1448,26 @@ Charts := [].{
 						},
 					),
 					input: {
-						focusable: Engine.const(Bool.True),
+						focusable: Signals.const(Bool.True),
 						on_click: OnClick(on_click),
 					},
 				},
 				[swatch, label],
 			)
 		}
-		each_items = Engine.each(props.items.map(|items| Engine.Rows.distinct(items, |item| item.key)), render_item)
+		each_items = Signals.each(props.items.map(|items| Signals.Rows.distinct(items, |item| item.key)), render_item)
 		match props.orientation {
-			HorizontalWrap => Ui.wrap({ spacing_x: 6, spacing_y: 4 }, [each_items])
-			VerticalList => Ui.vstack({ spacing: 4 }, [each_items])
+			HorizontalWrap => SignalsUi.wrap({ spacing_x: 6, spacing_y: 4 }, [each_items])
+			VerticalList => SignalsUi.vstack({ spacing: 4 }, [each_items])
 		}
 	}
 
 	## Props for [Charts.chart_card].
 	ChartCardProps(ctx) := {
 		title : Signal(ctx, Str),
-		subtitle : Signal(ctx, Str) ?? Engine.const(""),
+		subtitle : Signal(ctx, Str) ?? Signals.const(""),
 		canvas_reference : Str ?? "",
-		can_reset_zoom : Signal(ctx, Bool) ?? Engine.const(Bool.False),
+		can_reset_zoom : Signal(ctx, Bool) ?? Signals.const(Bool.False),
 		on_reset_zoom : [NoHandler, Handle(HandlerOf(ctx, {}))] ?? NoHandler,
 		on_export_svg : [NoHandler, Handle(HandlerOf(ctx, {}))] ?? NoHandler,
 		data_table : [NoDataTable, DataTable(Canvas.DataTableProps(ctx))] ?? NoDataTable,
@@ -1465,10 +1484,10 @@ Charts := [].{
 			NoHandler => {}
 			Handle(handler) => {
 				$actions = $actions.append(
-					Ui.button(
-						Engine.const("Reset zoom"),
+					SignalsUi.button(
+						Signals.const("Reset zoom"),
 						{
-							on_press: handler.from_payload_by(Engine.const({}), |_, _| {}),
+							on_press: handler.from_payload_by(Signals.const({}), |_, _| {}),
 							enabled: props.can_reset_zoom,
 							emphasis: Subtle,
 						},
@@ -1478,11 +1497,11 @@ Charts := [].{
 		}
 		if !props.canvas_reference.is_empty() {
 			$actions = $actions.append(
-				Engine.state(
+				Signals.state(
 					{},
 					|local|
 						Canvas.copy_button(
-							Engine.const("Copy PNG"),
+							Signals.const("Copy PNG"),
 							{
 								reference: props.canvas_reference,
 								on_result: local.set_value(|_, _| {}),
@@ -1496,10 +1515,10 @@ Charts := [].{
 			NoHandler => {}
 			Handle(handler) => {
 				$actions = $actions.append(
-					Ui.button(
-						Engine.const("Export SVG"),
+					SignalsUi.button(
+						Signals.const("Export SVG"),
 						{
-							on_press: handler.from_payload_by(Engine.const({}), |_, _| {}),
+							on_press: handler.from_payload_by(Signals.const({}), |_, _| {}),
 							emphasis: Subtle,
 						},
 					),
@@ -1507,71 +1526,71 @@ Charts := [].{
 			}
 		}
 		has_subtitle = props.subtitle.map(|s| !s.is_empty())
-		titles = Ui.vstack(
+		titles = SignalsUi.vstack(
 			{ spacing: 2 },
 			[
-				Ui.text_with(props.title, { style: Subtitle }),
-				Engine.when(
+				SignalsUi.text_with(props.title, { style: Subtitle }),
+				Signals.when(
 					has_subtitle,
-					|| Ui.text_with(props.subtitle, { style: Caption, tone: SecondaryText }),
-					|| Ui.empty(),
+					|| SignalsUi.text_with(props.subtitle, { style: Caption, tone: SecondaryText }),
+					|| SignalsUi.empty(),
 				),
 			],
 		)
-		header = Ui.hstack(
+		header = SignalsUi.hstack(
 			{ spacing: 8, align: Center, justify: SpaceBetween },
-			[titles, Ui.hstack({ spacing: 4, align: Center }, $actions)],
+			[titles, SignalsUi.hstack({ spacing: 4, align: Center }, $actions)],
 		)
 		legend_elem = match props.legend {
-			NoLegend => Ui.empty()
+			NoLegend => SignalsUi.empty()
 			Legend(el) => el
 		}
 		table_section = match props.data_table {
-			NoDataTable => Ui.empty()
+			NoDataTable => SignalsUi.empty()
 			DataTable(dt_props) =>
-				Engine.state(
+				Signals.state(
 					Bool.False,
 					|show_table| {
 						open_sig = show_table.signal()
 						toggle = show_table.set_value(|cur, _| !cur)
 						lifted_dt = lift_data_table_props(dt_props)
-						Ui.vstack(
+						SignalsUi.vstack(
 							{ spacing: 8, align: Stretch },
 							[
-								Ui.hstack(
+								SignalsUi.hstack(
 									{ spacing: 4, align: Center },
 									[
-										Ui.button(
+										SignalsUi.button(
 											open_sig.map(|open| if (open) "Hide data table" else "Show data table"),
 											{ on_press: toggle, emphasis: Subtle },
 										),
 									],
 								),
-								Engine.when(
+								Signals.when(
 									open_sig,
 									|| Canvas.data_table(lifted_dt),
-									|| Ui.empty(),
+									|| SignalsUi.empty(),
 								),
 							],
 						)
 					},
 				)
 		}
-		Ui.panel(
-			{ surface: Elevated, border: Subtle, padding: 16, width: Fill, radius: 8 },
-			Ui.vstack({ spacing: 12, align: Stretch }, [header, chart_elem, legend_elem, table_section]),
+		SignalsUi.panel(
+			{ surface: Elevated, border: Subtle, padding: Uniform(16), width: Fill, radius: 8 },
+			SignalsUi.vstack({ spacing: 12, align: Stretch }, [header, chart_elem, legend_elem, table_section]),
 		)
 	}
 
 	## Props for [Charts.custom_plot].
 	CustomPlotProps(ctx) := {
-		picks : Signal(ctx, List(LayerPicks)) ?? Engine.const([]),
-		description : Ui.GraphicDescription(ctx),
-		width : Ui.Width ?? Fill,
-		height : Ui.SizeSpec ?? Fixed(280),
+		picks : Signal(ctx, List(LayerPicks)) ?? Signals.const([]),
+		description : FluentLayout.GraphicDescription(ctx),
+		width : Look.Width ?? Fill,
+		height : Look.SizeSpec ?? Fixed(280),
 		margins : ChartCore.Margins ?? {},
-		x_ticks : Signal(ctx, List(ChartCore.Tick)) ?? Engine.const([]),
-		y_ticks : Signal(ctx, List(ChartCore.Tick)) ?? Engine.const([]),
+		x_ticks : Signal(ctx, List(ChartCore.Tick)) ?? Signals.const([]),
+		y_ticks : Signal(ctx, List(ChartCore.Tick)) ?? Signals.const([]),
 		x_title : Str ?? "",
 		y_title : Str ?? "",
 		show_axes : Bool ?? Bool.True,
@@ -1809,7 +1828,7 @@ Charts := [].{
 # ---------------------------------------------------------------------------
 # Internal helpers & chart geometry computations
 
-lift_data_table_props : Canvas.DataTableProps(ctx) -> Canvas.DataTableProps(Engine.In(ctx, Bool))
+lift_data_table_props : Canvas.DataTableProps(ctx) -> Canvas.DataTableProps(Signals.In(ctx, Bool))
 lift_data_table_props = |props| Canvas.DataTableProps.{
 	label: props.label.lift(),
 	columns: props.columns.map(
@@ -1863,20 +1882,20 @@ lift_data_table_props = |props| Canvas.DataTableProps.{
 	label_visibility: props.label_visibility,
 }
 
-width_dip_hint : Ui.Width, F32 -> F32
+width_dip_hint : Look.Width, F32 -> F32
 width_dip_hint = |w, fallback| match w {
 	Fixed(px) => px.max(24).to_f32()
 	Fill => fallback
 }
 
-height_dip_hint : Ui.SizeSpec, F32 -> F32
+height_dip_hint : Look.SizeSpec, F32 -> F32
 height_dip_hint = |h, fallback| match h {
 	Fixed(px) => px.max(24).to_f32()
 	Natural => fallback
 	Fill => fallback
 }
 
-needs_responsive_size : Ui.Width, Ui.SizeSpec -> Bool
+needs_responsive_size : Look.Width, Look.SizeSpec -> Bool
 needs_responsive_size = |w, h| w == Fill or h == Fill
 
 initial_chart_size : Canvas.Size
@@ -1890,7 +1909,7 @@ update_chart_size = |cur, next|
 		next
 	}
 
-resolve_chart_dims : Ui.Width, Ui.SizeSpec, F32, F32, Canvas.Size -> { width : F32, height : F32 }
+resolve_chart_dims : Look.Width, Look.SizeSpec, F32, F32, Canvas.Size -> { width : F32, height : F32 }
 resolve_chart_dims = |width_spec, height_spec, default_w, default_h, measured| {
 	w_dip = match width_spec {
 		Fixed(px) => px.max(24).to_f32()
@@ -1944,22 +1963,22 @@ ExtraLayerSpec(ctx) : { slot : [BelowData, AboveData, ScreenOverlay], spec : Pri
 compile_extra_layer : Charts.ExtraLayer(ctx) -> ExtraLayerSpec(ctx)
 compile_extra_layer = |e| { slot: e.slot, spec: Primitive.layer_spec(e.layer) }
 
-lift_extra_layer : ExtraLayerSpec(ctx) -> ExtraLayerSpec(Engine.In(ctx, s))
+lift_extra_layer : ExtraLayerSpec(ctx) -> ExtraLayerSpec(Signals.In(ctx, s))
 lift_extra_layer = |e| { slot: e.slot, spec: Primitive.lift_layer(e.spec) }
 
-lift_description : Ui.GraphicDescription(ctx) -> Ui.GraphicDescription(Engine.In(ctx, s))
+lift_description : FluentLayout.GraphicDescription(ctx) -> FluentLayout.GraphicDescription(Signals.In(ctx, s))
 lift_description = |desc| match desc {
 	Decorative => Decorative
 	Described(d) => Described({ label: d.label.lift(), details: d.details.lift() })
 }
 
-lift_center_kpi : Charts.CenterKpi(ctx) -> Charts.CenterKpi(Engine.In(ctx, s))
+lift_center_kpi : Charts.CenterKpi(ctx) -> Charts.CenterKpi(Signals.In(ctx, s))
 lift_center_kpi = |kpi| match kpi {
 	NoCenter => NoCenter
 	CenterKpi({ value, caption }) => CenterKpi({ value: value.lift(), caption: caption.lift() })
 }
 
-lift_behavior : Charts.ChartBehavior(ctx) -> Charts.ChartBehavior(Engine.In(ctx, s))
+lift_behavior : Charts.ChartBehavior(ctx) -> Charts.ChartBehavior(Signals.In(ctx, s))
 lift_behavior = |b| {
 	tooltip: b.tooltip,
 	zoom: b.zoom,
@@ -1990,10 +2009,10 @@ lift_behavior = |b| {
 fallback_scale : () -> ChartCore.Scale
 fallback_scale = || ChartCore.Scale.build(LinearScale({ min: 0.0, max: 1.0 }), (0.0, 100.0)) ?? crash "invariant: fallback scale"
 
-mount_chart_canvas : ChartCore.PlotFrame, Ui.Width, Ui.SizeSpec, Ui.GraphicDescription(ctx), Charts.ChartBehavior(ctx), List(Canvas.Layer(ctx)), List(Canvas.Layer(ctx)), List(Charts.ExtraLayer(ctx)), Signal(ctx, List(ChartPicks.Layer)) -> Elem(ctx)
+mount_chart_canvas : ChartCore.PlotFrame, Look.Width, Look.SizeSpec, FluentLayout.GraphicDescription(ctx), Charts.ChartBehavior(ctx), List(Canvas.Layer(ctx)), List(Canvas.Layer(ctx)), List(Charts.ExtraLayer(ctx)), Signal(ctx, List(ChartPicks.Layer)) -> Elem(ctx)
 mount_chart_canvas = |frame, width, height, description, behavior, data_layers, screen_layers, extra_layers, picks|
 	mount_chart_canvas_s(
-		Engine.const(frame),
+		Signals.const(frame),
 		NoHandler,
 		width,
 		height,
@@ -2005,12 +2024,12 @@ mount_chart_canvas = |frame, width, height, description, behavior, data_layers, 
 		|| picks,
 	)
 
-mount_chart_canvas_s : Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Ui.Width, Ui.SizeSpec, Ui.GraphicDescription(ctx), Charts.ChartBehavior(ctx), List(Canvas.Layer(ctx)), List(Canvas.Layer(ctx)), List(ExtraLayerSpec(ctx)), (() -> Signal(ctx, List(ChartPicks.Layer))) -> Elem(ctx)
+mount_chart_canvas_s : Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Look.Width, Look.SizeSpec, FluentLayout.GraphicDescription(ctx), Charts.ChartBehavior(ctx), List(Canvas.Layer(ctx)), List(Canvas.Layer(ctx)), List(ExtraLayerSpec(ctx)), (() -> Signal(ctx, List(ChartPicks.Layer))) -> Elem(ctx)
 mount_chart_canvas_s = |frame_sig, on_size, width, height, description, behavior, data_layers, screen_layers, extra_specs, picks| {
 	# Signal.map evaluates static inputs immediately. Skip both the semantic
 	# projection and the ID index when no handler is installed.
 	index = match behavior.on_select_mark {
-		NoHandler => Engine.const(Dict.empty())
+		NoHandler => Signals.const(Dict.empty())
 		Handle(_) => picks().map2(behavior.revision, ChartPicks.build)
 	}
 	installed = match behavior.on_select_mark {
@@ -2029,7 +2048,7 @@ mount_chart_canvas_s = |frame_sig, on_size, width, height, description, behavior
 	overlay = extra_specs.keep_if(|e| e.slot == ScreenOverlay).map(|e| e.spec)
 	crosshair_specs = match behavior.crosshair {
 		LocalCrosshair => []
-		SharedCrosshair({ value, .. }) => ChartCore.crosshair_layers_s(frame_sig, value, Engine.const([])).map(Primitive.layer_spec)
+		SharedCrosshair({ value, .. }) => ChartCore.crosshair_layers_s(frame_sig, value, Signals.const([])).map(Primitive.layer_spec)
 	}
 	all_specs =
 		below
@@ -2072,7 +2091,7 @@ mount_chart_canvas_s = |frame_sig, on_size, width, height, description, behavior
 				ShiftBrushXY => (DragPan, ShiftBrush(BrushXY))
 			}
 			(vp_sig, on_vp) = match behavior.viewport {
-				UncontrolledViewport => (Engine.const(Canvas.viewport_rest), NoHandler)
+				UncontrolledViewport => (Signals.const(Canvas.viewport_rest), NoHandler)
 				ControlledViewport({ value, on_change }) => (
 					value,
 					Handle(
@@ -2091,7 +2110,7 @@ mount_chart_canvas_s = |frame_sig, on_size, width, height, description, behavior
 				Handle(h) =>
 					Handle(
 						h.from_payload_by(
-							Engine.const({}),
+							Signals.const({}),
 							|_, res| match res {
 								Ok(ev) => ChartCore.BrushRange.{
 									axis: ev.axis,
@@ -2146,27 +2165,27 @@ mount_chart_canvas_s = |frame_sig, on_size, width, height, description, behavior
 					ActiveCrosshair(_) => Bool.True
 				},
 			)
-			anchor_sig = { f: frame_sig, st: value }.Engine.Signal.map(
+			anchor_sig = { f: frame_sig, st: value }.Signals.Signal.map(
 				|{ f, st }| match ChartCore.crosshair_anchor(f, st) {
 					NoAnchor => FluentOverlays.AnchorRect.{ x: f.plot.x, y: f.plot.y }
 					Anchor(r) => r
 				},
 			)
-			readout_sig = { st: value, loc: behavior.locale }.Engine.Signal.map(
+			readout_sig = { st: value, loc: behavior.locale }.Signals.Signal.map(
 				|{ st, loc }| match st {
 					NoCrosshair => ""
 					ActiveCrosshair(pt) =>
 						"${Format.number(pt.snapped_x, { locale: loc })} · ${Format.number(pt.y_world, { locale: loc })}"
 				},
 			)
-			tooltip_elem = Ui.anchored_tooltip(
+			tooltip_elem = FluentOverlays.hosted_anchored_tooltip(
 				{
 					open: open_sig,
 					anchor: anchor_sig,
 					placement: Top,
 					gap_dip: 8,
 				},
-				Ui.text_with(readout_sig, { style: Caption, numerals: Tabular }),
+				SignalsUi.text_with(readout_sig, { style: Caption, numerals: Tabular }),
 			)
 			Primitive.static_box({ layout: { dir: Stack, w: Pct(100.0) } }, [canvas_elem, tooltip_elem])
 		}
@@ -2175,13 +2194,13 @@ mount_chart_canvas_s = |frame_sig, on_size, width, height, description, behavior
 }
 
 build_line_chart_view :
-	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Charts.LineSeries)), Signal(ctx, ChartCore.SeriesVisibility), Ui.GraphicDescription(ctx), Ui.Width, Ui.SizeSpec, [NumericX, TimeX], [LinearY, LogY], Str, Str, ChartCore.CurveKind, Charts.DecimatePolicy, List(Charts.ReferenceLine), List(Charts.ReferenceBand), Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
+	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Charts.LineSeries)), Signal(ctx, ChartCore.SeriesVisibility), FluentLayout.GraphicDescription(ctx), Look.Width, Look.SizeSpec, [NumericX, TimeX], [LinearY, LogY], Str, Str, ChartCore.CurveKind, Charts.DecimatePolicy, List(Charts.ReferenceLine), List(Charts.ReferenceBand), Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
 build_line_chart_view = |frame_sig, on_size, series_sig, visibility, description, width, height, x_scale, y_scale, x_title, y_title, curve, decimate, reference_lines, reference_bands, behavior, extra_specs| {
 	enabled = match behavior.on_select_mark {
 		NoHandler => Bool.False
 		Handle(_) => Bool.True
 	}
-	state = { list: series_sig, vis: visibility, frame: frame_sig }.Engine.Signal.map(
+	state = { list: series_sig, vis: visibility, frame: frame_sig }.Signals.Signal.map(
 		|{ list, vis, frame }| compute_line_chart(list, vis, frame, x_scale, y_scale, curve, decimate, reference_lines, reference_bands, enabled),
 	)
 	x_axes = ChartCore.PlotFrame.axis_layers_s(
@@ -2221,7 +2240,7 @@ build_line_chart_view = |frame_sig, on_size, series_sig, visibility, description
 					runs: state.map(|s| s.ref_runs),
 				}),
 				stroke: PerMark(state.map(|s| s.ref_strokes)),
-				stroke_width: Same(Engine.const(1.0)),
+				stroke_width: Same(Signals.const(1.0)),
 				dash: [4.0, 3.0],
 				clip: Clip(clip_sig),
 			},
@@ -2232,7 +2251,7 @@ build_line_chart_view = |frame_sig, on_size, series_sig, visibility, description
 			key: "line-series",
 			kind: Shapes(state.map(|s| s.lines_geom)),
 			stroke: PerMark(state.map(|s| s.line_strokes)),
-			stroke_width: Same(Engine.const(2.0)),
+			stroke_width: Same(Signals.const(2.0)),
 			cap: Round,
 			join: Round,
 			dash_palette: [[], [6.0, 3.0], [2.0, 2.0], [8.0, 3.0, 2.0, 3.0]],
@@ -2250,15 +2269,15 @@ build_line_chart_view = |frame_sig, on_size, series_sig, visibility, description
 		Primitive.LayerProps.{
 			key: "line-markers",
 			kind: Symbols({
-				symbol: Engine.const(InlineGeometry(Geometry.unit_circle)),
+				symbol: Signals.const(InlineGeometry(Geometry.unit_circle)),
 				x: state.map(|s| s.dot_x),
 				y: state.map(|s| s.dot_y),
-				size: Same(Engine.const(5.5)),
+				size: Same(Signals.const(5.5)),
 				size_space: Screen,
 			}),
 			fill: PerMark(state.map(|s| s.dot_fills)),
-			stroke: Same(Engine.const(Token("@card.default"))),
-			stroke_width: Same(Engine.const(1.5)),
+			stroke: Same(Signals.const(Token("@card.default"))),
+			stroke_width: Same(Signals.const(1.5)),
 			clip: Clip(clip_sig),
 			pick: PickBounds,
 		},
@@ -2267,9 +2286,9 @@ build_line_chart_view = |frame_sig, on_size, series_sig, visibility, description
 }
 
 build_area_chart_view :
-	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Charts.LineSeries)), Signal(ctx, ChartCore.SeriesVisibility), Ui.GraphicDescription(ctx), Ui.Width, Ui.SizeSpec, [NumericX, TimeX], Charts.AreaStack, Bool, ChartCore.CurveKind, Str, Str, Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
+	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Charts.LineSeries)), Signal(ctx, ChartCore.SeriesVisibility), FluentLayout.GraphicDescription(ctx), Look.Width, Look.SizeSpec, [NumericX, TimeX], Charts.AreaStack, Bool, ChartCore.CurveKind, Str, Str, Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
 build_area_chart_view = |frame_sig, on_size, series_sig, visibility, description, width, height, x_scale, stack, gradient_fill, curve, x_title, y_title, behavior, extra_specs| {
-	state = { list: series_sig, vis: visibility, frame: frame_sig }.Engine.Signal.map(
+	state = { list: series_sig, vis: visibility, frame: frame_sig }.Signals.Signal.map(
 		|{ list, vis, frame }| compute_area_chart(list, vis, frame, x_scale, stack, curve, gradient_fill),
 	)
 	x_axes = ChartCore.PlotFrame.axis_layers_s(
@@ -2300,7 +2319,7 @@ build_area_chart_view = |frame_sig, on_size, series_sig, visibility, description
 			key: "area-strokes",
 			kind: Shapes(state.map(|s| s.line_geom)),
 			stroke: PerMark(state.map(|s| s.line_strokes)),
-			stroke_width: Same(Engine.const(2.0)),
+			stroke_width: Same(Signals.const(2.0)),
 			cap: Round,
 			join: Round,
 			clip: Clip(clip_sig),
@@ -2310,9 +2329,9 @@ build_area_chart_view = |frame_sig, on_size, series_sig, visibility, description
 }
 
 build_bar_chart_view :
-	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Str)), Signal(ctx, List(Str)), [NoHighlight, Highlight(Signal(ctx, Viz.Pick))], Signal(ctx, List(Charts.BarSeries)), Signal(ctx, ChartCore.SeriesVisibility), Ui.GraphicDescription(ctx), Ui.Width, Ui.SizeSpec, Charts.BarOrientation, Charts.BarLayout, F32, Bool, Str, Str, Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
+	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Str)), Signal(ctx, List(Str)), [NoHighlight, Highlight(Signal(ctx, Viz.Pick))], Signal(ctx, List(Charts.BarSeries)), Signal(ctx, ChartCore.SeriesVisibility), FluentLayout.GraphicDescription(ctx), Look.Width, Look.SizeSpec, Charts.BarOrientation, Charts.BarLayout, F32, Bool, Str, Str, Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
 build_bar_chart_view = |frame_sig, on_size, categories, category_keys, highlight, series_sig, visibility, description, width, height, orientation, layout, corner_radius, show_value_labels, x_title, y_title, behavior, extra_specs| {
-	state = { cats: categories, keys: category_keys, list: series_sig, vis: visibility, frame: frame_sig }.Engine.Signal.map(
+	state = { cats: categories, keys: category_keys, list: series_sig, vis: visibility, frame: frame_sig }.Signals.Signal.map(
 		|{ cats, keys, list, vis, frame }| compute_bar_chart(cats, if (keys.is_empty()) cats else keys, list, vis, frame, orientation, layout) ?? empty_bar_chart,
 	)
 	x_axes = ChartCore.PlotFrame.axis_layers_s(
@@ -2327,15 +2346,15 @@ build_bar_chart_view = |frame_sig, on_size, categories, category_keys, highlight
 	)
 	clip_sig = frame_sig.map(ChartCore.PlotFrame.clip)
 	picks = match (highlight, behavior.on_select_mark) {
-		(NoHighlight, NoHandler) => Engine.const([])
-		_ => { has_data: state.map(|s| !s.x.is_empty()), categories, category_keys, list: series_sig, vis: visibility }.Engine.Signal.map(|v| if (v.has_data) bar_picks(v.categories, v.category_keys, v.list, v.vis) else [])
+		(NoHighlight, NoHandler) => Signals.const([])
+		_ => { has_data: state.map(|s| !s.x.is_empty()), categories, category_keys, list: series_sig, vis: visibility }.Signals.Signal.map(|v| if (v.has_data) bar_picks(v.categories, v.category_keys, v.list, v.vis) else [])
 	}
 	var $data_layers = [
 		Primitive.LayerProps.{
 			key: "bar-rects",
 			stroke: match highlight {
 				NoHighlight => Default
-				Highlight(_) => Same(Engine.const(Token("@viz.title")))
+				Highlight(_) => Same(Signals.const(Token("@viz.title")))
 			},
 			stroke_width: match highlight {
 				NoHighlight => Default
@@ -2363,7 +2382,7 @@ build_bar_chart_view = |frame_sig, on_size, categories, category_keys, highlight
 			}),
 			fill: PerMark(state.map(|s| s.fills)),
 			rect_radius: corner_radius,
-			hover: Hover(Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
+			hover: Hover(Signals.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
 			clip: Clip(clip_sig),
 			pick: PickFill,
 			a11y: Labelled({
@@ -2381,11 +2400,11 @@ build_bar_chart_view = |frame_sig, on_size, categories, category_keys, highlight
 					x: state.map(|s| s.lbl_x),
 					y: state.map(|s| s.lbl_y),
 					text: state.map(|s| s.lbl_text),
-					font_size: Same(Engine.const(10.5)),
+					font_size: Same(Signals.const(10.5)),
 					numerals: Tabular,
 					anchor: if (orientation == VerticalBars) Bottom else Left,
 				}),
-				fill: Same(Engine.const(Token("@viz.title"))),
+				fill: Same(Signals.const(Token("@viz.title"))),
 				clip: Clip(clip_sig),
 			},
 		)
@@ -2394,9 +2413,9 @@ build_bar_chart_view = |frame_sig, on_size, categories, category_keys, highlight
 }
 
 build_histogram_view :
-	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(F64)), Ui.GraphicDescription(ctx), Ui.Width, Ui.SizeSpec, ChartCore.BinProps, Charts.HistogramMetric, Str, Bool, Str, Str, Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
+	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(F64)), FluentLayout.GraphicDescription(ctx), Look.Width, Look.SizeSpec, ChartCore.BinProps, Charts.HistogramMetric, Str, Bool, Str, Str, Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
 build_histogram_view = |frame_sig, on_size, values_sig, description, width, height, binning, metric, color_token, show_mean_line, x_title, y_title, behavior, extra_specs| {
-	state = { vals: values_sig, frame: frame_sig }.Engine.Signal.map(
+	state = { vals: values_sig, frame: frame_sig }.Signals.Signal.map(
 		|{ vals, frame }| compute_histogram_chart(vals, binning, metric, frame),
 	)
 	x_axes = ChartCore.PlotFrame.axis_layers_s(
@@ -2419,9 +2438,9 @@ build_histogram_view = |frame_sig, on_size, values_sig, description, width, heig
 				w: PerMark(state.map(|s| s.w)),
 				h: PerMark(state.map(|s| s.h)),
 			}),
-			fill: Same(Engine.const(Token(color_token))),
+			fill: Same(Signals.const(Token(color_token))),
 			rect_radius: 1.5,
-			hover: Hover(Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
+			hover: Hover(Signals.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
 			clip: Clip(clip_sig),
 			pick: PickFill,
 			a11y: Labelled({
@@ -2440,8 +2459,8 @@ build_histogram_view = |frame_sig, on_size, values_sig, description, width, heig
 					y: state.map(|s| s.mean_y),
 					runs: state.map(|s| s.mean_runs),
 				}),
-				stroke: Same(Engine.const(Token("@viz.6"))),
-				stroke_width: Same(Engine.const(1.5)),
+				stroke: Same(Signals.const(Token("@viz.6"))),
+				stroke_width: Same(Signals.const(1.5)),
 				dash: [5.0, 3.0],
 				clip: Clip(clip_sig),
 			},
@@ -2476,9 +2495,9 @@ build_histogram_view = |frame_sig, on_size, values_sig, description, width, heig
 }
 
 build_donut_chart_view :
-	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Charts.PieSlice)), Ui.GraphicDescription(ctx), Ui.Width, Ui.SizeSpec, F32, F32, F32, Charts.CenterKpi(ctx), Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
+	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Charts.PieSlice)), FluentLayout.GraphicDescription(ctx), Look.Width, Look.SizeSpec, F32, F32, F32, Charts.CenterKpi(ctx), Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
 build_donut_chart_view = |frame_sig, on_size, slices_sig, description, width, height, inner_ratio, pad_angle, corner_radius, center_kpi, behavior, extra_specs| {
-	state = { sl: slices_sig, frame: frame_sig }.Engine.Signal.map(
+	state = { sl: slices_sig, frame: frame_sig }.Signals.Signal.map(
 		|{ sl, frame }| {
 			cx = frame.width * 0.5
 			cy = frame.height * 0.5
@@ -2492,7 +2511,7 @@ build_donut_chart_view = |frame_sig, on_size, slices_sig, description, width, he
 			key: "donut-slices",
 			kind: Shapes(state.map(|s| s.geom)),
 			fill: PerMark(state.map(|s| s.fills)),
-			hover: Hover(Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
+			hover: Hover(Signals.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
 			pick: PickFill,
 			a11y: Labelled({
 				name: "Slices",
@@ -2511,13 +2530,13 @@ build_donut_chart_view = |frame_sig, on_size, slices_sig, description, width, he
 					x: frame_sig.map(|f| [f.width * 0.5]),
 					y: frame_sig.map(|f| [f.height * 0.5 - 7.0]),
 					text: value.map(|v| [v]),
-					font_size: Same(Engine.const(20.0)),
+					font_size: Same(Signals.const(20.0)),
 					font_weight: 600,
 					numerals: Tabular,
 					anchor: Center,
 					collide: NoCollide,
 				}),
-				fill: Same(Engine.const(Token("@viz.title"))),
+				fill: Same(Signals.const(Token("@viz.title"))),
 				space: ScreenSpace,
 			},
 			Primitive.LayerProps.{
@@ -2526,11 +2545,11 @@ build_donut_chart_view = |frame_sig, on_size, slices_sig, description, width, he
 					x: frame_sig.map(|f| [f.width * 0.5]),
 					y: frame_sig.map(|f| [f.height * 0.5 + 12.0]),
 					text: caption.map(|c| [c]),
-					font_size: Same(Engine.const(11.0)),
+					font_size: Same(Signals.const(11.0)),
 					anchor: Center,
 					collide: NoCollide,
 				}),
-				fill: Same(Engine.const(Token("@viz.label"))),
+				fill: Same(Signals.const(Token("@viz.label"))),
 				space: ScreenSpace,
 			},
 		]
@@ -2539,9 +2558,9 @@ build_donut_chart_view = |frame_sig, on_size, slices_sig, description, width, he
 }
 
 build_heatmap_view :
-	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Str)), Signal(ctx, List(Str)), Signal(ctx, List(List(F64))), Ui.GraphicDescription(ctx), Ui.Width, Ui.SizeSpec, Charts.HeatmapRamp, Bool, Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
+	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Str)), Signal(ctx, List(Str)), Signal(ctx, List(List(F64))), FluentLayout.GraphicDescription(ctx), Look.Width, Look.SizeSpec, Charts.HeatmapRamp, Bool, Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
 build_heatmap_view = |frame_sig, on_size, x_labels, y_labels, cells, description, width, height, ramp, show_cell_values, behavior, extra_specs| {
-	state = { xs: x_labels, ys: y_labels, grid: cells, frame: frame_sig }.Engine.Signal.map(
+	state = { xs: x_labels, ys: y_labels, grid: cells, frame: frame_sig }.Signals.Signal.map(
 		|{ xs, ys, grid, frame }| compute_heatmap(xs, ys, grid, frame, ramp),
 	)
 	x_axes = ChartCore.PlotFrame.axis_layers_s(
@@ -2566,7 +2585,7 @@ build_heatmap_view = |frame_sig, on_size, x_labels, y_labels, cells, description
 			}),
 			fill: PerMark(state.map(|s| s.fills)),
 			rect_radius: 2.0,
-			hover: Hover(Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
+			hover: Hover(Signals.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
 			clip: Clip(clip_sig),
 			pick: PickFill,
 			a11y: Labelled({
@@ -2584,12 +2603,12 @@ build_heatmap_view = |frame_sig, on_size, x_labels, y_labels, cells, description
 					x: state.map(|s| s.lbl_x),
 					y: state.map(|s| s.lbl_y),
 					text: state.map(|s| s.lbl_text),
-					font_size: Same(Engine.const(10.5)),
+					font_size: Same(Signals.const(10.5)),
 					numerals: Tabular,
 					anchor: Center,
 					collide: NoCollide,
 				}),
-				fill: Same(Engine.const(Token("@viz.title"))),
+				fill: Same(Signals.const(Token("@viz.title"))),
 				clip: Clip(clip_sig),
 			},
 		)
@@ -2598,9 +2617,9 @@ build_heatmap_view = |frame_sig, on_size, x_labels, y_labels, cells, description
 }
 
 build_waterfall_view :
-	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Charts.WaterfallStep)), Ui.GraphicDescription(ctx), Ui.Width, Ui.SizeSpec, Bool, Bool, Str, Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
+	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Charts.WaterfallStep)), FluentLayout.GraphicDescription(ctx), Look.Width, Look.SizeSpec, Bool, Bool, Str, Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
 build_waterfall_view = |frame_sig, on_size, steps_sig, description, width, height, show_connectors, show_value_labels, y_title, behavior, extra_specs| {
-	state = { st: steps_sig, frame: frame_sig }.Engine.Signal.map(
+	state = { st: steps_sig, frame: frame_sig }.Signals.Signal.map(
 		|{ st, frame }| compute_waterfall(st, frame),
 	)
 	x_axes = ChartCore.PlotFrame.axis_layers_s(
@@ -2624,8 +2643,8 @@ build_waterfall_view = |frame_sig, on_size, steps_sig, description, width, heigh
 					y: state.map(|s| s.conn_y),
 					runs: state.map(|s| s.conn_runs),
 				}),
-				stroke: Same(Engine.const(Token("@viz.axis"))),
-				stroke_width: Same(Engine.const(1.0)),
+				stroke: Same(Signals.const(Token("@viz.axis"))),
+				stroke_width: Same(Signals.const(1.0)),
 				dash: [3.0, 2.0],
 				clip: Clip(clip_sig),
 			},
@@ -2642,7 +2661,7 @@ build_waterfall_view = |frame_sig, on_size, steps_sig, description, width, heigh
 			}),
 			fill: PerMark(state.map(|s| s.fills)),
 			rect_radius: 2.5,
-			hover: Hover(Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
+			hover: Hover(Signals.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
 			clip: Clip(clip_sig),
 			pick: PickFill,
 			a11y: Labelled({
@@ -2660,11 +2679,11 @@ build_waterfall_view = |frame_sig, on_size, steps_sig, description, width, heigh
 					x: state.map(|s| s.lbl_x),
 					y: state.map(|s| s.lbl_y),
 					text: state.map(|s| s.lbl_text),
-					font_size: Same(Engine.const(10.5)),
+					font_size: Same(Signals.const(10.5)),
 					numerals: Tabular,
 					anchor: Bottom,
 				}),
-				fill: Same(Engine.const(Token("@viz.title"))),
+				fill: Same(Signals.const(Token("@viz.title"))),
 				clip: Clip(clip_sig),
 			},
 		)
@@ -2673,9 +2692,9 @@ build_waterfall_view = |frame_sig, on_size, steps_sig, description, width, heigh
 }
 
 build_box_plot_view :
-	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Charts.BoxGroup)), Ui.GraphicDescription(ctx), Ui.Width, Ui.SizeSpec, Bool, Str, Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
+	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Charts.BoxGroup)), FluentLayout.GraphicDescription(ctx), Look.Width, Look.SizeSpec, Bool, Str, Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
 build_box_plot_view = |frame_sig, on_size, groups_sig, description, width, height, show_outliers, y_title, behavior, extra_specs| {
-	state = { gs: groups_sig, frame: frame_sig }.Engine.Signal.map(
+	state = { gs: groups_sig, frame: frame_sig }.Signals.Signal.map(
 		|{ gs, frame }| compute_box_plot(gs, frame),
 	)
 	x_axes = ChartCore.PlotFrame.axis_layers_s(
@@ -2697,8 +2716,8 @@ build_box_plot_view = |frame_sig, on_size, groups_sig, description, width, heigh
 				y: state.map(|s| s.whisk_y),
 				runs: state.map(|s| s.whisk_runs),
 			}),
-			stroke: Same(Engine.const(Token("@viz.axis"))),
-			stroke_width: Same(Engine.const(1.5)),
+			stroke: Same(Signals.const(Token("@viz.axis"))),
+			stroke_width: Same(Signals.const(1.5)),
 			clip: Clip(clip_sig),
 		},
 		Primitive.LayerProps.{
@@ -2711,7 +2730,7 @@ build_box_plot_view = |frame_sig, on_size, groups_sig, description, width, heigh
 			}),
 			fill: PerMark(state.map(|s| s.box_fills)),
 			stroke: PerMark(state.map(|s| s.box_strokes)),
-			stroke_width: Same(Engine.const(1.5)),
+			stroke_width: Same(Signals.const(1.5)),
 			rect_radius: 2.0,
 			clip: Clip(clip_sig),
 			pick: PickFill,
@@ -2728,8 +2747,8 @@ build_box_plot_view = |frame_sig, on_size, groups_sig, description, width, heigh
 				y: state.map(|s| s.med_y),
 				runs: state.map(|s| s.med_runs),
 			}),
-			stroke: Same(Engine.const(Token("@viz.title"))),
-			stroke_width: Same(Engine.const(2.0)),
+			stroke: Same(Signals.const(Token("@viz.title"))),
+			stroke_width: Same(Signals.const(2.0)),
 			clip: Clip(clip_sig),
 		},
 	]
@@ -2738,13 +2757,13 @@ build_box_plot_view = |frame_sig, on_size, groups_sig, description, width, heigh
 			Primitive.LayerProps.{
 				key: "box-outliers",
 				kind: Symbols({
-					symbol: Engine.const(InlineGeometry(Geometry.unit_circle)),
+					symbol: Signals.const(InlineGeometry(Geometry.unit_circle)),
 					x: state.map(|s| s.out_x),
 					y: state.map(|s| s.out_y),
-					size: Same(Engine.const(5.0)),
+					size: Same(Signals.const(5.0)),
 					size_space: Screen,
 				}),
-				fill: Same(Engine.const(Token("@viz.6"))),
+				fill: Same(Signals.const(Token("@viz.6"))),
 				clip: Clip(clip_sig),
 			},
 		)
@@ -2753,9 +2772,9 @@ build_box_plot_view = |frame_sig, on_size, groups_sig, description, width, heigh
 }
 
 build_gantt_view :
-	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Charts.GanttTask)), List(Charts.GanttDependency), Ui.GraphicDescription(ctx), Ui.Width, Ui.SizeSpec, Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
+	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Charts.GanttTask)), List(Charts.GanttDependency), FluentLayout.GraphicDescription(ctx), Look.Width, Look.SizeSpec, Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
 build_gantt_view = |frame_sig, on_size, tasks_sig, dependencies, description, width, height, behavior, extra_specs| {
-	state = { ts: tasks_sig, frame: frame_sig }.Engine.Signal.map(
+	state = { ts: tasks_sig, frame: frame_sig }.Signals.Signal.map(
 		|{ ts, frame }| compute_gantt(ts, dependencies, frame),
 	)
 	x_axes = ChartCore.PlotFrame.axis_layers_s(
@@ -2777,14 +2796,14 @@ build_gantt_view = |frame_sig, on_size, tasks_sig, dependencies, description, wi
 				y: state.map(|s| s.dep_y),
 				runs: state.map(|s| s.dep_runs),
 			}),
-			stroke: Same(Engine.const(Token("@viz.axis"))),
-			stroke_width: Same(Engine.const(1.2)),
+			stroke: Same(Signals.const(Token("@viz.axis"))),
+			stroke_width: Same(Signals.const(1.2)),
 			clip: Clip(clip_sig),
 		},
 		Primitive.LayerProps.{
 			key: "gantt-arrows",
 			kind: Shapes(state.map(|s| s.arrow_geom)),
-			fill: Same(Engine.const(Token("@viz.axis"))),
+			fill: Same(Signals.const(Token("@viz.axis"))),
 			clip: Clip(clip_sig),
 		},
 		Primitive.LayerProps.{
@@ -2797,7 +2816,7 @@ build_gantt_view = |frame_sig, on_size, tasks_sig, dependencies, description, wi
 			}),
 			fill: PerMark(state.map(|s| s.task_fills)),
 			rect_radius: 4.0,
-			hover: Hover(Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
+			hover: Hover(Signals.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
 			clip: Clip(clip_sig),
 			pick: PickFill,
 			a11y: Labelled({
@@ -2822,13 +2841,13 @@ build_gantt_view = |frame_sig, on_size, tasks_sig, dependencies, description, wi
 			key: "gantt-milestones",
 			pick: PickBounds,
 			kind: Symbols({
-				symbol: Engine.const(InlineGeometry(ChartCore.marker_geometry(DiamondMarker))),
+				symbol: Signals.const(InlineGeometry(ChartCore.marker_geometry(DiamondMarker))),
 				x: state.map(|s| s.mile_x),
 				y: state.map(|s| s.mile_y),
-				size: Same(Engine.const(12.0)),
+				size: Same(Signals.const(12.0)),
 				size_space: Screen,
 			}),
-			fill: Same(Engine.const(Token("@viz.6"))),
+			fill: Same(Signals.const(Token("@viz.6"))),
 			clip: Clip(clip_sig),
 		},
 	]
@@ -3588,7 +3607,7 @@ ScatterComputed : {
 	trend_runs : List(U32),
 }
 
-render_scatter_or_bubble : Signal(ctx, List(Charts.ScatterSeries)), Ui.GraphicDescription(ctx), Ui.Width, Ui.SizeSpec, (F32, F32), Bool, Bool, Bool, Str, Str, Signal(ctx, ChartCore.SeriesVisibility), Charts.ChartBehavior(ctx), List(Charts.ExtraLayer(ctx)) -> Elem(ctx)
+render_scatter_or_bubble : Signal(ctx, List(Charts.ScatterSeries)), FluentLayout.GraphicDescription(ctx), Look.Width, Look.SizeSpec, (F32, F32), Bool, Bool, Bool, Str, Str, Signal(ctx, ChartCore.SeriesVisibility), Charts.ChartBehavior(ctx), List(Charts.ExtraLayer(ctx)) -> Elem(ctx)
 render_scatter_or_bubble = |series_sig, description, width, height, size_range, is_bubble, show_trend, show_labels, x_title, y_title, visibility, behavior, extra_layers| {
 	make_frame = |w_dip, h_dip| ChartCore.PlotFrame.compute({
 		width: w_dip,
@@ -3600,7 +3619,7 @@ render_scatter_or_bubble = |series_sig, description, width, height, size_range, 
 	if !needs_responsive_size(width, height) {
 		frame = make_frame(width_dip_hint(width, 640.0), height_dip_hint(height, 280.0))
 		build_scatter_or_bubble_view(
-			Engine.const(frame),
+			Signals.const(frame),
 			NoHandler,
 			series_sig,
 			description,
@@ -3617,7 +3636,7 @@ render_scatter_or_bubble = |series_sig, description, width, height, size_range, 
 			extra_specs,
 		)
 	} else {
-		Engine.state(
+		Signals.state(
 			initial_chart_size,
 			|sz| {
 				frame_sig = sz.signal().map(
@@ -3649,9 +3668,9 @@ render_scatter_or_bubble = |series_sig, description, width, height, size_range, 
 }
 
 build_scatter_or_bubble_view :
-	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Charts.ScatterSeries)), Ui.GraphicDescription(ctx), Ui.Width, Ui.SizeSpec, (F32, F32), Bool, Bool, Bool, Str, Str, Signal(ctx, ChartCore.SeriesVisibility), Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
+	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Charts.ScatterSeries)), FluentLayout.GraphicDescription(ctx), Look.Width, Look.SizeSpec, (F32, F32), Bool, Bool, Bool, Str, Str, Signal(ctx, ChartCore.SeriesVisibility), Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
 build_scatter_or_bubble_view = |frame_sig, on_size, series_sig, description, width, height, size_range, is_bubble, show_trend, show_labels, x_title, y_title, visibility, behavior, extra_specs| {
-	state = { list: series_sig, vis: visibility, frame: frame_sig }.Engine.Signal.map(
+	state = { list: series_sig, vis: visibility, frame: frame_sig }.Signals.Signal.map(
 		|{ list, vis, frame }| compute_scatter(list, vis, frame, size_range, is_bubble),
 	)
 	x_axes = ChartCore.PlotFrame.axis_layers_s(
@@ -3669,7 +3688,7 @@ build_scatter_or_bubble_view = |frame_sig, on_size, series_sig, description, wid
 		Primitive.LayerProps.{
 			key: if (is_bubble) "bubble-points" else "scatter-points",
 			kind: Symbols({
-				symbol: Engine.const(InlineGeometry(Geometry.unit_circle)),
+				symbol: Signals.const(InlineGeometry(Geometry.unit_circle)),
 				x: state.map(|s| s.x),
 				y: state.map(|s| s.y),
 				size: PerMark(state.map(|s| s.sizes)),
@@ -3677,8 +3696,8 @@ build_scatter_or_bubble_view = |frame_sig, on_size, series_sig, description, wid
 			}),
 			fill: PerMark(state.map(|s| s.fills)),
 			stroke: PerMark(state.map(|s| s.strokes)),
-			stroke_width: Same(Engine.const(if (is_bubble) 1.5 else 0.0)),
-			hover: Hover(Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
+			stroke_width: Same(Signals.const(if (is_bubble) 1.5 else 0.0)),
+			hover: Hover(Signals.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
 			clip: Clip(clip_sig),
 			pick: PickBounds,
 			a11y: Labelled({
@@ -3697,8 +3716,8 @@ build_scatter_or_bubble_view = |frame_sig, on_size, series_sig, description, wid
 					y: state.map(|s| s.trend_y),
 					runs: state.map(|s| s.trend_runs),
 				}),
-				stroke: Same(Engine.const(Token("@viz.axis"))),
-				stroke_width: Same(Engine.const(1.5)),
+				stroke: Same(Signals.const(Token("@viz.axis"))),
+				stroke_width: Same(Signals.const(1.5)),
 				dash: [5.0, 3.0],
 				clip: Clip(clip_sig),
 			},
@@ -3712,11 +3731,11 @@ build_scatter_or_bubble_view = |frame_sig, on_size, series_sig, description, wid
 					x: state.map(|s| s.lbl_x),
 					y: state.map(|s| s.lbl_y),
 					text: state.map(|s| s.lbl_text),
-					font_size: Same(Engine.const(10.5)),
+					font_size: Same(Signals.const(10.5)),
 					anchor: Bottom,
 					offset_y: -4.0,
 				}),
-				fill: Same(Engine.const(Token("@viz.label"))),
+				fill: Same(Signals.const(Token("@viz.label"))),
 				clip: Clip(clip_sig),
 			},
 		)
@@ -4472,18 +4491,18 @@ list_set_f64_local = |items, target_idx, val|
 
 ## All 5 micro-charts mount cleanly with valid and empty/single-point inputs.
 expect {
-	bytes = Engine.mounts(
-		Engine.program(
-			|| Ui.vstack(
+	bytes = Program.mounts(
+		Signals.program(
+			|| SignalsUi.vstack(
 				{},
 				[
-					Charts.sparkline({ values: Engine.const([10.0, 14.0, 12.0, 18.0, 22.0]), curve: MonotoneX, reference_value: Ref(15.0) }),
-					Charts.sparkline({ values: Engine.const([]), area_fill: Bool.False }),
-					Charts.sparkline({ values: Engine.const([42.0]) }),
-					Charts.spark_bar({ values: Engine.const([3.0, 7.0, 2.0, 9.0]), highlight_max: Bool.True }),
-					Charts.bullet_chart({ value: Engine.const(72.0), target: Engine.const(85.0), ranges: [50.0, 80.0, 100.0], label: Engine.const("Revenue target") }),
-					Charts.mini_histogram({ values: Engine.const([1.0, 2.0, 2.5, 3.0, 5.0, 8.0, 9.0]), bins: 5 }),
-					Charts.win_loss_bars({ values: Engine.const([1.0, -2.0, 3.0, 0.0, -1.0]) }),
+					Charts.sparkline({ values: Signals.const([10.0, 14.0, 12.0, 18.0, 22.0]), curve: MonotoneX, reference_value: Ref(15.0) }),
+					Charts.sparkline({ values: Signals.const([]), area_fill: Bool.False }),
+					Charts.sparkline({ values: Signals.const([42.0]) }),
+					Charts.spark_bar({ values: Signals.const([3.0, 7.0, 2.0, 9.0]), highlight_max: Bool.True }),
+					Charts.bullet_chart({ value: Signals.const(72.0), target: Signals.const(85.0), ranges: [50.0, 80.0, 100.0], label: Signals.const("Revenue target") }),
+					Charts.mini_histogram({ values: Signals.const([1.0, 2.0, 2.5, 3.0, 5.0, 8.0, 9.0]), bins: 5 }),
+					Charts.win_loss_bars({ values: Signals.const([1.0, -2.0, 3.0, 0.0, -1.0]) }),
 				],
 			),
 		),
@@ -4491,7 +4510,7 @@ expect {
 	bytes > 0
 }
 
-## All 12 core charts mount cleanly via Engine.mounts with realistic data.
+## All 12 core charts mount cleanly via Signals.mounts with realistic data.
 expect {
 	t0 = Format.unix_ms_from_utc(Format.CivilDateTime.{ year: 2026, month: 1, day: 1, hour: 0, minute: 0, second: 0, millisecond: 0 })
 	t1 = t0 + 86_400_000 * 5
@@ -4502,91 +4521,91 @@ expect {
 		ChartCore.Point2.{ x: 2.0, y: 18.0 },
 		ChartCore.Point2.{ x: 3.0, y: 35.0 },
 	]
-	bytes = Engine.mounts(
-		Engine.program(
-			|| Ui.vstack(
+	bytes = Program.mounts(
+		Signals.program(
+			|| SignalsUi.vstack(
 				{},
 				[
 					Charts.line_chart({
-						series: Engine.const([Charts.LineSeries.{ key: "rev", label: "Revenue", points: pts }]),
-						description: Described({ label: Engine.const("Revenue trend") }),
+						series: Signals.const([Charts.LineSeries.{ key: "rev", label: "Revenue", points: pts }]),
+						description: Described({ label: Signals.const("Revenue trend") }),
 						curve: MonotoneX,
 						reference_lines: [Charts.ReferenceLine.{ axis: YRef, value: 20.0, label: "Target" }],
 						reference_bands: [Charts.ReferenceBand.{ axis: YBand, from: 15.0, to: 25.0 }],
 					}),
 					Charts.area_chart({
-						series: Engine.const([Charts.LineSeries.{ key: "a", label: "A", points: pts }]),
-						description: Described({ label: Engine.const("Stacked area") }),
+						series: Signals.const([Charts.LineSeries.{ key: "a", label: "A", points: pts }]),
+						description: Described({ label: Signals.const("Stacked area") }),
 						stack: StackedArea,
 					}),
 					Charts.bar_chart({
-						categories: Engine.const(["Q1", "Q2", "Q3"]),
-						series: Engine.const([Charts.BarSeries.{ key: "s1", label: "2026", values: [12.0, 19.0, 27.0] }]),
-						description: Described({ label: Engine.const("Quarterly revenue") }),
+						categories: Signals.const(["Q1", "Q2", "Q3"]),
+						series: Signals.const([Charts.BarSeries.{ key: "s1", label: "2026", values: [12.0, 19.0, 27.0] }]),
+						description: Described({ label: Signals.const("Quarterly revenue") }),
 						show_value_labels: Bool.True,
 					}),
 					Charts.histogram({
-						values: Engine.const([1.0, 2.0, 2.5, 3.0, 4.0, 5.0, 7.0, 8.0, 10.0]),
-						description: Described({ label: Engine.const("Latency distribution") }),
+						values: Signals.const([1.0, 2.0, 2.5, 3.0, 4.0, 5.0, 7.0, 8.0, 10.0]),
+						description: Described({ label: Signals.const("Latency distribution") }),
 						show_mean_line: Bool.True,
 					}),
 					Charts.scatter_plot({
-						series: Engine.const([
+						series: Signals.const([
 							Charts.ScatterSeries.{
 								key: "g1",
 								label: "Group 1",
 								points: [Charts.ScatterPoint.{ x: 1.0, y: 2.0 }, Charts.ScatterPoint.{ x: 3.0, y: 6.0 }],
 							},
 						]),
-						description: Described({ label: Engine.const("Correlation") }),
+						description: Described({ label: Signals.const("Correlation") }),
 						show_trendline: Bool.True,
 					}),
 					Charts.bubble_chart({
-						series: Engine.const([
+						series: Signals.const([
 							Charts.ScatterSeries.{
 								key: "b1",
 								label: "Regions",
 								points: [Charts.ScatterPoint.{ x: 1.0, y: 4.0, size: 10.0, label: "East" }, Charts.ScatterPoint.{ x: 2.0, y: 7.0, size: 40.0, label: "West" }],
 							},
 						]),
-						description: Described({ label: Engine.const("Regional bubbles") }),
+						description: Described({ label: Signals.const("Regional bubbles") }),
 						show_point_labels: Bool.True,
 					}),
 					Charts.donut_chart({
-						slices: Engine.const([Charts.PieSlice.{ key: "a", label: "Direct", value: 60.0 }, Charts.PieSlice.{ key: "b", label: "Partner", value: 40.0 }]),
-						description: Described({ label: Engine.const("Channel mix") }),
-						center_kpi: CenterKpi({ value: Engine.const("$4.2M"), caption: Engine.const("Total") }),
+						slices: Signals.const([Charts.PieSlice.{ key: "a", label: "Direct", value: 60.0 }, Charts.PieSlice.{ key: "b", label: "Partner", value: 40.0 }]),
+						description: Described({ label: Signals.const("Channel mix") }),
+						center_kpi: CenterKpi({ value: Signals.const("$4.2M"), caption: Signals.const("Total") }),
 					}),
 					Charts.pie_chart({
-						slices: Engine.const([Charts.PieSlice.{ key: "a", label: "A", value: 30.0 }, Charts.PieSlice.{ key: "b", label: "B", value: 70.0 }]),
-						description: Described({ label: Engine.const("Share") }),
+						slices: Signals.const([Charts.PieSlice.{ key: "a", label: "A", value: 30.0 }, Charts.PieSlice.{ key: "b", label: "B", value: 70.0 }]),
+						description: Described({ label: Signals.const("Share") }),
 					}),
 					Charts.heatmap_matrix({
-						x_labels: Engine.const(["Mon", "Tue"]),
-						y_labels: Engine.const(["AM", "PM"]),
-						cells: Engine.const([[10.0, 25.0], [5.0, 40.0]]),
-						description: Described({ label: Engine.const("Activity heatmap") }),
+						x_labels: Signals.const(["Mon", "Tue"]),
+						y_labels: Signals.const(["AM", "PM"]),
+						cells: Signals.const([[10.0, 25.0], [5.0, 40.0]]),
+						description: Described({ label: Signals.const("Activity heatmap") }),
 					}),
 					Charts.waterfall_chart({
-						steps: Engine.const([
+						steps: Signals.const([
 							Charts.WaterfallStep.{ label: "Start", kind: Delta(100.0) },
 							Charts.WaterfallStep.{ label: "Churn", kind: Delta(-15.0) },
 							Charts.WaterfallStep.{ label: "Net", kind: Total },
 						]),
-						description: Described({ label: Engine.const("ARR bridge") }),
+						description: Described({ label: Signals.const("ARR bridge") }),
 					}),
 					Charts.box_plot({
-						groups: Engine.const([Charts.BoxGroup.{ label: "API", values: [10.0, 12.0, 14.0, 15.0, 18.0, 42.0] }]),
-						description: Described({ label: Engine.const("Latency boxplot") }),
+						groups: Signals.const([Charts.BoxGroup.{ label: "API", values: [10.0, 12.0, 14.0, 15.0, 18.0, 42.0] }]),
+						description: Described({ label: Signals.const("Latency boxplot") }),
 					}),
 					Charts.gantt_timeline({
-						tasks: Engine.const([
+						tasks: Signals.const([
 							Charts.GanttTask.{ id: 1, label: "Design", start_ms: t0, end_ms: t1, progress: 1.0 },
 							Charts.GanttTask.{ id: 2, label: "Build", start_ms: t1, end_ms: t2, progress: 0.5, group: 1 },
 							Charts.GanttTask.{ id: 3, label: "Ship", start_ms: t2, end_ms: t2, milestone: Bool.True },
 						]),
 						dependencies: [Charts.GanttDependency.{ from_id: 1, to_id: 2 }],
-						description: Described({ label: Engine.const("Release plan") }),
+						description: Described({ label: Signals.const("Release plan") }),
 					}),
 				],
 			),
@@ -4597,37 +4616,37 @@ expect {
 
 ## Empty datasets, legend, chart_card, and custom_plot mount cleanly without crashing.
 expect {
-	bytes = Engine.mounts(
-		Engine.program(
-			|| Engine.state(
+	bytes = Program.mounts(
+		Signals.program(
+			|| Signals.state(
 				ChartCore.SeriesVisibility.all_visible,
 				|vis| {
 					chart = Charts.line_chart({
-						series: Engine.const([]),
-						description: Described({ label: Engine.const("Empty line chart") }),
+						series: Signals.const([]),
+						description: Described({ label: Signals.const("Empty line chart") }),
 						visibility: vis.signal(),
 					})
 					leg = Charts.legend({
-						items: Engine.const([Charts.LegendItem.{ key: "rev", label: "Revenue", token: "@viz.1" }]),
+						items: Signals.const([Charts.LegendItem.{ key: "rev", label: "Revenue", token: "@viz.1" }]),
 						visibility: vis.signal(),
 						on_toggle: vis.set_value(|v, key| v.toggle(key)),
 					})
 					card = Charts.chart_card(
 						{
-							title: Engine.const("Monthly Revenue"),
-							subtitle: Engine.const("FY 2026"),
+							title: Signals.const("Monthly Revenue"),
+							subtitle: Signals.const("FY 2026"),
 							canvas_reference: "rev-chart",
 							legend: Legend(leg),
 							data_table: DataTable({
-								label: Engine.const("Revenue table"),
-								columns: [{ key: "m", heading: "Month", values: Engine.const(["Jan"]) }],
+								label: Signals.const("Revenue table"),
+								columns: [{ key: "m", heading: "Month", values: Signals.const(["Jan"]) }],
 								on_select: vis.set_value(|v, _| v),
 							}),
 						},
 						chart,
 					)
-					custom = Charts.custom_plot({ description: Described({ label: Engine.const("Custom plot") }) }, [])
-					Ui.vstack({}, [card, custom])
+					custom = Charts.custom_plot({ description: Described({ label: Signals.const("Custom plot") }) }, [])
+					SignalsUi.vstack({}, [card, custom])
 				},
 			),
 		),
@@ -4679,20 +4698,20 @@ expect {
 
 ## Shared crosshair with CrosshairTooltip mounts crosshair layers and a coordinate-anchored Acrylic tooltip.
 expect {
-	bytes = Engine.mounts(
-		Engine.program(
-			|| Engine.state(
+	bytes = Program.mounts(
+		Signals.program(
+			|| Signals.state(
 				ActiveCrosshair(ChartCore.CrosshairPoint.{ x_world: 2.0, y_world: 18.0, x_dip: 240.0, y_dip: 110.0, snapped_x: 2.0, snapped_index: 2 }),
 				|xh|
 					Charts.line_chart({
-						series: Engine.const([
+						series: Signals.const([
 							Charts.LineSeries.{
 								key: "rev",
 								label: "Revenue",
 								points: [ChartCore.Point2.{ x: 0.0, y: 10.0 }, ChartCore.Point2.{ x: 2.0, y: 18.0 }],
 							},
 						]),
-						description: Described({ label: Engine.const("Crosshair chart") }),
+						description: Described({ label: Signals.const("Crosshair chart") }),
 						behavior: {
 							tooltip: CrosshairTooltip,
 							zoom: ZoomX({}),
@@ -4706,7 +4725,7 @@ expect {
 	bytes > 0
 }
 
-charts_mount_wire_bytes : (() -> Elem(Engine.Root)) -> List(U8)
+charts_mount_wire_bytes : (() -> Elem(Signals.Root)) -> List(U8)
 charts_mount_wire_bytes = |view| {
 	(_, commands, _) = (EngineHost.driver(EngineHost.program_raw({ max_inflight: 0 }, |_| view())).init)([])
 	commands
@@ -4721,34 +4740,34 @@ expect {
 
 	fill_heatmap_wire = charts_mount_wire_bytes(
 		|| Charts.heatmap_matrix({
-			x_labels: Engine.const(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]),
-			y_labels: Engine.const(["AM", "PM"]),
-			cells: Engine.const([[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2.0, 3.0, 4.0, 5.0, 6.0, 7.0]]),
-			description: Described({ label: Engine.const("Responsive heatmap") }),
+			x_labels: Signals.const(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]),
+			y_labels: Signals.const(["AM", "PM"]),
+			cells: Signals.const([[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2.0, 3.0, 4.0, 5.0, 6.0, 7.0]]),
+			description: Described({ label: Signals.const("Responsive heatmap") }),
 			width: Fill,
 			height: Fixed(280),
 		}),
 	)
 	fixed_heatmap_wire = charts_mount_wire_bytes(
 		|| Charts.heatmap_matrix({
-			x_labels: Engine.const(["Mon", "Tue"]),
-			y_labels: Engine.const(["AM", "PM"]),
-			cells: Engine.const([[1.0, 2.0], [3.0, 4.0]]),
-			description: Described({ label: Engine.const("Static heatmap") }),
+			x_labels: Signals.const(["Mon", "Tue"]),
+			y_labels: Signals.const(["AM", "PM"]),
+			cells: Signals.const([[1.0, 2.0], [3.0, 4.0]]),
+			description: Described({ label: Signals.const("Static heatmap") }),
 			width: Fixed(400),
 			height: Fixed(240),
 		}),
 	)
 	fill_line_wire = charts_mount_wire_bytes(
 		|| Charts.line_chart({
-			series: Engine.const([
+			series: Signals.const([
 				Charts.LineSeries.{
 					key: "s1",
 					label: "S1",
 					points: [ChartCore.Point2.{ x: 0.0, y: 1.0 }, ChartCore.Point2.{ x: 1.0, y: 4.0 }],
 				},
 			]),
-			description: Described({ label: Engine.const("Responsive line") }),
+			description: Described({ label: Signals.const("Responsive line") }),
 			width: Fill,
 			height: Fill,
 		}),
@@ -4760,34 +4779,34 @@ expect {
 
 	fill_bar_wire = charts_mount_wire_bytes(
 		|| Charts.bar_chart({
-			categories: Engine.const(["A", "B"]),
-			series: Engine.const([Charts.BarSeries.{ key: "s", label: "S", values: [1.0, 2.0] }]),
-			description: Described({ label: Engine.const("Responsive bar") }),
+			categories: Signals.const(["A", "B"]),
+			series: Signals.const([Charts.BarSeries.{ key: "s", label: "S", values: [1.0, 2.0] }]),
+			description: Described({ label: Signals.const("Responsive bar") }),
 			width: Fill,
 		}),
 	)
 	fill_hist_wire = charts_mount_wire_bytes(
 		|| Charts.histogram({
-			values: Engine.const([1.0, 2.0, 3.0, 4.0]),
-			description: Described({ label: Engine.const("Responsive hist") }),
+			values: Signals.const([1.0, 2.0, 3.0, 4.0]),
+			description: Described({ label: Signals.const("Responsive hist") }),
 			width: Fill,
 		}),
 	)
 	fill_scatter_wire = charts_mount_wire_bytes(
 		|| Charts.scatter_plot({
-			series: Engine.const([
+			series: Signals.const([
 				Charts.ScatterSeries.{ key: "g", label: "G", points: [Charts.ScatterPoint.{ x: 1.0, y: 2.0 }] },
 			]),
-			description: Described({ label: Engine.const("Responsive scatter") }),
+			description: Described({ label: Signals.const("Responsive scatter") }),
 			width: Fill,
 		}),
 	)
 	fill_area_wire = charts_mount_wire_bytes(
 		|| Charts.area_chart({
-			series: Engine.const([
+			series: Signals.const([
 				Charts.LineSeries.{ key: "a", label: "A", points: [ChartCore.Point2.{ x: 0.0, y: 1.0 }, ChartCore.Point2.{ x: 1.0, y: 2.0 }] },
 			]),
-			description: Described({ label: Engine.const("Responsive area") }),
+			description: Described({ label: Signals.const("Responsive area") }),
 			width: Fill,
 		}),
 	)
@@ -4818,13 +4837,13 @@ expect {
 
 ## A display-only chart must not construct a semantic index for constant input.
 expect {
-	wire = charts_mount_wire_bytes(|| mount_chart_canvas_s(Engine.const(ChartCore.PlotFrame.compute({ width: 480, height: 240 })), NoHandler, Fixed(480), Fixed(240), Decorative, {}, [], [], [], || crash "unsubscribed chart built a pick table"))
+	wire = charts_mount_wire_bytes(|| mount_chart_canvas_s(Signals.const(ChartCore.PlotFrame.compute({ width: 480, height: 240 })), NoHandler, Fixed(480), Fixed(240), Decorative, {}, [], [], [], || crash "unsubscribed chart built a pick table"))
 	!wire.is_empty() and !Str.from_utf8_lossy(wire).contains("mark-click")
 }
 
 ## The activation handler enables one native ID column and subscribes only to clicks.
 expect {
-	wire = charts_mount_wire_bytes(|| Engine.state(Cleared, |picked| Charts.bar_chart({ categories: Engine.const(["Freight"]), category_keys: Engine.const(["freight"]), series: Engine.const([Charts.BarSeries.{ key: "actual", label: "Actual", values: [-32] }]), description: Described({ label: Engine.const("Spend") }), orientation: HorizontalBars, behavior: { revision: Engine.const(37), on_select_mark: Handle(picked.set_value(|old, result| result ?? old)) } })))
+	wire = charts_mount_wire_bytes(|| Signals.state(Cleared, |picked| Charts.bar_chart({ categories: Signals.const(["Freight"]), category_keys: Signals.const(["freight"]), series: Signals.const([Charts.BarSeries.{ key: "actual", label: "Actual", values: [-32] }]), description: Described({ label: Signals.const("Spend") }), orientation: HorizontalBars, behavior: { revision: Signals.const(37), on_select_mark: Handle(picked.set_value(|old, result| result ?? old)) } })))
 	markup = Str.from_utf8_lossy(wire)
 	markup.contains("layer-ids") and markup.contains("mark-click") and !markup.contains("mark-enter")
 }
@@ -4874,4 +4893,24 @@ expect {
 	series = [Charts.BarSeries.{ key: "s", label: "Sales", values: [0] }]
 	prepare = |cats| compute_bar_chart(cats, cats, series, ChartCore.SeriesVisibility.all_visible, frame, HorizontalBars, NormalizedBars)
 	prepare(["x", "y"]) == Err(InvalidCount("s")) and prepare(["x"]) == Err(InvalidBase("x"))
+}
+
+## Charts.tea_view renders a pure Charts.bar_plan inside a TEA program via Viz.island.
+expect {
+	plan = Charts.bar_plan({
+		title: "Units",
+		categories: ["North", "South"],
+		series: [{ key: "rev", label: "Revenue", values: [12.0, 18.0] }],
+	}) ?? crash "valid chart plan"
+	init_pick : Viz.Pick
+	init_pick = Cleared
+	prog = Tea.program({
+		init: || (init_pick, Tea.none()),
+		update: |_, next| (next, Tea.none()),
+		view: |picked| TeaUi.window(
+			{},
+			Charts.tea_view(plan, { selection: Controlled({ value: picked, on_change: |p| p }) }),
+		),
+	})
+	Program.mounts(prog) > 0
 }

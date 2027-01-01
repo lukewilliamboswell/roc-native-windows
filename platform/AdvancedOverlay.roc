@@ -1,6 +1,7 @@
-import Engine exposing [Elem, HandlerOf, Signal]
 import FluentOverlays
 import IconInternal
+import Program
+import Signals exposing [Elem, HandlerOf, Signal]
 
 ## Borderless DirectComposition Fluent 2 overlay presenters styled with
 ## host-resolved semantic tokens (`@menu.*`, `@tooltip.*`, `@dialog.*`).
@@ -45,7 +46,7 @@ AdvancedOverlay := [].{
 		reference : Str,
 		open : Signal(ctx, Bool),
 		on_dismiss : HandlerOf(ctx, {}),
-		label : Signal(ctx, Str) ?? Engine.const(""),
+		label : Signal(ctx, Str) ?? Signals.const(""),
 		placement : Placement ?? BottomStart,
 	}
 
@@ -67,7 +68,7 @@ AdvancedOverlay := [].{
 	FlyoutProps(ctx) := {
 		open : Signal(ctx, Bool),
 		on_dismiss : HandlerOf(ctx, {}),
-		label : Signal(ctx, Str) ?? Engine.const(""),
+		label : Signal(ctx, Str) ?? Signals.const(""),
 		placement : Placement ?? Top,
 	}
 
@@ -114,7 +115,7 @@ AdvancedOverlay := [].{
 		space : AnchorSpace ?? ParentSpace,
 		placement : Placement ?? Top,
 		gap_dip : U32 ?? 8,
-		label : Signal(ctx, Str) ?? Engine.const(""),
+		label : Signal(ctx, Str) ?? Signals.const(""),
 	}
 
 	## Emit a coordinate-anchored Fluent 2 ToolTip styled with host-resolved
@@ -140,7 +141,7 @@ AdvancedOverlay := [].{
 		space : AnchorSpace ?? ParentSpace,
 		placement : Placement ?? Top,
 		gap_dip : U32 ?? 8,
-		label : Signal(ctx, Str) ?? Engine.const(""),
+		label : Signal(ctx, Str) ?? Signals.const(""),
 	}
 
 	## Emit a coordinate-anchored Fluent 2 Flyout styled with host-resolved
@@ -164,7 +165,7 @@ AdvancedOverlay := [].{
 		title : Signal(ctx, Str),
 		open : Signal(ctx, Bool),
 		on_close_request : HandlerOf(ctx, {}),
-		subtitle : Signal(ctx, Str) ?? Engine.const(""),
+		subtitle : Signal(ctx, Str) ?? Signals.const(""),
 		footer : [NoFooter, Footer(Elem(ctx))] ?? NoFooter,
 		size : DialogSize ?? Standard,
 		dismiss_on_outside : Bool ?? Bool.False,
@@ -194,29 +195,29 @@ AdvancedOverlay := [].{
 ## `AdvancedOverlay` mounts coordinate-anchored tooltips, flyouts, and sized
 ## dialogs cleanly.
 expect {
-	bytes = Engine.mounts(
-		Engine.program(
-			|| Engine.state(
+	bytes = Program.mounts(
+		Signals.program(
+			|| Signals.state(
 				Bool.True,
 				|local| {
 					open = local.signal()
 					close = local.set_value(|_, _| Bool.False)
-					anchor = Engine.const(FluentOverlays.AnchorRect.{ x: 64.0, y: 32.0 })
-					Engine.element(
+					anchor = Signals.const(FluentOverlays.AnchorRect.{ x: 64.0, y: 32.0 })
+					Signals.element(
 						"prim-box",
 						[],
 						[
 							AdvancedOverlay.anchored_tooltip(
 								{ open, anchor, placement: BottomEnd, gap_dip: 8 },
-								Engine.text("Pinned tip"),
+								Signals.text("Pinned tip"),
 							),
 							AdvancedOverlay.anchored_flyout(
 								{ open, anchor, on_dismiss: close, space: WindowSpace, placement: Right },
-								Engine.text("Anchored popover"),
+								Signals.text("Anchored popover"),
 							),
 							AdvancedOverlay.dialog(
 								{
-									title: Engine.const("Settings"),
+									title: Signals.const("Settings"),
 									open,
 									on_close_request: close,
 									size: Compact,
@@ -224,7 +225,7 @@ expect {
 									initial_focus: "settings-ok",
 									return_focus: "settings-open",
 								},
-								Engine.text("Body"),
+								Signals.text("Body"),
 							),
 						],
 					)

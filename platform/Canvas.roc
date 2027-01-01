@@ -1,13 +1,21 @@
 import engine.EngineHost
-import Engine exposing [Elem, HandlerOf, Signal]
+import Effect
+import FluentCollections
 import FluentControls
+import FluentLayout
 import FluentTokens
 import Geometry as GeometryMod
+import IconInternal
 import Layout
+import Look
 import Primitive
+import Program
 import ServiceWire
+import Signals exposing [Elem, HandlerOf, Signal]
+import SignalsUi
 import SystemFacts
-import Ui
+import Tea
+import TeaUi
 
 ## Draw vector graphics in layers that support pan and zoom.
 ##
@@ -29,9 +37,9 @@ Canvas := [].{
 	## `Canvas.copy_button`, or `Clipboard.copy_canvas`. Set `test_id` to
 	## locate the canvas in specs with `(test-id ...)`.
 	CanvasProps(ctx) := {
-		description : Ui.GraphicDescription(ctx),
-		width : Ui.Width ?? Fill,
-		height : Ui.SizeSpec ?? Fixed(320),
+		description : FluentLayout.GraphicDescription(ctx),
+		width : Look.Width ?? Fill,
+		height : Look.SizeSpec ?? Fixed(320),
 		world : Signal(ctx, GeometryMod.WorldRect),
 		fit : Fit ?? Contain,
 		y_axis : YAxis ?? YDown,
@@ -46,6 +54,10 @@ Canvas := [].{
 		on_size : [NoHandler, Handle(HandlerOf(ctx, Size))] ?? NoHandler,
 	}
 
+	## Alias for [Canvas.view] matching the `*.signals_view` convention across widgets.
+	signals_view : CanvasProps(ctx), List(Layer(ctx)) -> Elem(ctx)
+	signals_view = view
+
 	## Draw layers of marks in world space. All world-space layers paint
 	## first, in list order, then all screen-space layers, in list order, so
 	## a screen-space layer always paints above every world-space one. The
@@ -54,31 +66,31 @@ Canvas := [].{
 	view = |props, layers| Canvas.view_specs(props, layers.map(Primitive.layer_spec))
 
 	## Mount pre-compiled `Primitive.LayerSpec` entries inside a canvas (useful
-	## when lifting caller-supplied layers across a local `Engine.state` scope).
+	## when lifting caller-supplied layers across a local `Signals.state` scope).
 	view_specs : CanvasProps(ctx), List(Primitive.LayerSpec(ctx)) -> Elem(ctx)
 	view_specs = |props, specs| {
-		layout = Engine.const(canvas_layout(props.width, props.height))
+		layout = Signals.const(canvas_layout(props.width, props.height))
 		role = match props.interaction {
 			ReadOnly => Image
 			Interactive(_) => GraphicsDocument
 		}
 		a11y = canvas_a11y(props.description, role)
-		test_id_attrs = if (props.test_id == "") [] else [Engine.test_id(props.test_id)]
+		test_id_attrs = if (props.test_id == "") [] else [Signals.test_id(props.test_id)]
 		size_attrs = match props.on_size {
 			NoHandler => []
-			Handle(handler) => [Engine.on_size(handler)]
+			Handle(handler) => [Signals.on_size(handler)]
 		}
 		extra_attrs = test_id_attrs.concat(size_attrs)
 		brush_bounds = match props.brush_bounds {
-			UnboundedBrush => Engine.const(NoClip)
+			UnboundedBrush => Signals.const(NoClip)
 			BrushBounds(sig) => sig
 		}
 		brush_style = match props.brush_style {
-			DefaultBrushStyle => Engine.const(HostBrushStyle)
+			DefaultBrushStyle => Signals.const(HostBrushStyle)
 			CustomBrushStyle(sig) => sig
 		}
 		scale_bar = match props.scale_bar {
-			HideScaleBar => Engine.const(NoScaleBar)
+			HideScaleBar => Signals.const(NoScaleBar)
 			ShowScaleBar(sig) => sig
 		}
 		mounted = specs.map(Primitive.mount_layer)
@@ -89,18 +101,18 @@ Canvas := [].{
 						world: props.world,
 						fit: props.fit,
 						y_axis: props.y_axis,
-						viewport: Engine.const(Primitive.Viewport.rest),
+						viewport: Signals.const(Primitive.Viewport.rest),
 						cache: props.cache,
 						brush_bounds,
 						brush_style,
 						scale_bar,
 						reference: props.reference,
 						a11y_threshold: props.a11y_threshold,
-						focus_ring: Engine.const(HostFocusRing),
+						focus_ring: Signals.const(HostFocusRing),
 						layout,
-						paint: Engine.const({}),
+						paint: Signals.const({}),
 						a11y,
-						input: { focusable: Engine.const(Bool.False) },
+						input: { focusable: Signals.const(Bool.False) },
 						extra_attrs,
 					},
 					mounted,
@@ -132,12 +144,12 @@ Canvas := [].{
 						scale_bar,
 						reference: props.reference,
 						a11y_threshold: props.a11y_threshold,
-						focus_ring: Engine.const(HostFocusRing),
+						focus_ring: Signals.const(HostFocusRing),
 						layout,
-						paint: Engine.const({}),
+						paint: Signals.const({}),
 						a11y,
 						input: {
-							focusable: Engine.const(Bool.True),
+							focusable: Signals.const(Bool.True),
 							on_pointer_move: policy.on_pointer_move,
 							on_pointer_down: policy.on_pointer_down,
 							on_pointer_up: policy.on_pointer_up,
@@ -173,8 +185,8 @@ Canvas := [].{
 
 	## Render the canvas identified by `props.reference` off-screen at
 	## `props.scale` and return the encoded PNG bytes.
-	export_png : ExportPngProps -> Engine.Ask(List(U8), ExportPngError)
-	export_png = |props| EngineHost.service_ask(
+	export_png : ExportPngProps -> Effect.Ask(List(U8), ExportPngError)
+	export_png = |props| Effect.ask(
 		{
 			kind: canvas_export_png_kind,
 			payload: encode_export_png_payload(props),
@@ -199,10 +211,10 @@ Canvas := [].{
 		scale : F32 ?? 2.0,
 		background : ExportBackground ?? Transparent,
 		include_screen_layers : Bool ?? Bool.True,
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
-		icon : Signal(ctx, Ui.CommandIcon) ?? Engine.const(NoIcon),
-		emphasis : Ui.ButtonEmphasis ?? Standard,
-		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
+		icon : Signal(ctx, IconInternal.CommandIcon) ?? Signals.const(NoIcon),
+		emphasis : IconInternal.ButtonEmphasis ?? Standard,
+		tooltip : Signal(ctx, Str) ?? Signals.const(""),
 	}
 
 	## Native Fluent 2 button that copies the referenced canvas image on click.
@@ -215,7 +227,7 @@ Canvas := [].{
 		inc_word = if (props.include_screen_layers) "1" else "0"
 		spec = "${props.reference};${props.scale.to_str()};${bg_packed.to_str()};${inc_word}"
 		on_result = props.on_result.from_payload_by(
-			Engine.const({}),
+			Signals.const({}),
 			|_, report| match report {
 				"copied" => Copied
 				"not-granted" => NotGranted
@@ -235,8 +247,8 @@ Canvas := [].{
 				tooltip: props.tooltip,
 				spec_kind: "button",
 				extra_attrs: [
-					Engine.attr("host-copy-canvas", spec),
-					Engine.on("host-copy-result", on_result),
+					Signals.attr("host-copy-canvas", spec),
+					Signals.on("host-copy-result", on_result),
 				],
 			},
 		)
@@ -355,9 +367,9 @@ Canvas := [].{
 		key : Str,
 		heading : Str,
 		values : Signal(ctx, List(Str)),
-		tones : [DefaultTones, Tones(Signal(ctx, List(Ui.SemanticTone)))] ?? DefaultTones,
-		presentations : [DefaultPresentations, Presentations(Signal(ctx, List(Ui.CellPresentation)))] ?? DefaultPresentations,
-		width : Ui.ColumnWidth ?? Auto,
+		tones : [DefaultTones, Tones(Signal(ctx, List(FluentCollections.SemanticTone)))] ?? DefaultTones,
+		presentations : [DefaultPresentations, Presentations(Signal(ctx, List(FluentCollections.CellPresentation)))] ?? DefaultPresentations,
+		width : FluentCollections.ColumnWidth ?? Auto,
 		align : [Start, Center, End] ?? Start,
 		numerals : [Proportional, Tabular] ?? Proportional,
 	}
@@ -370,20 +382,20 @@ Canvas := [].{
 		columns : List(TableColumn(ctx)),
 		ids : [DefaultIds, Ids(Signal(ctx, List(U32)))] ?? DefaultIds,
 		selection_mode : [SingleSelect, MultiSelect] ?? SingleSelect,
-		selected : Signal(ctx, Ui.Selection) ?? Engine.const(NoSelection),
-		on_select : HandlerOf(ctx, Ui.Selection),
-		selected_ids : Signal(ctx, Set(Str)) ?? Engine.const(Set.empty()),
+		selected : Signal(ctx, FluentCollections.Selection) ?? Signals.const(NoSelection),
+		on_select : HandlerOf(ctx, FluentCollections.Selection),
+		selected_ids : Signal(ctx, Set(Str)) ?? Signals.const(Set.empty()),
 		on_select_ids : [Ignore, Handle(HandlerOf(ctx, Set(Str)))] ?? Ignore,
 		on_activate : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
 		on_row_hover : [Ignore, Handle(HandlerOf(ctx, [NoHover, Hovered(Str)]))] ?? Ignore,
-		search : Signal(ctx, Str) ?? Engine.const(""),
-		sort : Signal(ctx, Ui.ColumnSort) ?? Engine.const(Unsorted),
+		search : Signal(ctx, Str) ?? Signals.const(""),
+		sort : Signal(ctx, FluentCollections.ColumnSort) ?? Signals.const(Unsorted),
 		on_column_press : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
-		pinned_footer_ids : Signal(ctx, List(Str)) ?? Engine.const([]),
+		pinned_footer_ids : Signal(ctx, List(Str)) ?? Signals.const([]),
 		visible_rows : U32 ?? 8,
-		height : Ui.ControlHeight ?? AutoRows,
-		density : Ui.Density ?? Standard,
-		label_visibility : Ui.LabelVisibility ?? Visible,
+		height : FluentCollections.ControlHeight ?? AutoRows,
+		density : FluentCollections.Density ?? Standard,
+		label_visibility : FluentLayout.LabelVisibility ?? Visible,
 	}
 
 	## Split pane sizing for `SplitBelow` and `SplitBeside` in `Canvas.with_table`.
@@ -412,14 +424,14 @@ Canvas := [].{
 
 	## Configuration for `Canvas.with_table`, pairing a spatial canvas with its
 	## accessible companion data table and wiring `F6` / `Shift+F6` focus
-	## cycling between the two landmark regions via `Engine.ref` and
-	## `Engine.on_document_key`.
+	## cycling between the two landmark regions via `Signals.ref` and
+	## `Signals.on_document_key`.
 	##
 	## Set `canvas_ref` to the `reference` passed to `Canvas.view` (so
 	## `attach_canvas_ref` defaults to `Bool.False` and focuses the canvas
-	## directly without duplicate refs). Because `Ui.list_view` does not yet
+	## directly without duplicate refs). Because `SignalsUi.list_view` does not yet
 	## declare its own `reference`, `attach_table_ref` defaults to `Bool.True`
-	## and binds `Engine.ref(table_ref)` onto the focusable table landmark pane.
+	## and binds `Signals.ref(table_ref)` onto the focusable table landmark pane.
 	WithTableProps := {
 		canvas_ref : Str ?? "",
 		table_ref : Str ?? "",
@@ -428,14 +440,14 @@ Canvas := [].{
 		canvas_label : Str ?? "Canvas",
 		table_label : Str ?? "Data table",
 		layout : WithTableLayout ?? SplitBelow(SplitTableConfig.{}),
-		height : Ui.SizeSpec ?? Fill,
+		height : SignalsUi.SizeSpec ?? Fill,
 	}
 
 	## Compose a spatial canvas with its paired accessible companion data table,
 	## marking both panes as UIA landmarks and cycling focus between them on
-	## `F6` / `Shift+F6` via `Engine.ref` + `Engine.on_document_key`.
+	## `F6` / `Shift+F6` via `Signals.ref` + `Signals.on_document_key`.
 	with_table : WithTableProps, Elem(ctx), Elem(ctx) -> Elem(ctx)
-		where [ctx.outside_rows : () -> Engine.OutsideRows(ctx)]
+		where [ctx.outside_rows : () -> Signals.OutsideRows(ctx)]
 	with_table = |props, canvas_elem, table_elem| {
 		# In a natural stack each pane measures its own content. Making both
 		# panes fill and grow divides the total height equally, which can put
@@ -460,7 +472,7 @@ Canvas := [].{
 		)
 		arranged = match props.layout {
 			SplitBelow(cfg) =>
-				Ui.split_pane(
+				FluentLayout.hosted_uncontrolled_split_pane(
 					{
 						orientation: Vertical,
 						initial_primary: cfg.initial_canvas_dip,
@@ -472,7 +484,7 @@ Canvas := [].{
 					table_pane,
 				)
 			SplitBeside(cfg) =>
-				Ui.split_pane(
+				FluentLayout.hosted_uncontrolled_split_pane(
 					{
 						orientation: Horizontal,
 						initial_primary: cfg.initial_canvas_dip,
@@ -484,35 +496,35 @@ Canvas := [].{
 					table_pane,
 				)
 			Stacked({ spacing }) =>
-				Ui.vstack({ spacing, align: Stretch }, [canvas_pane, table_pane])
+				SignalsUi.vstack({ spacing, align: Stretch }, [canvas_pane, table_pane])
 			SideBySide({ spacing }) =>
-				Ui.hstack(
+				SignalsUi.hstack(
 					{ spacing, align: Stretch },
-					[Ui.flex(3, canvas_pane), Ui.flex(2, table_pane)],
+					[SignalsUi.flex(3, canvas_pane), SignalsUi.flex(2, table_pane)],
 				)
 		}
 		canvas_ref = props.canvas_ref
 		table_ref = props.table_ref
-		f6_controller = Engine.state(
+		f6_controller = Signals.state(
 			CanvasPane,
 			|active| {
-				f6_keymap = Engine.const(
-					Engine.Keymap.prevent([
-						Engine.Chord.plain("F6"),
-						Engine.Chord.plain("F6").with_shift(),
+				f6_keymap = Signals.const(
+					Signals.Keymap.prevent([
+						Signals.Chord.plain("F6"),
+						Signals.Chord.plain("F6").with_shift(),
 					]),
 				)
 				on_f6 = active.update(next_table_pane)
-				focus_watcher = Engine.watch_changes(
+				focus_watcher = Signals.watch_changes(
 					active.signal(),
 					|pane| table_pane_focus_commands(pane, canvas_ref, table_ref),
-					Engine.ignore({}),
+					Signals.ignore({}),
 				)
 				Primitive.static_box(
 					{
 						layout: Primitive.Layout.{ w: Px(0.0), h: Px(0.0) },
 						a11y: Primitive.A11y.{ hidden: Bool.True },
-						extra_attrs: [Engine.on_document_key({ keymap: f6_keymap }, on_f6)],
+						extra_attrs: [Signals.on_document_key({ keymap: f6_keymap }, on_f6)],
 					},
 					[focus_watcher],
 				)
@@ -526,36 +538,36 @@ Canvas := [].{
 		Primitive.static_box(
 			{
 				layout: container_layout,
-				extra_attrs: [Engine.attr("spec-kind", "canvas-with-table")],
+				extra_attrs: [Signals.attr("spec-kind", "canvas-with-table")],
 			},
 			[arranged, f6_controller],
 		)
 	}
 
-	## Virtualized companion table for a canvas, backed by `Ui.list_view` with
+	## Virtualized companion table for a canvas, backed by `SignalsUi.list_view` with
 	## no row cap. Supports single and multi-select, case-insensitive substring
 	## search, numeric-then-lexical column sorting, pinned footer rows, per-row
 	## tones and cell presentations, hover sync, and `Enter` activation.
 	data_table : DataTableProps(ctx) -> Elem(ctx)
 	data_table = |props| {
 		col_data = props.columns.fold(
-			Engine.const([]),
+			Signals.const([]),
 			|acc, column| {
 				tones_sig = match column.tones {
-					DefaultTones => Engine.const([])
+					DefaultTones => Signals.const([])
 					Tones(sig) => sig
 				}
 				pres_sig = match column.presentations {
-					DefaultPresentations => Engine.const([])
+					DefaultPresentations => Signals.const([])
 					Presentations(sig) => sig
 				}
-				{ acc, vals: column.values, tones: tones_sig, pres: pres_sig }.Engine.Signal.map(
+				{ acc, vals: column.values, tones: tones_sig, pres: pres_sig }.Signals.Signal.map(
 					|{ acc: lists, vals, tones, pres }| lists.append({ key: column.key, values: vals, tones, presentations: pres }),
 				)
 			},
 		)
 		ids_sig = match props.ids {
-			DefaultIds => Engine.const(DefaultIds)
+			DefaultIds => Signals.const(DefaultIds)
 			Ids(list) => list.map(|current| Ids(current))
 		}
 		list_items = {
@@ -564,28 +576,26 @@ Canvas := [].{
 			search: props.search,
 			sort: props.sort,
 			pinned: props.pinned_footer_ids,
-		}.Engine.Signal.map(
+		}.Signals.Signal.map(
 			|{ cols, ids, search, sort, pinned }| build_canvas_list_items(cols, ids, search, sort, pinned),
 		)
-		multi_selection = match (props.selection_mode, props.on_select_ids) {
-			(MultiSelect, Handle(on_ids)) => MultiMode({ selected: props.selected_ids, on_select: on_ids })
-			_ => SingleMode
+		selection = match (props.selection_mode, props.on_select_ids) {
+			(MultiSelect, Handle(on_ids)) => MultiSelect({ selected: props.selected_ids, on_select: on_ids })
+			_ => SingleSelect({ selected: props.selected, on_select: props.on_select })
 		}
-		Ui.list_view(
+		_ = props.label_visibility
+		FluentCollections.list_view(
 			{
 				label: props.label,
-				columns: props.columns.map(|column| Ui.Column.{ key: column.key, heading: column.heading, width: column.width, align: column.align, numerals: column.numerals }),
-				selected: props.selected,
-				on_select: props.on_select,
-				multi_selection,
+				columns: props.columns.map(|column| FluentCollections.Column.{ key: column.key, heading: column.heading, width: column.width, align: column.align, numerals: column.numerals }),
+				selection,
 				on_activate: props.on_activate,
 				on_row_hover: props.on_row_hover,
-				on_column_press: props.on_column_press,
+				on_sort: props.on_column_press,
 				sort: props.sort,
 				visible_rows: props.visible_rows,
 				height: props.height,
 				density: props.density,
-				label_visibility: props.label_visibility,
 			},
 			list_items,
 		)
@@ -652,7 +662,7 @@ Canvas := [].{
 	## setting `viewport`. Supports axis-locked pan/zoom, rectangular brush
 	## (`drag` / `shift_brush`), and freehand polygon lasso (`alt_lasso`).
 	InteractionProps(ctx) := {
-		viewport : Signal(ctx, Viewport) ?? Engine.const(Primitive.Viewport.rest),
+		viewport : Signal(ctx, Viewport) ?? Signals.const(Primitive.Viewport.rest),
 		on_viewport : [NoHandler, Handle(HandlerOf(ctx, Try(ViewportChange, ViewportDecodeError)))] ?? NoHandler,
 		motion : ViewportMotion ?? Instant,
 		zoom : [NoZoom, Zoom({ min : F32, max : F32 })] ?? NoZoom,
@@ -897,7 +907,340 @@ Canvas := [].{
 
 	## Whether stroke width is in DIPs or world units.
 	StrokeScaling : Primitive.StrokeScaling
+
+	## Accessible description for `Canvas.tea_view` and `Canvas.island`.
+	TeaDescription : [
+		Decorative,
+		Described({ label : Str, details : [NoDetails, Details(Str)] }),
+	]
+
+	## Channel descriptor (`Default`, constant `Same`, or `PerMark` list) for [TeaLayer].
+	TeaChannel(a) : Primitive.TeaChannel(a)
+
+	## Layer kind and columnar mark data for [TeaLayer].
+	TeaLayerKind : Primitive.TeaLayerKind
+
+	## Declarative `Wire.Sendable` layer specification for [Canvas.tea_view] and [Canvas.island].
+	TeaLayer : Primitive.TeaLayerProps
+
+	## Pan/zoom/brush/lasso interaction policy and committed viewport for [Canvas.tea_view].
+	TeaInteraction := {
+		pan : [NoPan, Pan(PanBounds)] ?? Pan(ClampToWorld),
+		pan_axis : Primitive.AxisLock ?? Both,
+		zoom : [NoZoom, Zoom({ min : F32, max : F32 })] ?? Zoom({ min: 0.1, max: 64.0 }),
+		zoom_y : [SameAsX, ZoomY({ min : F32, max : F32 })] ?? SameAsX,
+		zoom_axis : Primitive.AxisLock ?? Both,
+		wheel : WheelMode ?? WheelZooms,
+		inertia : Bool ?? Bool.False,
+		drag : Primitive.DragMode ?? DragPan,
+		shift_brush : [NoShiftBrush, ShiftBrush(Primitive.BrushAxis)] ?? ShiftBrush(BrushXY),
+		alt_lasso : Primitive.AltLassoMode ?? AltLassoPoly,
+		lasso_step_dip : F32 ?? 4.0,
+		viewport : Viewport ?? Primitive.Viewport.rest,
+		motion : ViewportMotion ?? Instant,
+	}.{
+		is_eq : _
+		encoder_for : _
+		parser_for : _
+	}
+
+	## Events emitted by an interactive or size-tracked [Canvas.tea_view] / [Canvas.island].
+	TeaEvent : [
+		ViewportChanged(ViewportChange),
+		Brushed(BrushEvent),
+		Lassoed(LassoEvent),
+		Mark(MarkEvent),
+		Resized({ width : U32, height : U32 }),
+	]
+
+	## `Wire.Sendable` props payload accepted by [Canvas.island].
+	IslandProps : {
+		description : TeaDescription,
+		width : [Fixed(U32), Fill],
+		height : Look.SizeSpec,
+		world : GeometryMod.WorldRect,
+		fit : Fit,
+		y_axis : YAxis,
+		interaction : [ReadOnly, Interactive(TeaInteraction)],
+		cache : Cache,
+		brush_bounds : LayerClip,
+		brush_style : Primitive.TeaBrushStyle,
+		scale_bar : ScaleBarConfig,
+		reference : Str,
+		a11y_threshold : U32,
+		test_id : Str,
+		track_events : Bool,
+		layers : List(TeaLayer),
+	}
+
+	## Configuration for embedding a live pan/zoom/brush/lasso canvas inside TEA via [Canvas.tea_view].
+	TeaProps(msg) := {
+		key : Str ?? "canvas",
+		description : TeaDescription ?? Decorative,
+		width : Look.Width ?? Fill,
+		height : Look.SizeSpec ?? Fixed(320),
+		world : GeometryMod.WorldRect,
+		fit : Fit ?? Contain,
+		y_axis : YAxis ?? YDown,
+		interaction : [ReadOnly, Interactive(TeaInteraction)] ?? ReadOnly,
+		cache : Cache ?? AutoCache,
+		brush_bounds : LayerClip ?? NoClip,
+		brush_style : BrushStyle ?? HostBrushStyle,
+		scale_bar : ScaleBarConfig ?? NoScaleBar,
+		reference : Str ?? "",
+		a11y_threshold : U32 ?? 500,
+		test_id : Str ?? "",
+		on_event : [Ignore, Handle(TeaEvent -> msg)] ?? Ignore,
+	}
+
+	## Live Signals-inside-TEA island mounting an interactive vector canvas.
+	island : Tea.Island(IslandProps, TeaEvent)
+	island = Tea.island_store({
+		start: || canvas_island_store.sending([
+			canvas_island_cells.emit.sent_by(
+				Signals.on_post(
+					|ev| [Effect.command(Tea.emit_to_tea(ev))],
+					Signals.ignore({}),
+				),
+			),
+		]),
+		view: || {
+			p_sig = canvas_island_cells.props.signal()
+			fallback_layer = Primitive.TeaLayerProps.{ key: "__empty", kind: Shapes(NoGeometry) }
+			emit_if = |make_ev| Signals.handle_by(
+				p_sig.map(|p| p.track_events),
+				|track, res| match (track, res) {
+					(Bool.True, Ok(ev)) => [canvas_island_cells.emit.post(make_ev(ev))]
+					_ => []
+				},
+			)
+			build_canvas = |{ mode: interactive_mode, count }| {
+				p_lift = p_sig
+				is_interactive = interactive_mode == InteractiveMode
+				role : Primitive.Role
+				role = if (is_interactive) GraphicsDocument else Image
+				a11y = p_lift.map(
+					|p| match p.description {
+						Decorative => Primitive.A11y.{ hidden: Bool.True }
+						Described({ label, details }) => Primitive.A11y.{
+							role: Role(role),
+							name: label,
+							description: match details {
+								NoDetails => ""
+								Details(text) => text
+							},
+						}
+					},
+				)
+				layout = p_lift.map(
+					|p| {
+						w : Look.Width
+						w = match p.width {
+							Fixed(n) => Look.Width.Fixed(n)
+							Fill => Look.Width.Fill
+						}
+						canvas_layout(w, p.height)
+					},
+				)
+				viewport = p_lift.map(
+					|p| match p.interaction {
+						ReadOnly => Primitive.Viewport.rest
+						Interactive(pol) => pol.viewport
+					},
+				)
+				paint = p_lift.map(
+					|p| match p.interaction {
+						Interactive(TeaInteraction.({ motion: Animate({ duration_ms, ease }), .. })) =>
+							Primitive.Paint.{ transitions: [Primitive.Transition.{ prop: "viewport", duration_ms, ease }] }
+						_ => Primitive.Paint.{}
+					},
+				)
+				extra_attrs = [
+					Signals.attr_presence("ref", p_lift.map(|p| if (p.reference.is_empty()) Absent else Present(p.reference))),
+					Signals.attr_presence("canvas-ref", p_lift.map(|p| if (p.reference.is_empty()) Absent else Present(p.reference))),
+					Signals.attr_presence("test-id", p_lift.map(|p| if (p.test_id.is_empty()) Absent else Present(p.test_id))),
+					Signals.attr_presence("canvas-fit", p_lift.map(|p| if (p.fit == Contain) Absent else Present(Primitive.encode_canvas_fit(p.fit)))),
+					Signals.attr_presence("canvas-y", p_lift.map(|p| if (p.y_axis == YUp) Present("up") else Absent)),
+					Signals.attr_presence("canvas-cache", p_lift.map(|p| if (p.cache == NoCache) Present("off") else Absent)),
+					Signals.attr_presence("canvas-a11y-threshold", p_lift.map(|p| if (p.a11y_threshold != 500) Present(p.a11y_threshold.min(2000).to_str()) else Absent)),
+					Signals.attr_presence(
+						"canvas-interaction",
+						p_lift.map(
+							|p| match p.interaction {
+								ReadOnly => Absent
+								Interactive(pol) => {
+									word = Primitive.encode_interaction(
+										Primitive.Interaction.{
+											pan: pol.pan,
+											pan_axis: pol.pan_axis,
+											zoom: pol.zoom,
+											zoom_y: pol.zoom_y,
+											zoom_axis: pol.zoom_axis,
+											wheel: pol.wheel,
+											inertia: pol.inertia,
+											drag: pol.drag,
+											shift_brush: pol.shift_brush,
+											alt_lasso: pol.alt_lasso,
+											lasso_step_dip: pol.lasso_step_dip,
+										},
+									)
+									if (word == "none") Absent else Present(word)
+								}
+							},
+						),
+					),
+					Signals.on_size(
+						Signals.handle_by(
+							p_lift.map(|p| p.track_events),
+							|track, sz| if (track) [canvas_island_cells.emit.post(Resized({ width: sz.width, height: sz.height }))] else [],
+						),
+					),
+				]
+				layer_elems = [0.U64, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15].take_first(count).map(
+					|idx| Primitive.mount_tea_layer(p_lift.map(|p| p.layers.get(idx) ?? fallback_layer)),
+				)
+				Primitive.canvas(
+					{
+						world: p_lift.map(|p| p.world),
+						fit: Contain,
+						y_axis: YDown,
+						viewport,
+						viewport_motion: Instant,
+						interaction: Primitive.Interaction.{},
+						cache: AutoCache,
+						brush_bounds: p_lift.map(|p| p.brush_bounds),
+						brush_style: p_lift.map(
+							|p| match p.brush_style {
+								HostBrushStyle => HostBrushStyle
+								BrushStyle({ fill, stroke }) => BrushStyle({ fill: tea_color_to_mark_color(fill), stroke: tea_color_to_mark_color(stroke) })
+							},
+						),
+						scale_bar: p_lift.map(|p| p.scale_bar),
+						reference: "",
+						a11y_threshold: 500,
+						focus_ring: Signals.const(HostFocusRing),
+						layout,
+						paint,
+						a11y,
+						input: { focusable: Signals.const(is_interactive) },
+						on_mark: if (is_interactive) Handle(emit_if(|ev| Mark(ev))) else NoHandler,
+						on_viewport: if (is_interactive) Handle(emit_if(|ev| ViewportChanged(ev))) else NoHandler,
+						on_brush: if (is_interactive) Handle(emit_if(|ev| Brushed(ev))) else NoHandler,
+						on_lasso: if (is_interactive) Handle(emit_if(|ev| Lassoed(ev))) else NoHandler,
+						extra_attrs,
+					},
+					layer_elems,
+				)
+			}
+			counts = [0.U64, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+			cases = counts.map(|c| { mode: ReadOnlyMode, count: c }).concat(counts.map(|c| { mode: InteractiveMode, count: c }))
+			Signals.switch(
+				p_sig.map(
+					|p| {
+						mode = match p.interaction {
+							ReadOnly => ReadOnlyMode
+							Interactive(_) => InteractiveMode
+						}
+						{ mode, count: p.layers.len().min(16) }
+					},
+				),
+				cases,
+				build_canvas,
+			)
+		},
+		on_props: Signals.handle(|p| [canvas_island_cells.props.set(p)]),
+	})
+
+	## Embed a live interactive or read-only vector canvas inside a TEA `view`.
+	tea_view : TeaProps(msg), List(TeaLayer) -> Tea.View(msg)
+	tea_view = |props, layers| {
+		w : [Fixed(U32), Fill]
+		w = match props.width {
+			Fixed(n) => Fixed(n)
+			Fill => Fill
+		}
+		(track_events, on_emit) = match props.on_event {
+			Ignore => (Bool.False, |_| crash "unreachable: Canvas.tea_view event emitted while Ignore")
+			Handle(to_msg) => (Bool.True, to_msg)
+		}
+		Tea.island({
+			key: props.key,
+			props: {
+				description: props.description,
+				width: w,
+				height: props.height,
+				world: props.world,
+				fit: props.fit,
+				y_axis: props.y_axis,
+				interaction: props.interaction,
+				cache: props.cache,
+				brush_bounds: props.brush_bounds,
+				brush_style: match props.brush_style {
+					HostBrushStyle => HostBrushStyle
+					BrushStyle({ fill, stroke }) => BrushStyle({ fill: mark_color_to_tea_color(fill), stroke: mark_color_to_tea_color(stroke) })
+				},
+				scale_bar: props.scale_bar,
+				reference: props.reference,
+				a11y_threshold: props.a11y_threshold,
+				test_id: props.test_id,
+				track_events,
+				layers,
+			},
+			mount: island,
+			on_emit,
+		})
+	}
 }
+
+mark_color_to_tea_color : Canvas.MarkColor -> Primitive.TeaMarkColor
+mark_color_to_tea_color = |color| match color {
+	NoColor => NoColor
+	Color(c) => Color({ r: c.r, g: c.g, b: c.b, a: c.a })
+	Token(tok) => Token(tok)
+}
+
+tea_color_to_mark_color : Primitive.TeaMarkColor -> Canvas.MarkColor
+tea_color_to_mark_color = |color| match color {
+	NoColor => NoColor
+	Color({ r, g, b, a }) => Color(SystemFacts.rgba(r, g, b, a))
+	Token(tok) => Token(tok)
+}
+
+CanvasIslandTag := [CanvasTeaIsland]
+
+default_canvas_island_props : Canvas.IslandProps
+default_canvas_island_props = {
+	description: Decorative,
+	width: Fill,
+	height: Fixed(320),
+	world: GeometryMod.WorldRect.square(0.0, 0.0, 10.0),
+	fit: Contain,
+	y_axis: YDown,
+	interaction: ReadOnly,
+	cache: AutoCache,
+	brush_bounds: NoClip,
+	brush_style: HostBrushStyle,
+	scale_bar: NoScaleBar,
+	reference: "",
+	a11y_threshold: 500,
+	test_id: "",
+	track_events: Bool.False,
+	layers: [],
+}
+
+canvas_island_store = Signals.store(
+	CanvasIslandTag.CanvasTeaIsland,
+	{
+		props: Signals.cell(default_canvas_island_props),
+		emit: Signals.outbox_cell({}),
+	}.Signals.Cells,
+)
+
+canvas_island_cells : {
+	props : Signals.Cell(_, Canvas.IslandProps),
+	emit : Signals.OutboxCell(_, Canvas.TeaEvent),
+}
+canvas_island_cells = canvas_island_store.cells()
 
 canvas_export_png_kind : U16
 canvas_export_png_kind = 123
@@ -916,7 +1259,7 @@ encode_export_png_payload = |props| {
 		.append(inc_byte)
 }
 
-read_export_png : EngineHost.ServiceOutcome -> Try(List(U8), Canvas.ExportPngError)
+read_export_png : Effect.Outcome -> Try(List(U8), Canvas.ExportPngError)
 read_export_png = |outcome| match outcome {
 	Answered({ tag: 260, payload, handles: [] }) =>
 		match payload {
@@ -934,7 +1277,7 @@ read_export_png = |outcome| match outcome {
 
 ## A canvas fills its width or takes a fixed one; a natural height is 320
 ## DIPs because a canvas has no content size of its own.
-canvas_layout : Ui.Width, Ui.SizeSpec -> Primitive.Layout
+canvas_layout : SignalsUi.Width, SignalsUi.SizeSpec -> Primitive.Layout
 canvas_layout = |width, height| {
 	w = match width {
 		Fixed(dip) => Px(dip.to_f32())
@@ -949,11 +1292,11 @@ canvas_layout = |width, height| {
 
 ## A decorative canvas is hidden; a described one is an image or a
 ## graphics document named by its label.
-canvas_a11y : Ui.GraphicDescription(ctx), Primitive.Role -> Signal(ctx, Primitive.A11y)
+canvas_a11y : FluentLayout.GraphicDescription(ctx), Primitive.Role -> Signal(ctx, Primitive.A11y)
 canvas_a11y = |description, role| match description {
-	Decorative => Engine.const(Primitive.A11y.{ hidden: Bool.True })
+	Decorative => Signals.const(Primitive.A11y.{ hidden: Bool.True })
 	Described(props) =>
-		{ label: props.label, details: props.details }.Engine.Signal.map(
+		{ label: props.label, details: props.details }.Signals.Signal.map(
 			|{ label, details }| Primitive.A11y.{
 				role: Role(role),
 				name: label,
@@ -973,13 +1316,13 @@ next_table_pane = |pane| match pane {
 	TablePane => CanvasPane
 }
 
-table_pane_focus_commands : TableFocusPane, Str, Str -> List(Engine.Ask({}, {}))
+table_pane_focus_commands : TableFocusPane, Str, Str -> List(Effect.Ask({}, {}))
 table_pane_focus_commands = |pane, canvas_ref, table_ref| {
 	target = match pane {
 		CanvasPane => canvas_ref
 		TablePane => table_ref
 	}
-	if (target.is_empty()) [] else [Engine.command(Focus(target))]
+	if (target.is_empty()) [] else [Effect.command(Focus(target))]
 }
 
 table_twin_pane : Bool, Str, Str, Bool, Elem(ctx) -> Elem(ctx)
@@ -1006,11 +1349,11 @@ table_twin_pane = |natural_stack, label, ref_name, attach_ref, content| {
 CanvasColData : {
 	key : Str,
 	values : List(Str),
-	tones : List(Ui.SemanticTone),
-	presentations : List(Ui.CellPresentation),
+	tones : List(FluentCollections.SemanticTone),
+	presentations : List(FluentCollections.CellPresentation),
 }
 
-build_canvas_list_items : List(CanvasColData), [DefaultIds, Ids(List(U32))], Str, Ui.ColumnSort, List(Str) -> List(Ui.ListItem)
+build_canvas_list_items : List(CanvasColData), [DefaultIds, Ids(List(U32))], Str, FluentCollections.ColumnSort, List(Str) -> List(FluentCollections.ListItem)
 build_canvas_list_items = |cols, ids, search, sort, pinned_footer_ids| {
 	cells_at = |index| {
 		var $out = List.with_capacity(cols.len())
@@ -1018,7 +1361,7 @@ build_canvas_list_items = |cols, ids, search, sort, pinned_footer_ids| {
 			text = col.values.get(index) ?? ""
 			tone = col.tones.get(index) ?? Primary
 			presentation = col.presentations.get(index) ?? Plain
-			$out = $out.append(Ui.list_cell(text, { tone, presentation }))
+			$out = $out.append(FluentCollections.ListCell.{ text, tone, presentation })
 		}
 		$out
 	}
@@ -1064,10 +1407,10 @@ build_canvas_list_items = |cols, ids, search, sort, pinned_footer_ids| {
 	}
 	var $items = List.with_capacity(sorted_body.len() + $footer.len())
 	for row in sorted_body {
-		$items = $items.append(Ui.list_row({ key: row.key }, row.cells))
+		$items = $items.append(ListRow(FluentCollections.ListRow.{ key: row.key, cells: row.cells }))
 	}
 	for row in $footer {
-		$items = $items.append(Ui.list_row({ key: row.key }, row.cells))
+		$items = $items.append(ListRow(FluentCollections.ListRow.{ key: row.key, cells: row.cells }))
 	}
 	$items
 }
@@ -1120,7 +1463,7 @@ compare_cell_text = |a, b|
 		}
 	}
 
-sort_canvas_rows : List({ key : Str, cells : List(Ui.ListCell) }), List(CanvasColData), Str, Bool -> List({ key : Str, cells : List(Ui.ListCell) })
+sort_canvas_rows : List({ key : Str, cells : List(FluentCollections.ListCell) }), List(CanvasColData), Str, Bool -> List({ key : Str, cells : List(FluentCollections.ListCell) })
 sort_canvas_rows = |rows, cols, col_key, ascending| {
 	col_idx = match cols.find_first_index(|c| c.key == col_key) {
 		Ok(i) => i
@@ -1173,7 +1516,7 @@ canvas_table_rows = |columns, ids| {
 	}
 }
 
-canvas_mount_wire_bytes : (() -> Elem(Engine.Root)) -> List(U8)
+canvas_mount_wire_bytes : (() -> Elem(Signals.Root)) -> List(U8)
 canvas_mount_wire_bytes = |view| {
 	(_, commands, _) = (EngineHost.driver(EngineHost.program_raw({ max_inflight: 0 }, |_| view())).init)([])
 	commands
@@ -1205,9 +1548,9 @@ expect {
 
 ## Read-only and interactive canvases with every layer kind, and a companion data table, compose and mount.
 expect {
-	bytes = Engine.mounts(
-		Engine.program(
-			|| Engine.state(
+	bytes = Program.mounts(
+		Signals.program(
+			|| Signals.state(
 				{ viewport: Canvas.viewport_rest, selected: NoSelection },
 				|local| {
 					on_viewport = local.set_value(
@@ -1220,28 +1563,28 @@ expect {
 					on_select = local.set_value(|s, selection| { ..s, selected: selection })
 					palette = Canvas.data_viz(Light)
 					regions = GeometryMod.from_svg([{ id: 10, d: "M0 0 L4 0 L4 4 Z" }, { id: 11, d: "M5 5 L9 5 L9 9 Z" }]) ?? GeometryMod.unit_square
-					Ui.vstack(
+					SignalsUi.vstack(
 						{},
 						[
 							Canvas.view(
 								{
 									description: Decorative,
 									height: Fixed(48),
-									world: Engine.const(Canvas.world_rect(0.0, 0.0, 3.0, 1.0)),
+									world: Signals.const(Canvas.world_rect(0.0, 0.0, 3.0, 1.0)),
 									fit: Fill,
 								},
 								[
 									{
 										key: "spark",
-										kind: Lines({ x: Engine.const([0.0, 1.0, 2.0, 3.0]), y: Engine.const([0.2, 0.8, 0.4, 0.9]), runs: Engine.const([4]) }),
-										stroke: Same(Engine.const(Color(Canvas.data_viz_hue(palette, 0)))),
+										kind: Lines({ x: Signals.const([0.0, 1.0, 2.0, 3.0]), y: Signals.const([0.2, 0.8, 0.4, 0.9]), runs: Signals.const([4]) }),
+										stroke: Same(Signals.const(Color(Canvas.data_viz_hue(palette, 0)))),
 									},
 								],
 							),
 							Canvas.view(
 								{
-									description: Described({ label: Engine.const("Sales by region"), details: Engine.const(Details("Two regions and three sites")) }),
-									world: Engine.const(Canvas.world_rect(0.0, 0.0, 10.0, 10.0)),
+									description: Described({ label: Signals.const("Sales by region"), details: Signals.const(Details("Two regions and three sites")) }),
+									world: Signals.const(Canvas.world_rect(0.0, 0.0, 10.0, 10.0)),
 									y_axis: YUp,
 									interaction: Interactive({
 										viewport: local.signal().map(|s| s.viewport),
@@ -1256,37 +1599,37 @@ expect {
 								[
 									{
 										key: "regions",
-										kind: Shapes(Engine.const(InlineGeometry(regions))),
-										fill: PerMark(Engine.const([Color(palette.categorical_1), Color(palette.categorical_2)])),
+										kind: Shapes(Signals.const(InlineGeometry(regions))),
+										fill: PerMark(Signals.const([Color(palette.categorical_1), Color(palette.categorical_2)])),
 										pick: PickFill,
 										preserve_color_in_high_contrast: Bool.True,
-										a11y: Labelled({ name: "Regions", role_description: "region", labels: Engine.const(["North", "South"]) }),
+										a11y: Labelled({ name: "Regions", role_description: "region", labels: Signals.const(["North", "South"]) }),
 									},
 									{
 										key: "bars",
-										kind: Rects({ x: Engine.const([1.0, 2.0]), y: Same(Engine.const(0.0)), w: Same(Engine.const(0.5)), h: PerMark(Engine.const([3.0, 5.0])) }),
-										fill_gradient: FillGradient(Engine.const(Gradient(Linear({ angle_deg: 90.0, stops: [Canvas.color_stop(Canvas.rgb(255, 255, 255), 0.0), Canvas.color_stop(Canvas.rgba(0, 0, 0, 200), 1.0)] })))),
+										kind: Rects({ x: Signals.const([1.0, 2.0]), y: Same(Signals.const(0.0)), w: Same(Signals.const(0.5)), h: PerMark(Signals.const([3.0, 5.0])) }),
+										fill_gradient: FillGradient(Signals.const(Gradient(Linear({ angle_deg: 90.0, stops: [Canvas.color_stop(Canvas.rgb(255, 255, 255), 0.0), Canvas.color_stop(Canvas.rgba(0, 0, 0, 200), 1.0)] })))),
 									},
 									{
 										key: "sites",
-										kind: Symbols({ symbol: Engine.const(InlineGeometry(GeometryMod.unit_circle)), x: Engine.const([2.0, 5.0, 8.0]), y: Engine.const([2.0, 5.0, 8.0]), size: Same(Engine.const(8.0)) }),
-										fill: Same(Engine.const(Color(palette.categorical_3))),
+										kind: Symbols({ symbol: Signals.const(InlineGeometry(GeometryMod.unit_circle)), x: Signals.const([2.0, 5.0, 8.0]), y: Signals.const([2.0, 5.0, 8.0]), size: Same(Signals.const(8.0)) }),
+										fill: Same(Signals.const(Color(palette.categorical_3))),
 										pick: PickFill,
 									},
 									{
 										key: "names",
-										kind: Labels({ x: Engine.const([2.0, 5.0, 8.0]), y: Engine.const([2.0, 5.0, 8.0]), text: Engine.const(["A", "B", "C"]), anchor: Bottom, offset_y: -6.0 }),
-										fill: Same(Engine.const(Color(Canvas.rgb(32, 32, 32)))),
+										kind: Labels({ x: Signals.const([2.0, 5.0, 8.0]), y: Signals.const([2.0, 5.0, 8.0]), text: Signals.const(["A", "B", "C"]), anchor: Bottom, offset_y: -6.0 }),
+										fill: Same(Signals.const(Color(Canvas.rgb(32, 32, 32)))),
 									},
 								],
 							),
 							Canvas.data_table({
-								label: Engine.const("Regions"),
+								label: Signals.const("Regions"),
 								columns: [
-									{ key: "name", heading: "Region", values: Engine.const(["North", "South"]) },
-									{ key: "sales", heading: "Sales", values: Engine.const(["12", "7"]), align: End, numerals: Tabular },
+									{ key: "name", heading: "Region", values: Signals.const(["North", "South"]) },
+									{ key: "sales", heading: "Sales", values: Signals.const(["12", "7"]), align: End, numerals: Tabular },
 								],
-								ids: Ids(Engine.const([10, 11])),
+								ids: Ids(Signals.const([10, 11])),
 								selected: local.signal().map(|s| s.selected),
 								on_select,
 							}),
@@ -1302,12 +1645,12 @@ expect {
 ## Interactive canvas wires size, pointer, and hover event listeners.
 expect {
 	canvas_bytes = canvas_mount_wire_bytes(
-		|| Engine.state(
+		|| Signals.state(
 			{ w: 0.U32, hovered: Bool.False },
 			|local| Canvas.view(
 				{
-					description: Described({ label: Engine.const("Plot") }),
-					world: Engine.const(Canvas.world_rect(0.0, 0.0, 10.0, 10.0)),
+					description: Described({ label: Signals.const("Plot") }),
+					world: Signals.const(Canvas.world_rect(0.0, 0.0, 10.0, 10.0)),
 					on_size: Handle(local.set_value(|s, sz| { ..s, w: sz.width })),
 					interaction: Interactive({
 						on_pointer_move: Handle(local.set_value(|s, _| s)),
@@ -1362,15 +1705,15 @@ expect {
 ## `Canvas.copy_button` and `Canvas.hud` mount cleanly with `host-copy-canvas` and corner HUD slots.
 expect {
 	bytes = canvas_mount_wire_bytes(
-		|| Engine.state(
+		|| Signals.state(
 			Copied,
 			|local| Canvas.hud(
 				Canvas.view(
 					{
-						description: Described({ label: Engine.const("Map") }),
-						world: Engine.const(Canvas.world_rect(0.0, 0.0, 100.0, 100.0)),
+						description: Described({ label: Signals.const("Map") }),
+						world: Signals.const(Canvas.world_rect(0.0, 0.0, 100.0, 100.0)),
 						reference: "map-main",
-						scale_bar: ShowScaleBar(Engine.const(ScaleBar({ meters_per_world_unit: 10.0 }))),
+						scale_bar: ShowScaleBar(Signals.const(ScaleBar({ meters_per_world_unit: 10.0 }))),
 						interaction: Interactive({
 							pan: Pan(ClampToWorld),
 							zoom: Zoom({ min: 1.0, max: 16.0 }),
@@ -1385,11 +1728,11 @@ expect {
 				{
 					top_right: [
 						Canvas.copy_button(
-							Engine.const("Copy PNG"),
+							Signals.const("Copy PNG"),
 							{ reference: "map-main", scale: 2.0, on_result: local.set_value(|_, r| r) },
 						),
 					],
-					bottom_left: [Ui.text(Engine.const("Legend"))],
+					bottom_left: [SignalsUi.text(Signals.const("Legend"))],
 				},
 			),
 		),
@@ -1412,10 +1755,10 @@ expect {
 		and table_pane_focus_commands(TablePane, "map-c", "").is_empty()
 }
 
-## `Canvas.with_table` mounts split/stacked/side-by-side layouts with landmarks, `Engine.ref`, and `F6` document shortcut.
+## `Canvas.with_table` mounts split/stacked/side-by-side layouts with landmarks, `Signals.ref`, and `F6` document shortcut.
 expect {
 	mount_layout = |layout, height| canvas_mount_wire_bytes(
-		|| Engine.state(
+		|| Signals.state(
 			NoSelection,
 			|local| Canvas.with_table(
 				{
@@ -1428,16 +1771,16 @@ expect {
 				},
 				Canvas.view(
 					{
-						description: Described({ label: Engine.const("Regions") }),
-						world: Engine.const(Canvas.world_rect(0.0, 0.0, 10.0, 10.0)),
+						description: Described({ label: Signals.const("Regions") }),
+						world: Signals.const(Canvas.world_rect(0.0, 0.0, 10.0, 10.0)),
 						reference: "paired-canvas",
 						interaction: Interactive({}),
 					},
 					[],
 				),
 				Canvas.data_table({
-					label: Engine.const("Regions table"),
-					columns: [{ key: "name", heading: "Region", values: Engine.const(["North", "South"]) }],
+					label: Signals.const("Regions table"),
+					columns: [{ key: "name", heading: "Region", values: Signals.const(["North", "South"]) }],
 					selected: local.signal(),
 					on_select: local.set_value(|_, sel| sel),
 				}),
@@ -1504,4 +1847,36 @@ expect {
 		and canvas_wire_contains(hud_bytes, "none")
 		and canvas_wire_contains(hud_bytes, "Left")
 		and canvas_wire_contains(hud_bytes, "Right")
+}
+
+## Canvas.tea_view embeds a live Signals pan/zoom/brush/lasso island inside a TEA view and mounts cleanly.
+expect {
+	prog = Tea.program({
+		init: || ({ viewport: Canvas.viewport_rest, last_mark: 0.U32 }, Tea.none()),
+		update: |m, msg| match msg {
+			CanvasEv(ViewportChanged(ch)) => ({ ..m, viewport: ch.viewport }, Tea.none())
+			CanvasEv(Mark(ev)) => ({ ..m, last_mark: ev.id }, Tea.none())
+			CanvasEv(_) => (m, Tea.none())
+		},
+		view: |m| TeaUi.window(
+			{},
+			Canvas.tea_view(
+				{
+					description: Described({ label: "Interactive map", details: NoDetails }),
+					world: Canvas.world_rect(0.0, 0.0, 100.0, 100.0),
+					interaction: Interactive(Canvas.TeaInteraction.{ viewport: m.viewport }),
+					on_event: Handle(|ev| CanvasEv(ev)),
+				},
+				[
+					Primitive.TeaLayerProps.{
+						key: "pts",
+						kind: Rects({ x: [10.0, 20.0], y: Same(15.0), w: Same(8.0), h: Same(8.0) }),
+						fill: Same(Token("@viz.1")),
+						pick: PickFill,
+					},
+				],
+			),
+		),
+	})
+	Program.mounts(prog) > 0
 }

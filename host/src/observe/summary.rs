@@ -342,7 +342,7 @@ fn describe_turn(kind: &str, node: i64, handler: i64, effect_id: i64, effect_kin
             effect_name(effect_kind)
         ),
         "event" => format!("event on node {node}, handler {handler}"),
-        "files" => format!("files dropped on node {node}, handler {handler}"),
+        "handles" | "files" => format!("handles dropped on node {node}, handler {handler}"),
         "opportunity" => "idle opportunity".into(),
         "private" => "host bookkeeping turn".into(),
         other => other.into(),
@@ -512,7 +512,7 @@ mod tests {
         .unwrap();
         db.exec(include_str!("schema.sql")).unwrap();
         db.exec(
-            "INSERT INTO threads VALUES (1, 7, 'ui', 0, NULL);
+            "INSERT INTO threads (id, os_tid, name, first_ns, exited_ns) VALUES (1, 7, 'ui', 0, NULL);
              INSERT INTO measurement_status (family, required_detail, status, reason) VALUES
                  ('ticks', 'summary', 'partial', ''), ('turns', 'summary', 'partial', ''),
                  ('allocations', 'full', 'partial', '');
@@ -545,7 +545,7 @@ mod tests {
         db.exec(include_str!("schema.sql")).unwrap();
         db.exec(
             "INSERT INTO metadata VALUES ('alloc_sample_rate', '1');
-             INSERT INTO measurement_status VALUES
+             INSERT INTO measurement_status (family, required_detail, status, reason, rows_recorded, omitted_events) VALUES
                  ('allocations', 'full', 'partial', '', 5204650, 34799153),
                  ('spans', 'standard', 'partial', '', 900, 100),
                  ('ticks', 'summary', 'complete', '', 626, 0);",
@@ -594,7 +594,7 @@ mod tests {
         db.exec(include_str!("schema.sql")).unwrap();
         assert_eq!(workers(&Query(&db)).unwrap(), None);
         db.exec(
-            "INSERT INTO threads VALUES (1, 7, 'roc-effect', 0, NULL);
+            "INSERT INTO threads (id, os_tid, name, first_ns, exited_ns) VALUES (1, 7, 'roc-effect', 0, NULL);
              INSERT INTO worker_jobs (thread_id, effect_id, task, queued_ns, started_ns,
                  ended_ns, wait, declared_bytes, reserved_bytes, peak_bytes,
                  retained_bytes, outcome, run_ns, host_ns, paused_cpu_ns,

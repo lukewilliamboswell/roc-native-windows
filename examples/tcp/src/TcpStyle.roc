@@ -1,4 +1,4 @@
-import pf.Ui
+import pf.SignalsUi as Ui
 
 ## "Wire": Fluent's neutral greys with the user's Windows accent, in light
 ## or dark mode as Windows is. The connection, the requests sent on it and

@@ -1,0 +1,50 @@
+name: Set up the Roc compilers without Blueprint
+description: >-
+  Install the release from Blueprint.roc as roc and roc-stable, verifying
+  the published SHA-256. Only the nightly compatibility report overrides
+  roc with a specific nightly.
+
+inputs:
+  nightly-tag:
+    description: Optional compiler tag for the nightly compatibility report
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - id: tooling
+      name: Read the tooling compiler from Blueprint.roc
+      shell: bash
+      run: |
+        set -euo pipefail
+        tag=$(sed -n 's/^tooling = { compiler: "\([^"]*\)" }$/\1/p' Blueprint.roc)
+        test -n "$tag" || { echo "::error::Blueprint.roc names no tooling compiler"; exit 1; }
+        echo "tag=$tag" >> "$GITHUB_OUTPUT"
+    - id: stable
+      uses: lukewilliamboswell/roc-automation/actions/setup-roc-nightly@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
+      with:
+        nightly-tag: ${{ steps.tooling.outputs.tag }}
+    - name: Name it roc-stable
+      shell: bash
+      env:
+        STABLE: ${{ steps.stable.outputs.roc }}
+      run: |
+        set -euo pipefail
+        mkdir -p "$RUNNER_TEMP/roc-stable"
+        if [[ "$STABLE" == *.exe ]]; then
+          cp "$STABLE" "$RUNNER_TEMP/roc-stable/roc-stable.exe"
+        else
+          ln -sf "$STABLE" "$RUNNER_TEMP/roc-stable/roc-stable"
+        fi
+        echo "$RUNNER_TEMP/roc-stable" >> "$GITHUB_PATH"
+    - if: inputs.nightly-tag != ''
+      uses: lukewilliamboswell/roc-automation/actions/setup-roc-nightly@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
+      with:
+        nightly-tag: ${{ inputs.nightly-tag }}
+    - name: Report the compilers
+      shell: bash
+      run: |
+        set -euo pipefail
+        roc version
+        roc-stable version

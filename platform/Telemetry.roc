@@ -1,12 +1,12 @@
-import engine.EngineHost
-import Engine
+import Clock
+import Effect
 import ServiceWire
 
 ## Read-only resource measurements from Windows.
 ##
 ## **When to use:** Plot system load or show which programs use memory and CPU.
 ## **Where to start:** Add `Grants.telemetry` and subscribe to `watch_system({})`
-## with `Engine.watch_latest`. The grant lets dependencies see running program names.
+## with `Signals.watch_latest` or `Tea.sub`. The grant lets dependencies see running program names.
 Telemetry := [].{
 
 	## `NotGranted` means the app omitted `Grants.telemetry`. `Unavailable`
@@ -53,21 +53,21 @@ Telemetry := [].{
 
 	## First use takes two readings at least 100 ms apart on the sampler thread.
 	## Requires `Grants.telemetry`.
-	sample_system : {} -> Engine.Ask(SystemSample, Error)
-	sample_system = |_| EngineHost.service_ask(
+	sample_system : {} -> Effect.Ask(SystemSample, Error)
+	sample_system = |_| Effect.ask(
 		{ kind: 300, payload: [], handles: [], policy: one_shot, local_refusal: None },
 		read_system,
 	)
 
 	## Request a sample every second by default. Windows clamps shorter
 	## intervals to at least 250 ms.
-	WatchProps := { interval_ms : Engine.Milliseconds ?? 1_000 }
+	WatchProps := { interval_ms : Clock.Milliseconds ?? 1_000 }
 
-	## Subscribe with `Engine.watch_latest`. The sampler issues the first
+	## Subscribe with `Signals.watch_latest` or `Tea.sub`. The sampler issues the first
 	## reading immediately, then waits at least `interval_ms` between answers.
 	## Disposing or replacing the watch stops sampling. Requires `Grants.telemetry`.
-	watch_system : WatchProps -> Engine.Ask(SystemSample, Error)
-	watch_system = |{ interval_ms }| EngineHost.service_ask(
+	watch_system : WatchProps -> Effect.Ask(SystemSample, Error)
+	watch_system = |{ interval_ms }| Effect.ask(
 		{
 			kind: 301,
 			payload: ServiceWire.put_u32([], interval_ms.to_u32()),
@@ -80,29 +80,29 @@ Telemetry := [].{
 
 	## Enumerate up to 2,048 running processes in Windows snapshot order.
 	## Requires `Grants.telemetry`.
-	list_processes : {} -> Engine.Ask(List(Process), Error)
-	list_processes = |_| EngineHost.service_ask(
+	list_processes : {} -> Effect.Ask(List(Process), Error)
+	list_processes = |_| Effect.ask(
 		{ kind: 302, payload: [], handles: [], policy: one_shot, local_refusal: None },
 		read_processes,
 	)
 }
 
-one_shot : EngineHost.ServicePolicy
+one_shot : Effect.Policy
 one_shot = { dispose: Cancel, supersede: Cancel, keep_current: Allow, delivery: OneShot, exclusive: 0 }
 
-read_system : EngineHost.ServiceOutcome -> Try(Telemetry.SystemSample, Telemetry.Error)
+read_system : Effect.Outcome -> Try(Telemetry.SystemSample, Telemetry.Error)
 read_system = |outcome| match outcome {
 	Answered({ tag: 300, handles: [], payload }) => Ok(decode_system(payload) ?? crash "contract: malformed system sample")
 	failed => Err(failure(failed))
 }
 
-read_processes : EngineHost.ServiceOutcome -> Try(List(Telemetry.Process), Telemetry.Error)
+read_processes : Effect.Outcome -> Try(List(Telemetry.Process), Telemetry.Error)
 read_processes = |outcome| match outcome {
 	Answered({ tag: 302, handles: [], payload }) => Ok(decode_processes(payload) ?? crash "contract: malformed process list")
 	failed => Err(failure(failed))
 }
 
-failure : EngineHost.ServiceOutcome -> Telemetry.Error
+failure : Effect.Outcome -> Telemetry.Error
 failure = |outcome| match outcome {
 	Answered({ tag: 301, handles: [], payload: [253] }) => NotGranted
 	Answered({ tag: 301, handles: [], payload: [1] }) => Unavailable

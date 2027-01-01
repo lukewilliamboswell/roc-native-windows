@@ -2,14 +2,15 @@ app [grants, main] { logic: "../logic/main.roc", pf: platform "../../../platform
 
 import Link
 import logic.Protocol
-import pf.Engine exposing [Elem, Signal]
 import pf.Grants
 import pf.Hid
+import pf.Program
 import pf.Serial
-import pf.Ui
+import pf.Signals as Engine exposing [Elem, Signal]
+import pf.SignalsUi as Ui
 import pf.Worker
 
-main : Engine.Program(_)
+main : Program.Program(_)
 main = Engine.program_store({}, |_| store, |_| view()).with_workers([Link.discover.registration(), Link.perform.registration()])
 
 ## Use a single vendor-defined HID collection. Keep the filter narrow when

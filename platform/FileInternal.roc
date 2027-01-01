@@ -1,6 +1,7 @@
-import engine.Engine
+import engine.Engine as Upstream
 import engine.EngineHost
 import engine.WireCodec
+import Effect
 import HandleWire
 import ServiceWire
 
@@ -62,13 +63,13 @@ FileInternal := [].{
 
 		## Export this file or range through Windows Save As under its own name
 		## or an explicit name. The command is complete when handed off.
-		download : File, DownloadProps -> Engine.Command
+		download : File, DownloadProps -> Effect.Command
 		download = |file, DownloadProps.({ name: choice })| {
 			chosen = match choice {
 				Same => file.name
 				Named(text) => text
 			}
-			EngineHost.service_command({
+			Effect.service_command({
 				kind: FileInternal.download_kind,
 				payload: ServiceWire.put_str(put_range([], file), chosen),
 				handles: [file.blob],
@@ -80,7 +81,7 @@ FileInternal := [].{
 
 		## Read this file's bytes into memory, under the request and host limits.
 		## A file the host cannot read answers `Unreadable`. Disposal cancels the request.
-		read_bytes : File, ReadProps -> Engine.Ask(List(U8), FileError)
+		read_bytes : File, ReadProps -> Effect.Ask(List(U8), FileError)
 		read_bytes = |file, ReadProps.({ max_bytes })| ask_file(
 			file,
 			{
@@ -92,7 +93,7 @@ FileInternal := [].{
 
 		## As `read_bytes`, interpreting the file as UTF-8. An invalid sequence
 		## answers `InvalidUtf8`. A byte-order mark is kept.
-		read_utf8 : File, ReadProps -> Engine.Ask(Str, FileError)
+		read_utf8 : File, ReadProps -> Effect.Ask(Str, FileError)
 		read_utf8 = |file, ReadProps.({ max_bytes })| ask_file(
 			file,
 			{
@@ -104,7 +105,7 @@ FileInternal := [].{
 
 		## Ask the host for a 32-byte SHA-256 digest without copying the file
 		## into the UI heap.
-		sha256 : File -> Engine.Ask(List(U8), FileError)
+		sha256 : File -> Effect.Ask(List(U8), FileError)
 		sha256 = |file| ask_file(
 			file,
 			{
@@ -115,7 +116,7 @@ FileInternal := [].{
 		)
 
 		## Object URLs are unavailable on native Windows (`Err(Unavailable)`).
-		object_url : File -> Engine.Ask(Str, FileError)
+		object_url : File -> Effect.Ask(Str, FileError)
 		object_url = |file| ask_file(
 			file,
 			{
@@ -295,9 +296,9 @@ FileInternal := [].{
 	}
 
 	## Listen for files arriving from a file picker, folder picker, or Explorer drop.
-	on_files : [Change, Drop, Paste], Engine.HandlerOf(ctx, Received) -> Engine.Attr(ctx)
+	on_files : [Change, Drop, Paste], Upstream.HandlerOf(ctx, Received) -> Upstream.Attr(ctx)
 	on_files = |event, handler| {
-		name : Engine.EventType
+		name : Upstream.EventType
 		name = match event {
 			Change => "change"
 			Drop => "drop"
@@ -418,8 +419,8 @@ FileInternal := [].{
 
 Reach : HandleWire.Reach
 
-ask_file : FileInternal.File, { kind : U16, payload : List(U8), read : EngineHost.ServiceOutcome -> Try(value, FileInternal.FileError) } -> Engine.Ask(value, FileInternal.FileError)
-ask_file = |file, { kind, payload, read }| EngineHost.service_ask(
+ask_file : FileInternal.File, { kind : U16, payload : List(U8), read : EngineHost.ServiceOutcome -> Try(value, FileInternal.FileError) } -> Effect.Ask(value, FileInternal.FileError)
+ask_file = |file, { kind, payload, read }| Effect.ask(
 	{
 		kind,
 		payload,

@@ -1,8 +1,12 @@
-import Engine exposing [Attr, Elem, HandlerOf, Signal]
+import Clock
+import Effect
 import FluentControls
 import FluentTokens
 import IconInternal
+import Look
 import Primitive
+import Program
+import Signals exposing [Attr, Elem, HandlerOf, Signal]
 import SystemFacts
 
 ## Pure-Roc Fluent 2 overlay surfaces (menu, flyout, tooltip, and ContentDialog)
@@ -37,14 +41,7 @@ FluentOverlays := [].{
 	## Virtual anchor box in DIPs for coordinate-anchored overlays
 	## (`overlay-anchor-rect`). Zero `w` or `h` represents a point anchor
 	## (for example a chart crosshair or hovered mark coordinate).
-	AnchorRect := {
-		x : F32,
-		y : F32,
-		w : F32 ?? 0.0,
-		h : F32 ?? 0.0,
-	}.{
-		is_eq : _
-	}
+	AnchorRect : Look.AnchorRect
 
 	## Coordinate origin of an [AnchorRect] (`overlay-anchor-space`).
 	AnchorSpace : [ParentSpace, WindowSpace]
@@ -92,7 +89,7 @@ FluentOverlays := [].{
 		on_select : HandlerOf(ctx, {}),
 		shortcut : Str ?? "",
 		icon : IconInternal.CommandIcon ?? NoIcon,
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
 	}
 
 	## One checkable item inside a menu (`ToggleMenuFlyoutItem`).
@@ -102,7 +99,7 @@ FluentOverlays := [].{
 		checked : Signal(ctx, Bool),
 		on_toggle : HandlerOf(ctx, Bool),
 		shortcut : Str ?? "",
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
 	}
 
 	## One item that opens a cascading submenu (`MenuFlyoutSubItem`).
@@ -111,7 +108,7 @@ FluentOverlays := [].{
 		label : Signal(ctx, Str),
 		items : List(MenuItem(ctx)),
 		icon : IconInternal.CommandIcon ?? NoIcon,
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
 	}
 
 	## An action, toggle, submenu or separator inside a menu surface.
@@ -151,7 +148,7 @@ FluentOverlays := [].{
 		reference : Str,
 		open : Signal(ctx, Bool),
 		on_dismiss : HandlerOf(ctx, {}),
-		label : Signal(ctx, Str) ?? Engine.const(""),
+		label : Signal(ctx, Str) ?? Signals.const(""),
 		placement : Placement ?? BottomStart,
 		extra_attrs : List(Attr(ctx)) ?? [],
 	}
@@ -160,17 +157,17 @@ FluentOverlays := [].{
 	## focus return and prefixes its menu's focus references.
 	MenuButtonProps(ctx) := {
 		reference : Str,
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
 		emphasis : FluentControls.ButtonEmphasis ?? Standard,
-		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+		tooltip : Signal(ctx, Str) ?? Signals.const(""),
 	}
 
 	## Props for `FluentOverlays.hosted_uncontrolled_menu_button`, matching
 	## `Ui.MenuButtonProps` (no caller-supplied `reference` or `open` signal).
 	UncontrolledMenuButtonProps(ctx) := {
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
 		emphasis : FluentControls.ButtonEmphasis ?? Standard,
-		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+		tooltip : Signal(ctx, Str) ?? Signals.const(""),
 	}
 
 	## Props for `FluentOverlays.context_menu`. The caller owns whether the menu is open.
@@ -178,7 +175,7 @@ FluentOverlays := [].{
 		reference : Str,
 		open : Signal(ctx, Bool),
 		on_open_change : HandlerOf(ctx, Bool),
-		label : Signal(ctx, Str) ?? Engine.const(""),
+		label : Signal(ctx, Str) ?? Signals.const(""),
 	}
 
 	## Props for `FluentOverlays.flyout`. `label` names the surface for UIA.
@@ -187,7 +184,7 @@ FluentOverlays := [].{
 	FlyoutProps(ctx) := {
 		open : Signal(ctx, Bool),
 		on_dismiss : HandlerOf(ctx, {}),
-		label : Signal(ctx, Str) ?? Engine.const(""),
+		label : Signal(ctx, Str) ?? Signals.const(""),
 		placement : Placement ?? Top,
 		pad : Primitive.Edges ?? Primitive.Edges.{ top: 15.0, right: 16.0, bottom: 17.0, left: 16.0 },
 		min_w : Primitive.Dim ?? Px(96.0),
@@ -219,7 +216,7 @@ FluentOverlays := [].{
 		space : AnchorSpace ?? ParentSpace,
 		placement : Placement ?? Top,
 		gap_dip : U32 ?? 8,
-		label : Signal(ctx, Str) ?? Engine.const(""),
+		label : Signal(ctx, Str) ?? Signals.const(""),
 	}
 
 	## Props for `FluentOverlays.hosted_anchored_flyout`: a focusable,
@@ -231,7 +228,7 @@ FluentOverlays := [].{
 		space : AnchorSpace ?? ParentSpace,
 		placement : Placement ?? Top,
 		gap_dip : U32 ?? 8,
-		label : Signal(ctx, Str) ?? Engine.const(""),
+		label : Signal(ctx, Str) ?? Signals.const(""),
 	}
 
 	## Props for `FluentOverlays.dialog` and `FluentOverlays.hosted_dialog`.
@@ -239,7 +236,7 @@ FluentOverlays := [].{
 		title : Signal(ctx, Str),
 		open : Signal(ctx, Bool),
 		on_close_request : HandlerOf(ctx, {}),
-		subtitle : Signal(ctx, Str) ?? Engine.const(""),
+		subtitle : Signal(ctx, Str) ?? Signals.const(""),
 		footer : [NoFooter, Footer(Elem(ctx))] ?? NoFooter,
 		size : DialogSize ?? Standard,
 		dismiss_on_outside : Bool ?? Bool.False,
@@ -281,23 +278,23 @@ FluentOverlays := [].{
 	## submenus and type-ahead, `a11y-role="menu"` with `menu-item` rows.
 	menu_surface : MenuSurfaceProps(ctx), List(MenuItem(ctx)), Signal(ctx, OverlayTokens) -> Elem(ctx)
 	menu_surface = |props, items, tokens| {
-		dismiss = props.on_dismiss.from_payload_by(Engine.const({}), |_, _| {})
+		dismiss = props.on_dismiss.from_payload_by(Signals.const({}), |_, _| {})
 		Primitive.box(
 			{
 				layout: props.open.map(|open| overlay_layout(open, props.placement, menu_open_layout)),
-				paint: { open: props.open, tokens }.Engine.Signal.map(
+				paint: { open: props.open, tokens }.Signals.Signal.map(
 					|{ open, tokens: t }| surface_paint(open, t.menu.fill, t.menu.border, t.menu.border_width, 8.0, Bool.False),
 				),
 				a11y: props.label.map(|name| Primitive.A11y.{ role: Role(Menu), name }),
 				extra_attrs: overlay_root_attrs(Menu, props.open, props.placement, tokens)
 					.concat([
-						Engine.attr("spec-kind", "menu"),
-						Engine.on("overlay-dismiss", dismiss),
+						Signals.attr("spec-kind", "menu"),
+						Signals.on("overlay-dismiss", dismiss),
 					])
 					.concat(props.extra_attrs),
 			},
 			[
-				Engine.when(
+				Signals.when(
 					props.open,
 					|| menu_tree(props.reference, items, props.on_dismiss, tokens),
 					|| empty_elem(),
@@ -310,7 +307,7 @@ FluentOverlays := [].{
 	## zero `roc-system-facts` subscriptions.
 	hosted_menu_surface : MenuSurfaceProps(ctx), List(MenuItem(ctx)) -> Elem(ctx)
 	hosted_menu_surface = |props, items| {
-		dismiss = props.on_dismiss.from_payload_by(Engine.const({}), |_, _| {})
+		dismiss = props.on_dismiss.from_payload_by(Signals.const({}), |_, _| {})
 		Primitive.static_box(
 			{
 				layout: menu_open_layout(placement_inset(props.placement)),
@@ -323,14 +320,14 @@ FluentOverlays := [].{
 				a11y: Primitive.A11y.{ role: Role(Menu) },
 				extra_attrs: hosted_overlay_root_attrs(Menu, props.open, props.placement)
 					.concat([
-						Engine.attr("spec-kind", "menu"),
-						Engine.attr_s("a11y-name", props.label),
-						Engine.on("overlay-dismiss", dismiss),
+						Signals.attr("spec-kind", "menu"),
+						Signals.attr_s("a11y-name", props.label),
+						Signals.on("overlay-dismiss", dismiss),
 					])
 					.concat(props.extra_attrs),
 			},
 			[
-				Engine.when(
+				Signals.when(
 					props.open,
 					|| hosted_menu_tree(props.reference, items, props.on_dismiss),
 					|| empty_elem(),
@@ -353,7 +350,7 @@ FluentOverlays := [].{
 	hosted_menu_button = |title, props, items| hosted_menu_button_view(title, props, items)
 
 	## Self-hosted uncontrolled `menu_button` for `Ui.menu_button`: manages its
-	## own `open : Bool` state internally via `Engine.state` without requiring a
+	## own `open : Bool` state internally via `Signals.state` without requiring a
 	## caller `reference` or `roc-system-facts` subscription.
 	hosted_uncontrolled_menu_button : Signal(ctx, Str), UncontrolledMenuButtonProps(ctx), List(MenuItem(ctx)) -> Elem(ctx)
 	hosted_uncontrolled_menu_button = |title, props, items| FluentOverlays.hosted_menu_button(
@@ -386,15 +383,15 @@ FluentOverlays := [].{
 				_ => open
 			},
 		)
-		close = props.on_open_change.from_payload_by(Engine.const({}), |_, _| Bool.False)
+		close = props.on_open_change.from_payload_by(Signals.const({}), |_, _| Bool.False)
 		Primitive.box(
 			{
-				layout: Engine.const(Primitive.Layout.{ dir: Column }),
+				layout: Signals.const(Primitive.Layout.{ dir: Column }),
 				input: {
 					on_pointer_down: Handle(on_pointer),
 					on_key_down: Handle(on_key),
 				},
-				extra_attrs: [Engine.attr("spec-kind", "context-menu")],
+				extra_attrs: [Signals.attr("spec-kind", "context-menu")],
 			},
 			[
 				content,
@@ -431,14 +428,14 @@ FluentOverlays := [].{
 				_ => open
 			},
 		)
-		close = props.on_open_change.from_payload_by(Engine.const({}), |_, _| Bool.False)
+		close = props.on_open_change.from_payload_by(Signals.const({}), |_, _| Bool.False)
 		Primitive.static_box(
 			{
 				input: {
 					on_pointer_down: Handle(on_pointer),
 					on_key_down: Handle(on_key),
 				},
-				extra_attrs: [Engine.attr("spec-kind", "context-menu")],
+				extra_attrs: [Signals.attr("spec-kind", "context-menu")],
 			},
 			[
 				content,
@@ -463,7 +460,7 @@ FluentOverlays := [].{
 	## `overlay-dismiss` or item selection with zero `roc-system-facts`.
 	hosted_uncontrolled_context_menu : List(MenuItem(ctx)), Elem(ctx) -> Elem(ctx)
 	hosted_uncontrolled_context_menu = |items, content| {
-		menu_carrier = Engine.state(
+		menu_carrier = Signals.state(
 			Bool.False,
 			|local| {
 				open = local.signal()
@@ -476,8 +473,8 @@ FluentOverlays := [].{
 						on_dismiss,
 						placement: Cursor,
 						extra_attrs: [
-							Engine.on("overlay-open-request", on_open),
-							Engine.on("context-menu", on_open),
+							Signals.on("overlay-open-request", on_open),
+							Signals.on("context-menu", on_open),
 						],
 					},
 					lift_items(items),
@@ -486,7 +483,7 @@ FluentOverlays := [].{
 		)
 		Primitive.static_box(
 			{
-				extra_attrs: [Engine.attr("spec-kind", "context-menu")],
+				extra_attrs: [Signals.attr("spec-kind", "context-menu")],
 			},
 			[content, menu_carrier],
 		)
@@ -498,7 +495,7 @@ FluentOverlays := [].{
 	## `shadow.flyout`, light dismiss and Escape (`overlay-dismiss`).
 	flyout : FlyoutProps(ctx), Elem(ctx), Signal(ctx, OverlayTokens) -> Elem(ctx)
 	flyout = |props, content, tokens| {
-		dismiss = props.on_dismiss.from_payload_by(Engine.const({}), |_, _| {})
+		dismiss = props.on_dismiss.from_payload_by(Signals.const({}), |_, _| {})
 		open_layout = |inset| flyout_open_layout_sized(
 			inset,
 			{
@@ -512,17 +509,17 @@ FluentOverlays := [].{
 		Primitive.box(
 			{
 				layout: props.open.map(|open| overlay_layout(open, props.placement, open_layout)),
-				paint: { open: props.open, tokens }.Engine.Signal.map(
+				paint: { open: props.open, tokens }.Signals.Signal.map(
 					|{ open, tokens: t }| surface_paint(open, t.flyout.fill, t.flyout.border, t.flyout.border_width, 8.0, Bool.True),
 				),
 				a11y: props.label.map(|name| Primitive.A11y.{ role: Role(Group), name }),
 				extra_attrs: overlay_root_attrs(Flyout, props.open, props.placement, tokens)
 					.concat([
-						Engine.attr("spec-kind", "flyout"),
-						Engine.on("overlay-dismiss", dismiss),
+						Signals.attr("spec-kind", "flyout"),
+						Signals.on("overlay-dismiss", dismiss),
 					]),
 			},
-			[Engine.when(props.open, || content, || empty_elem())],
+			[Signals.when(props.open, || content, || empty_elem())],
 		)
 	}
 
@@ -530,7 +527,7 @@ FluentOverlays := [].{
 	## tokens with zero `roc-system-facts` subscriptions.
 	hosted_flyout : FlyoutProps(ctx), Elem(ctx) -> Elem(ctx)
 	hosted_flyout = |props, content| {
-		dismiss = props.on_dismiss.from_payload_by(Engine.const({}), |_, _| {})
+		dismiss = props.on_dismiss.from_payload_by(Signals.const({}), |_, _| {})
 		Primitive.static_box(
 			{
 				layout: flyout_open_layout_sized(
@@ -553,12 +550,12 @@ FluentOverlays := [].{
 				a11y: Primitive.A11y.{ role: Role(Group) },
 				extra_attrs: hosted_overlay_root_attrs(Flyout, props.open, props.placement)
 					.concat([
-						Engine.attr("spec-kind", "flyout"),
-						Engine.attr_s("a11y-name", props.label),
-						Engine.on("overlay-dismiss", dismiss),
+						Signals.attr("spec-kind", "flyout"),
+						Signals.attr_s("a11y-name", props.label),
+						Signals.on("overlay-dismiss", dismiss),
 					]),
 			},
-			[Engine.when(props.open, || content, || empty_elem())],
+			[Signals.when(props.open, || content, || empty_elem())],
 		)
 	}
 
@@ -569,7 +566,7 @@ FluentOverlays := [].{
 	tooltip : TooltipProps(ctx), Elem(ctx), Signal(ctx, OverlayTokens) -> Elem(ctx)
 	tooltip = |props, owner, tokens| {
 		open = match props.visibility {
-			Automatic => Engine.const(Bool.False)
+			Automatic => Signals.const(Bool.False)
 			Controlled(signal) => signal
 		}
 		has_text = props.text.map(|text| !text.is_empty())
@@ -579,7 +576,7 @@ FluentOverlays := [].{
 		}
 		surface = Primitive.box(
 			{
-				layout: Engine.const(
+				layout: Signals.const(
 					Primitive.Layout.{
 						dir: Column,
 						pos: Absolute,
@@ -599,11 +596,11 @@ FluentOverlays := [].{
 				a11y: props.text.map(|name| Primitive.A11y.{ role: Role(Tooltip), name }),
 				extra_attrs: overlay_root_attrs(Tooltip, open, props.placement, tokens)
 					.concat([
-						Engine.attr("spec-kind", "tooltip"),
-						Engine.attr("tooltip-trigger", trigger),
-						Engine.attr("tooltip-delay-ms", props.show_delay_ms.to_str()),
-						Engine.attr("tooltip-reshow-ms", props.reshow_delay_ms.to_str()),
-						Engine.attr_s(
+						Signals.attr("spec-kind", "tooltip"),
+						Signals.attr("tooltip-trigger", trigger),
+						Signals.attr("tooltip-delay-ms", props.show_delay_ms.to_str()),
+						Signals.attr("tooltip-reshow-ms", props.reshow_delay_ms.to_str()),
+						Signals.attr_s(
 							"tooltip-hide-ms",
 							tokens.map(|t| if (t.reduced_motion) "0" else FluentTokens.control_faster_ms.to_str()),
 						),
@@ -622,10 +619,10 @@ FluentOverlays := [].{
 		)
 		Primitive.box(
 			{
-				layout: Engine.const(Primitive.Layout.{ dir: Column }),
-				extra_attrs: [Engine.attr("spec-kind", "tooltip-owner")],
+				layout: Signals.const(Primitive.Layout.{ dir: Column }),
+				extra_attrs: [Signals.attr("spec-kind", "tooltip-owner")],
 			},
-			[owner, Engine.when(has_text, || surface, || empty_elem())],
+			[owner, Signals.when(has_text, || surface, || empty_elem())],
 		)
 	}
 
@@ -634,7 +631,7 @@ FluentOverlays := [].{
 	hosted_tooltip : TooltipProps(ctx), Elem(ctx) -> Elem(ctx)
 	hosted_tooltip = |props, owner| {
 		open = match props.visibility {
-			Automatic => Engine.const(Bool.False)
+			Automatic => Signals.const(Bool.False)
 			Controlled(signal) => signal
 		}
 		has_text = props.text.map(|text| !text.is_empty())
@@ -660,12 +657,12 @@ FluentOverlays := [].{
 				a11y: Primitive.A11y.{ role: Role(Tooltip) },
 				extra_attrs: hosted_overlay_root_attrs(Tooltip, open, props.placement)
 					.concat([
-						Engine.attr("spec-kind", "tooltip"),
-						Engine.attr_s("a11y-name", props.text),
-						Engine.attr("tooltip-trigger", trigger),
-						Engine.attr("tooltip-delay-ms", props.show_delay_ms.to_str()),
-						Engine.attr("tooltip-reshow-ms", props.reshow_delay_ms.to_str()),
-						Engine.attr("tooltip-hide-ms", FluentTokens.control_faster_ms.to_str()),
+						Signals.attr("spec-kind", "tooltip"),
+						Signals.attr_s("a11y-name", props.text),
+						Signals.attr("tooltip-trigger", trigger),
+						Signals.attr("tooltip-delay-ms", props.show_delay_ms.to_str()),
+						Signals.attr("tooltip-reshow-ms", props.reshow_delay_ms.to_str()),
+						Signals.attr("tooltip-hide-ms", FluentTokens.control_faster_ms.to_str()),
 					]),
 			},
 			[
@@ -682,9 +679,9 @@ FluentOverlays := [].{
 		)
 		Primitive.static_box(
 			{
-				extra_attrs: [Engine.attr("spec-kind", "tooltip-owner")],
+				extra_attrs: [Signals.attr("spec-kind", "tooltip-owner")],
 			},
-			[owner, Engine.when(has_text, || surface, || empty_elem())],
+			[owner, Signals.when(has_text, || surface, || empty_elem())],
 		)
 	}
 
@@ -711,15 +708,15 @@ FluentOverlays := [].{
 			a11y: Primitive.A11y.{ role: Role(Tooltip) },
 			extra_attrs: hosted_overlay_root_attrs(Tooltip, props.open, props.placement)
 				.concat([
-					Engine.attr("spec-kind", "tooltip"),
-					Engine.attr("tooltip-trigger", "controlled"),
-					Engine.attr_s("overlay-anchor-rect", props.anchor.map(FluentOverlays.encode_anchor_rect)),
-					Engine.attr("overlay-anchor-space", FluentOverlays.encode_anchor_space(props.space)),
-					Engine.attr("overlay-gap-dip", props.gap_dip.to_str()),
-					Engine.attr_s("a11y-name", props.label),
+					Signals.attr("spec-kind", "tooltip"),
+					Signals.attr("tooltip-trigger", "controlled"),
+					Signals.attr_s("overlay-anchor-rect", props.anchor.map(FluentOverlays.encode_anchor_rect)),
+					Signals.attr("overlay-anchor-space", FluentOverlays.encode_anchor_space(props.space)),
+					Signals.attr("overlay-gap-dip", props.gap_dip.to_str()),
+					Signals.attr_s("a11y-name", props.label),
 				]),
 		},
-		[Engine.when(props.open, || content, || empty_elem())],
+		[Signals.when(props.open, || content, || empty_elem())],
 	)
 
 	## Self-hosted coordinate-anchored Fluent 2 Flyout styled with host-resolved
@@ -727,7 +724,7 @@ FluentOverlays := [].{
 	## suitable for chart mark drill-down popovers and canvas inspectors.
 	hosted_anchored_flyout : AnchoredFlyoutProps(ctx), Elem(ctx) -> Elem(ctx)
 	hosted_anchored_flyout = |props, content| {
-		dismiss = props.on_dismiss.from_payload_by(Engine.const({}), |_, _| {})
+		dismiss = props.on_dismiss.from_payload_by(Signals.const({}), |_, _| {})
 		Primitive.static_box(
 			{
 				layout: flyout_open_layout(placement_inset(props.placement)),
@@ -741,15 +738,15 @@ FluentOverlays := [].{
 				a11y: Primitive.A11y.{ role: Role(Group) },
 				extra_attrs: hosted_overlay_root_attrs(Flyout, props.open, props.placement)
 					.concat([
-						Engine.attr("spec-kind", "flyout"),
-						Engine.attr_s("overlay-anchor-rect", props.anchor.map(FluentOverlays.encode_anchor_rect)),
-						Engine.attr("overlay-anchor-space", FluentOverlays.encode_anchor_space(props.space)),
-						Engine.attr("overlay-gap-dip", props.gap_dip.to_str()),
-						Engine.attr_s("a11y-name", props.label),
-						Engine.on("overlay-dismiss", dismiss),
+						Signals.attr("spec-kind", "flyout"),
+						Signals.attr_s("overlay-anchor-rect", props.anchor.map(FluentOverlays.encode_anchor_rect)),
+						Signals.attr("overlay-anchor-space", FluentOverlays.encode_anchor_space(props.space)),
+						Signals.attr("overlay-gap-dip", props.gap_dip.to_str()),
+						Signals.attr_s("a11y-name", props.label),
+						Signals.on("overlay-dismiss", dismiss),
 					]),
 			},
-			[Engine.when(props.open, || content, || empty_elem())],
+			[Signals.when(props.open, || content, || empty_elem())],
 		)
 	}
 
@@ -1053,13 +1050,13 @@ motion_transitions = |reduced_motion, items| if (reduced_motion) [] else items
 ## Wire markers shared by every overlay root (`overlay-*`, `paint-shadow`).
 overlay_root_attrs : FluentOverlays.OverlayKind, Signal(ctx, Bool), FluentOverlays.Placement, Signal(ctx, FluentOverlays.OverlayTokens) -> List(Attr(ctx))
 overlay_root_attrs = |kind, open, placement, tokens| [
-	Engine.attr("overlay-kind", FluentOverlays.encode_kind(kind)),
-	Engine.attr_s("overlay-open", open.map(bool_word)),
-	Engine.attr("overlay-placement", FluentOverlays.encode_placement(placement)),
-	Engine.attr_s("overlay-backdrop", tokens.map(|t| FluentOverlays.encode_backdrop(FluentOverlays.backdrop_for(kind, t)))),
-	Engine.attr("overlay-dismiss-on-outside", bool_word(FluentOverlays.dismisses_on_outside(kind))),
-	Engine.attr("overlay-modal", bool_word(kind == Dialog)),
-	Engine.attr_presence(
+	Signals.attr("overlay-kind", FluentOverlays.encode_kind(kind)),
+	Signals.attr_s("overlay-open", open.map(bool_word)),
+	Signals.attr("overlay-placement", FluentOverlays.encode_placement(placement)),
+	Signals.attr_s("overlay-backdrop", tokens.map(|t| FluentOverlays.encode_backdrop(FluentOverlays.backdrop_for(kind, t)))),
+	Signals.attr("overlay-dismiss-on-outside", bool_word(FluentOverlays.dismisses_on_outside(kind))),
+	Signals.attr("overlay-modal", bool_word(kind == Dialog)),
+	Signals.attr_presence(
 		"paint-shadow",
 		tokens.map(
 			|t| match FluentOverlays.shadow_preset(kind, t) {
@@ -1074,12 +1071,12 @@ overlay_root_attrs = |kind, open, placement, tokens| [
 ## dark/HC/shadow palette from `SceneTokens` automatically).
 hosted_overlay_root_attrs : FluentOverlays.OverlayKind, Signal(ctx, Bool), FluentOverlays.Placement -> List(Attr(ctx))
 hosted_overlay_root_attrs = |kind, open, placement| [
-	Engine.attr("overlay-kind", FluentOverlays.encode_kind(kind)),
-	Engine.attr_s("overlay-open", open.map(bool_word)),
-	Engine.attr("overlay-placement", FluentOverlays.encode_placement(placement)),
-	Engine.attr("overlay-backdrop", if (kind == Dialog) "smoke" else "acrylic"),
-	Engine.attr("overlay-dismiss-on-outside", bool_word(FluentOverlays.dismisses_on_outside(kind))),
-	Engine.attr("overlay-modal", bool_word(kind == Dialog)),
+	Signals.attr("overlay-kind", FluentOverlays.encode_kind(kind)),
+	Signals.attr_s("overlay-open", open.map(bool_word)),
+	Signals.attr("overlay-placement", FluentOverlays.encode_placement(placement)),
+	Signals.attr("overlay-backdrop", if (kind == Dialog) "smoke" else "acrylic"),
+	Signals.attr("overlay-dismiss-on-outside", bool_word(FluentOverlays.dismisses_on_outside(kind))),
+	Signals.attr("overlay-modal", bool_word(kind == Dialog)),
 ]
 
 ## In-scene fallback position of an overlay root relative to its anchor parent.
@@ -1377,7 +1374,7 @@ focus_target = |reference, nav|
 
 # --- Menu rendering ---
 
-lift_items : List(FluentOverlays.MenuItem(ctx)) -> List(FluentOverlays.MenuItem(Engine.In(ctx, s)))
+lift_items : List(FluentOverlays.MenuItem(ctx)) -> List(FluentOverlays.MenuItem(Signals.In(ctx, s)))
 lift_items = |items| items.map(
 	|item| match item {
 		MenuAction(p) =>
@@ -1411,23 +1408,23 @@ lift_items = |items| items.map(
 )
 
 entry_of : FluentOverlays.MenuEntryKind, Signal(ctx, Str), Signal(ctx, Bool) -> Signal(ctx, FluentOverlays.MenuEntry)
-entry_of = |kind, label, enabled| { label, enabled }.Engine.Signal.map(|{ label: text, enabled: on }| { kind, enabled: on, label: text })
+entry_of = |kind, label, enabled| { label, enabled }.Signals.Signal.map(|{ label: text, enabled: on }| { kind, enabled: on, label: text })
 
 entry_signal : FluentOverlays.MenuItem(ctx) -> Signal(ctx, FluentOverlays.MenuEntry)
 entry_signal = |item| match item {
 	MenuAction(p) => entry_of(Action, p.label, p.enabled)
 	MenuToggle(p) => entry_of(Toggle, p.label, p.enabled)
 	MenuSubmenu(p) =>
-		{ label: p.label, enabled: p.enabled, children: entries_signal(p.items) }.Engine.Signal.map(
+		{ label: p.label, enabled: p.enabled, children: entries_signal(p.items) }.Signals.Signal.map(
 			|{ label: text, enabled: on, children }| { kind: Submenu(FluentOverlays.first_focusable(children)), enabled: on, label: text },
 		)
-	MenuSeparator => Engine.const({ kind: Separator, enabled: Bool.False, label: "" })
+	MenuSeparator => Signals.const({ kind: Separator, enabled: Bool.False, label: "" })
 }
 
 entries_signal : List(FluentOverlays.MenuItem(ctx)) -> Signal(ctx, List(FluentOverlays.MenuEntry))
 entries_signal = |items| items.fold(
-	Engine.const([]),
-	|acc, item| { list: acc, entry: entry_signal(item) }.Engine.Signal.map(|{ list, entry }| list.append(entry)),
+	Signals.const([]),
+	|acc, item| { list: acc, entry: entry_signal(item) }.Signals.Signal.map(|{ list, entry }| list.append(entry)),
 )
 
 is_toggle_item : FluentOverlays.MenuItem(ctx) -> Bool
@@ -1451,25 +1448,25 @@ is_some_icon = |icon| match icon {
 
 ## One menu tree (root presenter plus cascading submenus) sharing one navigation state.
 menu_tree : Str, List(FluentOverlays.MenuItem(ctx)), HandlerOf(ctx, {}), Signal(ctx, FluentOverlays.OverlayTokens) -> Elem(ctx)
-menu_tree = |reference, items, on_dismiss, tokens| Engine.state(
+menu_tree = |reference, items, on_dismiss, tokens| Signals.state(
 	initial_nav,
 	|local| {
 		items_l = lift_items(items)
 		dismiss_l = on_dismiss.lift()
 		tokens_l = tokens.lift()
 		nav = local.signal()
-		focus_site = Engine.watch(
+		focus_site = Signals.watch(
 			nav.map(|current| focus_target(reference, current)),
 			|target| match target {
-				Target(name) => [Engine.command(Focus(name))]
+				Target(name) => [Effect.command(Focus(name))]
 				NoTarget => []
 			},
-			Engine.ignore({}),
+			Signals.ignore({}),
 		)
-		hover_site = Engine.watch_latest(
+		hover_site = Signals.watch_latest(
 			nav.map(|current| current.pending),
 			|pending| match pending {
-				PendingAt(_) => [Engine.timer(FluentOverlays.menu_show_delay_ms)]
+				PendingAt(_) => [Clock.timer(FluentOverlays.menu_show_delay_ms)]
 				NoPending => []
 			},
 			local.on_result(
@@ -1480,14 +1477,14 @@ menu_tree = |reference, items, on_dismiss, tokens| Engine.state(
 			),
 		)
 		Primitive.box(
-			{ layout: Engine.const(Primitive.Layout.{ dir: Column }) },
+			{ layout: Signals.const(Primitive.Layout.{ dir: Column }) },
 			[menu_panel(reference, local, [], items_l, dismiss_l, tokens_l), focus_site, hover_site],
 		)
 	},
 )
 
 ## One focusable menu level holding its rows; it takes focus while no row is active.
-menu_panel : Str, Engine.State(ctx, MenuNav), List(U64), List(FluentOverlays.MenuItem(ctx)), HandlerOf(ctx, {}), Signal(ctx, FluentOverlays.OverlayTokens) -> Elem(ctx)
+menu_panel : Str, Signals.State(ctx, MenuNav), List(U64), List(FluentOverlays.MenuItem(ctx)), HandlerOf(ctx, {}), Signal(ctx, FluentOverlays.OverlayTokens) -> Elem(ctx)
 menu_panel = |reference, local, chain, items, dismiss, tokens| {
 	entries = entries_signal(items)
 	on_key = local.set_value_by(
@@ -1506,7 +1503,7 @@ menu_panel = |reference, local, chain, items, dismiss, tokens| {
 	}
 	Primitive.box(
 		{
-			layout: Engine.const(Primitive.Layout.{ dir: Column }),
+			layout: Signals.const(Primitive.Layout.{ dir: Column }),
 			input: { focusable: entries.map(FluentOverlays.menu_panel_focusable), on_key_down: Handle(on_key) },
 			reference: panel_ref(reference, chain),
 		},
@@ -1514,9 +1511,9 @@ menu_panel = |reference, local, chain, items, dismiss, tokens| {
 	)
 }
 
-menu_row : Str, Engine.State(ctx, MenuNav), List(U64), FluentOverlays.MenuItem(ctx), { has_check : Bool, has_icon : Bool }, Signal(ctx, List(FluentOverlays.MenuEntry)), HandlerOf(ctx, {}), Signal(ctx, FluentOverlays.OverlayTokens) -> Elem(ctx)
+menu_row : Str, Signals.State(ctx, MenuNav), List(U64), FluentOverlays.MenuItem(ctx), { has_check : Bool, has_icon : Bool }, Signal(ctx, List(FluentOverlays.MenuEntry)), HandlerOf(ctx, {}), Signal(ctx, FluentOverlays.OverlayTokens) -> Elem(ctx)
 menu_row = |reference, local, path, item, columns, entries, dismiss, tokens| {
-	dismiss_click = dismiss.from_payload_by(Engine.const({}), |_, _| {})
+	dismiss_click = dismiss.from_payload_by(Signals.const({}), |_, _| {})
 	match item {
 		MenuSeparator => menu_separator(tokens)
 		MenuAction(p) =>
@@ -1528,7 +1525,7 @@ menu_row = |reference, local, path, item, columns, entries, dismiss, tokens| {
 					icon: p.icon,
 					shortcut: p.shortcut,
 					checked: NoCheck,
-					on_click: p.on_select.from_payload_by(Engine.const({}), |_, _| {}).also(dismiss_click),
+					on_click: p.on_select.from_payload_by(Signals.const({}), |_, _| {}).also(dismiss_click),
 					submenu: NoSubmenu,
 				},
 				dismiss,
@@ -1568,7 +1565,7 @@ menu_row = |reference, local, path, item, columns, entries, dismiss, tokens| {
 menu_separator : Signal(ctx, FluentOverlays.OverlayTokens) -> Elem(ctx)
 menu_separator = |tokens| Primitive.box(
 	{
-		layout: Engine.const(
+		layout: Signals.const(
 			Primitive.Layout.{
 				h: Px(1.0),
 				min_h: Px(1.0),
@@ -1577,7 +1574,7 @@ menu_separator = |tokens| Primitive.box(
 			},
 		),
 		paint: tokens.map(|t| Primitive.Paint.{ fill: Color(t.menu.separator) }),
-		extra_attrs: [Engine.attr("a11y-role", "separator")],
+		extra_attrs: [Signals.attr("a11y-role", "separator")],
 	},
 	[],
 )
@@ -1585,7 +1582,7 @@ menu_separator = |tokens| Primitive.box(
 menu_item_box :
 	{
 		reference : Str,
-		local : Engine.State(ctx, MenuNav),
+		local : Signals.State(ctx, MenuNav),
 		path : List(U64),
 		columns : { has_check : Bool, has_icon : Bool },
 		entries : Signal(ctx, List(FluentOverlays.MenuEntry)),
@@ -1597,7 +1594,7 @@ menu_item_box :
 		icon : IconInternal.CommandIcon,
 		shortcut : Str,
 		checked : [NoCheck, CheckOf(Signal(ctx, Bool))],
-		on_click : HandlerOf(ctx, Engine.Click),
+		on_click : HandlerOf(ctx, Signals.Click),
 		submenu : [NoSubmenu, Submenu(List(FluentOverlays.MenuItem(ctx)))],
 	},
 	HandlerOf(ctx, {}) -> Elem(ctx)
@@ -1610,7 +1607,7 @@ menu_item_box = |site, row, dismiss| {
 	}
 	checked = match row.checked {
 		CheckOf(signal) => signal
-		NoCheck => Engine.const(Bool.False)
+		NoCheck => Signals.const(Bool.False)
 	}
 	nav = local.signal()
 	sub_open = nav.map(|current| is_submenu and has_prefix(current.open, path))
@@ -1635,7 +1632,7 @@ menu_item_box = |site, row, dismiss| {
 		|current, enabled, ev| nav_on_a11y_action(current, path, enabled, ev),
 	)
 
-	visual = { nav, enabled: row.enabled, tokens }.Engine.Signal.map(
+	visual = { nav, enabled: row.enabled, tokens }.Signals.Signal.map(
 		|{ nav: current, enabled, tokens: t }| {
 			active = current.active == ActiveAt(path)
 			state = FluentOverlays.menu_item_visual(
@@ -1661,7 +1658,7 @@ menu_item_box = |site, row, dismiss| {
 			transitions: motion_transitions(v.reduced_motion, [{ prop: "fill", duration_ms: FluentTokens.control_faster_ms, ease: EaseOut }]),
 		},
 	)
-	a11y = { label: row.label, enabled: row.enabled, checked, sub_open }.Engine.Signal.map(
+	a11y = { label: row.label, enabled: row.enabled, checked, sub_open }.Signals.Signal.map(
 		|{ label, enabled, checked: is_checked, sub_open: open }| Primitive.A11y.{
 			role: Role(MenuItem),
 			name: label,
@@ -1681,7 +1678,7 @@ menu_item_box = |site, row, dismiss| {
 				Primitive.text(
 					checked.map(|on| if (on) "\u(E73E)" else ""),
 					{
-						layout: Engine.const(
+						layout: Signals.const(
 							Primitive.Layout.{
 								w: Px(12.0),
 								shrink: 0.0,
@@ -1700,7 +1697,7 @@ menu_item_box = |site, row, dismiss| {
 		_ => ""
 	}
 	icon_attrs = match row.icon {
-		IconAsset(asset) if !asset.is_empty() => [Engine.attr("command-icon", asset)]
+		IconAsset(asset) if !asset.is_empty() => [Signals.attr("command-icon", asset)]
 		_ => []
 	}
 	icon_slot =
@@ -1708,7 +1705,7 @@ menu_item_box = |site, row, dismiss| {
 			[
 				Primitive.box(
 					{
-						layout: Engine.const(
+						layout: Signals.const(
 							Primitive.Layout.{
 								w: Px(16.0),
 								h: Px(16.0),
@@ -1720,7 +1717,7 @@ menu_item_box = |site, row, dismiss| {
 						),
 						extra_attrs: icon_attrs,
 					},
-					[Primitive.text(Engine.const(icon_glyph), { style: visual.map(|v| glyph_paint(16.0, v.colors.label)) })],
+					[Primitive.text(Signals.const(icon_glyph), { style: visual.map(|v| glyph_paint(16.0, v.colors.label)) })],
 				),
 			]
 		} else {
@@ -1729,7 +1726,7 @@ menu_item_box = |site, row, dismiss| {
 	label_elem = Primitive.text(
 		row.label,
 		{
-			layout: Engine.const(Primitive.Layout.{ grow: 1.0 }),
+			layout: Signals.const(Primitive.Layout.{ grow: 1.0 }),
 			style: visual.map(|v| text_paint(v.typography.body, v.colors.label, NoWrap)),
 		},
 	)
@@ -1741,9 +1738,9 @@ menu_item_box = |site, row, dismiss| {
 		if is_submenu {
 			[
 				Primitive.text(
-					Engine.const("\u(E974)"),
+					Signals.const("\u(E974)"),
 					{
-						layout: Engine.const(
+						layout: Signals.const(
 							Primitive.Layout.{
 								w: Px(12.0),
 								shrink: 0.0,
@@ -1759,9 +1756,9 @@ menu_item_box = |site, row, dismiss| {
 		} else {
 			[
 				Primitive.text(
-					Engine.const(row.shortcut),
+					Signals.const(row.shortcut),
 					{
-						layout: Engine.const(
+						layout: Signals.const(
 							Primitive.Layout.{
 								shrink: 0.0,
 								layout_margin: Primitive.Edges.{ top: accelerator_top, left: 24.0 },
@@ -1781,7 +1778,7 @@ menu_item_box = |site, row, dismiss| {
 		{
 			# Item margin 4 / 2 / 4 / 2 and WinUI narrow padding 11 / 4 / 11 / 5,
 			# less the 2 DIP focus-ring border reserved on every side.
-			layout: Engine.const(
+			layout: Signals.const(
 				Primitive.Layout.{
 					dir: Row,
 					align: Center,
@@ -1809,22 +1806,22 @@ menu_item_box = |site, row, dismiss| {
 }
 
 ## A cascading submenu presenter anchored to its parent row.
-submenu_overlay : Str, Engine.State(ctx, MenuNav), List(U64), List(FluentOverlays.MenuItem(ctx)), Signal(ctx, Str), Signal(ctx, Bool), HandlerOf(ctx, {}), Signal(ctx, FluentOverlays.OverlayTokens) -> Elem(ctx)
+submenu_overlay : Str, Signals.State(ctx, MenuNav), List(U64), List(FluentOverlays.MenuItem(ctx)), Signal(ctx, Str), Signal(ctx, Bool), HandlerOf(ctx, {}), Signal(ctx, FluentOverlays.OverlayTokens) -> Elem(ctx)
 submenu_overlay = |reference, local, path, items, label, open, dismiss, tokens| Primitive.box(
 	{
 		layout: open.map(|is_open| overlay_layout(is_open, RightStart, menu_open_layout)),
-		paint: { open, tokens }.Engine.Signal.map(
+		paint: { open, tokens }.Signals.Signal.map(
 			|{ open: is_open, tokens: t }| surface_paint(is_open, t.menu.fill, t.menu.border, t.menu.border_width, 8.0, Bool.False),
 		),
 		a11y: label.map(|name| Primitive.A11y.{ role: Role(Menu), name }),
 		extra_attrs: overlay_root_attrs(Menu, open, RightStart, tokens)
 			.concat([
-				Engine.attr("spec-kind", "menu"),
-				Engine.on("overlay-dismiss", local.set_value(|nav, _| nav_close_sub(nav, path))),
+				Signals.attr("spec-kind", "menu"),
+				Signals.on("overlay-dismiss", local.set_value(|nav, _| nav_close_sub(nav, path))),
 			]),
 	},
 	[
-		Engine.when(
+		Signals.when(
 			open,
 			|| menu_panel(reference, local, path, items, dismiss, tokens),
 			|| empty_elem(),
@@ -1840,7 +1837,7 @@ MenuButtonState : {
 }
 
 menu_button_view : Signal(ctx, Str), FluentOverlays.MenuButtonProps(ctx), List(FluentOverlays.MenuItem(ctx)), Signal(ctx, FluentOverlays.OverlayTokens) -> Elem(ctx)
-menu_button_view = |title, props, items, tokens| Engine.state(
+menu_button_view = |title, props, items, tokens| Signals.state(
 	{ open: Bool.False, hovered: Bool.False, pressed: Bool.False, focused: Bool.False },
 	|local| {
 		title_l = title.lift()
@@ -1876,7 +1873,7 @@ menu_button_view = |title, props, items, tokens| Engine.state(
 		)
 		on_dismiss = local.set_value(|s, _| { ..s, open: Bool.False })
 
-		visual = { local: state, enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+		visual = { local: state, enabled: enabled_l, tokens: tokens_l }.Signals.Signal.map(
 			|{ local: s, enabled, tokens: t }| {
 				vs = FluentControls.control_visual_state(enabled, s.hovered, s.pressed)
 				variant = match emphasis {
@@ -1923,7 +1920,7 @@ menu_button_view = |title, props, items, tokens| Engine.state(
 		show_elev = visual.map(
 			|v| !v.t.high_contrast and !v.focused and v.colors.bottom_border != v.colors.border and v.colors.bottom_border.a > 0,
 		)
-		elev_layout = { show: show_elev, tokens: tokens_l }.Engine.Signal.map(
+		elev_layout = { show: show_elev, tokens: tokens_l }.Signals.Signal.map(
 			|{ show, tokens: t }|
 				if !show {
 					Primitive.Layout.{ pos: Absolute, h: Px(0.0) }
@@ -1933,10 +1930,10 @@ menu_button_view = |title, props, items, tokens| Engine.state(
 					Primitive.Layout.{ pos: Absolute, inset: Primitive.Insets.{ right: Px(0.0), bottom: Px(0.0), left: Px(0.0) }, h: Px(1.0) }
 				},
 		)
-		elev_paint = { show: show_elev, visual }.Engine.Signal.map(
+		elev_paint = { show: show_elev, visual }.Signals.Signal.map(
 			|{ show, visual: v }| Primitive.Paint.{ fill: if (show) Color(v.colors.bottom_border) else NoFill },
 		)
-		a11y = { title: title_l, enabled: enabled_l, tooltip: tooltip_l, local: state }.Engine.Signal.map(
+		a11y = { title: title_l, enabled: enabled_l, tooltip: tooltip_l, local: state }.Signals.Signal.map(
 			|{ title: name, enabled, tooltip: desc, local: s }| Primitive.A11y.{
 				role: Role(Button),
 				name: if (name.is_empty()) desc else name,
@@ -1946,10 +1943,10 @@ menu_button_view = |title, props, items, tokens| Engine.state(
 				actions: if (enabled) [Click, Focus] else [],
 			},
 		)
-		focus_return = Engine.watch_changes(
+		focus_return = Signals.watch_changes(
 			state.map(|s| s.open),
-			|open| if (open or props.reference.is_empty()) [] else [Engine.command(Focus(props.reference))],
-			Engine.ignore({}),
+			|open| if (open or props.reference.is_empty()) [] else [Effect.command(Focus(props.reference))],
+			Signals.ignore({}),
 		)
 		menu = FluentOverlays.menu_surface(
 			{
@@ -1965,7 +1962,7 @@ menu_button_view = |title, props, items, tokens| Engine.state(
 
 		Primitive.box(
 			{
-				layout: Engine.const(
+				layout: Signals.const(
 					Primitive.Layout.{
 						dir: Row,
 						gap: 8.0,
@@ -1990,17 +1987,17 @@ menu_button_view = |title, props, items, tokens| Engine.state(
 				},
 				reference: props.reference,
 				extra_attrs: [
-					Engine.attr("spec-kind", "menu-button"),
-					Engine.attr_s("tooltip", tooltip_l),
+					Signals.attr("spec-kind", "menu-button"),
+					Signals.attr_s("tooltip", tooltip_l),
 				],
 			},
 			[
 				Primitive.text(title_l, { style: visual.map(|v| text_paint_aligned(v.t.base.typography.body, v.colors.text, Center, Ellipsis)) }),
 				# AnimatedChevronDownSmall fallback: U+E96E at 8 DIP in a 12 x 12 box.
 				Primitive.text(
-					Engine.const("\u(E96E)"),
+					Signals.const("\u(E96E)"),
 					{
-						layout: Engine.const(Primitive.Layout.{ w: Px(12.0), h: Px(12.0), shrink: 0.0 }),
+						layout: Signals.const(Primitive.Layout.{ w: Px(12.0), h: Px(12.0), shrink: 0.0 }),
 						style: visual.map(|v| glyph_paint(8.0, v.chevron)),
 					},
 				),
@@ -2015,24 +2012,24 @@ menu_button_view = |title, props, items, tokens| Engine.state(
 ## Token-driven menu tree (root presenter plus cascading submenus) with zero
 ## `roc-system-facts` subscriptions.
 hosted_menu_tree : Str, List(FluentOverlays.MenuItem(ctx)), HandlerOf(ctx, {}) -> Elem(ctx)
-hosted_menu_tree = |reference, items, on_dismiss| Engine.state(
+hosted_menu_tree = |reference, items, on_dismiss| Signals.state(
 	initial_nav,
 	|local| {
 		items_l = lift_items(items)
 		dismiss_l = on_dismiss.lift()
 		nav = local.signal()
-		focus_site = Engine.watch(
+		focus_site = Signals.watch(
 			nav.map(|current| focus_target(reference, current)),
 			|target| match target {
-				Target(name) => [Engine.command(Focus(name))]
+				Target(name) => [Effect.command(Focus(name))]
 				NoTarget => []
 			},
-			Engine.ignore({}),
+			Signals.ignore({}),
 		)
-		hover_site = Engine.watch_latest(
+		hover_site = Signals.watch_latest(
 			nav.map(|current| current.pending),
 			|pending| match pending {
-				PendingAt(_) => [Engine.timer(FluentOverlays.menu_show_delay_ms)]
+				PendingAt(_) => [Clock.timer(FluentOverlays.menu_show_delay_ms)]
 				NoPending => []
 			},
 			local.on_result(
@@ -2049,7 +2046,7 @@ hosted_menu_tree = |reference, items, on_dismiss| Engine.state(
 	},
 )
 
-hosted_menu_panel : Str, Engine.State(ctx, MenuNav), List(U64), List(FluentOverlays.MenuItem(ctx)), HandlerOf(ctx, {}) -> Elem(ctx)
+hosted_menu_panel : Str, Signals.State(ctx, MenuNav), List(U64), List(FluentOverlays.MenuItem(ctx)), HandlerOf(ctx, {}) -> Elem(ctx)
 hosted_menu_panel = |reference, local, chain, items, dismiss| {
 	entries = entries_signal(items)
 	on_key = local.set_value_by(
@@ -2075,9 +2072,9 @@ hosted_menu_panel = |reference, local, chain, items, dismiss| {
 	)
 }
 
-hosted_menu_row : Str, Engine.State(ctx, MenuNav), List(U64), FluentOverlays.MenuItem(ctx), { has_check : Bool, has_icon : Bool }, Signal(ctx, List(FluentOverlays.MenuEntry)), HandlerOf(ctx, {}) -> Elem(ctx)
+hosted_menu_row : Str, Signals.State(ctx, MenuNav), List(U64), FluentOverlays.MenuItem(ctx), { has_check : Bool, has_icon : Bool }, Signal(ctx, List(FluentOverlays.MenuEntry)), HandlerOf(ctx, {}) -> Elem(ctx)
 hosted_menu_row = |reference, local, path, item, columns, entries, dismiss| {
-	dismiss_click = dismiss.from_payload_by(Engine.const({}), |_, _| {})
+	dismiss_click = dismiss.from_payload_by(Signals.const({}), |_, _| {})
 	match item {
 		MenuSeparator => hosted_menu_separator({})
 		MenuAction(p) =>
@@ -2089,7 +2086,7 @@ hosted_menu_row = |reference, local, path, item, columns, entries, dismiss| {
 					icon: p.icon,
 					shortcut: p.shortcut,
 					checked: NoCheck,
-					on_click: p.on_select.from_payload_by(Engine.const({}), |_, _| {}).also(dismiss_click),
+					on_click: p.on_select.from_payload_by(Signals.const({}), |_, _| {}).also(dismiss_click),
 					submenu: NoSubmenu,
 				},
 				dismiss,
@@ -2135,7 +2132,7 @@ hosted_menu_separator = |{}| Primitive.static_box(
 			layout_margin: Primitive.Edges.{ top: 1.0, bottom: 1.0 },
 		},
 		paint: Primitive.Paint.{ fill_token: "@menu.separator" },
-		extra_attrs: [Engine.attr("a11y-role", "separator")],
+		extra_attrs: [Signals.attr("a11y-role", "separator")],
 	},
 	[],
 )
@@ -2143,7 +2140,7 @@ hosted_menu_separator = |{}| Primitive.static_box(
 hosted_menu_item_box :
 	{
 		reference : Str,
-		local : Engine.State(ctx, MenuNav),
+		local : Signals.State(ctx, MenuNav),
 		path : List(U64),
 		columns : { has_check : Bool, has_icon : Bool },
 		entries : Signal(ctx, List(FluentOverlays.MenuEntry)),
@@ -2154,7 +2151,7 @@ hosted_menu_item_box :
 		icon : IconInternal.CommandIcon,
 		shortcut : Str,
 		checked : [NoCheck, CheckOf(Signal(ctx, Bool))],
-		on_click : HandlerOf(ctx, Engine.Click),
+		on_click : HandlerOf(ctx, Signals.Click),
 		submenu : [NoSubmenu, Submenu(List(FluentOverlays.MenuItem(ctx)))],
 	},
 	HandlerOf(ctx, {}) -> Elem(ctx)
@@ -2167,7 +2164,7 @@ hosted_menu_item_box = |site, row, dismiss| {
 	}
 	checked = match row.checked {
 		CheckOf(signal) => signal
-		NoCheck => Engine.const(Bool.False)
+		NoCheck => Signals.const(Bool.False)
 	}
 	nav = local.signal()
 	sub_open = nav.map(|current| is_submenu and has_prefix(current.open, path))
@@ -2215,7 +2212,7 @@ hosted_menu_item_box = |site, row, dismiss| {
 		_ => ""
 	}
 	icon_attrs = match row.icon {
-		IconAsset(asset) if !asset.is_empty() => [Engine.attr("command-icon", asset)]
+		IconAsset(asset) if !asset.is_empty() => [Signals.attr("command-icon", asset)]
 		_ => []
 	}
 	icon_slot =
@@ -2318,11 +2315,11 @@ hosted_menu_item_box = |site, row, dismiss| {
 		NoSubmenu => []
 	}
 	checked_attr = match row.checked {
-		CheckOf(sig) => [Engine.attr_s("a11y-checked", sig.map(|on| if (on) "checked" else "unchecked"))]
+		CheckOf(sig) => [Signals.attr_s("a11y-checked", sig.map(|on| if (on) "checked" else "unchecked"))]
 		NoCheck => []
 	}
 	expanded_attr = if is_submenu {
-		[Engine.attr_s("a11y-expanded", sub_open.map(bool_word))]
+		[Signals.attr_s("a11y-expanded", sub_open.map(bool_word))]
 	} else {
 		[]
 	}
@@ -2357,10 +2354,10 @@ hosted_menu_item_box = |site, row, dismiss| {
 			},
 			reference: item_ref(reference, path),
 			extra_attrs: [
-				Engine.attr_s("a11y-name", row.label),
-				Engine.attr_presence("a11y-disabled", row.enabled.map(|en| if (en) Absent else Present("true"))),
-				Engine.attr_presence("a11y-actions", row.enabled.map(|en| if (en) Present("click,focus") else Absent)),
-				Engine.attr_presence("fill", sub_open.map(|open| if (open) Present("@menu.item.hover") else Absent)),
+				Signals.attr_s("a11y-name", row.label),
+				Signals.attr_presence("a11y-disabled", row.enabled.map(|en| if (en) Absent else Present("true"))),
+				Signals.attr_presence("a11y-actions", row.enabled.map(|en| if (en) Present("click,focus") else Absent)),
+				Signals.attr_presence("fill", sub_open.map(|open| if (open) Present("@menu.item.hover") else Absent)),
 			]
 				.concat(checked_attr)
 				.concat(expanded_attr),
@@ -2369,7 +2366,7 @@ hosted_menu_item_box = |site, row, dismiss| {
 	)
 }
 
-hosted_submenu_overlay : Str, Engine.State(ctx, MenuNav), List(U64), List(FluentOverlays.MenuItem(ctx)), Signal(ctx, Str), Signal(ctx, Bool), HandlerOf(ctx, {}) -> Elem(ctx)
+hosted_submenu_overlay : Str, Signals.State(ctx, MenuNav), List(U64), List(FluentOverlays.MenuItem(ctx)), Signal(ctx, Str), Signal(ctx, Bool), HandlerOf(ctx, {}) -> Elem(ctx)
 hosted_submenu_overlay = |reference, local, path, items, label, open, dismiss| Primitive.static_box(
 	{
 		layout: menu_open_layout(placement_inset(RightStart)),
@@ -2382,13 +2379,13 @@ hosted_submenu_overlay = |reference, local, path, items, label, open, dismiss| P
 		a11y: Primitive.A11y.{ role: Role(Menu) },
 		extra_attrs: hosted_overlay_root_attrs(Menu, open, RightStart)
 			.concat([
-				Engine.attr("spec-kind", "menu"),
-				Engine.attr_s("a11y-name", label),
-				Engine.on("overlay-dismiss", local.set_value(|nav, _| nav_close_sub(nav, path))),
+				Signals.attr("spec-kind", "menu"),
+				Signals.attr_s("a11y-name", label),
+				Signals.on("overlay-dismiss", local.set_value(|nav, _| nav_close_sub(nav, path))),
 			]),
 	},
 	[
-		Engine.when(
+		Signals.when(
 			open,
 			|| hosted_menu_panel(reference, local, path, items, dismiss),
 			|| empty_elem(),
@@ -2546,7 +2543,7 @@ hosted_menu_button_tokens = |emphasis| {
 }
 
 hosted_menu_button_view : Signal(ctx, Str), FluentOverlays.MenuButtonProps(ctx), List(FluentOverlays.MenuItem(ctx)) -> Elem(ctx)
-hosted_menu_button_view = |title, props, items| Engine.state(
+hosted_menu_button_view = |title, props, items| Signals.state(
 	Bool.False,
 	|local| {
 		title_l = title.lift()
@@ -2568,11 +2565,11 @@ hosted_menu_button_view = |title, props, items| Engine.state(
 			|open, enabled, ev| FluentOverlays.apply_menu_button_a11y_action(open, enabled, ev),
 		)
 		on_dismiss = local.set_value(|_, _| Bool.False)
-		a11y_name = { title: title_l, tooltip: tooltip_l }.Engine.Signal.map(|{ title: name, tooltip: desc }| if (name.is_empty()) desc else name)
-		focus_return = Engine.watch_changes(
+		a11y_name = { title: title_l, tooltip: tooltip_l }.Signals.Signal.map(|{ title: name, tooltip: desc }| if (name.is_empty()) desc else name)
+		focus_return = Signals.watch_changes(
 			open_sig,
-			|open| if (open or props.reference.is_empty()) [] else [Engine.command(Focus(props.reference))],
-			Engine.ignore({}),
+			|open| if (open or props.reference.is_empty()) [] else [Effect.command(Focus(props.reference))],
+			Signals.ignore({}),
 		)
 		menu = FluentOverlays.hosted_menu_surface(
 			{
@@ -2607,13 +2604,13 @@ hosted_menu_button_view = |title, props, items| Engine.state(
 				},
 				reference: props.reference,
 				extra_attrs: [
-					Engine.attr("spec-kind", "menu-button"),
-					Engine.attr_s("tooltip", tooltip_l),
-					Engine.attr_s("a11y-name", a11y_name),
-					Engine.attr_presence("a11y-description", tooltip_l.map(|desc| if (desc.is_empty()) Absent else Present(desc))),
-					Engine.attr_presence("a11y-disabled", enabled_l.map(|en| if (en) Absent else Present("true"))),
-					Engine.attr_s("a11y-expanded", open_sig.map(bool_word)),
-					Engine.attr_presence("a11y-actions", enabled_l.map(|en| if (en) Present("click,focus") else Absent)),
+					Signals.attr("spec-kind", "menu-button"),
+					Signals.attr_s("tooltip", tooltip_l),
+					Signals.attr_s("a11y-name", a11y_name),
+					Signals.attr_presence("a11y-description", tooltip_l.map(|desc| if (desc.is_empty()) Absent else Present(desc))),
+					Signals.attr_presence("a11y-disabled", enabled_l.map(|en| if (en) Absent else Present("true"))),
+					Signals.attr_s("a11y-expanded", open_sig.map(bool_word)),
+					Signals.attr_presence("a11y-actions", enabled_l.map(|en| if (en) Present("click,focus") else Absent)),
 				],
 			},
 			[
@@ -2635,7 +2632,7 @@ hosted_menu_button_view = |title, props, items| Engine.state(
 
 hosted_dialog_view : FluentOverlays.DialogProps(ctx), Elem(ctx) -> Elem(ctx)
 hosted_dialog_view = |props, content| {
-	close = props.on_close_request.from_payload_by(Engine.const({}), |_, _| {})
+	close = props.on_close_request.from_payload_by(Signals.const({}), |_, _| {})
 	bounds = FluentOverlays.dialog_size_bounds(props.size)
 	has_subtitle = props.subtitle.map(|text| !text.is_empty())
 	title_elem = Primitive.static_text(
@@ -2670,8 +2667,8 @@ hosted_dialog_view = |props, content| {
 					on_click: OnClickRaw(close),
 				},
 				extra_attrs: [
-					Engine.attr("spec-kind", "dialog-close"),
-					Engine.attr("a11y-actions", "click,focus"),
+					Signals.attr("spec-kind", "dialog-close"),
+					Signals.attr("a11y-actions", "click,focus"),
 				],
 			},
 			[
@@ -2703,7 +2700,7 @@ hosted_dialog_view = |props, content| {
 		},
 		[title_elem, close_button],
 	)
-	subtitle_elem = Engine.when(
+	subtitle_elem = Signals.when(
 		has_subtitle,
 		|| Primitive.static_text(
 			props.subtitle,
@@ -2720,7 +2717,7 @@ hosted_dialog_view = |props, content| {
 				pad: Primitive.Edges.{ top: 24.0, right: 24.0, bottom: 12.0, left: 24.0 },
 			},
 			paint: Primitive.Paint.{ fill_token: "@dialog.content" },
-			extra_attrs: [Engine.attr("spec-kind", "dialog-header")],
+			extra_attrs: [Signals.attr("spec-kind", "dialog-header")],
 		},
 		[title_row, subtitle_elem],
 	)
@@ -2734,7 +2731,7 @@ hosted_dialog_view = |props, content| {
 				pad: Primitive.Edges.{ top: 0.0, right: 24.0, bottom: 24.0, left: 24.0 },
 			},
 			paint: Primitive.Paint.{ fill_token: "@dialog.content" },
-			extra_attrs: [Engine.attr("spec-kind", "dialog-body")],
+			extra_attrs: [Signals.attr("spec-kind", "dialog-body")],
 		},
 		[content],
 	)
@@ -2758,13 +2755,13 @@ hosted_dialog_view = |props, content| {
 						border_token: "@dialog.separator",
 						border_width: PerEdge(Primitive.Edges.{ top: 1.0 }),
 					},
-					extra_attrs: [Engine.attr("spec-kind", "dialog-footer")],
+					extra_attrs: [Signals.attr("spec-kind", "dialog-footer")],
 				},
 				[footer],
 			),
 		]
 	}
-	body = Engine.when(
+	body = Signals.when(
 		props.open,
 		|| Primitive.static_box({ layout: Primitive.Layout.{ dir: Column, grow: 1.0, min_h: Px(0.0) } }, areas),
 		|| empty_elem(),
@@ -2772,17 +2769,17 @@ hosted_dialog_view = |props, content| {
 	children = if props.initial_focus.is_empty() and props.return_focus.is_empty() {
 		[body]
 	} else {
-		focus_sync = Engine.watch_changes(
+		focus_sync = Signals.watch_changes(
 			props.open,
 			|is_open|
 				if is_open and !props.initial_focus.is_empty() {
-					[Engine.command(Focus(props.initial_focus))]
+					[Effect.command(Focus(props.initial_focus))]
 				} else if !is_open and !props.return_focus.is_empty() {
-					[Engine.command(Focus(props.return_focus))]
+					[Effect.command(Focus(props.return_focus))]
 				} else {
 					[]
 				},
-			Engine.ignore({}),
+			Signals.ignore({}),
 		)
 		[body, focus_sync]
 	}
@@ -2798,22 +2795,22 @@ hosted_dialog_view = |props, content| {
 			},
 			a11y: Primitive.A11y.{ role: Role(Dialog) },
 			extra_attrs: [
-				Engine.attr("overlay-kind", "dialog"),
-				Engine.attr_s("overlay-open", props.open.map(bool_word)),
-				Engine.attr("overlay-placement", "center"),
-				Engine.attr("overlay-backdrop", "smoke"),
-				Engine.attr("overlay-dismiss-on-outside", bool_word(props.dismiss_on_outside)),
-				Engine.attr("overlay-modal", "true"),
-				Engine.attr("overlay-min-w", bounds.min_w.to_str()),
-				Engine.attr("overlay-max-w", bounds.max_w.to_str()),
-				Engine.attr("spec-kind", "dialog"),
-				Engine.attr("a11y-modal", "true"),
-				Engine.attr_s("a11y-name", props.title),
-				Engine.attr_s("dialog-title", props.title),
-				Engine.attr_s("dialog-subtitle", props.subtitle),
-				Engine.attr("overlay-smoke", "@smoke"),
-				Engine.on("overlay-dismiss", close),
-				Engine.on("close-request", close),
+				Signals.attr("overlay-kind", "dialog"),
+				Signals.attr_s("overlay-open", props.open.map(bool_word)),
+				Signals.attr("overlay-placement", "center"),
+				Signals.attr("overlay-backdrop", "smoke"),
+				Signals.attr("overlay-dismiss-on-outside", bool_word(props.dismiss_on_outside)),
+				Signals.attr("overlay-modal", "true"),
+				Signals.attr("overlay-min-w", bounds.min_w.to_str()),
+				Signals.attr("overlay-max-w", bounds.max_w.to_str()),
+				Signals.attr("spec-kind", "dialog"),
+				Signals.attr("a11y-modal", "true"),
+				Signals.attr_s("a11y-name", props.title),
+				Signals.attr_s("dialog-title", props.title),
+				Signals.attr_s("dialog-subtitle", props.subtitle),
+				Signals.attr("overlay-smoke", "@smoke"),
+				Signals.on("overlay-dismiss", close),
+				Signals.on("close-request", close),
 			],
 		},
 		children,
@@ -2822,7 +2819,7 @@ hosted_dialog_view = |props, content| {
 
 dialog_view : FluentOverlays.DialogProps(ctx), Elem(ctx), Signal(ctx, FluentOverlays.OverlayTokens) -> Elem(ctx)
 dialog_view = |props, content, tokens| {
-	close = props.on_close_request.from_payload_by(Engine.const({}), |_, _| {})
+	close = props.on_close_request.from_payload_by(Signals.const({}), |_, _| {})
 	bounds = FluentOverlays.dialog_size_bounds(props.size)
 	has_footer = match props.footer {
 		NoFooter => Bool.False
@@ -2833,7 +2830,7 @@ dialog_view = |props, content, tokens| {
 		props.title,
 		{ style: tokens.map(|t| text_paint(t.base.typography.subtitle, t.dialog.title, Wrap)) },
 	)
-	subtitle_elem = Engine.when(
+	subtitle_elem = Signals.when(
 		has_subtitle,
 		|| Primitive.text(
 			props.subtitle,
@@ -2842,12 +2839,12 @@ dialog_view = |props, content, tokens| {
 		|| empty_elem(),
 	)
 	header = Primitive.box(
-		{ layout: Engine.const(Primitive.Layout.{ dir: Column, gap: 4.0 }) },
+		{ layout: Signals.const(Primitive.Layout.{ dir: Column, gap: 4.0 }) },
 		[title_elem, subtitle_elem],
 	)
 	content_area = Primitive.box(
 		{
-			layout: Engine.const(
+			layout: Signals.const(
 				Primitive.Layout.{
 					dir: Column,
 					gap: 12.0,
@@ -2871,7 +2868,7 @@ dialog_view = |props, content, tokens| {
 			content_area,
 			Primitive.box(
 				{
-					layout: Engine.const(
+					layout: Signals.const(
 						Primitive.Layout.{
 							dir: Row,
 							gap: 8.0,
@@ -2880,33 +2877,33 @@ dialog_view = |props, content, tokens| {
 							justify: End,
 						},
 					),
-					extra_attrs: [Engine.attr("spec-kind", "dialog-footer")],
+					extra_attrs: [Signals.attr("spec-kind", "dialog-footer")],
 				},
 				[footer],
 			),
 		]
 	}
-	body = Engine.when(
+	body = Signals.when(
 		props.open,
-		|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ dir: Column, grow: 1.0 }) }, areas),
+		|| Primitive.box({ layout: Signals.const(Primitive.Layout.{ dir: Column, grow: 1.0 }) }, areas),
 		|| empty_elem(),
 	)
 	Primitive.box(
 		{
 			layout: props.open.map(|open| overlay_layout(open, Center, |inset| dialog_open_layout_sized(inset, bounds.min_w, bounds.max_w))),
-			paint: { open: props.open, tokens }.Engine.Signal.map(
+			paint: { open: props.open, tokens }.Signals.Signal.map(
 				|{ open, tokens: t }| surface_paint(open, t.dialog.fill, t.dialog.border, t.dialog.border_width, 8.0, Bool.True),
 			),
 			a11y: props.title.map(|name| Primitive.A11y.{ role: Role(Dialog), name }),
 			extra_attrs: overlay_root_attrs(Dialog, props.open, Center, tokens)
 				.concat([
-					Engine.attr("overlay-dismiss-on-outside", bool_word(props.dismiss_on_outside)),
-					Engine.attr("overlay-min-w", bounds.min_w.to_str()),
-					Engine.attr("overlay-max-w", bounds.max_w.to_str()),
-					Engine.attr("spec-kind", "dialog"),
-					Engine.attr("a11y-modal", "true"),
-					Engine.attr_s("overlay-smoke", tokens.map(|t| FluentTokens.format_rgba(t.dialog.smoke))),
-					Engine.on("overlay-dismiss", close),
+					Signals.attr("overlay-dismiss-on-outside", bool_word(props.dismiss_on_outside)),
+					Signals.attr("overlay-min-w", bounds.min_w.to_str()),
+					Signals.attr("overlay-max-w", bounds.max_w.to_str()),
+					Signals.attr("spec-kind", "dialog"),
+					Signals.attr("a11y-modal", "true"),
+					Signals.attr_s("overlay-smoke", tokens.map(|t| FluentTokens.format_rgba(t.dialog.smoke))),
+					Signals.on("overlay-dismiss", close),
 				]),
 		},
 		[body],
@@ -3206,18 +3203,18 @@ expect {
 		and !FluentOverlays.is_context_menu_key(k("F10", none))
 }
 
-## Every overlay composes and mounts cleanly via Engine.mounts: open and closed
+## Every overlay composes and mounts cleanly via Signals.mounts: open and closed
 ## menus with toggles, icons and a cascading submenu, a hosted menu button, a
 ## context menu, a flyout, automatic and controlled tooltips, and dialogs with
 ## and without a footer.
 expect {
-	bytes = Engine.mounts(
-		Engine.program(
-			|| Engine.state(
+	bytes = Program.mounts(
+		Signals.program(
+			|| Signals.state(
 				{ open: Bool.True, grid: Bool.False, count: 0.U32 },
 				|local| {
-					tokens = Engine.const(FluentOverlays.default_light)
-					hc_tokens = Engine.const(FluentOverlays.derive({ ..SystemFacts.default_light, high_contrast: HighContrast(aquatic_palette) }))
+					tokens = Signals.const(FluentOverlays.default_light)
+					hc_tokens = Signals.const(FluentOverlays.derive({ ..SystemFacts.default_light, high_contrast: HighContrast(aquatic_palette) }))
 					on_unit = local.set_value(|s, _| { ..s, count: s.count + 1 })
 					on_grid = local.set_value(|s, grid| { ..s, grid })
 					on_open = local.set_value(|s, open| { ..s, open })
@@ -3225,46 +3222,46 @@ expect {
 					open = local.signal().map(|s| s.open)
 					items = sample_items(on_unit, on_grid, local.signal().map(|s| s.grid))
 					Primitive.box(
-						{ layout: Engine.const(Primitive.Layout.{ dir: Column, gap: 12.0 }) },
+						{ layout: Signals.const(Primitive.Layout.{ dir: Column, gap: 12.0 }) },
 						[
-							FluentOverlays.menu_button(Engine.const("File"), { reference: "file-menu" }, items, tokens),
-							FluentOverlays.menu_button(Engine.const("Edit"), { reference: "edit-menu", emphasis: Accent, tooltip: Engine.const("Edit commands") }, items, hc_tokens),
-							FluentOverlays.hosted_menu_button(Engine.const("View"), { reference: "view-menu", enabled: Engine.const(Bool.False) }, items),
-							FluentOverlays.menu_surface({ reference: "open-menu", open, on_dismiss: close, label: Engine.const("Actions") }, items, tokens),
-							FluentOverlays.menu_surface({ reference: "", open: Engine.const(Bool.True), on_dismiss: close }, [], hc_tokens),
+							FluentOverlays.menu_button(Signals.const("File"), { reference: "file-menu" }, items, tokens),
+							FluentOverlays.menu_button(Signals.const("Edit"), { reference: "edit-menu", emphasis: Accent, tooltip: Signals.const("Edit commands") }, items, hc_tokens),
+							FluentOverlays.hosted_menu_button(Signals.const("View"), { reference: "view-menu", enabled: Signals.const(Bool.False) }, items),
+							FluentOverlays.menu_surface({ reference: "open-menu", open, on_dismiss: close, label: Signals.const("Actions") }, items, tokens),
+							FluentOverlays.menu_surface({ reference: "", open: Signals.const(Bool.True), on_dismiss: close }, [], hc_tokens),
 							FluentOverlays.context_menu(
-								{ reference: "canvas-menu", open, on_open_change: on_open, label: Engine.const("Canvas") },
+								{ reference: "canvas-menu", open, on_open_change: on_open, label: Signals.const("Canvas") },
 								items,
-								Primitive.text(Engine.const("Right-click me"), {}),
+								Primitive.text(Signals.const("Right-click me"), {}),
 								tokens,
 							),
 							FluentOverlays.flyout(
-								{ open, on_dismiss: close, label: Engine.const("Options"), placement: BottomStart },
-								Primitive.text(Engine.const("Flyout body"), {}),
+								{ open, on_dismiss: close, label: Signals.const("Options"), placement: BottomStart },
+								Primitive.text(Signals.const("Flyout body"), {}),
 								tokens,
 							),
-							FluentOverlays.flyout({ open: Engine.const(Bool.False), on_dismiss: close }, Primitive.text(Engine.const("Hidden"), {}), hc_tokens),
-							FluentOverlays.tooltip({ text: Engine.const("Save the document (Ctrl+S)") }, Primitive.text(Engine.const("Save"), {}), tokens),
+							FluentOverlays.flyout({ open: Signals.const(Bool.False), on_dismiss: close }, Primitive.text(Signals.const("Hidden"), {}), hc_tokens),
+							FluentOverlays.tooltip({ text: Signals.const("Save the document (Ctrl+S)") }, Primitive.text(Signals.const("Save"), {}), tokens),
 							FluentOverlays.tooltip(
-								{ text: Engine.const("Pinned tip"), visibility: Controlled(open), placement: Bottom },
-								Primitive.text(Engine.const("Owner"), {}),
-								Engine.const(FluentOverlays.derive({ ..SystemFacts.default_dark, reduced_motion: Bool.True })),
+								{ text: Signals.const("Pinned tip"), visibility: Controlled(open), placement: Bottom },
+								Primitive.text(Signals.const("Owner"), {}),
+								Signals.const(FluentOverlays.derive({ ..SystemFacts.default_dark, reduced_motion: Bool.True })),
 							),
-							FluentOverlays.tooltip({ text: Engine.const("") }, Primitive.text(Engine.const("No tip"), {}), tokens),
+							FluentOverlays.tooltip({ text: Signals.const("") }, Primitive.text(Signals.const("No tip"), {}), tokens),
 							FluentOverlays.dialog(
 								{
-									title: Engine.const("Delete file?"),
-									subtitle: Engine.const("This cannot be undone."),
+									title: Signals.const("Delete file?"),
+									subtitle: Signals.const("This cannot be undone."),
 									open,
 									on_close_request: close,
-									footer: Footer(Primitive.text(Engine.const("Buttons"), {})),
+									footer: Footer(Primitive.text(Signals.const("Buttons"), {})),
 								},
-								Primitive.text(Engine.const("report.docx will be deleted."), {}),
+								Primitive.text(Signals.const("report.docx will be deleted."), {}),
 								tokens,
 							),
 							FluentOverlays.dialog(
-								{ title: Engine.const("Closed"), open: Engine.const(Bool.False), on_close_request: close },
-								Primitive.text(Engine.const("Hidden"), {}),
+								{ title: Signals.const("Closed"), open: Signals.const(Bool.False), on_close_request: close },
+								Primitive.text(Signals.const("Hidden"), {}),
 								hc_tokens,
 							),
 						],
@@ -3278,28 +3275,28 @@ expect {
 
 ## Uncontrolled self-hosted overlay wrappers (`hosted_uncontrolled_menu_button`,
 ## `hosted_uncontrolled_context_menu`, and `hosted_dialog`) compile in any `ctx`,
-## keep `Elem(ctx)` children without lifting, and mount cleanly via Engine.mounts.
+## keep `Elem(ctx)` children without lifting, and mount cleanly via Signals.mounts.
 expect {
-	menu_btn_bytes = Engine.mounts(
-		Engine.program(
-			|| Engine.state(
+	menu_btn_bytes = Program.mounts(
+		Signals.program(
+			|| Signals.state(
 				{ grid: Bool.False, count: 0.U32 },
 				|local| {
 					on_unit = local.set_value(|s, _| { ..s, count: s.count + 1 })
 					on_grid = local.set_value(|s, grid| { ..s, grid })
 					items = sample_items(on_unit, on_grid, local.signal().map(|s| s.grid))
 					FluentOverlays.hosted_uncontrolled_menu_button(
-						Engine.const("Actions"),
-						{ emphasis: Accent, tooltip: Engine.const("Open actions") },
+						Signals.const("Actions"),
+						{ emphasis: Accent, tooltip: Signals.const("Open actions") },
 						items,
 					)
 				},
 			),
 		),
 	)
-	ctx_menu_bytes = Engine.mounts(
-		Engine.program(
-			|| Engine.state(
+	ctx_menu_bytes = Program.mounts(
+		Signals.program(
+			|| Signals.state(
 				{ grid: Bool.False, count: 0.U32 },
 				|local| {
 					on_unit = local.set_value(|s, _| { ..s, count: s.count + 1 })
@@ -3313,33 +3310,33 @@ expect {
 			),
 		),
 	)
-	dialog_bytes = Engine.mounts(
-		Engine.program(
-			|| Engine.state(
+	dialog_bytes = Program.mounts(
+		Signals.program(
+			|| Signals.state(
 				{ open: Bool.True, closed_count: 0.U32 },
 				|local| {
 					open = local.signal().map(|s| s.open)
 					on_close = local.set_value(|s, _| { open: Bool.False, closed_count: s.closed_count + 1 })
 					Primitive.box(
-						{ layout: Engine.const(Primitive.Layout.{ dir: Column }) },
+						{ layout: Signals.const(Primitive.Layout.{ dir: Column }) },
 						[
 							FluentOverlays.hosted_dialog(
 								{
-									title: Engine.const("Confirm action"),
-									subtitle: Engine.const("Are you sure?"),
+									title: Signals.const("Confirm action"),
+									subtitle: Signals.const("Are you sure?"),
 									open,
 									on_close_request: on_close,
-									footer: Footer(Primitive.text(Engine.const("OK"), {})),
+									footer: Footer(Primitive.text(Signals.const("OK"), {})),
 								},
 								Primitive.text(local.signal().map(|s| "Closed: ${s.closed_count.to_str()}"), {}),
 							),
 							FluentOverlays.hosted_dialog(
 								{
-									title: Engine.const("Simple dialog"),
-									open: Engine.const(Bool.False),
+									title: Signals.const("Simple dialog"),
+									open: Signals.const(Bool.False),
 									on_close_request: on_close,
 								},
-								Primitive.text(Engine.const("No footer"), {}),
+								Primitive.text(Signals.const("No footer"), {}),
 							),
 						],
 					)
@@ -3358,9 +3355,9 @@ expect {
 	acc = hosted_menu_button_tokens(Accent)
 	sub = hosted_menu_button_tokens(Subtle)
 	crit = hosted_menu_button_tokens(Critical)
-	hosted_bytes = Engine.mounts(
-		Engine.program(
-			|| Engine.state(
+	hosted_bytes = Program.mounts(
+		Signals.program(
+			|| Signals.state(
 				{ open: Bool.True, grid: Bool.False, count: 0.U32 },
 				|local| {
 					on_unit = local.set_value(|s, _| { ..s, count: s.count + 1 })
@@ -3372,28 +3369,28 @@ expect {
 					Primitive.static_box(
 						{ layout: { dir: Column, gap: 8.0 } },
 						[
-							FluentOverlays.hosted_menu_button(Engine.const("Standard"), { reference: "h-std" }, items),
-							FluentOverlays.hosted_menu_button(Engine.const("Accent"), { reference: "h-acc", emphasis: Accent }, items),
-							FluentOverlays.hosted_menu_button(Engine.const("Subtle"), { reference: "h-sub", emphasis: Subtle }, items),
-							FluentOverlays.hosted_menu_button(Engine.const("Danger"), { reference: "h-crit", emphasis: Critical }, items),
-							FluentOverlays.hosted_menu_surface({ reference: "h-menu", open, on_dismiss: close, label: Engine.const("Actions") }, items),
+							FluentOverlays.hosted_menu_button(Signals.const("Standard"), { reference: "h-std" }, items),
+							FluentOverlays.hosted_menu_button(Signals.const("Accent"), { reference: "h-acc", emphasis: Accent }, items),
+							FluentOverlays.hosted_menu_button(Signals.const("Subtle"), { reference: "h-sub", emphasis: Subtle }, items),
+							FluentOverlays.hosted_menu_button(Signals.const("Danger"), { reference: "h-crit", emphasis: Critical }, items),
+							FluentOverlays.hosted_menu_surface({ reference: "h-menu", open, on_dismiss: close, label: Signals.const("Actions") }, items),
 							FluentOverlays.hosted_context_menu(
-								{ reference: "h-ctx", open, on_open_change: on_open, label: Engine.const("Context") },
+								{ reference: "h-ctx", open, on_open_change: on_open, label: Signals.const("Context") },
 								items,
 								Primitive.static_text_literal("Context target", {}),
 							),
 							FluentOverlays.hosted_flyout(
-								{ open, on_dismiss: close, label: Engine.const("Flyout"), placement: BottomStart },
+								{ open, on_dismiss: close, label: Signals.const("Flyout"), placement: BottomStart },
 								Primitive.static_text_literal("Body", {}),
 							),
 							FluentOverlays.hosted_tooltip(
-								{ text: Engine.const("Tooltip hint"), visibility: Controlled(open), placement: Top },
+								{ text: Signals.const("Tooltip hint"), visibility: Controlled(open), placement: Top },
 								Primitive.static_text_literal("Hover target", {}),
 							),
 							FluentOverlays.hosted_dialog(
 								{
-									title: Engine.const("Hosted dialog"),
-									subtitle: Engine.const("Zero facts"),
+									title: Signals.const("Hosted dialog"),
+									subtitle: Signals.const("Zero facts"),
 									open,
 									on_close_request: close,
 									footer: Footer(Primitive.static_text_literal("Close", {})),
@@ -3484,9 +3481,9 @@ expect {
 	box = FluentOverlays.AnchorRect.{ x: 10.0, y: 20.0, w: 80.0, h: 32.0 }
 	neg = FluentOverlays.AnchorRect.{ x: 5.0, y: 6.0, w: -4.0, h: -2.0 }
 	size_bounds = [Compact, Standard, Wide, Max].map(FluentOverlays.dialog_size_bounds)
-	mounted = Engine.mounts(
-		Engine.program(
-			|| Engine.state(
+	mounted = Program.mounts(
+		Signals.program(
+			|| Signals.state(
 				{ open: Bool.True, anchor: pt },
 				|local| {
 					open = local.signal().map(|s| s.open)
@@ -3502,7 +3499,7 @@ expect {
 									space: ParentSpace,
 									placement: TopEnd,
 									gap_dip: 8,
-									label: Engine.const("Crosshair readout"),
+									label: Signals.const("Crosshair readout"),
 								},
 								Primitive.static_text_literal("Series A: 42.5", {}),
 							),
@@ -3514,14 +3511,14 @@ expect {
 									space: WindowSpace,
 									placement: LeftStart,
 									gap_dip: 6,
-									label: Engine.const("Point drill-down"),
+									label: Signals.const("Point drill-down"),
 								},
 								Primitive.static_text_literal("Inspect point", {}),
 							),
 							FluentOverlays.hosted_dialog(
 								{
-									title: Engine.const("Export Workspace"),
-									subtitle: Engine.const("Choose output format and options."),
+									title: Signals.const("Export Workspace"),
+									subtitle: Signals.const("Choose output format and options."),
 									open,
 									on_close_request: close,
 									size: Wide,
@@ -3583,9 +3580,9 @@ expect {
 		},
 	)
 
-	mounted = Engine.mounts(
-		Engine.program(
-			|| Engine.state(
+	mounted = Program.mounts(
+		Signals.program(
+			|| Signals.state(
 				Bool.True,
 				|local| {
 					close = local.set_value(|_, _| Bool.False)
@@ -3614,7 +3611,7 @@ expect {
 							),
 							FluentOverlays.hosted_menu_surface(
 								{ reference: "m1", open: local.signal(), on_dismiss: close },
-								[MenuAction({ key: "a", label: Engine.const("Action"), on_select: close })],
+								[MenuAction({ key: "a", label: Signals.const("Action"), on_select: close })],
 							),
 							FluentOverlays.hosted_menu_surface(
 								{ reference: "m2", open: local.signal(), on_dismiss: close },
@@ -3651,16 +3648,16 @@ aquatic_palette = SystemFacts.ContrastPalette.{
 
 sample_items : HandlerOf(ctx, {}), HandlerOf(ctx, Bool), Signal(ctx, Bool) -> List(FluentOverlays.MenuItem(ctx))
 sample_items = |on_unit, on_grid, grid| menu_items([
-	MenuAction({ key: "new", label: Engine.const("New"), shortcut: "Ctrl+N", icon: IconGlyph(Add), on_select: on_unit }),
-	MenuAction({ key: "save", label: Engine.const("Save"), enabled: Engine.const(Bool.False), on_select: on_unit }),
+	MenuAction({ key: "new", label: Signals.const("New"), shortcut: "Ctrl+N", icon: IconGlyph(Add), on_select: on_unit }),
+	MenuAction({ key: "save", label: Signals.const("Save"), enabled: Signals.const(Bool.False), on_select: on_unit }),
 	MenuSeparator,
-	MenuToggle({ key: "grid", label: Engine.const("Show grid"), checked: grid, on_toggle: on_grid }),
+	MenuToggle({ key: "grid", label: Signals.const("Show grid"), checked: grid, on_toggle: on_grid }),
 	MenuSubmenu({
 		key: "export",
-		label: Engine.const("Export"),
+		label: Signals.const("Export"),
 		items: [
-			MenuAction({ key: "pdf", label: Engine.const("PDF"), on_select: on_unit }),
-			MenuSubmenu({ key: "image", label: Engine.const("Image"), items: [MenuAction({ key: "png", label: Engine.const("PNG"), on_select: on_unit })] }),
+			MenuAction({ key: "pdf", label: Signals.const("PDF"), on_select: on_unit }),
+			MenuSubmenu({ key: "image", label: Signals.const("Image"), items: [MenuAction({ key: "png", label: Signals.const("PNG"), on_select: on_unit })] }),
 		],
 	}),
 ])

@@ -1,17 +1,20 @@
 app [grants, main] { pf: platform "../../../platform/main.roc" }
 
 import CmdStyle
+import pf.App
 import pf.Cmd
 import pf.Dashboard
-import pf.Engine exposing [Elem, Signal]
+import pf.Files
 import pf.Format
 import pf.Grants
+import pf.Program
+import pf.Signals as Engine exposing [Elem, Signal]
+import pf.SignalsUi as Ui
 import pf.SingleInstance
 import pf.System
-import pf.Ui
 import pf.Worker
 
-main : Engine.Program(_)
+main : Program.Program(_)
 main = Engine.program_store(
 	{ url_schemes: ["roc-programs"] },
 	|boot| store_with_boot(boot),
@@ -96,7 +99,7 @@ report = Worker.task({
 
 ## Runs Windows' `certutil.exe -hashfile FILE SHA256` on the picked file
 ## and answers the digest it printed.
-hash_file : Worker.Task(Engine.File, Str, HashError)
+hash_file : Worker.Task(Files.File, Str, HashError)
 hash_file = Worker.task({
 	name: "roc-native-windows.example/cmd/hash",
 	run!: |file| match Cmd.new("certutil.exe").args(["-hashfile"]).arg_file(file).args(["SHA256"]).output!() {
@@ -183,7 +186,7 @@ finish = |run| { ..run, running: Bool.False }
 
 OutputLine : { key : Str, text : Str }
 
-HashRequest : [NoFile, Chosen(U64, Engine.File)]
+HashRequest : [NoFile, Chosen(U64, Files.File)]
 
 TimerPhase : [TimerIdle, TimerStarting(U64), TimerRunning(U64, System.Mark), TimerFinishing(U64, System.Mark)]
 
@@ -205,7 +208,7 @@ parse_launch_url = |raw| {
 }
 
 store_with_boot = |boot| {
-	boot_url = match Engine.boot_url(boot) {
+	boot_url = match App.boot_url(boot) {
 		Ok(raw) => raw
 		Err(NoUrl) => ""
 	}
@@ -452,7 +455,7 @@ card = |design, title, badge, command_line, explanation, body| Ui.panel(
 
 tool_card = |design| {
 	run = cells.tool.signal()
-	progress = run.map(|now| if (now.running) Ui.Progress.Indeterminate else Ui.Progress.Idle)
+	progress = run.map(|now| if (now.running) Indeterminate else Idle)
 	card(
 		design,
 		"A bundled tool, as it runs",
@@ -543,7 +546,7 @@ tool_card = |design| {
 
 report_card = |design| {
 	run = cells.report.signal()
-	progress = run.map(|now| if (now.running) Ui.Progress.Indeterminate else Ui.Progress.Idle)
+	progress = run.map(|now| if (now.running) Indeterminate else Idle)
 	card(
 		design,
 		"A bundled PowerShell script",
@@ -613,7 +616,7 @@ report_card = |design| {
 }
 
 hash_card = |design| {
-	hash_progress = cells.hash_badge.signal().map(|state| if (state == Running) Ui.Progress.Indeterminate else Ui.Progress.Idle)
+	hash_progress = cells.hash_badge.signal().map(|state| if (state == Running) Indeterminate else Idle)
 	card(
 		design,
 		"An installed program, on a file you pick",
@@ -771,4 +774,4 @@ expect parse_launch_url("roc-programs://run/tool") == LaunchTool
 expect parse_launch_url("roc-programs://run/script") == LaunchScript
 expect parse_launch_url("roc-programs://home") == NoCommand
 expect Format.duration_ms(1450, {}) == "1s 450ms"
-expect Engine.mounts(main) > 0
+expect Program.mounts(main) > 0

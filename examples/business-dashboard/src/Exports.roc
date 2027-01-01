@@ -1,9 +1,9 @@
 import logic.Ledger
 import pf.Canvas
-import pf.Engine exposing [Elem, Signal]
 import pf.Files
 import pf.Reports
-import pf.Ui
+import pf.Signals as Engine exposing [Elem, Signal]
+import pf.SignalsUi as Ui
 import pf.Viz
 import Review
 import PrintReview
@@ -61,7 +61,7 @@ Exports := [].{
 							on_press: Engine.handle_by(frozen, |item, _| [cells.capture.set(item)]),
 						},
 					),
-					Viz.view({
+					Viz.signals_view({
 						plan: frozen.map(
 							|s| match s {
 								Frozen(item) => item.chart()
@@ -296,7 +296,7 @@ Exports := [].{
 	}
 
 	chart : Str, Signal(Engine.StoreRoot(_), Viz.Plan) -> Elem(Engine.StoreRoot(_))
-	chart = |test_id, plan| Viz.view({
+	chart = |test_id, plan| Viz.signals_view({
 		plan,
 		test_id,
 		reference: test_id,

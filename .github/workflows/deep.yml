@@ -1,0 +1,138 @@
+name: Deep check
+
+# Deep verification omitted from PR smoke CI:
+#   host       verifies reproducible clean libhost.a builds for x64mingw
+#   check      runs the full Windows gate (`blueprint run check`, Quint models,
+#              native scenarios with verify, and accessibility UIA probes)
+#   viz-growth runs Cachegrind visualization growth checks
+#   viz-dce    verifies optimized PE dead-code elimination invariants
+#   arm64      stages and validates ARM64 native scenarios and accessibility
+
+on:
+  pull_request:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      windows_arm:
+        description: Run native scenarios on Windows on Arm
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deep-${{ github.event.pull_request.number || github.ref }}-${{ github.event.label.name }}
+  cancel-in-progress: true
+
+jobs:
+  host:
+    name: Reproducible Windows host build
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'deep'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
+        with:
+          cache: 'true'
+          cache-workload: windows-deep
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+      - run: rustup show
+      - run: blueprint run build -- host --reproduce
+      - run: blueprint run bundle
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: platform-bundle
+          path: dist/platform/*.tar.zst
+          if-no-files-found: error
+
+  check:
+    name: Full gate and native verification
+    needs: host
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
+        with:
+          cache: 'true'
+          cache-workload: windows-deep
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+      - run: rustup show
+      - run: blueprint run release -- versions
+      - run: blueprint check
+      - run: blueprint run check
+      - run: blueprint run test-models
+      - run: blueprint run test-native-verify -- --target x64mingw
+      - run: python examples/business-dashboard/tests/check_exports.py
+      - run: blueprint run test-accessibility -- -Target x64mingw -Mode Headless -BuildProfile dev
+      - run: blueprint run test-accessibility -- -Target x64mingw -Mode Full -FreshPlayer -BuildProfile dev
+
+  viz-growth:
+    name: Visualization growth (${{ matrix.family }})
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'deep'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        family: [charts, plots, diagrams]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
+        with:
+          cache: 'true'
+          cache-workload: windows-platform
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+      - name: Install Cachegrind
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq valgrind
+      - name: Measure growth with Cachegrind
+        env:
+          ROC_WINDOWS_CACHEGRIND: '1'
+        run: |
+          blueprint run bench-viz -- ${{ matrix.family }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: viz-growth-${{ matrix.family }}
+          path: build/star/viz-${{ matrix.family }}/
+
+  viz-dce:
+    name: Visualization dead-code elimination
+    needs: host
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
+        with:
+          cache: 'true'
+          cache-workload: windows-platform
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: platform-bundle
+          path: dist/platform
+      - shell: bash
+        run: |
+          eval "$(tests/serve-bundle.sh dist/platform)"
+          blueprint run viz-dce -- --jobs 2

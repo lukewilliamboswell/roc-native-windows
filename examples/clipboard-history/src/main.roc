@@ -3,13 +3,14 @@ app [grants, main] { logic: "../logic/main.roc", pf: platform "../../../platform
 import HistoryStyle
 import logic.History
 import pf.Clipboard
-import pf.Engine exposing [Elem, Signal]
 import pf.Grants
+import pf.Program
+import pf.Signals as Engine exposing [Elem, Signal]
+import pf.SignalsUi as Ui
 import pf.Tray
-import pf.Ui
 
 ## Entry point for the Fluent 2 Clipboard History app.
-main : Engine.Program(_)
+main : Program.Program(_)
 main = Engine.program_store({}, |_| store, |_| view())
 
 ## Opt into clipboard writes (re-copy), clipboard watch/read, and system tray.
@@ -25,7 +26,7 @@ initial_filter : History.Filter
 initial_filter = All
 
 initial_selection : Ui.Selection
-initial_selection = Ui.Selection.NoSelection
+initial_selection = NoSelection
 
 initial_pending : PendingRead
 initial_pending = Idle
@@ -107,8 +108,8 @@ view = || {
 	)
 	effective_selection = active_entry.map(
 		|res| match res {
-			Ok(entry) => Ui.Selection.Selected(entry.id)
-			Err(_) => Ui.Selection.NoSelection
+			Ok(entry) => Selected(entry.id)
+			Err(_) => NoSelection
 		},
 	)
 	count_badge = history.map(
@@ -265,7 +266,7 @@ view = || {
 						on_press: Engine.handle(
 							|_| [
 								cells.history.update(History.clear_unpinned),
-								cells.selected.set(Ui.Selection.NoSelection),
+								cells.selected.set(NoSelection),
 								cells.status.set("Cleared unpinned clipboard entries"),
 							],
 						),

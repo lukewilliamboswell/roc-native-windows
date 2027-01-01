@@ -1,11 +1,12 @@
-import Engine exposing [Elem, HandlerOf, Signal]
 import FluentControls
 import Primitive
+import Program
+import Signals exposing [Elem, HandlerOf, Signal]
 
 ## Platform-private form history & multi-step workflows:
 ## opaque `UndoStack(s)` with bounded capacity, edit coalescing, and
 ## revision-based `is_dirty` tracking; `undo_accelerators` (`Ctrl+Z` / `Ctrl+Y` /
-## `Ctrl+Shift+Z` via `Engine.on_document_key`); and Fluent 2 `wizard` / `stepper`
+## `Ctrl+Shift+Z` via `Signals.on_document_key`); and Fluent 2 `wizard` / `stepper`
 ## controls with validation gating and `a11y-pos-in-set` / `a11y-set-size`.
 FormsHistory := [].{
 
@@ -203,7 +204,7 @@ FormsHistory := [].{
 
 	## Props for `FormsHistory.undo_accelerators`.
 	UndoAcceleratorsProps(ctx) := {
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
 		outside_text : Bool ?? Bool.False,
 		on_action : HandlerOf(ctx, UndoAction),
 	}
@@ -247,7 +248,7 @@ FormsHistory := [].{
 		steps : List(WizardStep(ctx)),
 		active_step : Signal(ctx, U64),
 		navigation : WizardNavigation ?? FreeJumpVisited,
-		can_advance : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		can_advance : Signal(ctx, Bool) ?? Signals.const(Bool.True),
 		on_step_change : HandlerOf(ctx, U64),
 		on_step_blocked : [NoHandler, Handle(HandlerOf(ctx, U64))] ?? NoHandler,
 		on_finish : HandlerOf(ctx, {}),
@@ -271,17 +272,17 @@ FormsHistory := [].{
 	# --- Pure Keyboard & Wizard Helpers ---
 
 	## The standard undo/redo chords (`Ctrl+Z`, `Ctrl+Y`, `Ctrl+Shift+Z`).
-	undo_chord : Engine.Chord
-	undo_chord = Engine.Chord.plain("z").with_ctrl()
+	undo_chord : Signals.Chord
+	undo_chord = Signals.Chord.plain("z").with_ctrl()
 
-	redo_chord_y : Engine.Chord
-	redo_chord_y = Engine.Chord.plain("y").with_ctrl()
+	redo_chord_y : Signals.Chord
+	redo_chord_y = Signals.Chord.plain("y").with_ctrl()
 
-	redo_chord_shift_z : Engine.Chord
-	redo_chord_shift_z = Engine.Chord.plain("z").with_ctrl().with_shift()
+	redo_chord_shift_z : Signals.Chord
+	redo_chord_shift_z = Signals.Chord.plain("z").with_ctrl().with_shift()
 
-	## Classify an `Engine.Key` payload against the standard undo/redo chords.
-	classify_undo_key : Engine.Key -> [Ignore, Undo, Redo]
+	## Classify an `Signals.Key` payload against the standard undo/redo chords.
+	classify_undo_key : Signals.Key -> [Ignore, Undo, Redo]
 	classify_undo_key = |ev|
 		if ev.heard == undo_chord {
 			Undo
@@ -339,16 +340,16 @@ FormsHistory := [].{
 	# --- Interactive Controls ---
 
 	## Zero-visual document shortcut listener for `Ctrl+Z` (`Undo`), `Ctrl+Y` (`Redo`),
-	## and `Ctrl+Shift+Z` (`Redo`) wired through `Engine.on_document_key`.
+	## and `Ctrl+Shift+Z` (`Redo`) wired through `Signals.on_document_key`.
 	undo_accelerators : UndoAcceleratorsProps(ctx) -> Elem(ctx)
-		where [ctx.outside_rows : () -> Engine.OutsideRows(ctx)]
+		where [ctx.outside_rows : () -> Signals.OutsideRows(ctx)]
 	undo_accelerators = |props| {
-		base_map = Engine.Keymap.prevent([undo_chord, redo_chord_y, redo_chord_shift_z])
+		base_map = Signals.Keymap.prevent([undo_chord, redo_chord_y, redo_chord_shift_z])
 		active_map = if (props.outside_text) base_map.outside_text() else base_map
-		empty_map = Engine.Keymap.prevent([])
+		empty_map = Signals.Keymap.prevent([])
 		keymap_sig = props.enabled.map(|en| if (en) active_map else empty_map)
 		on_key = props.on_action.from_payload_by(
-			Engine.const({}),
+			Signals.const({}),
 			|_, ev| match FormsHistory.classify_undo_key(ev) {
 				Redo => Redo
 				Undo | Ignore => Undo
@@ -359,8 +360,8 @@ FormsHistory := [].{
 				layout: { w: Px(0.0), h: Px(0.0) },
 				a11y: { hidden: Bool.True },
 				extra_attrs: [
-					Engine.attr("spec-kind", "undo-accelerators"),
-					Engine.on_document_key({ keymap: keymap_sig, on: Down }, on_key),
+					Signals.attr("spec-kind", "undo-accelerators"),
+					Signals.on_document_key({ keymap: keymap_sig, on: Down }, on_key),
 				],
 			},
 			[],
@@ -369,13 +370,13 @@ FormsHistory := [].{
 
 	## Fluent 2 multi-step `Wizard` with a numbered progress header,
 	## `a11y-pos-in-set`/`a11y-set-size`, keyboard step navigation, validation-gated
-	## `Next`/`Finish` footer, and `Engine.switch` step body rendering.
+	## `Next`/`Finish` footer, and `Signals.switch` step body rendering.
 	wizard : WizardProps(ctx) -> Elem(ctx)
 	wizard = |props| {
 		step_count = props.steps.len()
 		active = props.active_step
 		can_adv = props.can_advance
-		reading = { active, can_adv }.Engine.Signal
+		reading = { active, can_adv }.Signals.Signal
 
 		on_back = props.on_step_change.from_payload_by(
 			active,
@@ -407,7 +408,7 @@ FormsHistory := [].{
 		body_elem = if step_count == 0 {
 			empty_box({})
 		} else {
-			Engine.switch(
+			Signals.switch(
 				active,
 				step_indices,
 				|idx| match props.steps.get(idx) {
@@ -424,9 +425,9 @@ FormsHistory := [].{
 		cancel_btn = match props.on_cancel {
 			NoHandler => empty_box({})
 			Handle(h) => FluentControls.hosted_button(
-				Engine.const(props.cancel_label),
+				Signals.const(props.cancel_label),
 				{
-					on_press: h.from_payload_by(Engine.const({}), |_, _| {}),
+					on_press: h.from_payload_by(Signals.const({}), |_, _| {}),
 					emphasis: Subtle,
 				},
 			)
@@ -438,13 +439,13 @@ FormsHistory := [].{
 				on_next.also(blocked_h.from_payload_by(active, |idx, _| idx))
 		}
 
-		on_finish_only = props.on_finish.from_payload_by(Engine.const({}), |_, _| {})
+		on_finish_only = props.on_finish.from_payload_by(Signals.const({}), |_, _| {})
 
 		Primitive.static_box(
 			{
 				layout: FluentControls.control_width_layout(props.width),
 				a11y: { role: Role(Group), name: "Wizard" },
-				extra_attrs: [Engine.attr("spec-kind", "wizard")],
+				extra_attrs: [Signals.attr("spec-kind", "wizard")],
 			},
 			[
 				# Step progress rail
@@ -496,34 +497,34 @@ FormsHistory := [].{
 						Primitive.static_box(
 							{ layout: { dir: Row, align: Center, gap: 8.0 } },
 							[
-								Engine.when(
+								Signals.when(
 									is_first,
 									|| empty_box({}),
 									|| FluentControls.hosted_button(
-										Engine.const(props.back_label),
+										Signals.const(props.back_label),
 										{ on_press: on_back, emphasis: Standard },
 									),
 								),
-								Engine.when(
+								Signals.when(
 									is_last,
 									|| FluentControls.hosted_button(
-										Engine.const(props.finish_label),
+										Signals.const(props.finish_label),
 										{
 											enabled: can_adv,
 											on_press: on_finish_only,
 											emphasis: Accent,
 										},
 									),
-									|| Engine.when(
+									|| Signals.when(
 										can_adv,
 										|| FluentControls.hosted_button(
-											Engine.const(props.next_label),
+											Signals.const(props.next_label),
 											{ on_press: on_next, emphasis: Accent },
 										),
 										|| FluentControls.hosted_button(
-											Engine.const(props.next_label),
+											Signals.const(props.next_label),
 											{
-												enabled: Engine.const(
+												enabled: Signals.const(
 													match props.on_step_blocked {
 														NoHandler => Bool.False
 														Handle(_) => Bool.True
@@ -547,7 +548,7 @@ FormsHistory := [].{
 	## `a11y-pos-in-set` / `a11y-set-size` and optional step-jump selection.
 	stepper : StepperProps(ctx) -> Elem(ctx)
 	stepper = |props| {
-		indexed = { items: props.items, active: props.active_step }.Engine.Signal.map(
+		indexed = { items: props.items, active: props.active_step }.Signals.Signal.map(
 			|{ items, active }| {
 				total = items.len()
 				var $out = List.with_capacity(total)
@@ -576,20 +577,20 @@ FormsHistory := [].{
 			{
 				layout: FluentControls.control_width_layout(props.width),
 				a11y: { role: Role(List), name: "Progress steps" },
-				extra_attrs: [Engine.attr("spec-kind", "stepper")],
+				extra_attrs: [Signals.attr("spec-kind", "stepper")],
 			},
 			[
 				Primitive.static_box(
 					{ layout: { dir: Row, align: Center, gap: 8.0, w: Pct(100.0), pad: Primitive.edges_xy(4.0, 6.0) } },
 					[
-						Engine.each(
-							indexed.map(|items| Engine.Rows.distinct(items, |r| "${r.idx.to_str()}-${r.key}")),
+						Signals.each(
+							indexed.map(|items| Signals.Rows.distinct(items, |r| "${r.idx.to_str()}-${r.key}")),
 							|row| {
 								entry = row.item()
 								click_attrs = match props.on_step_select {
 									NoHandler => []
 									Handle(h) => [
-										Engine.on_click(
+										Signals.on_click(
 											h.lift_row().from_payload_by(entry, |e, _| e.idx),
 										),
 									]
@@ -599,11 +600,11 @@ FormsHistory := [].{
 										layout: { dir: Row, align: Center, gap: 8.0, grow: 1.0 },
 										a11y: { role: Role(ListItem) },
 										extra_attrs: [
-											Engine.attr_s("a11y-pos-in-set", entry.map(|e| (e.idx + 1).to_str())),
-											Engine.attr_s("a11y-set-size", entry.map(|e| e.total.to_str())),
-											Engine.attr_s("a11y-name", entry.map(|e| e.title)),
-											Engine.attr_s("a11y-selected", entry.map(|e| if (e.is_active) "true" else "false")),
-											Engine.attr_presence("cursor", entry.map(|e| if (e.clickable) Present("pointer") else Absent)),
+											Signals.attr_s("a11y-pos-in-set", entry.map(|e| (e.idx + 1).to_str())),
+											Signals.attr_s("a11y-set-size", entry.map(|e| e.total.to_str())),
+											Signals.attr_s("a11y-name", entry.map(|e| e.title)),
+											Signals.attr_s("a11y-selected", entry.map(|e| if (e.is_active) "true" else "false")),
+											Signals.attr_presence("cursor", entry.map(|e| if (e.clickable) Present("pointer") else Absent)),
 										].concat(click_attrs),
 									},
 									[
@@ -612,8 +613,8 @@ FormsHistory := [].{
 												layout: { dir: Stack, align: Center, justify: Center, w: Px(28.0), h: Px(28.0), shrink: 0.0 },
 												paint: { radius: 14.0, border_width: Uniform(1.0) },
 												extra_attrs: [
-													Engine.attr_s("fill", entry.map(|e| step_circle_fill(e.status, e.is_active))),
-													Engine.attr_s("border-color", entry.map(|e| step_circle_border(e.status, e.is_active))),
+													Signals.attr_s("fill", entry.map(|e| step_circle_fill(e.status, e.is_active))),
+													Signals.attr_s("border-color", entry.map(|e| step_circle_border(e.status, e.is_active))),
 												],
 											},
 											[
@@ -622,9 +623,9 @@ FormsHistory := [].{
 													{
 														style: { align: Center, wrap: NoWrap },
 														extra_attrs: [
-															Engine.attr_s("font-family", entry.map(|e| if (FormsHistory.step_badge_is_glyph(e.status)) "Segoe Fluent Icons" else "Segoe UI Variable")),
-															Engine.attr_s("font-size", entry.map(|e| if (FormsHistory.step_badge_is_glyph(e.status)) "12" else "12")),
-															Engine.attr_s("color", entry.map(|e| step_circle_text(e.status, e.is_active))),
+															Signals.attr_s("font-family", entry.map(|e| if (FormsHistory.step_badge_is_glyph(e.status)) "Segoe Fluent Icons" else "Segoe UI Variable")),
+															Signals.attr_s("font-size", entry.map(|e| if (FormsHistory.step_badge_is_glyph(e.status)) "12" else "12")),
+															Signals.attr_s("color", entry.map(|e| step_circle_text(e.status, e.is_active))),
 														],
 													},
 												),
@@ -638,11 +639,11 @@ FormsHistory := [].{
 													{
 														style: { text_style: "body-strong", wrap: NoWrap },
 														extra_attrs: [
-															Engine.attr_s("color", entry.map(|e| if (e.is_active) "@text.primary" else "@text.secondary")),
+															Signals.attr_s("color", entry.map(|e| if (e.is_active) "@text.primary" else "@text.secondary")),
 														],
 													},
 												),
-												Engine.when(
+												Signals.when(
 													entry.map(|e| !e.subtitle.is_empty()),
 													|| Primitive.static_text(
 														entry.map(|e| e.subtitle),
@@ -652,7 +653,7 @@ FormsHistory := [].{
 												),
 											],
 										),
-										Engine.when(
+										Signals.when(
 											entry.map(|e| e.has_connector),
 											|| Primitive.static_box(
 												{
@@ -709,7 +710,7 @@ build_wizard_header_items = |steps, active_sig, navigation, on_step_change| {
 	var $i = 0.U64
 	for step in steps {
 		idx = $i
-		info = { active: active_sig, st: step.status }.Engine.Signal.map(
+		info = { active: active_sig, st: step.status }.Signals.Signal.map(
 			|{ active, st }| {
 				is_active = active == idx
 				clickable = FormsHistory.can_jump_to_step(navigation, active, idx, st)
@@ -717,7 +718,7 @@ build_wizard_header_items = |steps, active_sig, navigation, on_step_change| {
 			},
 		)
 		on_click = on_step_change.from_payload_by(
-			{ active: active_sig, st: step.status }.Engine.Signal,
+			{ active: active_sig, st: step.status }.Signals.Signal,
 			|{ active, st }, _|
 				if FormsHistory.can_jump_to_step(navigation, active, idx, st) {
 					idx
@@ -752,10 +753,10 @@ build_wizard_header_items = |steps, active_sig, navigation, on_step_change| {
 					on_key_down: Handle(on_key),
 				},
 				extra_attrs: [
-					Engine.attr("a11y-pos-in-set", (idx + 1).to_str()),
-					Engine.attr("a11y-set-size", total.to_str()),
-					Engine.attr_s("a11y-selected", info.map(|inf| if (inf.is_active) "true" else "false")),
-					Engine.attr_presence("cursor", info.map(|inf| if (inf.clickable) Present("pointer") else Absent)),
+					Signals.attr("a11y-pos-in-set", (idx + 1).to_str()),
+					Signals.attr("a11y-set-size", total.to_str()),
+					Signals.attr_s("a11y-selected", info.map(|inf| if (inf.is_active) "true" else "false")),
+					Signals.attr_presence("cursor", info.map(|inf| if (inf.clickable) Present("pointer") else Absent)),
 				],
 			},
 			[
@@ -764,8 +765,8 @@ build_wizard_header_items = |steps, active_sig, navigation, on_step_change| {
 						layout: { dir: Stack, align: Center, justify: Center, w: Px(28.0), h: Px(28.0), shrink: 0.0 },
 						paint: { radius: 14.0, border_width: Uniform(1.0) },
 						extra_attrs: [
-							Engine.attr_s("fill", info.map(|inf| step_circle_fill(inf.status, inf.is_active))),
-							Engine.attr_s("border-color", info.map(|inf| step_circle_border(inf.status, inf.is_active))),
+							Signals.attr_s("fill", info.map(|inf| step_circle_fill(inf.status, inf.is_active))),
+							Signals.attr_s("border-color", info.map(|inf| step_circle_border(inf.status, inf.is_active))),
 						],
 					},
 					[
@@ -774,9 +775,9 @@ build_wizard_header_items = |steps, active_sig, navigation, on_step_change| {
 							{
 								style: { align: Center, wrap: NoWrap },
 								extra_attrs: [
-									Engine.attr_s("font-family", info.map(|inf| if (FormsHistory.step_badge_is_glyph(inf.status)) "Segoe Fluent Icons" else "Segoe UI Variable")),
-									Engine.attr("font-size", "12"),
-									Engine.attr_s("color", info.map(|inf| step_circle_text(inf.status, inf.is_active))),
+									Signals.attr_s("font-family", info.map(|inf| if (FormsHistory.step_badge_is_glyph(inf.status)) "Segoe Fluent Icons" else "Segoe UI Variable")),
+									Signals.attr("font-size", "12"),
+									Signals.attr_s("color", info.map(|inf| step_circle_text(inf.status, inf.is_active))),
 								],
 							},
 						),
@@ -789,7 +790,7 @@ build_wizard_header_items = |steps, active_sig, navigation, on_step_change| {
 							title_text,
 							{
 								style: { text_style: "body-strong", wrap: NoWrap },
-								extra_attrs: [Engine.attr_s("color", info.map(|inf| if (inf.is_active) "@text.primary" else "@text.secondary"))],
+								extra_attrs: [Signals.attr_s("color", info.map(|inf| if (inf.is_active) "@text.primary" else "@text.secondary"))],
 							},
 						),
 						if step.subtitle.is_empty() {
@@ -891,11 +892,11 @@ expect {
 		and FormsHistory.wizard_prev_step(2) == 1
 }
 
-## `undo_accelerators`, `wizard`, and `stepper` mount cleanly via `Engine.mounts`.
+## `undo_accelerators`, `wizard`, and `stepper` mount cleanly via `Signals.mounts`.
 expect {
-	bytes = Engine.mounts(
-		Engine.program(
-			|| Engine.state(
+	bytes = Program.mounts(
+		Signals.program(
+			|| Signals.state(
 				{ step: 0.U64, stack: FormsHistory.UndoStack.init("start") },
 				|local| Primitive.static_box(
 					{ layout: { dir: Column, gap: 12.0 } },
@@ -909,7 +910,7 @@ expect {
 							),
 						}),
 						FormsHistory.stepper({
-							items: Engine.const([
+							items: Signals.const([
 								FormsHistory.StepperItem.{ key: "account", title: "Account", status: Completed },
 								FormsHistory.StepperItem.{ key: "billing", title: "Billing", status: Active },
 								FormsHistory.StepperItem.{ key: "review", title: "Review", status: Upcoming },
@@ -921,13 +922,13 @@ expect {
 								FormsHistory.WizardStep.{
 									key: "account",
 									title: "Account",
-									status: Engine.const(Completed),
+									status: Signals.const(Completed),
 									body: || Primitive.static_text_literal("Step 1 body", {}),
 								},
 								FormsHistory.WizardStep.{
 									key: "billing",
 									title: "Billing",
-									status: Engine.const(Active),
+									status: Signals.const(Active),
 									body: || Primitive.static_text_literal("Step 2 body", {}),
 								},
 							],

@@ -2,13 +2,16 @@ app [grants, main] { logic: "../logic/main.roc", pf: platform "../../../platform
 
 import logic.Monitor
 import pf.Charts
-import pf.Engine exposing [Elem, Signal]
+import pf.Clock
+import pf.FluentDataGrid
 import pf.Format
 import pf.Grants
+import pf.Program
+import pf.Signals as Engine exposing [Elem, Signal]
+import pf.SignalsUi as Ui
 import pf.Telemetry
-import pf.Ui
 
-main : Engine.Program(_)
+main : Program.Program(_)
 main = Engine.program_store({}, |_| store, |_| view())
 
 grants = Grants.use([Grants.telemetry])
@@ -41,7 +44,7 @@ store = Engine.store(
 		process_status: Engine.cell(""),
 		visibility: Engine.cell(Charts.Core.SeriesVisibility.all_visible),
 		controller: Engine.cell(
-			Ui.GridController.init({
+			FluentDataGrid.GridController.init({
 				target: "process-grid",
 				sort: [{ column: "cpu", direction: Desc }],
 			}),
@@ -51,7 +54,7 @@ store = Engine.store(
 
 cells = store.cells()
 
-interval_ms : Str -> Engine.Milliseconds
+interval_ms : Str -> Clock.Milliseconds
 interval_ms = |key| match key {
 	"fast" => 250
 	"normal" => 1_000
@@ -385,7 +388,7 @@ process_grid = || {
 						if (info.status.is_empty()) "${info.count.to_str()} processes sampled" else info.status)),
 				],
 			),
-			Ui.data_grid({
+			FluentDataGrid.data_grid({
 				id: "processes",
 				label: "Running processes",
 				controller: cells.controller,

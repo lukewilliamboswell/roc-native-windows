@@ -1,9 +1,10 @@
 app [grants, main] { logic: "../logic/main.roc", pf: platform "../../../platform/main.roc" }
 
 import Analytics
-import pf.Engine
 import pf.Grants
-import pf.Ui
+import pf.Program
+import pf.Signals as Engine
+import pf.SignalsUi as Ui
 import pf.Viz
 
 grants = Grants.none
@@ -40,7 +41,7 @@ measure = |state, { name, workload }| {
 	{ revision: state.revision + count, checksum: $sum, name }
 }
 
-main : Engine.Program(_)
+main : Program.Program(_)
 main = Engine.program(
 	|| Engine.state(
 		{ revision: 1.U64, checksum: 0.U64, name: "" },

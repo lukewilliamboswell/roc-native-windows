@@ -2,17 +2,19 @@ app [grants, main] { pf: platform "../../../platform/main.roc" }
 
 import pf.Audio
 import pf.Cmd
-import pf.Engine
 import pf.Grants
 import pf.Hid
+import pf.Program
 import pf.Pty
 import pf.Serial
+import pf.Signals as Engine
+import pf.SignalsUi as Ui
 import pf.Sqlite
 import pf.Telemetry
-import pf.Ui
 import pf.Worker
 
 ## Workers run, but neither a worker nor a fixture can grant extra authority.
+main : Program.Program(_)
 main = Engine.program_store({}, |_| store, |_| view()).with_workers([run.registration()])
 
 grants = Grants.use([Grants.workers])

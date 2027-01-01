@@ -1,9 +1,11 @@
-import Engine exposing [Attr, Elem, Handler, HandlerOf, Signal]
+import Effect
 import FluentControls
 import FluentLayout
 import FluentOverlays
 import FluentTokens
 import Primitive
+import Program
+import Signals exposing [Attr, Elem, Handler, HandlerOf, Signal]
 import SystemFacts
 
 ## Pure-Roc Fluent 2 date and time pickers composed from `Primitive` and
@@ -201,15 +203,15 @@ FluentPickers := [].{
 	DatePickerProps(ctx) := {
 		label : Signal(ctx, Str),
 		on_change : HandlerOf(ctx, DateSelection),
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
-		min : Signal(ctx, DateLimit) ?? Engine.const(NoLimit),
-		max : Signal(ctx, DateLimit) ?? Engine.const(NoLimit),
-		today : Signal(ctx, DateSelection) ?? Engine.const(NoDate),
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
+		min : Signal(ctx, DateLimit) ?? Signals.const(NoLimit),
+		max : Signal(ctx, DateLimit) ?? Signals.const(NoLimit),
+		today : Signal(ctx, DateSelection) ?? Signals.const(NoDate),
 		is_date_disabled : (CivilDate -> Bool) ?? |_| Bool.False,
 		first_day_of_week : Weekday ?? Sunday,
 		show_today : Bool ?? Bool.True,
 		show_clear : Bool ?? Bool.True,
-		feedback : Signal(ctx, FluentControls.Feedback) ?? Engine.const(Clear),
+		feedback : Signal(ctx, FluentControls.Feedback) ?? Signals.const(Clear),
 		placeholder : Str ?? "YYYY-MM-DD",
 		reference : Str ?? "",
 		extra_attrs : List(Attr(ctx)) ?? [],
@@ -223,7 +225,7 @@ FluentPickers := [].{
 	TimePickerProps(ctx) := {
 		label : Signal(ctx, Str),
 		on_change : HandlerOf(ctx, TimeSelection),
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
 		minute_increment : U8 ?? 1,
 		second_increment : U8 ?? 1,
 		precision : TimePrecision ?? Minutes,
@@ -1285,10 +1287,10 @@ bool_word = |value| if (value) "true" else "false"
 empty_box : {} -> Elem(ctx)
 empty_box = |{}| Primitive.static_box({ layout: Primitive.Layout.{ w: Px(0.0), h: Px(0.0) } }, [])
 
-facts_attrs : [NoHandler, Handle(Handler(ctx))] -> List(Attr(Engine.In(ctx, local)))
+facts_attrs : [NoHandler, Handle(Handler(ctx))] -> List(Attr(Signals.In(ctx, local)))
 facts_attrs = |binding| match binding {
 	NoHandler => []
-	Handle(handler) => [Engine.on("roc-system-facts", handler.lift())]
+	Handle(handler) => [Signals.on("roc-system-facts", handler.lift())]
 }
 
 glyph_paint : F32, FluentTokens.Rgba -> Primitive.TextPaint
@@ -1354,10 +1356,10 @@ focus_site = |open, reference, part|
 	if reference.is_empty() {
 		empty_box({})
 	} else {
-		Engine.watch_changes(
+		Signals.watch_changes(
 			open,
-			|is_open| if (is_open) [Engine.command(Focus(prefixed_ref(reference, part)))] else [Engine.command(Focus(reference))],
-			Engine.ignore({}),
+			|is_open| if (is_open) [Effect.command(Focus(prefixed_ref(reference, part)))] else [Effect.command(Focus(reference))],
+			Signals.ignore({}),
 		)
 	}
 
@@ -1369,14 +1371,14 @@ glyph_button_view : {
 	enabled : Signal(ctx, Bool),
 	focusable : Bool,
 	expanded : Signal(ctx, [Unset, Expanded(Bool)]),
-	on_press : HandlerOf(ctx, Engine.Click),
+	on_press : HandlerOf(ctx, Signals.Click),
 	on_a11y_action : [NoHandler, Handle(HandlerOf(ctx, Try(Primitive.A11yActionEvent, Primitive.A11yActionDecodeError)))],
 	variant : Signal(ctx, FluentTokens.ButtonVariantTokens),
 	reduced_motion : Signal(ctx, Bool),
 	layout : Primitive.Layout,
 	radius : F32,
 } -> Elem(ctx)
-glyph_button_view = |cfg| Engine.state(
+glyph_button_view = |cfg| Signals.state(
 	{ hovered: Bool.False, pressed: Bool.False },
 	|local| {
 		enabled = cfg.enabled.lift()
@@ -1392,10 +1394,10 @@ glyph_button_view = |cfg| Engine.state(
 			},
 		)
 		on_up = local.set_value(|s, _| { ..s, pressed: Bool.False })
-		look = { local: local.signal(), enabled, variant: cfg.variant.lift() }.Engine.Signal.map(
+		look = { local: local.signal(), enabled, variant: cfg.variant.lift() }.Signals.Signal.map(
 			|{ local: s, enabled: en, variant }| variant_state(variant, FluentControls.control_visual_state(en, s.hovered, s.pressed)),
 		)
-		paint = { look, enabled, reduced: cfg.reduced_motion.lift() }.Engine.Signal.map(
+		paint = { look, enabled, reduced: cfg.reduced_motion.lift() }.Signals.Signal.map(
 			|{ look: st, enabled: en, reduced }| {
 				outlined = st.border.a > 0 and st.border != st.fill
 				Primitive.Paint.{
@@ -1408,7 +1410,7 @@ glyph_button_view = |cfg| Engine.state(
 				}
 			},
 		)
-		a11y = { enabled, expanded: cfg.expanded.lift() }.Engine.Signal.map(
+		a11y = { enabled, expanded: cfg.expanded.lift() }.Signals.Signal.map(
 			|{ enabled: en, expanded }| Primitive.A11y.{
 				role: Role(Button),
 				name: cfg.name,
@@ -1419,11 +1421,11 @@ glyph_button_view = |cfg| Engine.state(
 		)
 		Primitive.box(
 			{
-				layout: Engine.const(cfg.layout),
+				layout: Signals.const(cfg.layout),
 				paint,
 				a11y,
 				input: {
-					focusable: if (cfg.focusable) enabled else Engine.const(Bool.False),
+					focusable: if (cfg.focusable) enabled else Signals.const(Bool.False),
 					capture_pointer: CaptureOnPress,
 					on_click: OnClick(cfg.on_press.lift()),
 					on_hover_change: Handle(on_hover),
@@ -1432,20 +1434,20 @@ glyph_button_view = |cfg| Engine.state(
 					on_a11y_action: on_a11y_l,
 				},
 			},
-			[Primitive.text(Engine.const(cfg.glyph), { style: look.map(|st| glyph_paint(cfg.glyph_size, st.text)) })],
+			[Primitive.text(Signals.const(cfg.glyph), { style: look.map(|st| glyph_paint(cfg.glyph_size, st.text)) })],
 		)
 	},
 )
 
 ## The optional header label above a picker field (8 DIP gap).
 label_view : Signal(ctx, Str), Signal(ctx, Bool), Signal(ctx, FluentPickers.PickerTokens) -> Elem(ctx)
-label_view = |label, enabled, picker| Engine.when(
+label_view = |label, enabled, picker| Signals.when(
 	label.map(|text| !text.is_empty()),
 	|| Primitive.text(
 		label,
 		{
-			layout: Engine.const(Primitive.Layout.{ layout_margin: Primitive.Edges.{ bottom: 8.0 } }),
-			style: { enabled, picker }.Engine.Signal.map(
+			layout: Signals.const(Primitive.Layout.{ layout_margin: Primitive.Edges.{ bottom: 8.0 } }),
+			style: { enabled, picker }.Signals.Signal.map(
 				|{ enabled: en, picker: p }| text_paint(p.typography.body, if (en) p.label else p.label_disabled, Start, Wrap),
 			),
 			a11y: label.map(|text| Primitive.A11y.{ id: FluentControls.text_field_a11y_id(text, "label") }),
@@ -1456,12 +1458,12 @@ label_view = |label, enabled, picker| Engine.when(
 
 ## Inline validation feedback below a picker field.
 error_view : Signal(ctx, Bool), Signal(ctx, Str), Signal(ctx, Str), Signal(ctx, FluentLayout.AnnouncementEvent), Signal(ctx, FluentPickers.PickerTokens) -> Elem(ctx)
-error_view = |invalid, message, label, announce, picker| Engine.when(
+error_view = |invalid, message, label, announce, picker| Signals.when(
 	invalid,
 	|| Primitive.text(
 		message,
 		{
-			layout: Engine.const(Primitive.Layout.{ layout_margin: Primitive.Edges.{ top: 4.0 } }),
+			layout: Signals.const(Primitive.Layout.{ layout_margin: Primitive.Edges.{ top: 4.0 } }),
 			style: picker.map(|p| text_paint(p.typography.caption, p.error_text, Start, Wrap)),
 			a11y: label.map(
 				|text| Primitive.A11y.{
@@ -1491,17 +1493,17 @@ picker_field_view : {
 	on_key : HandlerOf(ctx, Try(Primitive.KeyEvent, Primitive.KeyDecodeError)),
 	on_focus : HandlerOf(ctx, Bool),
 	on_hover : HandlerOf(ctx, Bool),
-	on_toggle : HandlerOf(ctx, Engine.Click),
+	on_toggle : HandlerOf(ctx, Signals.Click),
 	on_toggle_a11y : HandlerOf(ctx, Try(Primitive.A11yActionEvent, Primitive.A11yActionDecodeError)),
 	glyph : Str,
 	toggle_name : Str,
 	reference : Str,
 } -> Elem(ctx)
 picker_field_view = |cfg| {
-	flags = { enabled: cfg.enabled, invalid: cfg.invalid, hovered: cfg.hovered, focused: cfg.focused }.Engine.Signal
-	visual = { flags, picker: cfg.picker }.Engine.Signal
+	flags = { enabled: cfg.enabled, invalid: cfg.invalid, hovered: cfg.hovered, focused: cfg.focused }.Signals.Signal
+	visual = { flags, picker: cfg.picker }.Signals.Signal
 	state = visual.map(|{ flags: f, picker: p }| field_state(p, f))
-	box_paint = { visual, state }.Engine.Signal.map(
+	box_paint = { visual, state }.Signals.Signal.map(
 		|{ visual: { flags: f, picker: p }, state: st }| Primitive.Paint.{
 			fill: Color(st.fill),
 			border_color: Color(st.border),
@@ -1518,7 +1520,7 @@ picker_field_view = |cfg| {
 		},
 	)
 	bar_paint = state.map(|st| Primitive.Paint.{ fill: Color(st.bottom_border) })
-	edit_style = { state, picker: cfg.picker }.Engine.Signal.map(
+	edit_style = { state, picker: cfg.picker }.Signals.Signal.map(
 		|{ state: st, picker: p }| Primitive.TextEditStyle.{
 			font_family: p.typography.body.font_family,
 			font_size: p.typography.body.font_size,
@@ -1528,7 +1530,7 @@ picker_field_view = |cfg| {
 			caret_color: st.caret,
 		},
 	)
-	edit_a11y = { label: cfg.label, invalid: cfg.invalid, enabled: cfg.enabled }.Engine.Signal.map(
+	edit_a11y = { label: cfg.label, invalid: cfg.invalid, enabled: cfg.enabled }.Signals.Signal.map(
 		|{ label: name, invalid, enabled }| Primitive.A11y.{
 			role: Role(TextInput),
 			name,
@@ -1554,19 +1556,19 @@ picker_field_view = |cfg| {
 	})
 	Primitive.box(
 		{
-			layout: Engine.const(Primitive.Layout.{ dir: Stack, w: Pct(100.0), min_w: Px(64.0), h: Px(32.0), min_h: Px(32.0) }),
+			layout: Signals.const(Primitive.Layout.{ dir: Stack, w: Pct(100.0), min_w: Px(64.0), h: Px(32.0), min_h: Px(32.0) }),
 			paint: box_paint,
 			input: { on_hover_change: Handle(cfg.on_hover) },
 		},
 		[
 			Primitive.box(
-				{ layout: Engine.const(Primitive.Layout.{ dir: Row, align: Center, w: Pct(100.0), h: Pct(100.0) }) },
+				{ layout: Signals.const(Primitive.Layout.{ dir: Row, align: Center, w: Pct(100.0), h: Pct(100.0) }) },
 				[
 					Primitive.text_edit({
 						value: cfg.display,
 						placeholder: cfg.placeholder,
 						enabled: cfg.enabled,
-						layout: Engine.const(
+						layout: Signals.const(
 							Primitive.Layout.{
 								pad: Primitive.Edges.{ top: 5.0, right: 6.0, bottom: 6.0, left: 10.0 },
 								grow: 1.0,
@@ -1781,7 +1783,7 @@ nav_state = |s, bounds, months| match FluentPickers.step_month(s.view, months) {
 }
 
 date_picker_view : Signal(ctx, FluentPickers.DateSelection), FluentPickers.DatePickerProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
-date_picker_view = |value, props, tokens| Engine.state(
+date_picker_view = |value, props, tokens| Signals.state(
 	initial_date_local,
 	|local| {
 		value_l = value.lift()
@@ -1790,25 +1792,25 @@ date_picker_view = |value, props, tokens| Engine.state(
 		today_l = props.today.lift()
 		on_change_l = props.on_change.lift()
 		state = local.signal()
-		bounds = { min: props.min.lift(), max: props.max.lift() }.Engine.Signal.map(|{ min, max }| FluentPickers.date_bounds(min, max))
+		bounds = { min: props.min.lift(), max: props.max.lift() }.Signals.Signal.map(|{ min, max }| FluentPickers.date_bounds(min, max))
 		picker = tokens.lift().map(FluentPickers.picker_tokens)
-		reading = { state, value: value_l, today: today_l, bounds, enabled: enabled_l }.Engine.Signal
+		reading = { state, value: value_l, today: today_l, bounds, enabled: enabled_l }.Signals.Signal
 
-		invalid = { state, value: value_l }.Engine.Signal.map(|{ state: s, value: current }| active_date_error(s, current) != Valid)
-		open = { state, enabled: enabled_l }.Engine.Signal.map(|{ state: s, enabled }| s.open and enabled)
-		display = { state, value: value_l }.Engine.Signal.map(
+		invalid = { state, value: value_l }.Signals.Signal.map(|{ state: s, value: current }| active_date_error(s, current) != Valid)
+		open = { state, enabled: enabled_l }.Signals.Signal.map(|{ state: s, enabled }| s.open and enabled)
+		display = { state, value: value_l }.Signals.Signal.map(
 			|{ state: s, value: current }| match active_date_draft(s, current) {
 				Dirty(text) => text
 				Clean => FluentPickers.format_date_selection(current)
 			},
 		)
-		message = { state, value: value_l, bounds }.Engine.Signal.map(
+		message = { state, value: value_l, bounds }.Signals.Signal.map(
 			|{ state: s, value: current, bounds: b }| match active_date_error(s, current) {
 				Valid => ""
 				Invalid(err) => FluentPickers.date_error_message(err, b)
 			},
 		)
-		error_announce = { state, value: value_l, label: label_l, message }.Engine.Signal.map(
+		error_announce = { state, value: value_l, label: label_l, message }.Signals.Signal.map(
 			|{ state: s, value: current, label, message: msg }| date_error_announce(s, current, label, msg),
 		)
 
@@ -1827,7 +1829,7 @@ date_picker_view = |value, props, tokens| Engine.state(
 				.from_payload_by(reading, |r, _| pick_selection(r, index))
 				.also(local.set_value_by(bounds, |s, b, _| pick_state(s, b, index)))
 
-		root_a11y = { label: label_l, enabled: enabled_l, invalid }.Engine.Signal.map(
+		root_a11y = { label: label_l, enabled: enabled_l, invalid }.Signals.Signal.map(
 			|{ label: name, enabled, invalid: bad }| Primitive.A11y.{
 				role: Role(Group),
 				name,
@@ -1836,13 +1838,13 @@ date_picker_view = |value, props, tokens| Engine.state(
 			},
 		)
 		spec_attrs = [
-			Engine.attr("spec-kind", "date-picker"),
-			Engine.attr_s("spec-value", value_l.map(FluentPickers.format_date_selection)),
-			Engine.attr_s("spec-invalid", invalid.map(bool_word)),
+			Signals.attr("spec-kind", "date-picker"),
+			Signals.attr_s("spec-value", value_l.map(FluentPickers.format_date_selection)),
+			Signals.attr_s("spec-invalid", invalid.map(bool_word)),
 		]
 		Primitive.box(
 			{
-				layout: Engine.const(Primitive.Layout.{ dir: Column, w: Pct(100.0) }),
+				layout: Signals.const(Primitive.Layout.{ dir: Column, w: Pct(100.0) }),
 				a11y: root_a11y,
 				extra_attrs: spec_attrs.concat(facts_attrs(props.on_system_facts)),
 			},
@@ -1869,7 +1871,7 @@ date_picker_view = |value, props, tokens| Engine.state(
 					reference: props.reference,
 				}),
 				error_view(invalid, message, label_l, error_announce, picker),
-				Engine.when(
+				Signals.when(
 					open,
 					|| calendar_view({
 						state,
@@ -1900,17 +1902,17 @@ calendar_view : {
 	today : Signal(ctx, FluentPickers.DateSelection),
 	bounds : Signal(ctx, FluentPickers.DateBounds),
 	picker : Signal(ctx, FluentPickers.PickerTokens),
-	on_prev : HandlerOf(ctx, Engine.Click),
-	on_next : HandlerOf(ctx, Engine.Click),
+	on_prev : HandlerOf(ctx, Signals.Click),
+	on_next : HandlerOf(ctx, Signals.Click),
 	on_grid_key : HandlerOf(ctx, Try(Primitive.KeyEvent, Primitive.KeyDecodeError)),
 	on_grid_focus : HandlerOf(ctx, Bool),
-	on_pick : U64 -> HandlerOf(ctx, Engine.Click),
+	on_pick : U64 -> HandlerOf(ctx, Signals.Click),
 	reference : Str,
 } -> Elem(ctx)
 calendar_view = |cfg| {
 	view = cfg.state.map(|s| s.view)
 	title = view.map(|v| "${FluentPickers.month_name(v.month)} ${v.year.to_str()}")
-	nav = { view, bounds: cfg.bounds }.Engine.Signal.map(
+	nav = { view, bounds: cfg.bounds }.Signals.Signal.map(
 		|{ view: v, bounds: b }| {
 			previous: FluentPickers.compare_months(v, FluentPickers.month_of(b.min)) == Gt,
 			next: FluentPickers.compare_months(v, FluentPickers.month_of(b.max)) == Lt,
@@ -1927,12 +1929,12 @@ calendar_view = |cfg| {
 		shrink: 0.0,
 	}
 	header = Primitive.box(
-		{ layout: Engine.const(Primitive.Layout.{ dir: Row, align: Center }) },
+		{ layout: Signals.const(Primitive.Layout.{ dir: Row, align: Center }) },
 		[
 			Primitive.text(
 				title,
 				{
-					layout: Engine.const(
+					layout: Signals.const(
 						Primitive.Layout.{
 							grow: 1.0,
 							layout_margin: Primitive.Edges.{ top: 6.0, right: 3.0, bottom: 7.0, left: 7.0 },
@@ -1949,7 +1951,7 @@ calendar_view = |cfg| {
 				name: "Previous month",
 				enabled: nav.map(|n| n.previous),
 				focusable: Bool.True,
-				expanded: Engine.const(Unset),
+				expanded: Signals.const(Unset),
 				on_press: cfg.on_prev,
 				on_a11y_action: NoHandler,
 				variant: nav_variant,
@@ -1963,7 +1965,7 @@ calendar_view = |cfg| {
 				name: "Next month",
 				enabled: nav.map(|n| n.next),
 				focusable: Bool.True,
-				expanded: Engine.const(Unset),
+				expanded: Signals.const(Unset),
 				on_press: cfg.on_next,
 				on_a11y_action: NoHandler,
 				variant: nav_variant,
@@ -1975,7 +1977,7 @@ calendar_view = |cfg| {
 	)
 	divider = Primitive.box(
 		{
-			layout: Engine.const(Primitive.Layout.{ h: Px(1.0) }),
+			layout: Signals.const(Primitive.Layout.{ h: Px(1.0) }),
 			paint: cfg.picker.map(|p| Primitive.Paint.{ fill: Color(p.calendar.divider) }),
 		},
 		[],
@@ -1988,14 +1990,14 @@ calendar_view = |cfg| {
 	)
 	weekdays = Primitive.box(
 		{
-			layout: Engine.const(Primitive.Layout.{ dir: Row, layout_margin: Primitive.Edges.{ top: 2.0, right: 2.0, left: 2.0 } }),
-			a11y: Engine.const(Primitive.A11y.{ role: Role(Group), name: "Days of the week" }),
+			layout: Signals.const(Primitive.Layout.{ dir: Row, layout_margin: Primitive.Edges.{ top: 2.0, right: 2.0, left: 2.0 } }),
+			a11y: Signals.const(Primitive.A11y.{ role: Role(Group), name: "Days of the week" }),
 		},
 		[Sunday, Monday, Tuesday, Wednesday, Thursday, Friday, Saturday].map(
 			|weekday| Primitive.text(
-				Engine.const(FluentPickers.weekday_short(weekday)),
+				Signals.const(FluentPickers.weekday_short(weekday)),
 				{
-					layout: Engine.const(
+					layout: Signals.const(
 						Primitive.Layout.{
 							w: Px(40.0),
 							h: Px(40.0),
@@ -2005,14 +2007,14 @@ calendar_view = |cfg| {
 						},
 					),
 					style: weekday_style,
-					a11y: Engine.const(Primitive.A11y.{ name: FluentPickers.weekday_name(weekday) }),
+					a11y: Signals.const(Primitive.A11y.{ name: FluentPickers.weekday_name(weekday) }),
 				},
 			),
 		),
 	)
 	grid_focused = cfg.state.map(|s| s.grid_focused)
 	pick = cfg.on_pick
-	cell_reading = { state: cfg.state, value: cfg.value, today: cfg.today, bounds: cfg.bounds }.Engine.Signal
+	cell_reading = { state: cfg.state, value: cfg.value, today: cfg.today, bounds: cfg.bounds }.Signals.Signal
 	cell = |index| day_cell_view(
 		cell_reading.map(
 			|r| FluentPickers.day_cell_model({
@@ -2029,10 +2031,10 @@ calendar_view = |cfg| {
 		cfg.picker,
 	)
 	week = |row| Primitive.box(
-		{ layout: Engine.const(Primitive.Layout.{ dir: Row }) },
+		{ layout: Signals.const(Primitive.Layout.{ dir: Row }) },
 		[0, 1, 2, 3, 4, 5, 6].map(|column| cell(row * 7 + column)),
 	)
-	grid_a11y = { title, cursor: cfg.state.map(|s| s.cursor) }.Engine.Signal.map(
+	grid_a11y = { title, cursor: cfg.state.map(|s| s.cursor) }.Signals.Signal.map(
 		|{ title: name, cursor }| Primitive.A11y.{
 			role: Role(ListBox),
 			name,
@@ -2042,10 +2044,10 @@ calendar_view = |cfg| {
 	)
 	grid = Primitive.box(
 		{
-			layout: Engine.const(Primitive.Layout.{ dir: Column, layout_margin: Primitive.edges_all(2.0) }),
+			layout: Signals.const(Primitive.Layout.{ dir: Column, layout_margin: Primitive.edges_all(2.0) }),
 			a11y: grid_a11y,
 			input: {
-				focusable: Engine.const(Bool.True),
+				focusable: Signals.const(Bool.True),
 				on_key_down: Handle(cfg.on_grid_key),
 				on_focus_change: Handle(cfg.on_grid_focus),
 			},
@@ -2055,7 +2057,7 @@ calendar_view = |cfg| {
 	)
 	Primitive.box(
 		{
-			layout: Engine.const(
+			layout: Signals.const(
 				Primitive.Layout.{
 					dir: Column,
 					w: Px(300.0),
@@ -2071,7 +2073,7 @@ calendar_view = |cfg| {
 					clip: Bool.True,
 				},
 			),
-			a11y: Engine.const(Primitive.A11y.{ role: Role(Group), name: "Calendar" }),
+			a11y: Signals.const(Primitive.A11y.{ role: Role(Group), name: "Calendar" }),
 		},
 		[header, divider, weekdays, grid],
 	)
@@ -2123,8 +2125,8 @@ day_look = |picker, model, pointer| {
 
 ## One 40×40 calendar day (42 DIP pitch) with a circular fill / ring and the
 ## keyboard focus visual 3 DIP outside the cell.
-day_cell_view : Signal(ctx, FluentPickers.DayCellModel), HandlerOf(ctx, Engine.Click), Signal(ctx, Bool), Signal(ctx, FluentPickers.PickerTokens) -> Elem(ctx)
-day_cell_view = |model, on_pick, grid_focused, picker| Engine.state(
+day_cell_view : Signal(ctx, FluentPickers.DayCellModel), HandlerOf(ctx, Signals.Click), Signal(ctx, Bool), Signal(ctx, FluentPickers.PickerTokens) -> Elem(ctx)
+day_cell_view = |model, on_pick, grid_focused, picker| Signals.state(
 	{ hovered: Bool.False, pressed: Bool.False },
 	|local| {
 		model_l = model.lift()
@@ -2137,10 +2139,10 @@ day_cell_view = |model, on_pick, grid_focused, picker| Engine.state(
 			},
 		)
 		on_up = local.set_value(|s, _| { ..s, pressed: Bool.False })
-		look = { local: local.signal(), model: model_l, picker: picker_l }.Engine.Signal.map(
+		look = { local: local.signal(), model: model_l, picker: picker_l }.Signals.Signal.map(
 			|{ local: s, model: m, picker: p }| day_look(p, m, { hovered: s.hovered and m.selectable, pressed: s.pressed and m.selectable }),
 		)
-		paint = { look, model: model_l, picker: picker_l }.Engine.Signal.map(
+		paint = { look, model: model_l, picker: picker_l }.Signals.Signal.map(
 			|{ look: l, model: m, picker: p }| Primitive.Paint.{
 				fill: fill_of(l.fill),
 				border_color: match l.ring {
@@ -2164,12 +2166,12 @@ day_cell_view = |model, on_pick, grid_focused, picker| Engine.state(
 				Ring(color) => Primitive.Paint.{ border_color: Color(color), border_width: Uniform(2.0), radius: 19.0 }
 			},
 		)
-		focus = { focused: grid_focused.lift(), model: model_l, picker: picker_l }.Engine.Signal.map(
+		focus = { focused: grid_focused.lift(), model: model_l, picker: picker_l }.Signals.Signal.map(
 			|{ focused, model: m, picker: p }| { visible: focused and m.cursor, outer: p.focus_outer, inner: p.focus_inner },
 		)
 		ring_box = |inset, width, radius, color_of| Primitive.box(
 			{
-				layout: Engine.const(
+				layout: Signals.const(
 					Primitive.Layout.{
 						pos: Absolute,
 						inset: Primitive.Insets.{ top: Px(inset), right: Px(inset), bottom: Px(inset), left: Px(inset) },
@@ -2196,7 +2198,7 @@ day_cell_view = |model, on_pick, grid_focused, picker| Engine.state(
 		)
 		Primitive.box(
 			{
-				layout: Engine.const(
+				layout: Signals.const(
 					Primitive.Layout.{
 						dir: Stack,
 						align: Center,
@@ -2220,14 +2222,14 @@ day_cell_view = |model, on_pick, grid_focused, picker| Engine.state(
 			[
 				Primitive.box(
 					{
-						layout: Engine.const(Primitive.Layout.{ pos: Absolute, inset: Primitive.Insets.{ top: Px(1.0), right: Px(1.0), bottom: Px(1.0), left: Px(1.0) } }),
+						layout: Signals.const(Primitive.Layout.{ pos: Absolute, inset: Primitive.Insets.{ top: Px(1.0), right: Px(1.0), bottom: Px(1.0), left: Px(1.0) } }),
 						paint: inner_paint,
 					},
 					[],
 				),
 				Primitive.text(
 					model_l.map(|m| m.label),
-					{ style: { look, picker: picker_l }.Engine.Signal.map(|{ look: l, picker: p }| text_paint(p.typography.body, l.text, Center, NoWrap)) },
+					{ style: { look, picker: picker_l }.Signals.Signal.map(|{ look: l, picker: p }| text_paint(p.typography.body, l.text, Center, NoWrap)) },
 				),
 				ring_box(-3.0, 2.0, 23.0, |f| f.outer),
 				ring_box(-1.0, 1.0, 21.0, |f| f.inner),
@@ -2409,7 +2411,7 @@ when_action = |s, column, action, clock| match action {
 }
 
 time_picker_view : Signal(ctx, FluentPickers.TimeSelection), FluentPickers.TimePickerProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
-time_picker_view = |value, props, tokens| Engine.state(
+time_picker_view = |value, props, tokens| Signals.state(
 	initial_time_local,
 	|local| {
 		increment = props.minute_increment
@@ -2420,24 +2422,24 @@ time_picker_view = |value, props, tokens| Engine.state(
 		on_change_l = props.on_change.lift()
 		state = local.signal()
 		picker = tokens.lift().map(FluentPickers.picker_tokens)
-		reading = { state, value: value_l, enabled: enabled_l }.Engine.Signal
+		reading = { state, value: value_l, enabled: enabled_l }.Signals.Signal
 
-		invalid = { state, value: value_l }.Engine.Signal.map(|{ state: s, value: current }| active_time_error(s, current) != Valid)
-		open = { state, enabled: enabled_l }.Engine.Signal.map(|{ state: s, enabled }| s.open and enabled)
-		display = { state, value: value_l }.Engine.Signal.map(
+		invalid = { state, value: value_l }.Signals.Signal.map(|{ state: s, value: current }| active_time_error(s, current) != Valid)
+		open = { state, enabled: enabled_l }.Signals.Signal.map(|{ state: s, enabled }| s.open and enabled)
+		display = { state, value: value_l }.Signals.Signal.map(
 			|{ state: s, value: current }| match (active_time_draft(s, current), current) {
 				(Dirty(text), _) => text
 				(Clean, NoTime) => ""
 				(Clean, Time(time)) => FluentPickers.format_time_display(time, props.use_24_hour)
 			},
 		)
-		message = { state, value: value_l }.Engine.Signal.map(
+		message = { state, value: value_l }.Signals.Signal.map(
 			|{ state: s, value: current }| match active_time_error(s, current) {
 				Valid => ""
 				Invalid(err) => FluentPickers.time_error_message(err)
 			},
 		)
-		error_announce = { state, value: value_l, label: label_l, message }.Engine.Signal.map(
+		error_announce = { state, value: value_l, label: label_l, message }.Signals.Signal.map(
 			|{ state: s, value: current, label, message: msg }| time_error_announce(s, current, label, msg),
 		)
 
@@ -2464,7 +2466,7 @@ time_picker_view = |value, props, tokens| Engine.state(
 				.also(local.update(|s| { ..s, open: Bool.False, draft: Clean, error: Valid }))
 		on_dismiss = local.update(|s| { ..s, open: Bool.False })
 
-		root_a11y = { label: label_l, enabled: enabled_l, invalid }.Engine.Signal.map(
+		root_a11y = { label: label_l, enabled: enabled_l, invalid }.Signals.Signal.map(
 			|{ label: name, enabled, invalid: bad }| Primitive.A11y.{
 				role: Role(Group),
 				name,
@@ -2473,13 +2475,13 @@ time_picker_view = |value, props, tokens| Engine.state(
 			},
 		)
 		spec_attrs = [
-			Engine.attr("spec-kind", "time-picker"),
-			Engine.attr_s("spec-value", value_l.map(FluentPickers.format_time_selection)),
-			Engine.attr_s("spec-invalid", invalid.map(bool_word)),
+			Signals.attr("spec-kind", "time-picker"),
+			Signals.attr_s("spec-value", value_l.map(FluentPickers.format_time_selection)),
+			Signals.attr_s("spec-invalid", invalid.map(bool_word)),
 		]
 		Primitive.box(
 			{
-				layout: Engine.const(Primitive.Layout.{ dir: Column, w: Pct(100.0) }),
+				layout: Signals.const(Primitive.Layout.{ dir: Column, w: Pct(100.0) }),
 				a11y: root_a11y,
 				extra_attrs: spec_attrs.concat(facts_attrs(props.on_system_facts)),
 			},
@@ -2506,7 +2508,7 @@ time_picker_view = |value, props, tokens| Engine.state(
 					reference: props.reference,
 				}),
 				error_view(invalid, message, label_l, error_announce, picker),
-				Engine.when(
+				Signals.when(
 					open,
 					|| time_panel_view({
 						pending: state.map(|s| s.pending),
@@ -2548,10 +2550,10 @@ time_panel_view : {
 	pending : Signal(ctx, FluentPickers.CivilTime),
 	clock : ClockConfig,
 	picker : Signal(ctx, FluentPickers.PickerTokens),
-	on_step : FluentPickers.TimeColumn, I64 -> HandlerOf(ctx, Engine.Click),
+	on_step : FluentPickers.TimeColumn, I64 -> HandlerOf(ctx, Signals.Click),
 	on_column_key : FluentPickers.TimeColumn -> HandlerOf(ctx, Try(Primitive.KeyEvent, Primitive.KeyDecodeError)),
-	on_accept : HandlerOf(ctx, Engine.Click),
-	on_dismiss : HandlerOf(ctx, Engine.Click),
+	on_accept : HandlerOf(ctx, Signals.Click),
+	on_dismiss : HandlerOf(ctx, Signals.Click),
 	reference : Str,
 } -> Elem(ctx)
 time_panel_view = |cfg| {
@@ -2559,7 +2561,7 @@ time_panel_view = |cfg| {
 	step = cfg.on_step
 	column_key = cfg.on_column_key
 	divider_paint = cfg.picker.map(|p| Primitive.Paint.{ fill: Color(p.flyout.divider) })
-	vertical_divider = |{}| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(1.0), shrink: 0.0 }), paint: divider_paint }, [])
+	vertical_divider = |{}| Primitive.box({ layout: Signals.const(Primitive.Layout.{ w: Px(1.0), shrink: 0.0 }), paint: divider_paint }, [])
 	column_elems = columns.map(
 		|column| time_column_view({
 			column,
@@ -2587,15 +2589,15 @@ time_panel_view = |cfg| {
 		layout_margin: margin,
 	}
 	commands = Primitive.box(
-		{ layout: Engine.const(Primitive.Layout.{ dir: Row, h: Px(40.0) }) },
+		{ layout: Signals.const(Primitive.Layout.{ dir: Row, h: Px(40.0) }) },
 		[
 			glyph_button_view({
 				glyph: "\u(E8FB)",
 				glyph_size: 16.0,
 				name: "Accept",
-				enabled: Engine.const(Bool.True),
+				enabled: Signals.const(Bool.True),
 				focusable: Bool.True,
-				expanded: Engine.const(Unset),
+				expanded: Signals.const(Unset),
 				on_press: cfg.on_accept,
 				on_a11y_action: NoHandler,
 				variant: command_variant,
@@ -2607,9 +2609,9 @@ time_panel_view = |cfg| {
 				glyph: "\u(E711)",
 				glyph_size: 16.0,
 				name: "Dismiss",
-				enabled: Engine.const(Bool.True),
+				enabled: Signals.const(Bool.True),
 				focusable: Bool.True,
-				expanded: Engine.const(Unset),
+				expanded: Signals.const(Unset),
 				on_press: cfg.on_dismiss,
 				on_a11y_action: NoHandler,
 				variant: command_variant,
@@ -2621,7 +2623,7 @@ time_panel_view = |cfg| {
 	)
 	Primitive.box(
 		{
-			layout: Engine.const(
+			layout: Signals.const(
 				Primitive.Layout.{
 					dir: Column,
 					w: Pct(100.0),
@@ -2639,11 +2641,11 @@ time_panel_view = |cfg| {
 					clip: Bool.True,
 				},
 			),
-			a11y: Engine.const(Primitive.A11y.{ role: Role(Group), name: "Time" }),
+			a11y: Signals.const(Primitive.A11y.{ role: Role(Group), name: "Time" }),
 		},
 		[
-			Primitive.box({ layout: Engine.const(Primitive.Layout.{ dir: Row }) }, with_dividers),
-			Primitive.box({ layout: Engine.const(Primitive.Layout.{ h: Px(1.0) }), paint: divider_paint }, []),
+			Primitive.box({ layout: Signals.const(Primitive.Layout.{ dir: Row }) }, with_dividers),
+			Primitive.box({ layout: Signals.const(Primitive.Layout.{ h: Px(1.0) }), paint: divider_paint }, []),
 			commands,
 		],
 	)
@@ -2654,13 +2656,13 @@ time_panel_view = |cfg| {
 time_column_view : {
 	column : FluentPickers.TimeColumn,
 	items : Signal(ctx, FluentPickers.ColumnItems),
-	on_previous : HandlerOf(ctx, Engine.Click),
-	on_next : HandlerOf(ctx, Engine.Click),
+	on_previous : HandlerOf(ctx, Signals.Click),
+	on_next : HandlerOf(ctx, Signals.Click),
 	on_key : HandlerOf(ctx, Try(Primitive.KeyEvent, Primitive.KeyDecodeError)),
 	picker : Signal(ctx, FluentPickers.PickerTokens),
 	reference : Str,
 } -> Elem(ctx)
-time_column_view = |cfg| Engine.state(
+time_column_view = |cfg| Signals.state(
 	{ hovered: Bool.False, focused: Bool.False },
 	|local| {
 		items = cfg.items.lift()
@@ -2671,15 +2673,15 @@ time_column_view = |cfg| Engine.state(
 		on_focus = local.set_value(|s, focused| { ..s, focused })
 		arrows_paint = local.signal().map(|s| Primitive.Paint.{ opacity: if (s.hovered) 1.0 else 0.0 })
 		arrow = |glyph, name, handler| Primitive.box(
-			{ layout: Engine.const(Primitive.Layout.{ dir: Column }), paint: arrows_paint },
+			{ layout: Signals.const(Primitive.Layout.{ dir: Column }), paint: arrows_paint },
 			[
 				glyph_button_view({
 					glyph,
 					glyph_size: 8.0,
 					name,
-					enabled: Engine.const(Bool.True),
+					enabled: Signals.const(Bool.True),
 					focusable: Bool.False,
-					expanded: Engine.const(Unset),
+					expanded: Signals.const(Unset),
 					on_press: handler,
 					on_a11y_action: NoHandler,
 					variant: picker.map(|p| p.spinner_arrow),
@@ -2700,10 +2702,10 @@ time_column_view = |cfg| Engine.state(
 		)
 		Primitive.box(
 			{
-				layout: Engine.const(Primitive.Layout.{ dir: Column, grow: 1.0, shrink: 1.0, w: Px(0.0) }),
+				layout: Signals.const(Primitive.Layout.{ dir: Column, grow: 1.0, shrink: 1.0, w: Px(0.0) }),
 				a11y,
 				input: {
-					focusable: Engine.const(Bool.True),
+					focusable: Signals.const(Bool.True),
 					on_hover_change: Handle(on_hover),
 					on_focus_change: Handle(on_focus),
 					on_key_down: Handle(cfg.on_key.lift()),
@@ -2712,9 +2714,9 @@ time_column_view = |cfg| Engine.state(
 			},
 			[
 				arrow("\u(EDDB)", "Previous ${name}", on_previous),
-				spinner_item_view(items.map(|i| i.previous), Press(on_previous), Engine.const(Bool.False), picker),
+				spinner_item_view(items.map(|i| i.previous), Press(on_previous), Signals.const(Bool.False), picker),
 				spinner_item_view(items.map(|i| i.current), Highlight, local.signal().map(|s| s.focused), picker),
-				spinner_item_view(items.map(|i| i.next), Press(on_next), Engine.const(Bool.False), picker),
+				spinner_item_view(items.map(|i| i.next), Press(on_next), Signals.const(Bool.False), picker),
 				arrow("\u(EDDC)", "Next ${name}", on_next),
 			],
 		)
@@ -2723,8 +2725,8 @@ time_column_view = |cfg| Engine.state(
 
 ## One 40 DIP looping-selector item: the highlighted current value, or a
 ## neighbour that scrolls under the highlight when clicked.
-spinner_item_view : Signal(ctx, Str), [Highlight, Press(HandlerOf(ctx, Engine.Click))], Signal(ctx, Bool), Signal(ctx, FluentPickers.PickerTokens) -> Elem(ctx)
-spinner_item_view = |text, role, focused, picker| Engine.state(
+spinner_item_view : Signal(ctx, Str), [Highlight, Press(HandlerOf(ctx, Signals.Click))], Signal(ctx, Bool), Signal(ctx, FluentPickers.PickerTokens) -> Elem(ctx)
+spinner_item_view = |text, role, focused, picker| Signals.state(
 	{ hovered: Bool.False, pressed: Bool.False },
 	|local| {
 		text_l = text.lift()
@@ -2741,7 +2743,7 @@ spinner_item_view = |text, role, focused, picker| Engine.state(
 			},
 		)
 		on_up = local.set_value(|s, _| { ..s, pressed: Bool.False })
-		look = { local: local.signal(), focused: focused.lift(), picker: picker_l, text: text_l }.Engine.Signal.map(
+		look = { local: local.signal(), focused: focused.lift(), picker: picker_l, text: text_l }.Signals.Signal.map(
 			|{ local: s, focused: has_focus, picker: p, text: label }| {
 				item = p.item
 				clear = FluentTokens.with_alpha(item.hover_fill, 0)
@@ -2758,7 +2760,7 @@ spinner_item_view = |text, role, focused, picker| Engine.state(
 				}
 			},
 		)
-		paint = { look, picker: picker_l }.Engine.Signal.map(
+		paint = { look, picker: picker_l }.Signals.Signal.map(
 			|{ look: l, picker: p }| Primitive.Paint.{
 				fill: fill_of(l.fill),
 				border_color: l.ring,
@@ -2792,7 +2794,7 @@ spinner_item_view = |text, role, focused, picker| Engine.state(
 		}
 		Primitive.box(
 			{
-				layout: Engine.const(
+				layout: Signals.const(
 					Primitive.Layout.{
 						dir: Stack,
 						align: Center,
@@ -2806,7 +2808,7 @@ spinner_item_view = |text, role, focused, picker| Engine.state(
 				a11y,
 				input,
 			},
-			[Primitive.text(text_l, { style: { look, picker: picker_l }.Engine.Signal.map(|{ look: l, picker: p }| text_paint(p.typography.body, l.text, Center, NoWrap)) })],
+			[Primitive.text(text_l, { style: { look, picker: picker_l }.Signals.Signal.map(|{ look: l, picker: p }| text_paint(p.typography.body, l.text, Center, NoWrap)) })],
 		)
 	},
 )
@@ -2826,7 +2828,7 @@ hosted_glyph_button_view : {
 	enabled : Signal(ctx, Bool),
 	focusable : Bool,
 	expanded : Signal(ctx, [Unset, Expanded(Bool)]),
-	on_press : HandlerOf(ctx, Engine.Click),
+	on_press : HandlerOf(ctx, Signals.Click),
 	on_a11y_action : [NoHandler, Handle(HandlerOf(ctx, Try(Primitive.A11yActionEvent, Primitive.A11yActionDecodeError)))],
 	layout : Primitive.Layout,
 	radius : F32,
@@ -2853,9 +2855,9 @@ hosted_glyph_button_view = |cfg| Primitive.static_box(
 			on_a11y_action: cfg.on_a11y_action,
 		},
 		extra_attrs: [
-			Engine.attr_presence("cursor", cfg.enabled.map(|en| if (en) Present("pointer") else Absent)),
-			Engine.attr_presence("a11y-disabled", cfg.enabled.map(|en| if (en) Absent else Present("true"))),
-			Engine.attr_presence(
+			Signals.attr_presence("cursor", cfg.enabled.map(|en| if (en) Present("pointer") else Absent)),
+			Signals.attr_presence("a11y-disabled", cfg.enabled.map(|en| if (en) Absent else Present("true"))),
+			Signals.attr_presence(
 				"a11y-expanded",
 				cfg.expanded.map(
 					|exp| match exp {
@@ -2864,7 +2866,7 @@ hosted_glyph_button_view = |cfg| Primitive.static_box(
 					},
 				),
 			),
-			Engine.attr_presence(
+			Signals.attr_presence(
 				"a11y-actions",
 				cfg.enabled.map(|en| if (!en) Absent else if (cfg.focusable) Present("click,focus") else Present("click")),
 			),
@@ -2890,7 +2892,7 @@ hosted_glyph_button_view = |cfg| Primitive.static_box(
 )
 
 hosted_label_view : Signal(ctx, Str), Signal(ctx, Bool) -> Elem(ctx)
-hosted_label_view = |label, enabled| Engine.when(
+hosted_label_view = |label, enabled| Signals.when(
 	label.map(|text| !text.is_empty()),
 	|| Primitive.static_text(
 		label,
@@ -2902,8 +2904,8 @@ hosted_label_view = |label, enabled| Engine.when(
 				disabled_color: "@text.disabled",
 			},
 			extra_attrs: [
-				Engine.attr_presence("a11y-id", label.map(|text| if (text.is_empty()) Absent else Present(FluentControls.text_field_a11y_id(text, "label")))),
-				Engine.attr_presence("a11y-disabled", enabled.map(|en| if (en) Absent else Present("true"))),
+				Signals.attr_presence("a11y-id", label.map(|text| if (text.is_empty()) Absent else Present(FluentControls.text_field_a11y_id(text, "label")))),
+				Signals.attr_presence("a11y-disabled", enabled.map(|en| if (en) Absent else Present("true"))),
 			],
 		},
 	),
@@ -2911,7 +2913,7 @@ hosted_label_view = |label, enabled| Engine.when(
 )
 
 hosted_error_view : Signal(ctx, Bool), Signal(ctx, Str), Signal(ctx, Str), Signal(ctx, FluentLayout.AnnouncementEvent) -> Elem(ctx)
-hosted_error_view = |invalid, message, label, announce| Engine.when(
+hosted_error_view = |invalid, message, label, announce| Signals.when(
 	invalid,
 	|| Primitive.static_text(
 		message,
@@ -2926,7 +2928,7 @@ hosted_error_view = |invalid, message, label, announce| Engine.when(
 				live: Assertive,
 			},
 			extra_attrs: [
-				Engine.attr_presence("a11y-id", label.map(|text| if (text.is_empty()) Absent else Present(FluentControls.text_field_a11y_id(text, "feedback")))),
+				Signals.attr_presence("a11y-id", label.map(|text| if (text.is_empty()) Absent else Present(FluentControls.text_field_a11y_id(text, "feedback")))),
 				FluentLayout.announce_attr(announce),
 			],
 		},
@@ -2945,14 +2947,14 @@ hosted_picker_field_view : {
 	on_input : Handler(ctx),
 	on_key : HandlerOf(ctx, Try(Primitive.KeyEvent, Primitive.KeyDecodeError)),
 	on_focus : HandlerOf(ctx, Bool),
-	on_toggle : HandlerOf(ctx, Engine.Click),
+	on_toggle : HandlerOf(ctx, Signals.Click),
 	on_toggle_a11y : HandlerOf(ctx, Try(Primitive.A11yActionEvent, Primitive.A11yActionDecodeError)),
 	glyph : Str,
 	toggle_name : Str,
 	reference : Str,
 } -> Elem(ctx)
 hosted_picker_field_view = |cfg| {
-	field_flags = { enabled: cfg.enabled, invalid: cfg.invalid, focused: cfg.focused }.Engine.Signal
+	field_flags = { enabled: cfg.enabled, invalid: cfg.invalid, focused: cfg.focused }.Signals.Signal
 	toggle = hosted_glyph_button_view({
 		glyph: cfg.glyph,
 		glyph_size: 12.0,
@@ -2981,14 +2983,14 @@ hosted_picker_field_view = |cfg| {
 				focus_border: "@field.focused.border",
 			},
 			extra_attrs: [
-				Engine.attr_s(
+				Signals.attr_s(
 					"fill",
-					{ enabled: cfg.enabled, focused: cfg.focused }.Engine.Signal.map(
+					{ enabled: cfg.enabled, focused: cfg.focused }.Signals.Signal.map(
 						|{ enabled: en, focused: f }| if (!en) "@field.disabled.fill" else if (f) "@field.focused.fill" else "@field.rest.fill",
 					),
 				),
-				Engine.attr_s("hover-fill", cfg.focused.map(|f| if (f) "@field.focused.fill" else "@field.hover.fill")),
-				Engine.attr_s(
+				Signals.attr_s("hover-fill", cfg.focused.map(|f| if (f) "@field.focused.fill" else "@field.hover.fill")),
+				Signals.attr_s(
 					"border-color",
 					field_flags.map(
 						|{ enabled: en, invalid: bad, focused: f }|
@@ -3003,7 +3005,7 @@ hosted_picker_field_view = |cfg| {
 							},
 					),
 				),
-				Engine.attr_presence("a11y-disabled", cfg.enabled.map(|en| if (en) Absent else Present("true"))),
+				Signals.attr_presence("a11y-disabled", cfg.enabled.map(|en| if (en) Absent else Present("true"))),
 			],
 		},
 		[
@@ -3032,14 +3034,14 @@ hosted_picker_field_view = |cfg| {
 						on_key_down: Handle(cfg.on_key),
 						reference: cfg.reference,
 						extra_attrs: [
-							Engine.attr_s("color", cfg.enabled.map(|en| if (en) "@text.primary" else "@text.disabled")),
-							Engine.attr_presence("a11y-name", cfg.label.map(|name| if (name.is_empty()) Absent else Present(name))),
-							Engine.attr_presence("a11y-disabled", cfg.enabled.map(|en| if (en) Absent else Present("true"))),
-							Engine.attr_presence("a11y-invalid", cfg.invalid.map(|bad| if (bad) Present("true") else Absent)),
-							Engine.attr_presence("a11y-labelled-by", cfg.label.map(|name| if (name.is_empty()) Absent else Present(FluentControls.text_field_a11y_id(name, "label")))),
-							Engine.attr_presence(
+							Signals.attr_s("color", cfg.enabled.map(|en| if (en) "@text.primary" else "@text.disabled")),
+							Signals.attr_presence("a11y-name", cfg.label.map(|name| if (name.is_empty()) Absent else Present(name))),
+							Signals.attr_presence("a11y-disabled", cfg.enabled.map(|en| if (en) Absent else Present("true"))),
+							Signals.attr_presence("a11y-invalid", cfg.invalid.map(|bad| if (bad) Present("true") else Absent)),
+							Signals.attr_presence("a11y-labelled-by", cfg.label.map(|name| if (name.is_empty()) Absent else Present(FluentControls.text_field_a11y_id(name, "label")))),
+							Signals.attr_presence(
 								"a11y-described-by",
-								{ label: cfg.label, invalid: cfg.invalid }.Engine.Signal.map(
+								{ label: cfg.label, invalid: cfg.invalid }.Signals.Signal.map(
 									|{ label: name, invalid: bad }| if (bad) Present(FluentControls.text_field_a11y_id(name, "feedback")) else Absent,
 								),
 							),
@@ -3055,8 +3057,8 @@ hosted_picker_field_view = |cfg| {
 						inset: Primitive.Insets.{ bottom: Px(0.0), left: Px(0.0), right: Px(0.0) },
 					},
 					extra_attrs: [
-						Engine.attr_s("layout-h", { focused: cfg.focused, invalid: cfg.invalid }.Engine.Signal.map(|{ focused: f, invalid: bad }| if (f or bad) "2" else "1")),
-						Engine.attr_s(
+						Signals.attr_s("layout-h", { focused: cfg.focused, invalid: cfg.invalid }.Signals.Signal.map(|{ focused: f, invalid: bad }| if (f or bad) "2" else "1")),
+						Signals.attr_s(
 							"fill",
 							field_flags.map(
 								|{ enabled: en, invalid: bad, focused: f }|
@@ -3080,7 +3082,7 @@ hosted_picker_field_view = |cfg| {
 }
 
 hosted_date_picker_view : Signal(ctx, FluentPickers.DateSelection), FluentPickers.DatePickerProps(ctx) -> Elem(ctx)
-hosted_date_picker_view = |value, props| Engine.state(
+hosted_date_picker_view = |value, props| Signals.state(
 	initial_date_local,
 	|local| {
 		value_l = value.lift()
@@ -3090,29 +3092,29 @@ hosted_date_picker_view = |value, props| Engine.state(
 		feedback_l = props.feedback.lift()
 		on_change_l = props.on_change.lift()
 		state = local.signal()
-		bounds = { min: props.min.lift(), max: props.max.lift() }.Engine.Signal.map(|{ min, max }| FluentPickers.date_bounds(min, max))
-		reading = { state, value: value_l, today: today_l, bounds, enabled: enabled_l }.Engine.Signal
+		bounds = { min: props.min.lift(), max: props.max.lift() }.Signals.Signal.map(|{ min, max }| FluentPickers.date_bounds(min, max))
+		reading = { state, value: value_l, today: today_l, bounds, enabled: enabled_l }.Signals.Signal
 		is_disabled = props.is_date_disabled
 		first_wd = props.first_day_of_week
 
-		draft_invalid = { state, value: value_l }.Engine.Signal.map(|{ state: s, value: current }| active_date_error(s, current) != Valid)
+		draft_invalid = { state, value: value_l }.Signals.Signal.map(|{ state: s, value: current }| active_date_error(s, current) != Valid)
 		ext_invalid = feedback_l.map(|fb| FluentControls.is_feedback_invalid(fb))
-		invalid = { draft_invalid, ext_invalid }.Engine.Signal.map(|{ draft_invalid: d, ext_invalid: e }| d or e)
-		open = { state, enabled: enabled_l }.Engine.Signal.map(|{ state: s, enabled }| s.open and enabled)
-		display = { state, value: value_l }.Engine.Signal.map(
+		invalid = { draft_invalid, ext_invalid }.Signals.Signal.map(|{ draft_invalid: d, ext_invalid: e }| d or e)
+		open = { state, enabled: enabled_l }.Signals.Signal.map(|{ state: s, enabled }| s.open and enabled)
+		display = { state, value: value_l }.Signals.Signal.map(
 			|{ state: s, value: current }| match active_date_draft(s, current) {
 				Dirty(text) => text
 				Clean => FluentPickers.format_date_selection(current)
 			},
 		)
-		message = { state, value: value_l, bounds, feedback: feedback_l }.Engine.Signal.map(
+		message = { state, value: value_l, bounds, feedback: feedback_l }.Signals.Signal.map(
 			|{ state: s, value: current, bounds: b, feedback }| match active_date_error(s, current) {
 				Invalid(err) => FluentPickers.date_error_message(err, b)
 				Valid => FluentControls.feedback_message(feedback)
 			},
 		)
-		has_msg = { invalid, feedback: feedback_l }.Engine.Signal.map(|{ invalid: bad, feedback }| bad or FluentControls.has_feedback(feedback))
-		error_announce = { state, value: value_l, label: label_l, message }.Engine.Signal.map(
+		has_msg = { invalid, feedback: feedback_l }.Signals.Signal.map(|{ invalid: bad, feedback }| bad or FluentControls.has_feedback(feedback))
+		error_announce = { state, value: value_l, label: label_l, message }.Signals.Signal.map(
 			|{ state: s, value: current, label, message: msg }| date_error_announce(s, current, label, msg),
 		)
 
@@ -3263,7 +3265,7 @@ hosted_date_picker_view = |value, props| Engine.state(
 				)
 		on_clear =
 			on_change_l
-				.from_payload_by(Engine.const({}), |_, _| NoDate)
+				.from_payload_by(Signals.const({}), |_, _| NoDate)
 				.also(local.update(|s| { ..s, open: Bool.False, zoom: DayGrid, draft: Clean, error: Valid }))
 
 		Primitive.static_box(
@@ -3271,12 +3273,12 @@ hosted_date_picker_view = |value, props| Engine.state(
 				layout: Primitive.Layout.{ dir: Column, w: Pct(100.0) },
 				a11y: Primitive.A11y.{ role: Role(Group) },
 				extra_attrs: [
-					Engine.attr("spec-kind", "date-picker"),
-					Engine.attr_s("spec-value", value_l.map(FluentPickers.format_date_selection)),
-					Engine.attr_s("spec-invalid", invalid.map(bool_word)),
-					Engine.attr_presence("a11y-name", label_l.map(|name| if (name.is_empty()) Absent else Present(name))),
-					Engine.attr_presence("a11y-disabled", enabled_l.map(|en| if (en) Absent else Present("true"))),
-					Engine.attr_presence("a11y-invalid", invalid.map(|bad| if (bad) Present("true") else Absent)),
+					Signals.attr("spec-kind", "date-picker"),
+					Signals.attr_s("spec-value", value_l.map(FluentPickers.format_date_selection)),
+					Signals.attr_s("spec-invalid", invalid.map(bool_word)),
+					Signals.attr_presence("a11y-name", label_l.map(|name| if (name.is_empty()) Absent else Present(name))),
+					Signals.attr_presence("a11y-disabled", enabled_l.map(|en| if (en) Absent else Present("true"))),
+					Signals.attr_presence("a11y-invalid", invalid.map(|bad| if (bad) Present("true") else Absent)),
 				].concat(facts_attrs(props.on_system_facts)),
 			},
 			[
@@ -3303,7 +3305,7 @@ hosted_date_picker_view = |value, props| Engine.state(
 					{
 						open,
 						on_dismiss,
-						label: Engine.const("Calendar"),
+						label: Signals.const("Calendar"),
 						placement: BottomStart,
 					},
 					hosted_calendar_view({
@@ -3350,16 +3352,16 @@ hosted_calendar_view : {
 	is_date_disabled : FluentPickers.CivilDate -> Bool,
 	show_today : Bool,
 	show_clear : Bool,
-	on_zoom_header : HandlerOf(ctx, Engine.Click),
-	on_pick_month : U8 -> HandlerOf(ctx, Engine.Click),
-	on_pick_year : U32 -> HandlerOf(ctx, Engine.Click),
-	on_prev : HandlerOf(ctx, Engine.Click),
-	on_next : HandlerOf(ctx, Engine.Click),
+	on_zoom_header : HandlerOf(ctx, Signals.Click),
+	on_pick_month : U8 -> HandlerOf(ctx, Signals.Click),
+	on_pick_year : U32 -> HandlerOf(ctx, Signals.Click),
+	on_prev : HandlerOf(ctx, Signals.Click),
+	on_next : HandlerOf(ctx, Signals.Click),
 	on_grid_key : HandlerOf(ctx, Try(Primitive.KeyEvent, Primitive.KeyDecodeError)),
 	on_grid_focus : HandlerOf(ctx, Bool),
-	on_pick : U64 -> HandlerOf(ctx, Engine.Click),
-	on_today : HandlerOf(ctx, Engine.Click),
-	on_clear : HandlerOf(ctx, Engine.Click),
+	on_pick : U64 -> HandlerOf(ctx, Signals.Click),
+	on_today : HandlerOf(ctx, Signals.Click),
+	on_clear : HandlerOf(ctx, Signals.Click),
 	reference : Str,
 } -> Elem(ctx)
 hosted_calendar_view = |cfg| {
@@ -3377,7 +3379,7 @@ hosted_calendar_view = |cfg| {
 		},
 	)
 	can_zoom_out = zoom.map(|z| z != YearGrid)
-	nav = { state: cfg.state, bounds: cfg.bounds }.Engine.Signal.map(
+	nav = { state: cfg.state, bounds: cfg.bounds }.Signals.Signal.map(
 		|{ state: s, bounds: b }| match s.zoom {
 			DayGrid => {
 				previous: FluentPickers.compare_months(s.view, FluentPickers.month_of(b.min)) == Gt,
@@ -3429,9 +3431,9 @@ hosted_calendar_view = |cfg| {
 						on_click: OnClick(cfg.on_zoom_header),
 					},
 					extra_attrs: [
-						Engine.attr_s("a11y-name", header_a11y_name),
-						Engine.attr_presence("a11y-disabled", can_zoom_out.map(|ok| if (ok) Absent else Present("true"))),
-						Engine.attr_presence("cursor", can_zoom_out.map(|ok| if (ok) Present("pointer") else Absent)),
+						Signals.attr_s("a11y-name", header_a11y_name),
+						Signals.attr_presence("a11y-disabled", can_zoom_out.map(|ok| if (ok) Absent else Present("true"))),
+						Signals.attr_presence("cursor", can_zoom_out.map(|ok| if (ok) Present("pointer") else Absent)),
 					],
 				},
 				[
@@ -3452,7 +3454,7 @@ hosted_calendar_view = |cfg| {
 				name: "Previous",
 				enabled: nav.map(|n| n.previous),
 				focusable: Bool.True,
-				expanded: Engine.const(Unset),
+				expanded: Signals.const(Unset),
 				on_press: cfg.on_prev,
 				on_a11y_action: NoHandler,
 				layout: nav_layout(Primitive.Edges.{ top: 6.0, right: 3.0, bottom: 7.0, left: 3.0 }),
@@ -3467,7 +3469,7 @@ hosted_calendar_view = |cfg| {
 				name: "Next",
 				enabled: nav.map(|n| n.next),
 				focusable: Bool.True,
-				expanded: Engine.const(Unset),
+				expanded: Signals.const(Unset),
 				on_press: cfg.on_next,
 				on_a11y_action: NoHandler,
 				layout: nav_layout(Primitive.Edges.{ top: 6.0, right: 7.0, bottom: 7.0, left: 3.0 }),
@@ -3510,7 +3512,7 @@ hosted_calendar_view = |cfg| {
 	pick = cfg.on_pick
 	is_disabled = cfg.is_date_disabled
 	first_wd = cfg.first_day_of_week
-	cell_reading = { state: cfg.state, value: cfg.value, today: cfg.today, bounds: cfg.bounds }.Engine.Signal
+	cell_reading = { state: cfg.state, value: cfg.value, today: cfg.today, bounds: cfg.bounds }.Signals.Signal
 	cell = |index| hosted_day_cell_view(
 		cell_reading.map(
 			|r| FluentPickers.day_cell_model_with({
@@ -3546,8 +3548,8 @@ hosted_calendar_view = |cfg| {
 					},
 					reference: prefixed_ref(cfg.reference, "calendar"),
 					extra_attrs: [
-						Engine.attr_s("a11y-name", title),
-						Engine.attr_s("a11y-description", cfg.state.map(|s| FluentPickers.date_long_name(s.cursor))),
+						Signals.attr_s("a11y-name", title),
+						Signals.attr_s("a11y-description", cfg.state.map(|s| FluentPickers.date_long_name(s.cursor))),
 					],
 				},
 				fresh_map_elems([0, 1, 2, 3, 4, 5], week),
@@ -3583,8 +3585,8 @@ hosted_calendar_view = |cfg| {
 					on_click: OnClick(pick_month(m)),
 				},
 				extra_attrs: [
-					Engine.attr_presence("border-color", is_active.map(|a| if (a) Present("@accent.default") else Absent)),
-					Engine.attr_presence("border-width", is_active.map(|a| if (a) Present("1") else Absent)),
+					Signals.attr_presence("border-color", is_active.map(|a| if (a) Present("@accent.default") else Absent)),
+					Signals.attr_presence("border-width", is_active.map(|a| if (a) Present("1") else Absent)),
 				],
 			},
 			[
@@ -3613,7 +3615,7 @@ hosted_calendar_view = |cfg| {
 	year_cell = |offset| {
 		cell_year = view.map(|v| (FluentPickers.decade_start(v.year).to_u32() + offset).min(9999).to_u16_wrap())
 		year_label = cell_year.map(|y| y.to_str())
-		is_active = { view, cell_year }.Engine.Signal.map(|{ view: v, cell_year: cy }| v.year == cy)
+		is_active = { view, cell_year }.Signals.Signal.map(|{ view: v, cell_year: cy }| v.year == cy)
 		Primitive.static_box(
 			{
 				layout: Primitive.Layout.{
@@ -3639,9 +3641,9 @@ hosted_calendar_view = |cfg| {
 					on_click: OnClick(pick_year(offset)),
 				},
 				extra_attrs: [
-					Engine.attr_s("a11y-name", year_label),
-					Engine.attr_presence("border-color", is_active.map(|a| if (a) Present("@accent.default") else Absent)),
-					Engine.attr_presence("border-width", is_active.map(|a| if (a) Present("1") else Absent)),
+					Signals.attr_s("a11y-name", year_label),
+					Signals.attr_presence("border-color", is_active.map(|a| if (a) Present("@accent.default") else Absent)),
+					Signals.attr_presence("border-width", is_active.map(|a| if (a) Present("1") else Absent)),
 				],
 			},
 			[
@@ -3666,17 +3668,17 @@ hosted_calendar_view = |cfg| {
 		),
 	)
 
-	zoom_body = Engine.when(
+	zoom_body = Signals.when(
 		zoom.map(|z| z == DayGrid),
 		|| day_grid_body,
-		|| Engine.when(
+		|| Signals.when(
 			zoom.map(|z| z == MonthGrid),
 			|| month_grid_body,
 			|| year_grid_body,
 		),
 	)
 
-	today_enabled = { today: cfg.today, bounds: cfg.bounds }.Engine.Signal.map(
+	today_enabled = { today: cfg.today, bounds: cfg.bounds }.Signals.Signal.map(
 		|{ today, bounds }| match today {
 			NoDate => Bool.False
 			Date(t) => FluentPickers.check_bounds(t, bounds).is_ok() and !is_disabled(t)
@@ -3705,8 +3707,8 @@ hosted_calendar_view = |cfg| {
 				on_click: OnClick(on_press),
 			},
 			extra_attrs: [
-				Engine.attr_presence("a11y-disabled", enabled_sig.map(|en| if (en) Absent else Present("true"))),
-				Engine.attr_presence("cursor", enabled_sig.map(|en| if (en) Present("pointer") else Absent)),
+				Signals.attr_presence("a11y-disabled", enabled_sig.map(|en| if (en) Absent else Present("true"))),
+				Signals.attr_presence("cursor", enabled_sig.map(|en| if (en) Present("pointer") else Absent)),
 			],
 		},
 		[
@@ -3763,9 +3765,9 @@ hosted_calendar_view = |cfg| {
 	)
 }
 
-hosted_day_cell_view : Signal(ctx, FluentPickers.DayCellModel), HandlerOf(ctx, Engine.Click), Signal(ctx, Bool) -> Elem(ctx)
+hosted_day_cell_view : Signal(ctx, FluentPickers.DayCellModel), HandlerOf(ctx, Signals.Click), Signal(ctx, Bool) -> Elem(ctx)
 hosted_day_cell_view = |model, on_pick, grid_focused| {
-	focus_visible = { focused: grid_focused, model }.Engine.Signal.map(|{ focused, model: m }| focused and m.cursor)
+	focus_visible = { focused: grid_focused, model }.Signals.Signal.map(|{ focused, model: m }| focused and m.cursor)
 	ring_box = |inset, width, radius, token| Primitive.static_box(
 		{
 			layout: Primitive.Layout.{
@@ -3774,8 +3776,8 @@ hosted_day_cell_view = |model, on_pick, grid_focused| {
 			},
 			paint: Primitive.Paint.{ radius },
 			extra_attrs: [
-				Engine.attr_presence("border-color", focus_visible.map(|vis| if (vis) Present(token) else Absent)),
-				Engine.attr_presence("border-width", focus_visible.map(|vis| if (vis) Present(width) else Absent)),
+				Signals.attr_presence("border-color", focus_visible.map(|vis| if (vis) Present(token) else Absent)),
+				Signals.attr_presence("border-width", focus_visible.map(|vis| if (vis) Present(width) else Absent)),
 			],
 		},
 		[],
@@ -3801,24 +3803,24 @@ hosted_day_cell_view = |model, on_pick, grid_focused| {
 				on_click: OnClick(on_pick),
 			},
 			extra_attrs: [
-				Engine.attr_presence("fill", model.map(|m| if (m.selectable and m.today) Present("@accent.default") else Absent)),
-				Engine.attr_presence(
+				Signals.attr_presence("fill", model.map(|m| if (m.selectable and m.today) Present("@accent.default") else Absent)),
+				Signals.attr_presence(
 					"hover-fill",
 					model.map(
 						|m| if (!m.selectable) Absent else if (m.today) Present("@accent.secondary") else Present("@subtle.secondary"),
 					),
 				),
-				Engine.attr_presence(
+				Signals.attr_presence(
 					"pressed-fill",
 					model.map(
 						|m| if (!m.selectable) Absent else if (m.today) Present("@accent.tertiary") else Present("@subtle.tertiary"),
 					),
 				),
-				Engine.attr_presence(
+				Signals.attr_presence(
 					"border-color",
 					model.map(|m| if (m.selectable and m.selected) Present("@accent.default") else Absent),
 				),
-				Engine.attr_presence(
+				Signals.attr_presence(
 					"hover-border-color",
 					model.map(
 						|m|
@@ -3831,17 +3833,17 @@ hosted_day_cell_view = |model, on_pick, grid_focused| {
 							},
 					),
 				),
-				Engine.attr_presence(
+				Signals.attr_presence(
 					"pressed-border-color",
 					model.map(|m| if (!m.selectable or m.today) Absent else Present("@subtle.tertiary")),
 				),
-				Engine.attr_presence("border-width", model.map(|m| if (m.selectable and (!m.today or m.selected)) Present("1") else Absent)),
-				Engine.attr_presence("cursor", model.map(|m| if (m.selectable) Present("pointer") else Absent)),
-				Engine.attr_presence("a11y-name", model.map(|m| if (m.name.is_empty()) Absent else Present(m.name))),
-				Engine.attr_presence("a11y-description", model.map(|m| if (m.blacked_out) Present("Unavailable") else Absent)),
-				Engine.attr_s("a11y-selected", model.map(|m| bool_word(m.selected))),
-				Engine.attr_presence("a11y-disabled", model.map(|m| if (m.selectable) Absent else Present("true"))),
-				Engine.attr_presence("a11y-actions", model.map(|m| if (m.selectable) Present("click") else Absent)),
+				Signals.attr_presence("border-width", model.map(|m| if (m.selectable and (!m.today or m.selected)) Present("1") else Absent)),
+				Signals.attr_presence("cursor", model.map(|m| if (m.selectable) Present("pointer") else Absent)),
+				Signals.attr_presence("a11y-name", model.map(|m| if (m.name.is_empty()) Absent else Present(m.name))),
+				Signals.attr_presence("a11y-description", model.map(|m| if (m.blacked_out) Present("Unavailable") else Absent)),
+				Signals.attr_s("a11y-selected", model.map(|m| bool_word(m.selected))),
+				Signals.attr_presence("a11y-disabled", model.map(|m| if (m.selectable) Absent else Present("true"))),
+				Signals.attr_presence("a11y-actions", model.map(|m| if (m.selectable) Present("click") else Absent)),
 			],
 		},
 		[
@@ -3850,8 +3852,8 @@ hosted_day_cell_view = |model, on_pick, grid_focused| {
 					layout: Primitive.Layout.{ pos: Absolute, inset: Primitive.Insets.{ top: Px(1.0), right: Px(1.0), bottom: Px(1.0), left: Px(1.0) } },
 					paint: Primitive.Paint.{ radius: 19.0 },
 					extra_attrs: [
-						Engine.attr_presence("border-color", model.map(|m| if (m.selectable and m.today and m.selected) Present("@text.on-accent") else Absent)),
-						Engine.attr_presence("border-width", model.map(|m| if (m.selectable and m.today and m.selected) Present("2") else Absent)),
+						Signals.attr_presence("border-color", model.map(|m| if (m.selectable and m.today and m.selected) Present("@text.on-accent") else Absent)),
+						Signals.attr_presence("border-width", model.map(|m| if (m.selectable and m.today and m.selected) Present("2") else Absent)),
 					],
 				},
 				[],
@@ -3866,7 +3868,7 @@ hosted_day_cell_view = |model, on_pick, grid_focused| {
 						wrap: NoWrap,
 					},
 					extra_attrs: [
-						Engine.attr_s(
+						Signals.attr_s(
 							"color",
 							model.map(
 								|m|
@@ -3883,18 +3885,18 @@ hosted_day_cell_view = |model, on_pick, grid_focused| {
 									},
 							),
 						),
-						Engine.attr_presence(
+						Signals.attr_presence(
 							"hover-color",
 							model.map(|m| if (!m.selectable or m.today or m.selected) Absent else Present("@text.primary")),
 						),
-						Engine.attr_presence(
+						Signals.attr_presence(
 							"pressed-color",
 							model.map(|m| if (!m.selectable or m.today or m.selected) Absent else Present("@text.secondary")),
 						),
 					],
 				},
 			),
-			Engine.when(
+			Signals.when(
 				model.map(|m| m.blacked_out),
 				|| Primitive.static_shape({
 					layout: Primitive.Layout.{ w: Px(18.0), h: Px(18.0) },
@@ -3915,7 +3917,7 @@ hosted_day_cell_view = |model, on_pick, grid_focused| {
 }
 
 hosted_time_picker_view : Signal(ctx, FluentPickers.TimeSelection), FluentPickers.TimePickerProps(ctx) -> Elem(ctx)
-hosted_time_picker_view = |value, props| Engine.state(
+hosted_time_picker_view = |value, props| Signals.state(
 	initial_time_local,
 	|local| {
 		increment = props.minute_increment
@@ -3927,24 +3929,24 @@ hosted_time_picker_view = |value, props| Engine.state(
 		enabled_l = props.enabled.lift()
 		on_change_l = props.on_change.lift()
 		state = local.signal()
-		reading = { state, value: value_l, enabled: enabled_l }.Engine.Signal
+		reading = { state, value: value_l, enabled: enabled_l }.Signals.Signal
 
-		invalid = { state, value: value_l }.Engine.Signal.map(|{ state: s, value: current }| active_time_error(s, current) != Valid)
-		open = { state, enabled: enabled_l }.Engine.Signal.map(|{ state: s, enabled }| s.open and enabled)
-		display = { state, value: value_l }.Engine.Signal.map(
+		invalid = { state, value: value_l }.Signals.Signal.map(|{ state: s, value: current }| active_time_error(s, current) != Valid)
+		open = { state, enabled: enabled_l }.Signals.Signal.map(|{ state: s, enabled }| s.open and enabled)
+		display = { state, value: value_l }.Signals.Signal.map(
 			|{ state: s, value: current }| match (active_time_draft(s, current), current) {
 				(Dirty(text), _) => text
 				(Clean, NoTime) => ""
 				(Clean, Time(time)) => FluentPickers.format_time_display_with(time, props.use_24_hour, prec)
 			},
 		)
-		message = { state, value: value_l }.Engine.Signal.map(
+		message = { state, value: value_l }.Signals.Signal.map(
 			|{ state: s, value: current }| match active_time_error(s, current) {
 				Valid => ""
 				Invalid(err) => FluentPickers.time_error_message(err)
 			},
 		)
-		error_announce = { state, value: value_l, label: label_l, message }.Engine.Signal.map(
+		error_announce = { state, value: value_l, label: label_l, message }.Signals.Signal.map(
 			|{ state: s, value: current, label, message: msg }| time_error_announce(s, current, label, msg),
 		)
 
@@ -4019,12 +4021,12 @@ hosted_time_picker_view = |value, props| Engine.state(
 				layout: Primitive.Layout.{ dir: Column, w: Pct(100.0) },
 				a11y: Primitive.A11y.{ role: Role(Group) },
 				extra_attrs: [
-					Engine.attr("spec-kind", "time-picker"),
-					Engine.attr_s("spec-value", value_l.map(FluentPickers.format_time_selection)),
-					Engine.attr_s("spec-invalid", invalid.map(bool_word)),
-					Engine.attr_presence("a11y-name", label_l.map(|name| if (name.is_empty()) Absent else Present(name))),
-					Engine.attr_presence("a11y-disabled", enabled_l.map(|en| if (en) Absent else Present("true"))),
-					Engine.attr_presence("a11y-invalid", invalid.map(|bad| if (bad) Present("true") else Absent)),
+					Signals.attr("spec-kind", "time-picker"),
+					Signals.attr_s("spec-value", value_l.map(FluentPickers.format_time_selection)),
+					Signals.attr_s("spec-invalid", invalid.map(bool_word)),
+					Signals.attr_presence("a11y-name", label_l.map(|name| if (name.is_empty()) Absent else Present(name))),
+					Signals.attr_presence("a11y-disabled", enabled_l.map(|en| if (en) Absent else Present("true"))),
+					Signals.attr_presence("a11y-invalid", invalid.map(|bad| if (bad) Present("true") else Absent)),
 				].concat(facts_attrs(props.on_system_facts)),
 			},
 			[
@@ -4051,7 +4053,7 @@ hosted_time_picker_view = |value, props| Engine.state(
 					{
 						open,
 						on_dismiss: on_dismiss_flyout,
-						label: Engine.const("Time"),
+						label: Signals.const("Time"),
 						placement: BottomStart,
 					},
 					hosted_time_panel_view({
@@ -4073,10 +4075,10 @@ hosted_time_picker_view = |value, props| Engine.state(
 hosted_time_panel_view : {
 	pending : Signal(ctx, FluentPickers.CivilTime),
 	clock : ClockConfig,
-	on_step : FluentPickers.TimeColumn, I64 -> HandlerOf(ctx, Engine.Click),
+	on_step : FluentPickers.TimeColumn, I64 -> HandlerOf(ctx, Signals.Click),
 	on_column_key : FluentPickers.TimeColumn -> HandlerOf(ctx, Try(Primitive.KeyEvent, Primitive.KeyDecodeError)),
-	on_accept : HandlerOf(ctx, Engine.Click),
-	on_dismiss : HandlerOf(ctx, Engine.Click),
+	on_accept : HandlerOf(ctx, Signals.Click),
+	on_dismiss : HandlerOf(ctx, Signals.Click),
 	reference : Str,
 } -> Elem(ctx)
 hosted_time_panel_view = |cfg| {
@@ -4129,9 +4131,9 @@ hosted_time_panel_view = |cfg| {
 				glyph_hover_color: "@text.primary",
 				glyph_pressed_color: "@text.secondary",
 				name: "Accept",
-				enabled: Engine.const(Bool.True),
+				enabled: Signals.const(Bool.True),
 				focusable: Bool.True,
-				expanded: Engine.const(Unset),
+				expanded: Signals.const(Unset),
 				on_press: cfg.on_accept,
 				on_a11y_action: NoHandler,
 				layout: command_layout(Primitive.Edges.{ top: 4.0, right: 2.0, bottom: 4.0, left: 4.0 }),
@@ -4144,9 +4146,9 @@ hosted_time_panel_view = |cfg| {
 				glyph_hover_color: "@text.primary",
 				glyph_pressed_color: "@text.secondary",
 				name: "Dismiss",
-				enabled: Engine.const(Bool.True),
+				enabled: Signals.const(Bool.True),
 				focusable: Bool.True,
-				expanded: Engine.const(Unset),
+				expanded: Signals.const(Unset),
 				on_press: cfg.on_dismiss,
 				on_a11y_action: NoHandler,
 				layout: command_layout(Primitive.Edges.{ top: 4.0, right: 4.0, bottom: 4.0, left: 2.0 }),
@@ -4183,12 +4185,12 @@ hosted_time_panel_view = |cfg| {
 hosted_time_column_view : {
 	column : FluentPickers.TimeColumn,
 	items : Signal(ctx, FluentPickers.ColumnItems),
-	on_previous : HandlerOf(ctx, Engine.Click),
-	on_next : HandlerOf(ctx, Engine.Click),
+	on_previous : HandlerOf(ctx, Signals.Click),
+	on_next : HandlerOf(ctx, Signals.Click),
 	on_key : HandlerOf(ctx, Try(Primitive.KeyEvent, Primitive.KeyDecodeError)),
 	reference : Str,
 } -> Elem(ctx)
-hosted_time_column_view = |cfg| Engine.state(
+hosted_time_column_view = |cfg| Signals.state(
 	{ hovered: Bool.False, focused: Bool.False },
 	|local| {
 		items = cfg.items.lift()
@@ -4200,7 +4202,7 @@ hosted_time_column_view = |cfg| Engine.state(
 		arrow = |glyph, name, handler| Primitive.static_box(
 			{
 				layout: Primitive.Layout.{ dir: Column },
-				extra_attrs: [Engine.attr_s("opacity", arrow_opacity)],
+				extra_attrs: [Signals.attr_s("opacity", arrow_opacity)],
 			},
 			[
 				hosted_glyph_button_view({
@@ -4210,9 +4212,9 @@ hosted_time_column_view = |cfg| Engine.state(
 					glyph_hover_color: "@text.primary",
 					glyph_pressed_color: "@text.secondary",
 					name,
-					enabled: Engine.const(Bool.True),
+					enabled: Signals.const(Bool.True),
 					focusable: Bool.False,
-					expanded: Engine.const(Unset),
+					expanded: Signals.const(Unset),
 					on_press: handler,
 					on_a11y_action: NoHandler,
 					layout: Primitive.Layout.{ dir: Stack, align: Center, justify: Center, h: Px(34.0) },
@@ -4232,20 +4234,20 @@ hosted_time_column_view = |cfg| Engine.state(
 					on_key_down: Handle(cfg.on_key.lift()),
 				},
 				reference: cfg.reference,
-				extra_attrs: [Engine.attr_s("a11y-value-text", items.map(|i| i.current))],
+				extra_attrs: [Signals.attr_s("a11y-value-text", items.map(|i| i.current))],
 			},
 			[
 				arrow("\u(EDDB)", "Previous ${name}", on_previous),
-				hosted_spinner_item_view(items.map(|i| i.previous), Press(on_previous), Engine.const(Bool.False)),
+				hosted_spinner_item_view(items.map(|i| i.previous), Press(on_previous), Signals.const(Bool.False)),
 				hosted_spinner_item_view(items.map(|i| i.current), Highlight, local.signal().map(|s| s.focused)),
-				hosted_spinner_item_view(items.map(|i| i.next), Press(on_next), Engine.const(Bool.False)),
+				hosted_spinner_item_view(items.map(|i| i.next), Press(on_next), Signals.const(Bool.False)),
 				arrow("\u(EDDC)", "Next ${name}", on_next),
 			],
 		)
 	},
 )
 
-hosted_spinner_item_view : Signal(ctx, Str), [Highlight, Press(HandlerOf(ctx, Engine.Click))], Signal(ctx, Bool) -> Elem(ctx)
+hosted_spinner_item_view : Signal(ctx, Str), [Highlight, Press(HandlerOf(ctx, Signals.Click))], Signal(ctx, Bool) -> Elem(ctx)
 hosted_spinner_item_view = |text, role, focused| {
 	item_layout = Primitive.Layout.{
 		dir: Stack,
@@ -4268,9 +4270,9 @@ hosted_spinner_item_view = |text, role, focused| {
 					selected: Selected(Bool.True),
 				},
 				extra_attrs: [
-					Engine.attr_presence("border-color", focused.map(|has_focus| if (has_focus) Present("@stroke.focus.outer") else Absent)),
-					Engine.attr_presence("border-width", focused.map(|has_focus| if (has_focus) Present("2") else Absent)),
-					Engine.attr_presence("a11y-name", text.map(|label| if (label.is_empty()) Absent else Present(label))),
+					Signals.attr_presence("border-color", focused.map(|has_focus| if (has_focus) Present("@stroke.focus.outer") else Absent)),
+					Signals.attr_presence("border-width", focused.map(|has_focus| if (has_focus) Present("2") else Absent)),
+					Signals.attr_presence("a11y-name", text.map(|label| if (label.is_empty()) Absent else Present(label))),
 				],
 			},
 			[
@@ -4304,10 +4306,10 @@ hosted_spinner_item_view = |text, role, focused| {
 					on_click: OnClick(handler),
 				},
 				extra_attrs: [
-					Engine.attr_presence("hover-fill", text.map(|label| if (label.is_empty()) Absent else Present("@subtle.secondary"))),
-					Engine.attr_presence("pressed-fill", text.map(|label| if (label.is_empty()) Absent else Present("@subtle.tertiary"))),
-					Engine.attr_presence("a11y-name", text.map(|label| if (label.is_empty()) Absent else Present(label))),
-					Engine.attr_presence("a11y-actions", text.map(|label| if (label.is_empty()) Absent else Present("click"))),
+					Signals.attr_presence("hover-fill", text.map(|label| if (label.is_empty()) Absent else Present("@subtle.secondary"))),
+					Signals.attr_presence("pressed-fill", text.map(|label| if (label.is_empty()) Absent else Present("@subtle.tertiary"))),
+					Signals.attr_presence("a11y-name", text.map(|label| if (label.is_empty()) Absent else Present(label))),
+					Signals.attr_presence("a11y-actions", text.map(|label| if (label.is_empty()) Absent else Present("click"))),
 				],
 			},
 			[
@@ -4887,36 +4889,36 @@ expect {
 		and time_anchor(Clean, NoTime, 1) == time(12, 0)
 }
 
-## Every picker variant and both flyouts compose and mount cleanly via Engine.mounts.
+## Every picker variant and both flyouts compose and mount cleanly via Signals.mounts.
 expect {
-	bytes = Engine.mounts(
-		Engine.program(
-			|| Engine.state(
+	bytes = Program.mounts(
+		Signals.program(
+			|| Signals.state(
 				{ date: Date(FluentPickers.CivilDate.{ year: 2026, month: 12, day: 9 }), time: Time(FluentPickers.CivilTime.{ hour: 9, minute: 15 }) },
 				|local| {
-					tokens = Engine.const(FluentTokens.default_light)
+					tokens = Signals.const(FluentTokens.default_light)
 					on_date = local.set_value(|s, date| { ..s, date })
 					on_time = local.set_value(|s, time| { ..s, time })
 					date_signal = local.signal().map(|s| s.date)
 					time_signal = local.signal().map(|s| s.time)
 					Primitive.box(
-						{ layout: Engine.const(Primitive.Layout.{ dir: Column, gap: 12.0 }) },
+						{ layout: Signals.const(Primitive.Layout.{ dir: Column, gap: 12.0 }) },
 						[
 							FluentPickers.hosted_date_picker(
 								date_signal,
 								{
-									label: Engine.const("New due date"),
+									label: Signals.const("New due date"),
 									on_change: on_date,
-									min: Engine.const(Limit(FluentPickers.CivilDate.{ year: 2026, month: 1, day: 1 })),
-									today: Engine.const(Date(FluentPickers.CivilDate.{ year: 2026, month: 12, day: 10 })),
+									min: Signals.const(Limit(FluentPickers.CivilDate.{ year: 2026, month: 1, day: 1 })),
+									today: Signals.const(Date(FluentPickers.CivilDate.{ year: 2026, month: 12, day: 10 })),
 									reference: "due-date",
-									extra_attrs: [Engine.attr("data-test", "due")],
+									extra_attrs: [Signals.attr("data-test", "due")],
 								},
 							),
 							FluentPickers.hosted_time_picker(
 								time_signal,
 								{
-									label: Engine.const("New due time"),
+									label: Signals.const("New due time"),
 									on_change: on_time,
 									minute_increment: 15,
 									use_24_hour: Bool.False,
@@ -4925,10 +4927,10 @@ expect {
 							),
 							FluentPickers.date_picker(
 								date_signal,
-								{ label: Engine.const(""), on_change: on_date, enabled: Engine.const(Bool.False) },
-								Engine.const(FluentTokens.default_dark),
+								{ label: Signals.const(""), on_change: on_date, enabled: Signals.const(Bool.False) },
+								Signals.const(FluentTokens.default_dark),
 							),
-							FluentPickers.time_picker(time_signal, { label: Engine.const("Alarm"), on_change: on_time }, tokens),
+							FluentPickers.time_picker(time_signal, { label: Signals.const("Alarm"), on_change: on_time }, tokens),
 						],
 					)
 				},
@@ -5016,21 +5018,21 @@ expect {
 ## The calendar and the 12-hour time flyout mount with every cell and column.
 expect {
 	date = |y, m, d| FluentPickers.CivilDate.{ year: y, month: m, day: d }
-	bytes = Engine.mounts(
-		Engine.program(
-			|| Engine.state(
+	bytes = Program.mounts(
+		Signals.program(
+			|| Signals.state(
 				{ ..initial_date_local, open: Bool.True, view: { year: 2026, month: 12 }, cursor: date(2026, 12, 9), grid_focused: Bool.True },
 				|local| {
-					picker = Engine.const(FluentPickers.picker_tokens(FluentTokens.default_light))
+					picker = Signals.const(FluentPickers.picker_tokens(FluentTokens.default_light))
 					same = local.set_value(|s, _| s)
 					Primitive.box(
 						{},
 						[
 							calendar_view({
 								state: local.signal(),
-								value: Engine.const(Date(date(2026, 12, 9))),
-								today: Engine.const(Date(date(2026, 12, 10))),
-								bounds: Engine.const(FluentPickers.date_bounds(Limit(date(2026, 12, 3)), NoLimit)),
+								value: Signals.const(Date(date(2026, 12, 9))),
+								today: Signals.const(Date(date(2026, 12, 10))),
+								bounds: Signals.const(FluentPickers.date_bounds(Limit(date(2026, 12, 3)), NoLimit)),
 								picker,
 								on_prev: same,
 								on_next: same,
@@ -5040,7 +5042,7 @@ expect {
 								reference: "due-date",
 							}),
 							time_panel_view({
-								pending: Engine.const(FluentPickers.CivilTime.{ hour: 21, minute: 45 }),
+								pending: Signals.const(FluentPickers.CivilTime.{ hour: 21, minute: 45 }),
 								clock: { increment: 15, second_increment: 1, precision: Minutes, use_24_hour: Bool.False },
 								picker,
 								on_step: |_, _| local.set_value(|s, _| s),
@@ -5051,9 +5053,9 @@ expect {
 							}),
 							hosted_calendar_view({
 								state: local.signal(),
-								value: Engine.const(Date(date(2026, 12, 9))),
-								today: Engine.const(Date(date(2026, 12, 10))),
-								bounds: Engine.const(FluentPickers.date_bounds(Limit(date(2026, 12, 3)), NoLimit)),
+								value: Signals.const(Date(date(2026, 12, 9))),
+								today: Signals.const(Date(date(2026, 12, 10))),
+								bounds: Signals.const(FluentPickers.date_bounds(Limit(date(2026, 12, 3)), NoLimit)),
 								first_day_of_week: Sunday,
 								is_date_disabled: |_| Bool.False,
 								show_today: Bool.True,
@@ -5071,7 +5073,7 @@ expect {
 								reference: "hosted-due-date",
 							}),
 							hosted_time_panel_view({
-								pending: Engine.const(FluentPickers.CivilTime.{ hour: 21, minute: 45 }),
+								pending: Signals.const(FluentPickers.CivilTime.{ hour: 21, minute: 45 }),
 								clock: { increment: 15, second_increment: 1, precision: Minutes, use_24_hour: Bool.False },
 								on_step: |_, _| local.set_value(|s, _| s),
 								on_column_key: |_| local.set_value(|s, _| s),
@@ -5225,9 +5227,9 @@ expect {
 		Err(_) => { previous: "", current: "", next: "" }
 	}
 	committed_sec = FluentPickers.commit_time_text_with("09:15:37", 1, 15, Seconds)
-	mounted = Engine.mounts(
-		Engine.program(
-			|| Engine.state(
+	mounted = Program.mounts(
+		Signals.program(
+			|| Signals.state(
 				{ d: NoDate, t: NoTime },
 				|local| Primitive.static_box(
 					{ layout: { dir: Column, gap: 8.0 } },
@@ -5235,19 +5237,19 @@ expect {
 						FluentPickers.hosted_date_picker(
 							local.signal().map(|s| s.d),
 							{
-								label: Engine.const("Start date"),
+								label: Signals.const("Start date"),
 								first_day_of_week: Monday,
 								is_date_disabled: |dt| FluentPickers.day_of_week(dt) == Sunday,
 								show_today: Bool.True,
 								show_clear: Bool.True,
-								feedback: Engine.const(Info("Weekdays preferred")),
+								feedback: Signals.const(Info("Weekdays preferred")),
 								on_change: local.set_value(|s, d| { ..s, d }),
 							},
 						),
 						FluentPickers.hosted_time_picker(
 							local.signal().map(|s| s.t),
 							{
-								label: Engine.const("Cut-off time"),
+								label: Signals.const("Cut-off time"),
 								precision: Seconds,
 								second_increment: 15,
 								use_24_hour: Bool.True,

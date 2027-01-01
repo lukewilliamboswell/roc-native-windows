@@ -4,6 +4,8 @@ import DiagramStrategy
 import DiagramSchedule
 import DiagramGraph
 import DiagramState
+import Signals
+import TeaUi
 import Viz
 import Charts
 
@@ -23,6 +25,20 @@ Diagrams := [].{
 	## Invalid keys, relationships or constraints. A cycle includes its first
 	## key again at the end so the offending link is explicit.
 	Error : DiagramLayout.Error
+
+	## Signal-context display properties for [Diagrams.signals_view].
+	Props(ctx) : Viz.Props(ctx)
+
+	## TEA display properties for [Diagrams.tea_view].
+	TeaProps(msg) : Viz.TeaProps(msg)
+
+	## Render a diagram plan inside a Signals UI view.
+	signals_view : Props(ctx) -> Signals.Elem(ctx)
+	signals_view = Viz.signals_view
+
+	## Render a diagram plan inside a TEA `view`.
+	tea_view : Viz.Plan, TeaProps(msg) -> TeaUi.View(msg)
+	tea_view = Viz.tea_view
 
 	## Input to a driver, issue or organisation tree. Each node has one
 	## stable key and at most one primary parent. Set `detail` to a formatted

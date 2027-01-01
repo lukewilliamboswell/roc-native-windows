@@ -1,4 +1,4 @@
-import pf.Ui
+import pf.SignalsUi as Ui
 
 ## The "Planner" theme: cool blue-grey paper, an indigo accent and title bar.
 TodoStyle := {

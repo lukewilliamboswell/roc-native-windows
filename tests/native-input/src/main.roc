@@ -1,11 +1,12 @@
 app [grants, main] { pf: platform "../../../platform/main.roc" }
 
 import pf.Cmd
-import pf.Engine
 import pf.Grants
+import pf.Look
+import pf.Signals as Engine
+import pf.SignalsUi as Ui
 import pf.System
 import pf.Tcp
-import pf.Ui
 import pf.Worker
 
 main = Engine.program_store({}, |_| store, |_| view()).with_workers([draw.registration(), nap.registration(), count.registration(), run.registration(), ticks.registration(), dial.registration(), follow.registration(), missing.registration(), stop.registration()])
@@ -391,7 +392,7 @@ uncaptured_view = || bitmap(
 )
 
 bitmap = |label, input| {
-	raster = Ui.raster({ width: 1, height: 1, rgba: [48, 98, 144, 255] })
+	raster = Look.raster({ width: 1, height: 1, rgba: [48, 98, 144, 255] })
 	Ui.image(Engine.const(raster.map_ok(|value| RasterImage(value)) ?? NoImage), { description: Described({ label: Engine.const(label) }), width: 101, height: 103, input })
 }
 

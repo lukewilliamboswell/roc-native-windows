@@ -11,5 +11,5 @@ devices and playing audio. Then run the behaviour spec on Windows.
 
 ```powershell
 cd tests/cmd-ungranted
-roc ../../cli/windows.roc -- test
+roc ../../cli/main.roc -- test
 ```

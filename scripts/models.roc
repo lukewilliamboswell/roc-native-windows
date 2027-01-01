@@ -5,108 +5,176 @@ app [main!] {
 }
 
 import cli.Cmd
+import cli.Duration
 import cli.Env
 import cli.OsStr
 import cli.Path
+import cli.Random
 import cli.Stderr
 import cli.Stdout
 import cli.System
+import src/CaptureChecks
+import src/CaptureModels
+import src/Evaluator
+import src/Trace
+import src/Validate
 
-usage : Str
-usage = "Usage: scripts/models.roc -- [--max-steps N] [--max-samples N] [--seed N] [--trace-dir PATH] [MODEL ...]"
+## Simulate the models in models/, run their witnesses, and replay recorded
+## observatory.db transitions through models/captures/*.qnt.
+main! : List(OsStr) => Try({}, _)
+main! = |raw| {
+	args = raw.map(OsStr.display).drop_if(|arg| arg == "--")
+	match run!(args) {
+		Ok({}) => Ok({})
+		Err(problem) => {
+			Stderr.line!(problem)?
+			Err(Exit(1))
+		}
+	}
+}
 
 Options : {
-	max_steps : U64,
-	max_samples : U64,
+	evaluator : [Pinned, At(Str)],
+	max_steps : U32,
+	max_samples : U32,
+	n_traces : U32,
 	trace_dir : Str,
 	seed : [Random, Fixed(U64)],
 	only : List(Str),
 }
 
 defaults : Options
-defaults = { max_steps: 40, max_samples: 2000, trace_dir: "", seed: Random, only: [] }
-
-OptionError : [InvalidMaxSteps, InvalidMaxSamples, InvalidSeed, Usage]
-
-SelectError : [NoModelsFound, UnknownModels(List(Str))]
-
-StepError : [
-	RunFailed({ program : Str, detail : Str }),
-	StepExited({ program : Str, args : List(Str), status : Str }),
-]
-
-RunError : [
-	Options(OptionError),
-	ListModelsFailed(Str),
-	TraceDirFailed(Str, Str),
-	Select(SelectError),
-	StdoutFailed(Str),
-	Step(StepError),
-]
-
-format_run_error : RunError -> Str
-format_run_error = |err| match err {
-	Options(InvalidMaxSteps) => "--max-steps needs a positive integer"
-	Options(InvalidMaxSamples) => "--max-samples needs a positive integer"
-	Options(InvalidSeed) => "--seed needs an unsigned integer"
-	TraceDirFailed(path, detail) => "Could not prepare ${path} for Quint traces (${detail})"
-	Options(Usage) => usage
-	ListModelsFailed(detail) => "Could not list models/: ${detail}"
-	Select(NoModelsFound) => "No .qnt models found under models/"
-	Select(UnknownModels(missing)) => "Unknown Quint model(s): ${Str.join_with(missing, ", ")}"
-	StdoutFailed(detail) => "Could not write stdout: ${detail}"
-	Step(RunFailed({ program: "cargo", detail })) => "Could not run cargo for the Rust trace comparison (${detail})"
-	Step(RunFailed({ program, detail })) => "Could not run ${program} (set ROC_WINDOWS_QUINT or install Quint 0.35.0 on PATH): ${detail}"
-	Step(StepExited({ program, args, status })) => "${program} ${Str.join_with(args, " ")} failed: ${status}"
+defaults = {
+	evaluator: Pinned,
+	max_steps: 40,
+	max_samples: 2000,
+	n_traces: 100,
+	trace_dir: "",
+	seed: Random,
+	only: [],
 }
 
-main! = |args| {
-	values = args.map(OsStr.display).drop_if(|arg| arg == "--")
-	match run_models!(values) {
-		Ok({}) => Ok({})
-		Err(problem) => {
-			Stderr.line!(format_run_error(problem))?
-			Err(Exit(1))
+trace_root : Str
+trace_root = "build/quint-traces"
+
+work_root : Str
+work_root = "build/model-searches"
+
+parse : List(Str), Options -> Try(Options, Str)
+parse = |args, options| match args {
+	[] if options.n_traces > options.max_samples => Err("Give --n-traces a value no greater than --max-samples.")
+	[] => Ok(options)
+	["--smoke", .. as rest] => parse(rest, { ..options, max_samples: 200 })
+	["--trace-dir", path, .. as rest] if !path.trim().is_empty() and !path.starts_with("-") => parse(rest, { ..options, trace_dir: path })
+	["--trace-dir", ..] => Err("Give --trace-dir a directory path.")
+	["--evaluator", path, .. as rest] if !path.trim().is_empty() and !path.starts_with("-") => parse(rest, { ..options, evaluator: At(path) })
+	["--evaluator", ..] => Err("Give --evaluator a path to the executable.")
+	["--seed", text, .. as rest] => match U64.from_str(text) {
+		Ok(seed) => parse(rest, { ..options, seed: Fixed(seed) })
+		Err(_) => Err("Give --seed an unsigned integer.")
+	}
+	["--seed"] => Err("Give --seed an unsigned integer.")
+	[flag, value, .. as rest] if flag == "--max-steps" or flag == "--max-samples" or flag == "--n-traces" => {
+		n = match U32.from_str(value) {
+			Ok(count) if count > 0 => count
+			_ => return Err("Give ${flag} a positive integer.")
+		}
+		match flag {
+			"--max-steps" => parse(rest, { ..options, max_steps: n })
+			"--max-samples" => parse(rest, { ..options, max_samples: n })
+			_ => parse(rest, { ..options, n_traces: n })
 		}
 	}
+	[flag] if flag == "--max-steps" or flag == "--max-samples" or flag == "--n-traces" => Err("Give ${flag} a positive integer.")
+	[flag, .. as rest] if flag.starts_with("--") and flag.contains("=") => {
+		parts = flag.split_first("=") ? |_| "Invalid option ${Str.inspect(flag)}."
+		parse([parts.before, parts.after].concat(rest), options)
+	}
+	[flag, ..] if flag.starts_with("-") => Err("Unknown model option ${Str.inspect(flag)}.")
+	[name, .. as rest] => parse(rest, { ..options, only: options.only.append(normalize_model_name(name)) })
 }
 
-run_models! : List(Str) => Try({}, RunError)
-run_models! = |args| {
-	options = parse_options(args, defaults) ? |err| Options(err)
-	quint = find_quint!()
-	entries = Path.list!(Path.utf8("models")) ? |error| ListModelsFailed(Str.inspect(error))
-	discovered = entries
-		.keep_oks(|path| Path.filename(path).map_ok(Path.display))
-		.keep_if(|name| name.ends_with(".qnt"))
-		.sort_with(compare_str)
-	selected = select_models(discovered, options.only) ? |err| Select(err)
-	if !options.trace_dir.is_empty() {
-		Path.create_all!(Path.utf8(options.trace_dir)) ? |err| TraceDirFailed(options.trace_dir, Str.inspect(err))
+normalize_model_name : Str -> Str
+normalize_model_name = |raw|
+	raw.trim().replace_each("\\", "/").drop_prefix("models/").drop_suffix(".qnt")
+
+select : List(Str), List(Str) -> Try(List(Str), Str)
+select = |available, requested| {
+	names = available.keep_if(|name| name.ends_with(".qnt")).map(|name| name.drop_suffix(".qnt")).sort_with(Trace.compare)
+	if names.is_empty() {
+		return Err("There are no Quint models under models/.")
 	}
+	for name in requested {
+		if !names.contains(name) {
+			return Err("Unknown model ${Str.inspect(name)} under models/.")
+		}
+	}
+	Ok(names.keep_if(|name| requested.is_empty() or requested.contains(name)))
+}
+
+run! : List(Str) => Try({}, Str)
+run! = |args| {
+	match args {
+		["parse", .. as rest] => return parse_models!(rest)
+		["validate", .. as rest] => return Validate.run!(Validate.parse(rest, Validate.defaults)?, Uncapped)
+		["check-captures"] => return CaptureChecks.run!(Gate, [])
+		["check-captures", "--uncapped"] => return CaptureChecks.run!(Full, [])
+		["check-captures", "--recorded", .. as paths] => return CaptureChecks.run!(Gate, paths)
+		_ => {}
+	}
+	options = parse(args, defaults)?
+	available = names!("models")?
+	selected = select(available, options.only)?
+	pair(available, names!("models/parsed")?)?
+	pair(names!("models/captures")?, names!("models/parsed/captures")?)?
+	drivers = check_drivers!(names!("models/captures")?)?.keep_if(|name| selected.contains(name))
+	_ = Evaluator.current!(selected.concat(drivers.map(|name| "captures/${name}")))?
+
+	if !options.trace_dir.is_empty() {
+		return run_with_quint!(options, selected)
+	}
+
+	if Path.exists!(Path.utf8(trace_root)) ?? Bool.False {
+		Path.delete_all!(Path.utf8(trace_root)) ? |_| "Could not clear ${trace_root}."
+	}
+	Path.create_all!(Path.utf8(trace_root)) ? |_| "Could not create ${trace_root}."
+
+	seed = match options.seed {
+		Fixed(n) => n
+		Random => (Random.seed_u32!() ? |_| "Could not choose a seed.").to_u64()
+	}
+	search = { samples: options.max_samples, steps: options.max_steps, traces: options.n_traces, seed }
+	if options.seed == Random {
+		Stdout.line!("Seed ${seed.to_str()}") ? |_| "Could not print the seed."
+	}
+	if options.only.is_empty() {
+		Validate.check!()?
+	}
+	check_all(search!(options.evaluator, search, selected)?)
+}
+
+run_with_quint! : Options, List(Str) => Try({}, Str)
+run_with_quint! = |options, selected| {
+	quint = find_quint!()
+	Path.create_all!(Path.utf8(options.trace_dir)) ? |err| "Could not prepare ${options.trace_dir} (${Str.inspect(err)})."
 	seed_args = match options.seed {
 		Random => []
 		Fixed(n) => ["--seed=${n.to_str()}"]
 	}
 	for name in selected {
-		file = "models/${name}"
-		Stdout.line!("==> ${file}") ? |error| StdoutFailed(Str.inspect(error))
-		step!(quint, ["parse", file]) ? |err| Step(err)
-		step!(quint, ["typecheck", file]) ? |err| Step(err)
-		witnesses = if options.trace_dir.is_empty() {
-			[]
-		} else {
-			stem = name.drop_suffix(".qnt")
-			["--out-itf=${options.trace_dir}/${stem}-{test}.itf.json"]
-		}
-		step!(quint, ["test", file].concat(witnesses)) ? |err| Step(err)
-		if name == "scene_canvas.qnt" and !options.trace_dir.is_empty() {
-			dir = Path.absolute!(Path.utf8(options.trace_dir)) ? |err| TraceDirFailed(options.trace_dir, Str.inspect(err))
+		file = "models/${name}.qnt"
+		Stdout.line!("==> ${file}") ? |_| "Could not print to stdout."
+		quint_step!(quint, ["parse", file])?
+		quint_step!(quint, ["typecheck", file])?
+		witnesses = ["--out-itf=${options.trace_dir}/${name}-{test}.itf.json"]
+		quint_step!(quint, ["test", file].concat(witnesses))?
+		if name == "scene_canvas" {
+			dir = Path.absolute!(Path.utf8(options.trace_dir)) ? |err| "Could not resolve ${options.trace_dir} (${Str.inspect(err)})."
 			cargo_args = ["test", "--locked", "--manifest-path", "host/Cargo.toml", "-p", "host-scene", "--test", "scene_canvas_model", "witness"]
 			cmd = Cmd.new(OsStr.from_str("cargo")).env("ROC_WINDOWS_QUINT_TRACES", dir.to_os_str())
-			run_step!(cmd, "cargo", cargo_args) ? |err| Step(err)
+			run_cmd!(cmd, "cargo", cargo_args)?
 		}
-		step!(
+		quint_step!(
 			quint,
 			[
 				"run",
@@ -115,59 +183,187 @@ run_models! = |args| {
 				"--max-steps=${options.max_steps.to_str()}",
 				"--max-samples=${options.max_samples.to_str()}",
 			].concat(seed_args),
-		) ? |err| Step(err)
+		)?
 	}
-	Stdout.line!("Witnesses and simulations passed for ${selected.len().to_str()} Quint model(s).") ? |error| StdoutFailed(Str.inspect(error))
+	Stdout.line!("Witnesses and simulations passed for ${selected.len().to_str()} Quint model(s).") ? |_| "Could not print to stdout."
 	Ok({})
 }
 
-parse_options : List(Str), Options -> Try(Options, OptionError)
-parse_options = |args, options| match args {
-	[] => Ok(options)
-	["--trace-dir", path, .. as rest] if !path.trim().is_empty() and !path.starts_with("-") => parse_options(rest, { ..options, trace_dir: path })
-	["--seed", text, .. as rest] => match U64.from_str(text) {
-		Ok(n) => parse_options(rest, { ..options, seed: Fixed(n) })
-		_ => Err(InvalidSeed)
+## A capture driver, its model and `CaptureModels` must name the same
+## actions. Return the models that have a driver.
+check_drivers! : List(Str) => Try(List(Str), Str)
+check_drivers! = |files| {
+	drivers = files.keep_if(|file| file.ends_with(".qnt")).map(|file| file.drop_suffix(".qnt"))
+	models = CaptureModels.schemas.map(|schema| schema.model)
+	if Set.from_list(drivers) != Set.from_list(models) {
+		return Err("models/captures/ and scripts/src/CaptureModels.roc name different models.")
 	}
-	["--max-steps", text, .. as rest] => match U64.from_str(text) {
-		Ok(steps) if steps > 0 => parse_options(rest, { ..options, max_steps: steps })
-		_ => Err(InvalidMaxSteps)
+	words = read!("scripts/src/CaptureModels.roc")?.split_on("\"")
+	for { model, check_action, .. } in CaptureModels.schemas {
+		accepted = words.keep_if(|word| check_action(word, []) != Unknown)
+		same_actions(model, accepted, read!("models/${model}.qnt")?, read!("models/captures/${model}.qnt")?)?
 	}
-	["--max-samples", text, .. as rest] => match U64.from_str(text) {
-		Ok(samples) if samples > 0 => parse_options(rest, { ..options, max_samples: samples })
-		_ => Err(InvalidMaxSamples)
-	}
-	[flag, ..] if flag.starts_with("-") => Err(Usage)
-	[name, .. as rest] => parse_options(rest, { ..options, only: options.only.append(normalize_model_name(name)) })
+	Ok(drivers)
 }
 
-normalize_model_name : Str -> Str
-normalize_model_name = |raw| {
-	trimmed = raw.trim().replace_each("\\", "/")
-	bare = if (trimmed.starts_with("models/")) trimmed.drop_prefix("models/") else trimmed
-	if (bare.ends_with(".qnt")) bare else "${bare}.qnt"
+same_actions : Str, List(Str), Str, Str -> Try({}, Str)
+same_actions = |model, accepted, rules, driver| {
+	names = |text, opening, closing| text.split_on(opening).drop_first(1).keep_oks(|part| Ok(part.split_first(closing)?.before))
+	defined = Set.from_list(names(rules, "action capture_", "("))
+	driven = Set.from_list(names(driver, "row.name == \"", "\"").keep_if(|name| driver.contains("\"${name}\") rules::capture_${name}(row.args)")))
+	all = defined.union(driven).union(Set.from_list(accepted))
+	odd = all.to_list().drop_if(|name| defined.contains(name) and driven.contains(name) and accepted.contains(name))
+	if odd.is_empty() {
+		Ok({})
+	} else {
+		Err("models/${model}.qnt, models/captures/${model}.qnt and scripts/src/CaptureModels.roc do not all have ${Str.join_with(odd.sort_with(Trace.compare), ", ")}.")
+	}
 }
 
-select_models : List(Str), List(Str) -> Try(List(Str), SelectError)
-select_models = |discovered, only| {
-	if (discovered.is_empty()) return Err(NoModelsFound)
-	if (only.is_empty()) return Ok(discovered)
-	missing = only.drop_if(|wanted| discovered.contains(wanted))
-	if (!missing.is_empty()) return Err(UnknownModels(missing))
-	Ok(discovered.keep_if(|name| only.contains(name)))
+expect {
+	rules = "  action capture_go(args) = go\n  action capture_stop(args) = stop\n"
+	line = |name, action| "    else if (row.name == \"${name}\") rules::capture_${action}(row.args)\n"
+	same_actions("m", ["go", "stop"], rules, line("go", "go").concat(line("stop", "stop"))) == Ok({}) and
+		same_actions("m", ["go", "stop"], rules, line("go", "go")).is_err() and
+			same_actions("m", ["go", "stop"], rules, line("go", "go").concat(line("stop", "go"))).is_err() and
+				same_actions("m", ["go"], rules, line("go", "go").concat(line("stop", "stop"))).is_err()
 }
 
-compare_str : Str, Str -> [Before, Same, After]
-compare_str = |left, right| compare_bytes(left.to_utf8(), right.to_utf8(), 0)
+## Every model has a parsed form and every parsed form has a model.
+pair : List(Str), List(Str) -> Try({}, Str)
+pair = |models, parsed| {
+	stems = |files, suffix| Set.from_list(files.keep_if(|file| file.ends_with(suffix)).map(|file| file.drop_suffix(suffix)))
+	(sources, forms) = (stems(models, ".qnt"), stems(parsed, ".txt"))
+	odd = sources.difference(forms).union(forms.difference(sources)).to_list().sort_with(Trace.compare)
+	if odd.is_empty() {
+		Ok({})
+	} else {
+		Err("models/parsed/ does not match the models: ${Str.join_with(odd, ", ")}. Run `blueprint run test-models -- parse`, which needs Node.js.")
+	}
+}
 
-compare_bytes : List(U8), List(U8), U64 -> [Before, Same, After]
-compare_bytes = |left, right, index| match (left.get(index), right.get(index)) {
-	(Ok(a), Ok(b)) if a < b => Before
-	(Ok(a), Ok(b)) if a > b => After
-	(Ok(_), Ok(_)) => compare_bytes(left, right, index + 1)
-	(Err(_), Ok(_)) => Before
-	(Ok(_), Err(_)) => After
-	(Err(_), Err(_)) => Same
+expect pair(["a.qnt", "README.md"], ["a.txt", "captures"]) == Ok({}) and pair(["a.qnt"], []).is_err() and pair([], ["a.txt"]).is_err()
+
+Outcome : { name : Str, problem : Str }
+
+check_all : List(Outcome) -> Try({}, Str)
+check_all = |outcomes| {
+	problems = outcomes.map(|{ problem, .. }| problem).drop_if(Str.is_empty)
+	if (problems.is_empty()) Ok({}) else Err(Str.join_with(problems, "\nmodels: "))
+}
+
+search! : [Pinned, At(Str)], Evaluator.Search, List(Str) => Try(List(Outcome), Str)
+search! = |chosen, search, names| {
+	if names.is_empty() {
+		return Ok([])
+	}
+	evaluator = match chosen {
+		Pinned => Evaluator.install!()?
+		At(path) => path
+	}
+	if Path.exists!(Path.utf8(work_root)) ?? Bool.False {
+		Path.delete_all!(Path.utf8(work_root)) ? |_| "Could not clear ${work_root}."
+	}
+	models = Evaluator.load!(names)?
+	var $outcomes = []
+	for parsed in models {
+		dir = "${work_root}/${parsed.name}"
+		Path.create_all!(Path.utf8(dir)) ? |_| "Could not create ${dir}."
+		for witness in parsed.witnesses {
+			{ head, tail } = Evaluator.witness_input(witness)
+			out_file = "${dir}/witness-${witness.name}.out"
+			err_file = "${dir}/witness-${witness.name}.err"
+			eval_to_file!(evaluator, "test-from-stdin", Str.join_with([head, parsed.table, tail], ""), out_file, err_file)?
+		}
+		{ head, tail } = Evaluator.search_input(parsed, search)
+		eval_to_file!(evaluator, "simulate-from-stdin", Str.join_with([head, parsed.table, tail], ""), "${dir}/search.out", "${dir}/search.err")?
+		problem = match judge!(parsed, search, evaluator)? {
+			Ok({}) => ""
+			Err(message) => message
+		}
+		$outcomes = $outcomes.append({ name: parsed.name, problem })
+	}
+	Ok($outcomes)
+}
+
+eval_to_file! : Str, Str, Str, Str, Str => Try({}, Str)
+eval_to_file! = |evaluator, command, input, out_path, err_path| {
+	result = Cmd.new(OsStr.from_str(evaluator))
+		.args([OsStr.from_str(command)])
+		.stdin(Bytes(input.to_utf8()))
+		.stdout(File(Path.utf8(out_path), Truncate, {}))
+		.stderr(File(Path.utf8(err_path), Truncate, {}))
+		.timeout(Duration.seconds(180))
+		.run!() ? |error| "Could not start ${evaluator} ${command}: ${Str.inspect(error)}."
+	if result.status != Exited(0) {
+		err = (Path.read_utf8!(Path.utf8(err_path)) ?? "").trim()
+		return Err("${evaluator} ${command} failed (${Str.inspect(result.status)})${if (err.is_empty()) "" else ": ${err}"}")
+	}
+	Ok({})
+}
+
+judge! : Evaluator.Parsed, Evaluator.Search, Str => Try(Try({}, Str), Str)
+judge! = |parsed, search, evaluator| {
+	{ samples, traces: wanted, .. } = search
+	dir = "${work_root}/${parsed.name}"
+	for witness in parsed.witnesses {
+		output = read!("${dir}/witness-${witness.name}.out")?
+		match Evaluator.judge_witness(parsed, witness, output) {
+			Ok({}) => {}
+			Err(problem) => return Ok(Err(problem))
+		}
+	}
+	searched = read!("${dir}/search.out")?
+	output = match Evaluator.verdict(searched) {
+		Violated([], _) => {
+			{ head, tail } = Evaluator.search_input(parsed, { ..search, traces: 1 })
+			eval_to_file!(evaluator, "simulate-from-stdin", Str.join_with([head, parsed.table, tail], ""), "${dir}/named.out", "${dir}/named.err")?
+			read!("${dir}/named.out")?
+		}
+		_ => searched
+	}
+	traces = Evaluator.traces(output)
+	match Evaluator.judge_search(parsed, output) {
+		Ok({}) => {}
+		Err(problem) => {
+			trace = "${dir}/failed.itf.json"
+			write!(trace, traces.first() ?? "")?
+			return Ok(Err("${problem} The trace is in ${trace}."))
+		}
+	}
+	if traces.len() != wanted.to_u64() {
+		return Ok(Err("${parsed.name}: The search kept ${traces.len().to_str()} traces but ${wanted.to_str()} were requested."))
+	}
+	Path.create_all!(Path.utf8("${trace_root}/${parsed.name}")) ? |_| "Could not create ${trace_root}/${parsed.name}."
+	var $index = 0.U64
+	for trace in traces {
+		write!("${trace_root}/${parsed.name}/gen-${$index.to_str()}.itf.json", trace)?
+		$index = $index + 1
+	}
+	Stdout.line!("PASS ${parsed.name} ${parsed.witnesses.len().to_str()} witnesses and ${samples.to_str()} simulations") ? |_| "Could not print the result."
+	Ok(Ok({}))
+}
+
+read! : Str => Try(Str, Str)
+read! = |path| Path.read_utf8!(Path.utf8(path)).map_err(|_| "Could not read ${path}.")
+
+write! : Str, Str => Try({}, Str)
+write! = |path, text| Path.write_utf8!(Path.utf8(path), text).map_err(|_| "Could not write ${path}.")
+
+parse_models! : List(Str) => Try({}, Str)
+parse_models! = |args| {
+	npm = find_tool!("npm", "npm.cmd")
+	node = find_tool!("node", "node.exe")
+	if !(Path.is_file!(Path.utf8("models/node_modules/.package-lock.json")) ?? Bool.False) {
+		step!(npm, ["ci", "--prefix", "models"])?
+	}
+	step!(node, ["models/parse.mjs"].concat(args))
+}
+
+find_tool! : Str, Str => Str
+find_tool! = |posix, windows| match System.target!().os() {
+	Windows(_) => windows
+	_ => posix
 }
 
 quint_candidates : Str, Str, [WindowsOs, OtherOs] -> List(Str)
@@ -205,47 +401,57 @@ find_quint! = || {
 	{ program: "quint", clear_home }
 }
 
-step! : { program : Str, clear_home : Bool }, List(Str) => Try({}, StepError)
-step! = |quint, args| {
+quint_step! : { program : Str, clear_home : Bool }, List(Str) => Try({}, Str)
+quint_step! = |quint, args| {
 	base = Cmd.new(OsStr.from_str(quint.program))
 	cmd = if quint.clear_home {
 		base.env("QUINT_HOME", OsStr.from_str(""))
 	} else {
 		base
 	}
-	run_step!(cmd, quint.program, args)
+	run_cmd!(cmd, quint.program, args)
 }
 
-run_step! = |cmd, program, args| {
-	outcome = cmd.args(args.map(OsStr.from_str)).stdout(Inherit).stderr(Inherit).run!() ? |error| RunFailed({ program, detail: Str.inspect(error) })
+run_cmd! = |cmd, program, args| {
+	outcome = cmd.args(args.map(OsStr.from_str)).stdout(Inherit).stderr(Inherit).run!() ? |error| "Could not run ${program}: ${Str.inspect(error)}."
 	match outcome.status {
 		Exited(0) => Ok({})
-		status => Err(StepExited({ program, args, status: Str.inspect(status) }))
+		status => Err("${program} ${Str.join_with(args, " ")} failed: ${Str.inspect(status)}")
 	}
 }
 
-## CLI option parsing updates max_steps, max_samples, and normalizes model names.
-expect {
-	parsed = parse_options(["--max-steps", "25", "--max-samples", "500", "host_pump", "models/http_policy.qnt"], defaults)
-	parsed == Ok({ ..defaults, max_steps: 25, max_samples: 500, only: ["host_pump.qnt", "http_policy.qnt"] })
+names! : Str => Try(List(Str), Str)
+names! = |dir| {
+	paths = Path.list!(Path.utf8(dir)) ? |_| "Could not list ${dir}."
+	Ok(paths.keep_oks(|path| Path.filename(path).map_ok(Path.display)))
 }
 
-## Reproduce a simulation while recording the named test traces.
-expect {
-	parse_options(["--trace-dir", "build/traces", "--seed", "42"], defaults) == Ok({ ..defaults, trace_dir: "build/traces", seed: Fixed(42) })
-		and parse_options(["--seed", "-1"], defaults) == Err(InvalidSeed)
-		and parse_options(["--trace-dir", "--seed", "42"], defaults) == Err(Usage)
+step! : Str, List(Str) => Try({}, Str)
+step! = |program, args| {
+	command = Str.join_with([program].concat(args), " ")
+	Stdout.line!("RUN ${command}") ? |_| "Could not print the command."
+	result = Cmd.new(OsStr.from_str(program)).args(args.map(OsStr.from_str)).inherit_stdio().run!() ? |_| "Could not start ${command}."
+	match result.status {
+		Exited(0) => Ok({})
+		_ => Err("${command} failed with ${Str.inspect(result.status)}.")
+	}
 }
 
-## Model selection filters discovered models and reports unknown names.
-expect {
-	discovered = ["data_grid.qnt", "host_pump.qnt", "http_policy.qnt"]
-	select_models(discovered, []) == Ok(discovered)
-		and select_models(discovered, ["host_pump.qnt"]) == Ok(["host_pump.qnt"])
-		and select_models(discovered, ["missing.qnt"]).is_err()
-}
+expect parse([], defaults) == Ok(defaults) and defaults.max_steps == 40 and defaults.max_samples == 2000 and defaults.n_traces == 100
 
-## ROC_WINDOWS_QUINT and QUINT_HOME resolve explicit executable paths and directories.
+expect parse(["--smoke"], defaults) == Ok({ ..defaults, max_samples: 200 })
+
+expect parse(["--evaluator", "./evaluator", "--n-traces", "3", "--max-samples=4", "--max-steps", "5", "--seed=1", "models/handle_table.qnt"], defaults) == Ok({ ..defaults, evaluator: At("./evaluator"), n_traces: 3, max_samples: 4, max_steps: 5, seed: Fixed(1), only: ["handle_table"] })
+
+expect ["--max-samples", "--max-steps", "--n-traces"].all(|flag|
+	parse([flag], defaults).is_err() and ["0", "-1", "x", "4294967296"].all(|value| parse([flag, value], defaults).is_err()))
+
+expect parse(["--max-samples", "3", "--n-traces", "4"], defaults).is_err() and parse(["--n-traces=4", "--max-samples=3"], defaults).is_err() and parse(["--max-samples", "100"], defaults).is_ok()
+
+expect [["--seeds"], ["--evaluator"], ["--evaluator", ""], ["--evaluator", "--seed"], ["--seed"], ["--seed=-1"], ["--seed", "abc"]].all(|args| parse(args, defaults).is_err())
+
+expect select(["b.qnt", "a.qnt", "README.md"], []) == Ok(["a", "b"]) and select(["a.qnt"], ["a", "a"]) == Ok(["a"]) and select(["a.qnt"], ["b"]).is_err() and select([], []).is_err()
+
 expect {
 	quint_candidates("C:\\bin\\quint.exe", "", WindowsOs) == ["C:\\bin\\quint.exe"]
 		and quint_candidates("", "C:\\quint\\quint.exe", WindowsOs) == ["C:\\quint\\quint.exe", "C:\\quint\\quint.exe\\quint.exe"]

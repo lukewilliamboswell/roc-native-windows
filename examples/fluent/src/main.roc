@@ -2,19 +2,21 @@ app [grants, main] { pf: platform "../../../platform/main.roc" }
 
 import FluentStyle
 import GalleryData
-import pf.Advanced
 import pf.Canvas
 import pf.Charts
 import pf.Dashboard
-import pf.Engine exposing [Elem, Signal]
+import pf.Effect
 import pf.Files
+import pf.FluentDataGrid
 import pf.Format
 import pf.Forms
 import pf.Grants
+import pf.Program
+import pf.Signals as Engine exposing [Elem, Signal]
+import pf.SignalsUi as Ui
 import pf.Tray
-import pf.Ui
 
-main : Engine.Program(_)
+main : Program.Program(_)
 main = Engine.program_store(
 	{ media: Dashboard.breakpoint_queries },
 	|boot| store.with_initial(cells.breakpoint, Dashboard.initial_breakpoint(boot)),
@@ -128,7 +130,7 @@ store = Engine.store(
 		notifications: Engine.cell(Bool.True),
 		volume: Engine.cell(60.I32),
 		sample_page: Engine.cell("recent"),
-		recent: Engine.cell(Ui.Selection.Selected("report")),
+		recent: Engine.cell(Selected("report")),
 		syncing: Engine.cell(Bool.False),
 		sample_banner: Engine.cell(Bool.True),
 		contrast_range: Engine.cell(Ui.RangeValue.{ low: 20, high: 75 }),
@@ -185,16 +187,16 @@ store = Engine.store(
 		forms_tags: Engine.cell(initial_tags),
 		forms_date_range: Engine.cell(initial_date_range),
 		# Collections & Data
-		pinned_preset: Engine.cell(Ui.Selection.Selected("default")),
-		catalog_selected: Engine.cell(Ui.Selection.Selected("button")),
+		pinned_preset: Engine.cell(Selected("default")),
+		catalog_selected: Engine.cell(Selected("button")),
 		catalog_sort: Engine.cell(initial_sort),
-		tree_selected: Engine.cell(Ui.Selection.Selected("file-colors")),
+		tree_selected: Engine.cell(Selected("file-colors")),
 		tree_expanded: Engine.cell(Set.from_list(["root-design", "dir-tokens", "dir-controls"])),
-		tree_grid_selected: Engine.cell(Ui.Selection.Selected("tg-viz")),
+		tree_grid_selected: Engine.cell(Selected("tg-viz")),
 		tree_grid_expanded: Engine.cell(Set.from_list(["tg-root", "tg-tokens", "tg-controls"])),
 		metrics: Engine.table(initial_metrics_table),
 		metrics_grid: Engine.cell(
-			Ui.GridController.init({
+			FluentDataGrid.GridController.init({
 				target: "metrics-grid",
 				pins: Dict.empty().insert("component", PinLeft),
 			}),
@@ -241,7 +243,7 @@ cells = store.cells()
 design = FluentStyle.{}
 
 choice : Str, Str -> Ui.Choice
-choice = |key, label| Ui.Choice.{ key, label }
+choice = |key, label| { key, label }
 
 push_toast : Str, Str, Dashboard.ToastSeverity -> Engine.Write(_)
 push_toast = |title, message, severity|
@@ -480,7 +482,7 @@ view = |initial_bp| {
 				}),
 				Engine.watch(
 					cells.quit_requested.signal(),
-					|requested| if (requested) [Engine.command(Tray.quit({}))] else [],
+					|requested| if (requested) [Effect.command(Tray.quit({}))] else [],
 					Engine.ignore({}),
 				),
 				Engine.watch(
@@ -1474,40 +1476,47 @@ tokens_page = || {
 							Ui.hstack(
 								design.row_between,
 								[
-									Advanced.Overlay.tooltip(
-										{ text: Engine.const("Built with Advanced.Primitives.interactive_box + Advanced.Tokens.Token") },
-										Advanced.Primitives.interactive_box(
-											{
-												a11y: Described({ role: Role(Button), name: "Inspect Advanced token swatch" }),
-												layout: { dir: Row, align: Center, gap: 8.0, pad: { top: 6.0, right: 12.0, bottom: 6.0, left: 12.0 } },
-												paint: {
-													fill: Token(ControlDefault),
-													border: Token(StrokeControlDefault),
-													border_width: Uniform(1.0),
-													radius: 6.0,
-													cursor: Pointer,
-													states: {
-														hover_fill: Token(ControlSecondary),
-														pressed_fill: Token(ControlTertiary),
-													},
-												},
-												input: {
-													focusable: Focusable,
-													on_click: OnClick(
-														Engine.handle(|_| [cells.adv_flyout_open.update(|o| !o), cells.adv_swatch_clicks.update(|n| n + 1)]),
-													),
-												},
-												test_id: "advanced-token-btn",
-											},
+									Ui.tooltip(
+										{ text: Engine.const("Built with prim-box + @accent.default") },
+										Engine.element(
+											"prim-box",
 											[
-												Advanced.Primitives.shape({
-													a11y: Decorative,
-													shape: { kind: Circle, fill: Token(AccentDefault), stroke: Token(StrokeControlDefault), stroke_width: 1.0 },
-													layout: { w: Px(14.0), h: Px(14.0) },
-												}),
-												Advanced.Primitives.text(
+												Engine.attr("a11y-role", "button"),
+												Engine.attr("a11y-name", "Inspect Advanced token swatch"),
+												Engine.attr("layout-dir", "row"),
+												Engine.attr("layout-align", "center"),
+												Engine.attr("layout-gap", "8"),
+												Engine.attr("layout-pad", "6,12,6,12"),
+												Engine.attr("fill", "@control.default"),
+												Engine.attr("border-color", "@stroke.control.default"),
+												Engine.attr("border-width", "1"),
+												Engine.attr("radius", "6"),
+												Engine.attr("cursor", "pointer"),
+												Engine.attr("hover-fill", "@control.secondary"),
+												Engine.attr("pressed-fill", "@control.tertiary"),
+												Engine.attr("focusable", "true"),
+												Engine.test_id("advanced-token-btn"),
+												Engine.on_click(
+													Engine.handle(|_| [cells.adv_flyout_open.update(|o| !o), cells.adv_swatch_clicks.update(|n| n + 1)]),
+												),
+											],
+											[
+												Engine.element(
+													"prim-box",
+													[
+														Engine.attr("a11y-hidden", "true"),
+														Engine.attr("shape-kind", "circle"),
+														Engine.attr("fill", "@accent.default"),
+														Engine.attr("border-color", "@stroke.control.default"),
+														Engine.attr("border-width", "1"),
+														Engine.attr("layout-w", "14"),
+														Engine.attr("layout-h", "14"),
+													],
+													[],
+												),
+												Ui.text_with(
 													active_theme.map(|t| "Advanced Swatch · ${t.accent_hex}"),
-													{ style: { style: BodyStrong, color: Tone(Primary) } },
+													{ style: BodyStrong, tone: PrimaryText },
 												),
 											],
 										),
@@ -1515,14 +1524,13 @@ tokens_page = || {
 									Ui.text_with(adv_clicks.map(|n| "Opened: ${n.to_str()}x"), design.mono_caption),
 								],
 							),
-							Advanced.Overlay.flyout(
-								{
-									open: adv_open,
-									on_dismiss: Engine.handle(|_| [cells.adv_flyout_open.set(Bool.False)]),
-									label: Engine.const("Advanced token inspector"),
-									placement: BottomStart,
-								},
-								Ui.vstack(
+							Ui.flyout({
+								trigger: Ui.empty(),
+								open: adv_open,
+								on_open_change: Engine.handle(|open| [cells.adv_flyout_open.set(open)]),
+								label: Engine.const("Advanced token inspector"),
+								placement: BottomStart,
+								content: Ui.vstack(
 									design.tight,
 									[
 										Ui.text_with("Advanced.Overlay.flyout", design.label_strong),
@@ -1532,7 +1540,7 @@ tokens_page = || {
 										),
 									],
 								),
-							),
+							}),
 						],
 					),
 				],
@@ -2435,7 +2443,7 @@ collections_page = || {
 							),
 						],
 					),
-					Ui.data_grid({
+					FluentDataGrid.data_grid({
 						id: "gallery",
 						label: "Component quality metrics",
 						controller: cells.metrics_grid,
@@ -2578,14 +2586,11 @@ collections_page = || {
 													Engine.attr("layout-dir", "column"),
 													Engine.attr("layout-w", "100%"),
 													Engine.test_id_s(src_id),
-												].concat(
-													Advanced.Primitives.drag_source_attrs({
-														key: it.map(|i| i.key),
-														channel: "palette-queue",
-														axis: VerticalOnly,
-														ghost: CompactPill("Palette item"),
-													}),
-												),
+													Engine.attr_s("drag-source", it.map(|i| i.key)),
+													Engine.attr("drag-channel", "palette-queue"),
+													Engine.attr("drag-axis", "y"),
+													Engine.attr("drag-ghost", "pill:Palette item"),
+												],
 												[
 													Engine.element(
 														"prim-box",
@@ -2593,32 +2598,34 @@ collections_page = || {
 															Engine.attr("layout-dir", "column"),
 															Engine.attr("layout-w", "100%"),
 															Engine.test_id_s(dst_id),
-														].concat(
-															Advanced.Primitives.drop_zone_attrs({
-																key: it.map(|i| i.key),
-																accepts: ["palette-queue"],
-																modes: BeforeAfter,
-																axis: VerticalSplit,
-																on_drop: Engine.handle(
-																	|res| match res {
-																		Ok(ev) => [
-																			cells.priority_queue.update(
-																				|items| GalleryData.reorder_queue(items, ev.source_key, ev.target_key, ev.placement),
-																			),
-																			cells.queue_status.set(
-																				"Moved ${ev.source_key} ${
-																					match ev.placement {
-																						Before => "before"
-																						_ => "after"
-																					}
-																				} ${ev.target_key}.",
-																			),
-																		]
-																		Err(_) => []
+															Engine.attr_s("drop-zone", it.map(|i| i.key)),
+															Engine.attr("drop-accepts", "palette-queue"),
+															Engine.attr("drop-axis", "y"),
+															Engine.on(
+																"drop",
+																Engine.handle(
+																	|payload| match payload.split_on("\u(0000)") {
+																		[source_key, target_key, _, place_s] => {
+																			placement = if (place_s == "before") Before else if (place_s == "inside") Inside else After
+																			[
+																				cells.priority_queue.update(
+																					|items| GalleryData.reorder_queue(items, source_key, target_key, placement),
+																				),
+																				cells.queue_status.set(
+																					"Moved ${source_key} ${
+																						match placement {
+																							Before => "before"
+																							_ => "after"
+																						}
+																					} ${target_key}.",
+																				),
+																			]
+																		}
+																		_ => []
 																	},
 																),
-															}),
-														),
+															),
+														],
 														[
 															Ui.panel(
 																design.inset_box,

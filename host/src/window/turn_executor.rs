@@ -290,6 +290,59 @@ pub(super) struct InFlightMeta {
     pub(super) turn_start_focus: u64,
     pub(super) is_remote: bool,
     pub(super) user_gesture: bool,
+    pub(super) answer_batch_len: usize,
+    pub(super) turn_started_ticks: u64,
+}
+
+/// Adaptive batching policy for consecutive `Event::Answer` completions.
+///
+/// Consecutive `Event::Answer` events waiting in the queue are fed to
+/// `roc_engine_collect` and settled once via `roc_engine_settle`, amortizing
+/// view reconciliation and UI notification across bursts while keeping
+/// individual batches bounded.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AnswerTurns {
+    limit: usize,
+}
+
+impl Default for AnswerTurns {
+    fn default() -> Self {
+        Self::new(64)
+    }
+}
+
+impl AnswerTurns {
+    pub(super) const fn new(limit: usize) -> Self {
+        Self {
+            limit: if limit == 0 { 1 } else { limit },
+        }
+    }
+
+    pub(super) const fn limit(self) -> usize {
+        self.limit
+    }
+
+    /// Adapt the batch limit based on the observed turn duration so fast
+    /// collectors batch up to 256 answers while heavy settles stay responsive.
+    pub(super) fn observe_duration(&mut self, elapsed_ns: u64, batch_len: usize) {
+        if batch_len <= 1 {
+            return;
+        }
+        const FAST_NS: u64 = 2_000_000;
+        const SLOW_NS: u64 = 12_000_000;
+        if elapsed_ns <= FAST_NS && batch_len >= self.limit && self.limit < 256 {
+            self.limit = (self.limit * 2).min(256);
+        } else if elapsed_ns > SLOW_NS && self.limit > 4 {
+            self.limit = (self.limit / 2).max(4);
+        }
+    }
+}
+
+/// Unit of work dispatched to `TurnExecutor`: either one event or a batch of
+/// consecutive `Event::Answer`s collected before one `roc_engine_settle`.
+pub(super) enum TurnJob {
+    Single(Event),
+    Answers(Vec<Event>),
 }
 
 /// Exclusive ownership wrapper transferring a mounted `Engine` to the single
@@ -297,8 +350,35 @@ pub(super) struct InFlightMeta {
 struct SendEngine(Engine);
 
 impl SendEngine {
-    fn event(&mut self, event: Event) -> Result<Vec<u8>> {
-        self.0.event(event)
+    fn run(&mut self, job: TurnJob) -> Result<Vec<u8>> {
+        match job {
+            TurnJob::Single(event) => self.0.event(event),
+            TurnJob::Answers(events) => run_answers(&mut self.0, events),
+        }
+    }
+}
+
+fn run_answers(engine: &mut Engine, events: Vec<Event>) -> Result<Vec<u8>> {
+    if events.iter().any(|ev| !matches!(ev, Event::Answer { .. })) {
+        return Err("TurnJob::Answers must contain only Event::Answer items".into());
+    }
+    let mut collected = false;
+    for event in events {
+        if let Event::Answer {
+            id,
+            record,
+            handles,
+        } = event
+        {
+            let tokens = handles.take();
+            engine.collect(id, &record, &tokens)?;
+            collected = true;
+        }
+    }
+    if collected {
+        engine.settle()
+    } else {
+        Ok(Vec::new())
     }
 }
 
@@ -311,7 +391,7 @@ impl SendEngine {
 unsafe impl Send for SendEngine {}
 
 struct TurnRequest {
-    event: Event,
+    job: TurnJob,
     observe_turn_id: u64,
 }
 
@@ -326,21 +406,30 @@ impl EngineThread {
     /// Transfer a mounted `Engine` to a dedicated `"roc-engine"` OS thread.
     pub(super) fn new(engine: Engine, pump: HWND) -> Result<Self> {
         let mut engine = SendEngine(engine);
-        Self::spawn_with(pump, move |event| engine.event(event))
+        Self::spawn_with(pump, move |job| engine.run(job))
     }
 
     /// Spawn a real `"roc-engine"` OS thread running a test closure instead of Roc.
     #[cfg(test)]
-    pub(super) fn from_runner<F>(pump: HWND, runner: F) -> Result<Self>
+    pub(super) fn from_runner<F>(pump: HWND, mut runner: F) -> Result<Self>
     where
         F: FnMut(Event) -> Result<Vec<u8>> + Send + 'static,
     {
-        Self::spawn_with(pump, runner)
+        Self::spawn_with(pump, move |job| match job {
+            TurnJob::Single(event) => runner(event),
+            TurnJob::Answers(events) => {
+                let mut last = Vec::new();
+                for event in events {
+                    last = runner(event)?;
+                }
+                Ok(last)
+            }
+        })
     }
 
     fn spawn_with<F>(pump: HWND, mut run_turn: F) -> Result<Self>
     where
-        F: FnMut(Event) -> Result<Vec<u8>> + Send + 'static,
+        F: FnMut(TurnJob) -> Result<Vec<u8>> + Send + 'static,
     {
         let (req_tx, req_rx) = channel::<TurnRequest>();
         let (done_tx, done_rx) = channel::<TurnCompletion>();
@@ -361,7 +450,7 @@ impl EngineThread {
                     let span_start = Spans::now();
                     let output = {
                         let _span = crate::work::span(Span::Turn);
-                        run_turn(req.event)
+                        run_turn(req.job)
                     };
                     let spans = Spans::since(span_start);
                     let end_ticks = ticks();
@@ -475,11 +564,31 @@ impl TurnExecutor {
         event: Event,
         observe_turn_id: u64,
     ) -> Result<Option<TurnCompletion>> {
+        self.begin_job(TurnJob::Single(event), observe_turn_id)
+    }
+
+    /// Start one settled turn over a batch of `Event::Answer` events.
+    pub(super) fn begin_answers(
+        &mut self,
+        events: Vec<Event>,
+        observe_turn_id: u64,
+    ) -> Result<Option<TurnCompletion>> {
+        if events.len() == 1 {
+            let only = events.into_iter().next().expect("single answer");
+            return self.begin_turn(only, observe_turn_id);
+        }
+        self.begin_job(TurnJob::Answers(events), observe_turn_id)
+    }
+
+    fn begin_job(&mut self, job: TurnJob, observe_turn_id: u64) -> Result<Option<TurnCompletion>> {
         match self {
             Self::Inline(engine) => {
                 let output = {
                     let _span = crate::work::span(Span::Turn);
-                    engine.event(event)
+                    match job {
+                        TurnJob::Single(event) => engine.event(event),
+                        TurnJob::Answers(events) => run_answers(engine, events),
+                    }
                 };
                 Ok(Some(TurnCompletion {
                     output,
@@ -495,7 +604,7 @@ impl TurnExecutor {
             }
             Self::EngineThread(thread) => {
                 thread.send(TurnRequest {
-                    event,
+                    job,
                     observe_turn_id,
                 })?;
                 Ok(None)

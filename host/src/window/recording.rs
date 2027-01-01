@@ -19,6 +19,8 @@ thread_local! {
     static LAST_TICK: Cell<u64> = const { Cell::new(0) };
     static EFFECTS_STARTED: Cell<u32> = const { Cell::new(0) };
     static EFFECTS_COMPLETED: Cell<u32> = const { Cell::new(0) };
+    /// Timestamp (`ticks()`) of the first `effect_requested()` inside the active UI turn.
+    static TURN_FIRST_EFFECT_TICK: Cell<u64> = const { Cell::new(0) };
     /// The turn whose commands the next `App::apply` runs, for the
     /// `commands` rows. Taken by that apply.
     static COMMAND_TURN: Cell<u64> = const { Cell::new(0) };
@@ -146,11 +148,24 @@ fn close_tick(start: TickStart) {
 pub(super) fn effect_requested() {
     if observe::on() {
         EFFECTS_STARTED.with(|count| count.set(count.get().wrapping_add(1)));
+        TURN_FIRST_EFFECT_TICK.with(|slot| {
+            if slot.get() == 0 && observe::current_turn() != 0 {
+                slot.set(ticks());
+            }
+        });
     }
 }
 
-/// One Roc turn being timed: open it before the engine call and `finish`
-/// it with the command bytes the turn returned.
+pub(super) struct BatchedAnswer {
+    effect_id: u64,
+    effect_kind: u16,
+    payload_bytes: u32,
+    ends: bool,
+}
+
+/// One Roc turn being timed: open it before the engine call, call
+/// `begin_apply` when the engine returns to transition into apply/sync,
+/// and `finish` once `apply` (including native sync & effects) completes.
 pub(super) struct TurnScope {
     id: u64,
     tick: u64,
@@ -164,7 +179,14 @@ pub(super) struct TurnScope {
     payload_bytes: u32,
     /// An effect answer's last message (`service_answer` ends flag).
     ends: bool,
+    answers: u32,
+    extra_answers: Vec<BatchedAnswer>,
     alloc: AllocTotals,
+    remote_alloc: Option<AllocTotals>,
+    command_bytes: usize,
+    engine_ticks: u64,
+    apply_start: u64,
+    effects_before: u32,
     coalesced: bool,
     outer_turn: u64,
 }
@@ -214,7 +236,7 @@ fn open_turn(event: Option<&Event>, coalesced: bool, local: bool) -> TurnScope {
             handler,
             record,
             ..
-        }) => (TurnKind::Files, *node, *handler, 0, record),
+        }) => (TurnKind::Handles, *node, *handler, 0, record),
         Some(Event::Answer { id, record, .. }) => (TurnKind::EffectAnswer, 0, 0, *id, record),
     };
     let answer = kind == TurnKind::EffectAnswer;
@@ -231,7 +253,14 @@ fn open_turn(event: Option<&Event>, coalesced: bool, local: bool) -> TurnScope {
         payload_bytes: payload.len() as u32,
         // A service answer is [32, ends, ...]; anything else answers once.
         ends: answer && (payload.first() != Some(&32) || payload.get(1) == Some(&1)),
+        answers: u32::from(answer),
+        extra_answers: Vec::new(),
         alloc: AllocTotals::now(),
+        remote_alloc: None,
+        command_bytes: 0,
+        engine_ticks: 0,
+        apply_start: 0,
+        effects_before: 0,
         coalesced,
         outer_turn: if local {
             observe::set_current_turn(id)
@@ -258,26 +287,100 @@ impl TurnScope {
         self.effect_kind = kind.unwrap_or(0);
     }
 
-    /// The turn returned `command_bytes` of view commands on the UI thread.
+    /// Record an additional answer collected into the same settled batch.
+    pub(super) fn push_answer(&mut self, effect_id: u64, effect_kind: Option<u16>, payload: &[u8]) {
+        let len = payload.len() as u32;
+        self.payload_bytes = self.payload_bytes.saturating_add(len);
+        self.answers = self.answers.saturating_add(1);
+        let ends = payload.first() != Some(&32) || payload.get(1) == Some(&1);
+        self.extra_answers.push(BatchedAnswer {
+            effect_id,
+            effect_kind: effect_kind.unwrap_or(0),
+            payload_bytes: len,
+            ends,
+        });
+    }
+
+    /// Transition from engine execution to `App::apply_with_focus`: keeps this
+    /// turn active on the UI thread (`observe::current_turn() == self.id`),
+    /// captures `engine_ticks` / `alloc`, and arms `COMMAND_TURN` & effect tracking.
     #[cold]
-    pub(super) fn finish(self, command_bytes: usize) {
+    pub(super) fn begin_apply(
+        &mut self,
+        command_bytes: usize,
+        engine_end: u64,
+        remote_engine_ticks: u64,
+        remote_alloc: Option<AllocTotals>,
+    ) {
+        self.command_bytes = command_bytes;
+        if let Some(alloc) = remote_alloc {
+            REMOTE_ALLOC_BYTES.with(|cell| cell.set(cell.get().wrapping_add(alloc.bytes)));
+            REMOTE_ALLOC_CALLS.with(|cell| cell.set(cell.get().wrapping_add(alloc.calls)));
+            REMOTE_ALLOC_FREES.with(|cell| cell.set(cell.get().wrapping_add(alloc.frees)));
+            self.remote_alloc = Some(alloc);
+            self.engine_ticks = remote_engine_ticks;
+            self.outer_turn = observe::set_current_turn(self.id);
+        } else {
+            self.engine_ticks = engine_end.saturating_sub(self.start);
+        }
+        self.apply_start = ticks();
+        self.effects_before = EFFECTS_STARTED.with(Cell::get);
+        TURN_FIRST_EFFECT_TICK.with(|slot| slot.set(0));
+        COMMAND_TURN.with(|turn| turn.set(self.id));
+    }
+
+    /// Close the turn after `App::apply_with_focus` (and any sync / effect
+    /// requests inside it) has finished, emitting the `turns` row and any
+    /// `EffectEvent::Delivered` rows.
+    #[cold]
+    pub(super) fn finish(self) {
         let end = ticks();
+        let apply_ticks = if self.apply_start > 0 {
+            end.saturating_sub(self.apply_start)
+        } else {
+            0
+        };
+        let effects_started = EFFECTS_STARTED
+            .with(Cell::get)
+            .wrapping_sub(self.effects_before);
+        let effects_start = if effects_started > 0 {
+            TURN_FIRST_EFFECT_TICK.with(|slot| slot.replace(0))
+        } else {
+            0
+        };
+        let engine_ticks = if self.apply_start > 0 {
+            self.engine_ticks
+        } else {
+            end.saturating_sub(self.start)
+        };
+        let alloc = self
+            .remote_alloc
+            .unwrap_or_else(|| AllocTotals::since(self.alloc));
+        let command_bytes = self.command_bytes;
         observe::set_current_turn(self.outer_turn);
-        let alloc = AllocTotals::since(self.alloc);
-        self.emit_finished(command_bytes, end, alloc);
-    }
-
-    /// The turn returned `command_bytes` of view commands on the engine thread.
-    #[cold]
-    pub(super) fn finish_remote(self, command_bytes: usize, end: u64, alloc: AllocTotals) {
-        REMOTE_ALLOC_BYTES.with(|cell| cell.set(cell.get().wrapping_add(alloc.bytes)));
-        REMOTE_ALLOC_CALLS.with(|cell| cell.set(cell.get().wrapping_add(alloc.calls)));
-        REMOTE_ALLOC_FREES.with(|cell| cell.set(cell.get().wrapping_add(alloc.frees)));
-        self.emit_finished(command_bytes, end, alloc);
+        self.emit_finished(
+            command_bytes,
+            end,
+            engine_ticks,
+            apply_ticks,
+            effects_started,
+            effects_start,
+            alloc,
+        );
     }
 
     #[cold]
-    fn emit_finished(self, command_bytes: usize, end: u64, alloc: AllocTotals) {
+    #[allow(clippy::too_many_arguments)]
+    fn emit_finished(
+        self,
+        command_bytes: usize,
+        end: u64,
+        engine_ticks: u64,
+        apply_ticks: u64,
+        effects_started: u32,
+        effects_start: u64,
+        alloc: AllocTotals,
+    ) {
         observe::emit(Record::Turn(observe::Turn {
             id: self.id,
             tick: self.tick,
@@ -292,24 +395,58 @@ impl TurnScope {
             alloc_bytes: alloc.bytes,
             alloc_calls: alloc.calls,
             coalesced: self.coalesced,
+            engine_ticks,
+            apply_ticks,
+            answers: self.answers,
+            effects_started,
+            effects_start,
+            readers_tested: 0,
         }));
-        COMMAND_TURN.with(|turn| turn.set(self.id));
         match self.kind {
             TurnKind::EffectAnswer => {
                 if self.ends {
                     EFFECTS_COMPLETED.with(|count| count.set(count.get().wrapping_add(1)));
                 }
+                let first_payload = self
+                    .payload_bytes
+                    .saturating_sub(self.extra_answers.iter().map(|a| a.payload_bytes).sum());
                 observe::emit(Record::Effect(observe::Effect {
                     effect_id: self.effect_id,
                     kind: self.effect_kind,
                     event: observe::EffectEvent::Delivered,
                     at: end,
-                    bytes: u64::from(self.payload_bytes),
+                    bytes: u64::from(first_payload),
                     outcome: "",
                     turn: self.id,
                 }));
+                observe::emit_transition_step(
+                    "effect_records",
+                    &self.effect_id.to_string(),
+                    "resultDelivered",
+                    format!("{} {} 0", self.effect_id, self.effect_kind),
+                );
+                for extra in self.extra_answers {
+                    if extra.ends {
+                        EFFECTS_COMPLETED.with(|count| count.set(count.get().wrapping_add(1)));
+                    }
+                    observe::emit(Record::Effect(observe::Effect {
+                        effect_id: extra.effect_id,
+                        kind: extra.effect_kind,
+                        event: observe::EffectEvent::Delivered,
+                        at: end,
+                        bytes: u64::from(extra.payload_bytes),
+                        outcome: "",
+                        turn: self.id,
+                    }));
+                    observe::emit_transition_step(
+                        "effect_records",
+                        &extra.effect_id.to_string(),
+                        "resultDelivered",
+                        format!("{} {} 0", extra.effect_id, extra.effect_kind),
+                    );
+                }
             }
-            TurnKind::Event | TurnKind::Files => input_turn(self.id, end),
+            TurnKind::Event | TurnKind::Handles => input_turn(self.id, end),
             _ => {}
         }
     }
@@ -397,6 +534,8 @@ pub(super) struct Probe {
     pub(super) command_bytes: u64,
     /// Nodes whose value or children changed.
     pub(super) changed: BTreeSet<Key>,
+    /// Nodes removed in this sync.
+    pub(super) removed: usize,
     /// A window's appearance changed or a window opened or closed.
     pub(super) restyle: bool,
     /// The mount's sync, which builds every window.
@@ -413,7 +552,13 @@ impl Probe {
         if self.mount {
             return Vec::new();
         }
-        sentry::judge(&self.work, self.changed.len(), self.elapsed(), self.restyle)
+        sentry::judge(
+            &self.work,
+            self.changed.len(),
+            self.removed,
+            self.elapsed(),
+            self.restyle,
+        )
     }
 }
 
@@ -480,6 +625,7 @@ impl SyncProbes {
                 .chain(&changes.structure)
                 .copied()
                 .collect(),
+            removed: changes.removed.len(),
             restyle,
             mount: self.syncs == 1,
         }
@@ -532,8 +678,15 @@ pub(super) fn record_sync(
         }
     }
     let nodes = probe.changed.len().max(1) as u64;
+    let remove_nodes = probe.changed.len().saturating_add(probe.removed).max(1) as u64;
     for finding in findings {
         let (kind, op, value, per_node) = match *finding {
+            sentry::Finding::PerNode(Op::ViewRemove, n) => (
+                FindingKind::PerNode,
+                Some(Op::ViewRemove),
+                n,
+                n / remove_nodes,
+            ),
             sentry::Finding::PerNode(op, n) => (FindingKind::PerNode, Some(op), n, n / nodes),
             sentry::Finding::WholeRedraw(n) => {
                 (FindingKind::WholeRedraw, Some(Op::RedrawAllChildren), n, 0)

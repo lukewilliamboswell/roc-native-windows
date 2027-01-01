@@ -1,5 +1,6 @@
 (test "Browse read-only events and reuse the worker database for typed queries"
   (setup (window-size 1200 850))
+  (expect-jobs :cancelled 1)
   (steps
     (await-work)
     (expect-visible (text "sample.db"))

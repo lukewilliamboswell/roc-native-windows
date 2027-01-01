@@ -1,4 +1,4 @@
-import engine.Engine
+import engine.Engine as Upstream
 import engine.EngineHost
 
 ## Binary service operands for the Windows platform after the engine's generic
@@ -135,7 +135,7 @@ ServiceWire := [].{
 	}
 
 	## Append the timeout and network policy bytes.
-	request_policy : List(U8), { timeout : [Unlimited, Ms(Engine.Milliseconds)], cache : Cache, credentials : Credentials } -> List(U8)
+	request_policy : List(U8), { timeout : [Unlimited, Ms(Upstream.Milliseconds)], cache : Cache, credentials : Credentials } -> List(U8)
 	request_policy = |bytes, { timeout, cache, credentials }| {
 		ms = match timeout {
 			Unlimited => 0

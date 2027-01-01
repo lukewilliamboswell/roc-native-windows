@@ -5331,12 +5331,13 @@ fn format_pointer_payload(
     format!("{x_frac},{y_frac},{x_dip},{y_dip},{btn}")
 }
 
-/// Wire code of a pointer button (`0` primary, `1` middle, `2` secondary).
+/// Wire code of a pointer button (`0` primary, `1` middle, `2` secondary, `255` none).
 const fn pointer_button_code(button: PointerButton) -> u8 {
     match button {
-        PointerButton::None | PointerButton::Primary => 0,
+        PointerButton::Primary => 0,
         PointerButton::Middle => 1,
         PointerButton::Secondary => 2,
+        PointerButton::None => 255,
     }
 }
 
@@ -7755,6 +7756,73 @@ mod token_engine_tests {
                 .iter()
                 .any(|e| e.node == canvas_key && e.event == "size" && e.payload == "960,720"),
             "expected logical DIP size=960,720 at 150% DPI, got {resized:?}"
+        );
+    }
+
+    #[test]
+    fn pointer_move_wire_payload_distinguishes_none_from_primary_button() {
+        use super::{format_pointer_payload, pointer_button_code};
+        use windows_sys::Win32::UI::WindowsAndMessaging::WM_MOUSEMOVE;
+
+        assert_eq!(pointer_button_code(PointerButton::Primary), 0);
+        assert_eq!(pointer_button_code(PointerButton::Middle), 1);
+        assert_eq!(pointer_button_code(PointerButton::Secondary), 2);
+        assert_eq!(pointer_button_code(PointerButton::None), 255);
+        assert!(
+            format_pointer_payload(0.5, 0.5, 50.0, 20.0, PointerButton::None).ends_with(",255")
+        );
+        assert!(
+            format_pointer_payload(0.5, 0.5, 50.0, 20.0, PointerButton::Primary).ends_with(",0")
+        );
+
+        let mut tree = crate::wire::Tree::new();
+        let mut cmd = crate::wire_builder::Commands::new();
+        cmd.element(1, 0, 0, "prim-box");
+        cmd.attr(1, "layout-w", Some("100%"));
+        cmd.attr(1, "layout-h", Some("100%"));
+        cmd.element(2, 1, 0, "prim-box");
+        cmd.attr(2, "layout-w", Some("200"));
+        cmd.attr(2, "layout-h", Some("40"));
+        cmd.listen_with(2, 10, "pointer-move", 7, 0);
+        cmd.apply(&mut tree).unwrap();
+
+        let root_key = tree.key(1).unwrap();
+        let box_key = tree.key(2).unwrap();
+        let mut host = SceneHost::new(null_mut(), false, "PointerMoveButtonTest");
+        host.sync_wire_tree(&tree, root_key).unwrap();
+        host.layout_scene_with_splits(400.0, 200.0, 1.0);
+        host.drain_wire_events();
+
+        // Bare hover WM_MOUSEMOVE (`wparam = 0` -> `PointerButton::None`) must emit button = 255.
+        let lparam = ((10isize & 0xFFFF) << 16) | (20isize & 0xFFFF);
+        let (handled, _) = host.handle_message(WM_MOUSEMOVE, 0, lparam);
+        assert!(handled);
+        let hover_evs = host.drain_wire_events();
+        let hover_move = hover_evs
+            .iter()
+            .find(|e| e.node == box_key && e.event == "pointer-move")
+            .expect("hover pointer-move");
+        assert_eq!(
+            hover_move.payload.rsplit(',').next(),
+            Some("255"),
+            "bare hover move must emit button=255, got {:?}",
+            hover_move.payload
+        );
+
+        // Drag WM_MOUSEMOVE (`MK_LBUTTON` = 0x0001 -> `PointerButton::Primary`) must emit button = 0.
+        let lparam_drag = ((12isize & 0xFFFF) << 16) | (30isize & 0xFFFF);
+        let (handled, _) = host.handle_message(WM_MOUSEMOVE, 0x0001, lparam_drag);
+        assert!(handled);
+        let drag_evs = host.drain_wire_events();
+        let drag_move = drag_evs
+            .iter()
+            .find(|e| e.node == box_key && e.event == "pointer-move")
+            .expect("drag pointer-move");
+        assert_eq!(
+            drag_move.payload.rsplit(',').next(),
+            Some("0"),
+            "primary-button move must emit button=0, got {:?}",
+            drag_move.payload
         );
     }
 }

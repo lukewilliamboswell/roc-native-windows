@@ -9,15 +9,16 @@ import Series
 import pf.Canvas
 import pf.Charts
 import pf.Dashboard
-import pf.Engine exposing [Elem, HandlerOf, Signal]
 import pf.Files
 import pf.Format
 import pf.GeoMap
 import pf.Grants
 import pf.Print
-import pf.Ui
+import pf.Program
+import pf.Signals as Engine exposing [Elem, HandlerOf, Signal]
+import pf.SignalsUi as Ui
 
-main : Engine.Program(_)
+main : Program.Program(_)
 main = Engine.program_store({}, |_| store, |_| view())
 
 grants = Grants.use([Grants.clipboard, Grants.files, Grants.print])
@@ -61,14 +62,14 @@ store = Engine.store(
 		graph_hover: Engine.cell(NoNode),
 		map_view: Engine.cell(Canvas.viewport_rest),
 		map_size: Engine.cell({ width: 520.U32, height: 400.U32 }),
-		region_selected: Engine.cell(Ui.Selection.NoSelection),
+		region_selected: Engine.cell(NoSelection),
 		region_selected_ids: Engine.cell(initial_selected_ids),
 		region_hover: Engine.cell(NoRegion),
 		rainfall_range: Engine.cell(Ui.RangeValue.{ low: Regions.rainfall_min, high: Regions.rainfall_max }),
 		map_gesture_note: Engine.cell("Shift+drag box or Alt+drag lasso to multi-select regions"),
 		map_selection_mode: Engine.cell("none"),
 		analytics_visibility: Engine.cell(Charts.Core.SeriesVisibility.all_visible),
-		analytics_selected: Engine.cell(Ui.Selection.NoSelection),
+		analytics_selected: Engine.cell(NoSelection),
 		analytics_svg_status: Engine.cell("Click Export SVG or Show data table"),
 		analytics_svg_state: Engine.cell("idle"),
 		analytics_print_seq: Engine.cell(0.U64),
@@ -376,7 +377,7 @@ series_page = || {
 	tooltip_anchor = crosshair.map(
 		|st| match Charts.Core.crosshair_anchor(Series.plot_frame, st) {
 			NoAnchor => Ui.AnchorRect.{ x: 0.0, y: 0.0 }
-			Anchor(rect) => rect
+			Anchor(rect) => Ui.AnchorRect.{ x: rect.x, y: rect.y, w: rect.w, h: rect.h }
 		},
 	)
 	tooltip_text = crosshair.map(

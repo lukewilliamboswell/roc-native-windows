@@ -1,4 +1,4 @@
-import engine.Engine
+import engine.Engine as Upstream
 import engine.EngineHost
 import FileInternal
 import HandleWire
@@ -243,7 +243,7 @@ WorkerRuntime := [].{
 	}
 
 	## Frame a worker request, carrying any codec or file-count refusal to admission.
-	request : RequestProps -> Engine.Request
+	request : RequestProps -> Upstream.Request
 	request = |props| {
 		local_refusal = match props.refusal {
 			None if props.handles.len() > WorkerRuntime.message_handle_limit => Refused([3])
@@ -290,7 +290,7 @@ WorkerRuntime := [].{
 	## `keep` says what the host buffers while the page has not read:
 	## `All` updates, the producer waiting while the buffer is full, or the
 	## `Latest` only, the producer never waiting.
-	stream_request : RequestProps, [All, Latest] -> Engine.Request
+	stream_request : RequestProps, [All, Latest] -> Upstream.Request
 	stream_request = |props, keep| {
 		local_refusal = match props.refusal {
 			None if props.handles.len() > WorkerRuntime.message_handle_limit => Refused([3])
@@ -311,7 +311,7 @@ WorkerRuntime := [].{
 	StreamOutcome : [Update(List(U8)), End(Outcome)]
 
 	## Strictly interpret a frame of a streaming request.
-	stream_outcome : Engine.Result -> StreamOutcome
+	stream_outcome : Upstream.Result -> StreamOutcome
 	stream_outcome = |raw| match EngineHost.service_outcome(raw) {
 		Ok(Answered({ tag, payload, handles: [] })) if tag == WorkerRuntime.update_answer => Update(payload)
 		Ok(service) => End(outcome_of(service))
@@ -351,7 +351,7 @@ WorkerRuntime := [].{
 	Outcome : [Reply({ output : List(U8), handles : List(EngineHost.HostHandle) }), NotGranted, Timeout, Refused, TooDeep, NanKeys, Lost(WorkFault)]
 
 	## Strictly interpret a worker answer from the generic effect channel.
-	outcome : Engine.Result -> Outcome
+	outcome : Upstream.Result -> Outcome
 	outcome = |raw| match EngineHost.service_outcome(raw) {
 		Ok(service) => outcome_of(service)
 		Err(_) => crash "contract: Worker.result was given a result that is not from a worker request"

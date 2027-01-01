@@ -3,7 +3,7 @@ import pf.Charts
 import pf.Diagrams
 import pf.Format
 import pf.Plots
-import pf.Ui
+import pf.SignalsUi as Ui
 import pf.Viz
 
 ## Rank the current investments alongside last quarter’s cold-chain pilot.

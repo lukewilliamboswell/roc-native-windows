@@ -1,20 +1,22 @@
 import Canvas
 import engine.EngineHost
-import Engine
+import Effect
 import FileInternal
 import Primitive
 import RasterInternal
 import ServiceWire
-import Ui
 
 ## Copy text and images or respond to changes on the Windows clipboard.
 ##
 ## **When to use:** Add a copy action, paste an image or keep clipboard history.
 ## **Where to start:** Add `Grants.clipboard` for writes from a user action
-## such as `Ui.copy_button`. To watch changes or read the clipboard, add
+## such as `SignalsUi.copy_button` or `TeaUi.copy_button`. To watch changes or read the clipboard, add
 ## `Grants.clipboard_read` and use `Clipboard.watch_changes`,
 ## `Clipboard.read_text` or `Clipboard.read_image`.
 Clipboard := [].{
+
+	## Decoded raster image handle returned by `Clipboard.read_image`.
+	Raster : RasterInternal.Raster
 
 	## Failure returned by `Clipboard.copy_canvas` and `Clipboard.copy_png_bytes`.
 	## `NotGranted` means `Grants.clipboard` was not registered; `NotAllowed`
@@ -37,8 +39,8 @@ Clipboard := [].{
 	## active user-gesture authority. `NotGranted` means `Grants.clipboard` was
 	## not registered; `NotAllowed` means user-gesture authority was missing;
 	## `Refused` means the in-flight bound rejected the request.
-	text : Str -> Engine.Ask({}, [NotGranted, NotAllowed, Unavailable, Refused])
-	text = |value| EngineHost.service_ask(
+	text : Str -> Effect.Ask({}, [NotGranted, NotAllowed, Unavailable, Refused])
+	text = |value| Effect.ask(
 		{
 			kind: 19,
 			payload: ServiceWire.put_str([], value).append(0),
@@ -53,12 +55,12 @@ Clipboard := [].{
 	## text to the Windows clipboard in a single transaction. Requires
 	## `Grants.clipboard` and active user-gesture authority. Combined UTF-8
 	## payloads over 8 MiB return `Err(TooLarge)`.
-	write_html : { html : Str, text : Str } -> Engine.Ask({}, [NotGranted, NotAllowed, Unavailable, TooLarge, Refused])
+	write_html : { html : Str, text : Str } -> Effect.Ask({}, [NotGranted, NotAllowed, Unavailable, TooLarge, Refused])
 	write_html = |{ html, text: plain_text }| {
 		html_len = html.to_utf8().len()
 		text_len = plain_text.to_utf8().len()
 		too_large = html_len > max_write_html_bytes or text_len > max_write_html_bytes - html_len
-		EngineHost.service_ask(
+		Effect.ask(
 			{
 				kind: write_html_kind,
 				payload: if (too_large) [] else ServiceWire.put_str(ServiceWire.put_str([], html), plain_text),
@@ -73,7 +75,7 @@ Clipboard := [].{
 	## Render the referenced canvas off-screen and write both `CF_DIBV5` and
 	## `"PNG"` formats to the Windows clipboard.
 	## Requires `Grants.clipboard` and active user-gesture authority.
-	copy_canvas : Canvas.ExportPngProps -> Engine.Ask({}, ImageCopyError)
+	copy_canvas : Canvas.ExportPngProps -> Effect.Ask({}, ImageCopyError)
 	copy_canvas = |props| {
 		bg_packed = match props.background {
 			Transparent => 0.U32
@@ -85,7 +87,7 @@ Clipboard := [].{
 			bg_packed,
 		)
 			.append(inc_byte)
-		EngineHost.service_ask(
+		Effect.ask(
 			{
 				kind: 64,
 				payload,
@@ -100,8 +102,8 @@ Clipboard := [].{
 	## Decode PNG bytes and write both `CF_DIBV5` and `"PNG"` formats to the
 	## Windows clipboard. Requires `Grants.clipboard`
 	## and active user-gesture authority.
-	copy_png_bytes : List(U8) -> Engine.Ask({}, ImageCopyError)
-	copy_png_bytes = |png_bytes| EngineHost.service_ask(
+	copy_png_bytes : List(U8) -> Effect.Ask({}, ImageCopyError)
+	copy_png_bytes = |png_bytes| Effect.ask(
 		{
 			kind: 64,
 			payload: ServiceWire.put_u32([1.U8], png_bytes.len().to_u32_wrap()).concat(png_bytes),
@@ -113,11 +115,11 @@ Clipboard := [].{
 	)
 
 	## Subscribe to Windows clipboard change summaries (`WM_CLIPBOARDUPDATE`).
-	## Requires `Grants.clipboard_read`. Keep this in an `Engine.watch` site;
-	## disposing the site removes the native clipboard listener. Sensitive
-	## entries marked excluded by Windows privacy formats are never emitted.
-	watch_changes : {} -> Engine.Ask(Summary, [NotGranted, Unavailable, Refused])
-	watch_changes = |_| EngineHost.service_ask(
+	## Requires `Grants.clipboard_read`. Keep this in a `Signals.watch` site
+	## or `Tea.sub`; disposing the site removes the native clipboard listener.
+	## Sensitive entries marked excluded by Windows privacy formats are never emitted.
+	watch_changes : {} -> Effect.Ask(Summary, [NotGranted, Unavailable, Refused])
+	watch_changes = |_| Effect.ask(
 		{
 			kind: watch_changes_kind,
 			payload: [],
@@ -132,8 +134,8 @@ Clipboard := [].{
 	## Requires `Grants.clipboard_read`. Retries briefly if another application
 	## holds the clipboard lock, answering `Empty` when no text format is present
 	## and `TooLarge` when the text exceeds 1 MiB UTF-8.
-	read_text : {} -> Engine.Ask(Str, [NotGranted, Empty, TooLarge, Unavailable, Refused])
-	read_text = |_| EngineHost.service_ask(
+	read_text : {} -> Effect.Ask(Str, [NotGranted, Empty, TooLarge, Unavailable, Refused])
+	read_text = |_| Effect.ask(
 		{
 			kind: read_text_kind,
 			payload: [],
@@ -145,10 +147,10 @@ Clipboard := [].{
 	)
 
 	## Read an image (`"PNG"`, `CF_DIBV5`, or `CF_DIB`) from the Windows
-	## clipboard into a bounded `Ui.Raster` handle (max 32 MiB encoded).
+	## clipboard into a bounded `RasterInternal.Raster` handle (max 32 MiB encoded).
 	## Requires `Grants.clipboard_read`.
-	read_image : {} -> Engine.Ask(Ui.Raster, [NotGranted, Empty, TooLarge, InvalidImage, Unavailable, Refused])
-	read_image = |_| EngineHost.service_ask(
+	read_image : {} -> Effect.Ask(Raster, [NotGranted, Empty, TooLarge, InvalidImage, Unavailable, Refused])
+	read_image = |_| Effect.ask(
 		{
 			kind: read_image_kind,
 			payload: [],
@@ -193,7 +195,7 @@ read_image_tag = 270
 read_error_tag : U16
 read_error_tag = 271
 
-read_copy : EngineHost.ServiceOutcome -> Try({}, [NotGranted, NotAllowed, Unavailable, Refused])
+read_copy : Effect.Outcome -> Try({}, [NotGranted, NotAllowed, Unavailable, Refused])
 read_copy = |result| match result {
 	Answered({ tag: 23, payload: [], handles: [] }) => Ok({})
 	Answered({ tag: 24, payload: [253], handles: [] }) => Err(NotGranted)
@@ -203,7 +205,7 @@ read_copy = |result| match result {
 	_ => crash "contract: clipboard text received an unrelated result"
 }
 
-read_write_html : EngineHost.ServiceOutcome -> Try({}, [NotGranted, NotAllowed, Unavailable, TooLarge, Refused])
+read_write_html : Effect.Outcome -> Try({}, [NotGranted, NotAllowed, Unavailable, TooLarge, Refused])
 read_write_html = |result| match result {
 	Answered({ tag, payload: [], handles: [] }) if tag == write_html_ok_tag => Ok({})
 	Answered({ tag, payload: [1], handles: [] }) if tag == write_html_err_tag => Err(NotGranted)
@@ -216,7 +218,7 @@ read_write_html = |result| match result {
 	_ => crash "contract: clipboard write_html received an unrelated result"
 }
 
-read_copy_image : EngineHost.ServiceOutcome -> Try({}, Clipboard.ImageCopyError)
+read_copy_image : Effect.Outcome -> Try({}, Clipboard.ImageCopyError)
 read_copy_image = |result| match result {
 	Answered({ tag: 262, payload: [], handles: [] }) => Ok({})
 	Answered({ tag: 263, payload: [253], handles: [] }) => Err(NotGranted)
@@ -271,7 +273,7 @@ decode_summary = |bytes| {
 	Ok({ sequence, formats: $formats, owner_app })
 }
 
-read_watch_changes : EngineHost.ServiceOutcome -> Try(Clipboard.Summary, [NotGranted, Unavailable, Refused])
+read_watch_changes : Effect.Outcome -> Try(Clipboard.Summary, [NotGranted, Unavailable, Refused])
 read_watch_changes = |outcome| match outcome {
 	Answered({ tag, payload, handles: [] }) if tag == summary_tag =>
 		Ok(decode_summary(payload) ?? crash "contract: malformed clipboard summary payload")
@@ -282,7 +284,7 @@ read_watch_changes = |outcome| match outcome {
 	_ => crash "contract: clipboard watch_changes received an unrelated result"
 }
 
-read_text_outcome : EngineHost.ServiceOutcome -> Try(Str, [NotGranted, Empty, TooLarge, Unavailable, Refused])
+read_text_outcome : Effect.Outcome -> Try(Str, [NotGranted, Empty, TooLarge, Unavailable, Refused])
 read_text_outcome = |outcome| match outcome {
 	Answered({ tag, payload, handles: [] }) if tag == read_text_tag => {
 		(text, end) = ServiceWire.get_str(payload, 0) ?? crash "contract: malformed clipboard text payload"
@@ -300,7 +302,7 @@ read_text_outcome = |outcome| match outcome {
 	_ => crash "contract: clipboard read_text received an unrelated result"
 }
 
-read_image_outcome : EngineHost.ServiceOutcome -> Try(Ui.Raster, [NotGranted, Empty, TooLarge, InvalidImage, Unavailable, Refused])
+read_image_outcome : Effect.Outcome -> Try(RasterInternal.Raster, [NotGranted, Empty, TooLarge, InvalidImage, Unavailable, Refused])
 read_image_outcome = |outcome| match outcome {
 	Answered({ tag, payload, handles: [handle] }) if tag == read_image_tag =>
 		Ok(RasterInternal.from_decoded(FileInternal.decode_single_snapshot(payload, handle) ?? crash "contract: malformed clipboard image result"))

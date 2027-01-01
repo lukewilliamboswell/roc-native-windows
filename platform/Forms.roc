@@ -1,4 +1,3 @@
-import Engine exposing [Elem, HandlerOf, Signal]
 import FluentControls
 import FluentLayout
 import FluentOverlays
@@ -10,6 +9,8 @@ import FormsMask
 import FormsNumber
 import FormsValidation
 import Primitive
+import Program
+import Signals exposing [Elem, HandlerOf, Signal]
 
 ## Group inputs, check values and track unsaved edits.
 ##
@@ -24,7 +25,7 @@ Forms := [].{
 	# 1. Form Chrome, Layout & Shared 4-Tone Feedback (Common-First)
 	# =========================================================================
 
-	## Shared 4-tone inline feedback state (identical to `Ui.Feedback`):
+	## Shared 4-tone inline feedback state (identical to `SignalsUi.Feedback` / `Look.Feedback`):
 	## `Clear`, `Info(Str)`, `Warning(Str)`, `Invalid(Str)`, `Success(Str)`.
 	Feedback : FluentControls.Feedback
 
@@ -54,9 +55,9 @@ Forms := [].{
 		density : FormDensity ?? Standard,
 		required : Bool ?? Bool.False,
 		optional_hint : Str ?? "",
-		description : Signal(ctx, Str) ?? Engine.const(""),
-		help : Signal(ctx, Str) ?? Engine.const(""),
-		feedback : Signal(ctx, Feedback) ?? Engine.const(Clear),
+		description : Signal(ctx, Str) ?? Signals.const(""),
+		help : Signal(ctx, Str) ?? Signals.const(""),
+		feedback : Signal(ctx, Feedback) ?? Signals.const(Clear),
 		label_for : Str ?? "",
 		width : FluentControls.SizeSpec ?? Fill,
 	}
@@ -64,9 +65,9 @@ Forms := [].{
 	## Props for `Forms.section`.
 	FormSectionProps(ctx) := {
 		title : Signal(ctx, Str),
-		subtitle : Signal(ctx, Str) ?? Engine.const(""),
+		subtitle : Signal(ctx, Str) ?? Signals.const(""),
 		collapsible : Bool ?? Bool.False,
-		expanded : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		expanded : Signal(ctx, Bool) ?? Signals.const(Bool.True),
 		on_toggle : [NoHandler, Handle(HandlerOf(ctx, Bool))] ?? NoHandler,
 		density : FormDensity ?? Standard,
 		width : FluentControls.SizeSpec ?? Fill,
@@ -106,11 +107,11 @@ Forms := [].{
 		fb_msg = props.feedback.map(|fb| FluentControls.feedback_message(fb))
 		is_invalid = props.feedback.map(|fb| FluentControls.is_feedback_invalid(fb))
 
-		announce_input = { label: props.label, feedback: props.feedback }.Engine.Signal.map(
+		announce_input = { label: props.label, feedback: props.feedback }.Signals.Signal.map(
 			|{ label, feedback }| FluentControls.validation_announcement_input(label, feedback),
 		)
 
-		help_badge = Engine.when(
+		help_badge = Signals.when(
 			has_help,
 			|| FluentOverlays.hosted_tooltip(
 				{ text: props.help },
@@ -148,7 +149,7 @@ Forms := [].{
 					props.label,
 					{
 						style: { text_style: "body", text_tone: "primary", wrap: Wrap },
-						extra_attrs: [Engine.attr_s("a11y-id", label_id)],
+						extra_attrs: [Signals.attr_s("a11y-id", label_id)],
 					},
 				),
 				if props.required {
@@ -171,28 +172,28 @@ Forms := [].{
 			],
 		)
 
-		desc_elem = Engine.when(
+		desc_elem = Signals.when(
 			has_desc,
 			|| Primitive.static_text(
 				props.description,
 				{
 					layout: { layout_margin: Primitive.Edges.{ top: 2.0 } },
 					style: { text_style: "caption", text_tone: "secondary", align: Start, wrap: Wrap },
-					extra_attrs: [Engine.attr_s("a11y-id", desc_id)],
+					extra_attrs: [Signals.attr_s("a11y-id", desc_id)],
 				},
 			),
 			|| empty_box({}),
 		)
 
-		fb_elem = Engine.when(
+		fb_elem = Signals.when(
 			has_fb,
 			|| Primitive.static_box(
 				{
 					layout: { dir: Row, align: Center, gap: 6.0, layout_margin: Primitive.Edges.{ top: 4.0 } },
 					extra_attrs: [
-						Engine.attr_s("a11y-role", props.feedback.map(|fb| Primitive.encode_role(FluentControls.feedback_a11y_role(fb)))),
-						Engine.attr_s("a11y-live", props.feedback.map(|fb| Primitive.encode_live(FluentControls.feedback_a11y_live(fb)))),
-						Engine.attr_s("a11y-id", fb_id),
+						Signals.attr_s("a11y-role", props.feedback.map(|fb| Primitive.encode_role(FluentControls.feedback_a11y_role(fb)))),
+						Signals.attr_s("a11y-live", props.feedback.map(|fb| Primitive.encode_live(FluentControls.feedback_a11y_live(fb)))),
+						Signals.attr_s("a11y-id", fb_id),
 					],
 				},
 				[
@@ -201,7 +202,7 @@ Forms := [].{
 						{
 							style: { font_family: "Segoe Fluent Icons", font_size: 12.0, wrap: NoWrap },
 							a11y: { hidden: Bool.True },
-							extra_attrs: [Engine.attr_s("color", props.feedback.map(|fb| FluentControls.feedback_color_token(fb)))],
+							extra_attrs: [Signals.attr_s("color", props.feedback.map(|fb| FluentControls.feedback_color_token(fb)))],
 						},
 					),
 					Primitive.static_text(
@@ -209,8 +210,8 @@ Forms := [].{
 						{
 							style: { text_style: "caption", align: Start, wrap: Wrap },
 							extra_attrs: [
-								Engine.attr("spec-kind", "text"),
-								Engine.attr_s("color", props.feedback.map(|fb| FluentControls.feedback_color_token(fb))),
+								Signals.attr("spec-kind", "text"),
+								Signals.attr_s("color", props.feedback.map(|fb| FluentControls.feedback_color_token(fb))),
 							],
 						},
 					),
@@ -266,10 +267,10 @@ Forms := [].{
 				layout: outer_layout,
 				a11y: { role: Role(Group), required: props.required },
 				extra_attrs: [
-					Engine.attr("spec-kind", "form-field"),
-					Engine.attr_presence("a11y-name", props.label.map(|l| if (l.is_empty()) Absent else Present(l))),
-					Engine.attr_presence("a11y-invalid", is_invalid.map(|bad| if (bad) Present("true") else Absent)),
-					if (props.label_for.is_empty()) Engine.attr("data-label-for", "") else Engine.attr("data-label-for", props.label_for),
+					Signals.attr("spec-kind", "form-field"),
+					Signals.attr_presence("a11y-name", props.label.map(|l| if (l.is_empty()) Absent else Present(l))),
+					Signals.attr_presence("a11y-invalid", is_invalid.map(|bad| if (bad) Present("true") else Absent)),
+					if (props.label_for.is_empty()) Signals.attr("data-label-for", "") else Signals.attr("data-label-for", props.label_for),
 				],
 			},
 			body_children,
@@ -293,7 +294,7 @@ Forms := [].{
 		on_hdr_click = match props.on_toggle {
 			NoHandler => []
 			Handle(h) => [
-				Engine.on_click(
+				Signals.on_click(
 					h.from_payload_by(props.expanded, |exp, _| !exp),
 				),
 			]
@@ -312,10 +313,10 @@ Forms := [].{
 							{
 								style: { text_style: "subtitle", text_tone: "primary", wrap: Wrap },
 								a11y: { role: Role(Heading) },
-								extra_attrs: [Engine.attr_s("a11y-id", title_id)],
+								extra_attrs: [Signals.attr_s("a11y-id", title_id)],
 							},
 						),
-						Engine.when(
+						Signals.when(
 							has_sub,
 							|| Primitive.static_text(
 								props.subtitle,
@@ -339,7 +340,7 @@ Forms := [].{
 			],
 		)
 
-		body = Engine.when(
+		body = Signals.when(
 			props.expanded,
 			|| Primitive.static_box({ layout: { dir: Column, gap: gap_y, w: Pct(100.0) } }, children),
 			|| empty_box({}),
@@ -351,8 +352,8 @@ Forms := [].{
 				layout: { ..base_layout, dir: Column, pad: Primitive.edges_xy(0.0, pad_y) },
 				a11y: { role: Role(Region) },
 				extra_attrs: [
-					Engine.attr("spec-kind", "form-section"),
-					Engine.attr_s("a11y-labelled-by", title_id),
+					Signals.attr("spec-kind", "form-section"),
+					Signals.attr_s("a11y-labelled-by", title_id),
 				],
 			},
 			[
@@ -380,8 +381,8 @@ Forms := [].{
 				layout: { ..base_layout, dir: Row, align: Start, gap: props.gap },
 				a11y: { role: Role(Group) },
 				extra_attrs: [
-					Engine.attr("spec-kind", "form-field-group"),
-					Engine.attr_presence("a11y-name", props.label.map(|l| if (l.is_empty()) Absent else Present(l))),
+					Signals.attr("spec-kind", "form-field-group"),
+					Signals.attr_presence("a11y-name", props.label.map(|l| if (l.is_empty()) Absent else Present(l))),
 				],
 			},
 			children,
@@ -417,7 +418,7 @@ Forms := [].{
 		Primitive.static_box(
 			{
 				layout: { ..base_layout, dir: Column, gap: props.row_gap },
-				extra_attrs: [Engine.attr("spec-kind", "form-grid")],
+				extra_attrs: [Signals.attr("spec-kind", "form-grid")],
 			},
 			$rows,
 		)
@@ -460,7 +461,7 @@ Forms := [].{
 	focus_first_invalid : Signal(ctx, { seq : U64, reference : Str }) -> Elem(ctx)
 	focus_first_invalid = FormsValidation.focus_first_invalid
 
-	## Zero-visual leave guard wiring `Engine.guard_leave` whenever `is_dirty` is true.
+	## Zero-visual leave guard wiring `Signals.guard_leave` whenever `is_dirty` is true.
 	dirty_guard : Signal(ctx, Bool) -> Elem(ctx)
 	dirty_guard = FormsValidation.dirty_guard
 
@@ -602,7 +603,7 @@ Forms := [].{
 	## Synchronous local suggestion source.
 	LocalSource(ctx, k) : FormsChoice.LocalSource(ctx, k)
 
-	## Debounced async suggestion source via `Engine.watch_latest`.
+	## Debounced async suggestion source via `Signals.watch_latest`.
 	AsyncSource(k) : FormsChoice.AsyncSource(k)
 
 	## Local or async lookup source.
@@ -630,7 +631,7 @@ Forms := [].{
 	TagPickerProps(ctx, k) : FormsChoice.TagPickerProps(ctx, k)
 
 	## Fluent 2 `AutoSuggestBox` with local fuzzy/prefix/substring filtering or
-	## debounced async lookup via `Engine.watch_latest`, plus `Up`/`Down`/`Enter`/`Escape`
+	## debounced async lookup via `Signals.watch_latest`, plus `Up`/`Down`/`Enter`/`Escape`
 	## keyboard navigation.
 	auto_suggest_box : AutoSuggestBoxProps(ctx, k) -> Elem(ctx)
 	auto_suggest_box = FormsChoice.auto_suggest_box
@@ -858,7 +859,7 @@ Forms := [].{
 		ticks : TickPlacement ?? NoTicks,
 		tick_frequency : F64 ?? 0.0,
 		show_value_tooltip : Bool ?? Bool.True,
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
 		width : FluentControls.SizeSpec ?? Fill,
 		on_change : HandlerOf(ctx, RangeF64),
 		on_change_committed : [Ignore, Handle(HandlerOf(ctx, RangeF64))] ?? Ignore,
@@ -914,7 +915,7 @@ Forms := [].{
 		Primitive.static_box(
 			{
 				layout: { ..base_layout, dir: Column, gap: 8.0 },
-				extra_attrs: [Engine.attr("spec-kind", "paired-range-slider")],
+				extra_attrs: [Signals.attr("spec-kind", "paired-range-slider")],
 			},
 			[
 				FluentControls.hosted_range_slider_f64(
@@ -938,14 +939,14 @@ Forms := [].{
 						FormsNumber.number_box(
 							min_val,
 							{
-								label: Engine.const("Min"),
+								label: Signals.const("Min"),
 								label_visibility: AccessibleOnly,
 								kind: Float({ max_fraction_digits: props.precision }),
-								min: Engine.const(Number(FloatVal(props.min))),
-								max: Engine.const(Number(FloatVal(props.max))),
+								min: Signals.const(Number(FloatVal(props.min))),
+								max: Signals.const(Number(FloatVal(props.max))),
 								small_change: FloatVal(props.step),
 								format: props.format,
-								locale: Engine.const(props.locale),
+								locale: Signals.const(props.locale),
 								spin_buttons: Hidden,
 								enabled: props.enabled,
 								width: Fill,
@@ -955,14 +956,14 @@ Forms := [].{
 						FormsNumber.number_box(
 							max_val,
 							{
-								label: Engine.const("Max"),
+								label: Signals.const("Max"),
 								label_visibility: AccessibleOnly,
 								kind: Float({ max_fraction_digits: props.precision }),
-								min: Engine.const(Number(FloatVal(props.min))),
-								max: Engine.const(Number(FloatVal(props.max))),
+								min: Signals.const(Number(FloatVal(props.min))),
+								max: Signals.const(Number(FloatVal(props.max))),
 								small_change: FloatVal(props.step),
 								format: props.format,
-								locale: Engine.const(props.locale),
+								locale: Signals.const(props.locale),
 								spin_buttons: Hidden,
 								enabled: props.enabled,
 								width: Fill,
@@ -1011,7 +1012,7 @@ Forms := [].{
 
 	## Document shortcut listener for `Ctrl+Z`, `Ctrl+Y`, and `Ctrl+Shift+Z`.
 	undo_accelerators : UndoAcceleratorsProps(ctx) -> Elem(ctx)
-		where [ctx.outside_rows : () -> Engine.OutsideRows(ctx)]
+		where [ctx.outside_rows : () -> Signals.OutsideRows(ctx)]
 	undo_accelerators = FormsHistory.undo_accelerators
 
 	## Fluent 2 multi-step `Wizard` with a numbered progress header,
@@ -1067,9 +1068,9 @@ expect {
 ## `Forms.field`, `Forms.section`, `Forms.field_group`, `Forms.form_grid`, `Forms.text_field`,
 ## and `Forms.paired_range_slider_f64` mount cleanly with unified 4-tone `Feedback`.
 expect {
-	bytes = Engine.mounts(
-		Engine.program(
-			|| Engine.state(
+	bytes = Program.mounts(
+		Signals.program(
+			|| Signals.state(
 				{
 					name: "Ada",
 					price: FluentControls.RangeF64.{ low: 10.0, high: 50.0 },
@@ -1077,8 +1078,8 @@ expect {
 				},
 				|local| Forms.section(
 					{
-						title: Engine.const("Customer profile"),
-						subtitle: Engine.const("Primary billing contact"),
+						title: Signals.const("Customer profile"),
+						subtitle: Signals.const("Primary billing contact"),
 						collapsible: Bool.True,
 						expanded: local.signal().map(|s| s.expanded),
 						on_toggle: Handle(local.set_value(|s, expanded| { ..s, expanded })),
@@ -1089,18 +1090,18 @@ expect {
 							[
 								Forms.field(
 									{
-										label: Engine.const("Full name"),
+										label: Signals.const("Full name"),
 										label_placement: Left(120),
 										label_align: End,
 										required: Bool.True,
-										description: Engine.const("Appears on invoices"),
-										help: Engine.const("Legal name as registered"),
-										feedback: Engine.const(Success("Verified")),
+										description: Signals.const("Appears on invoices"),
+										help: Signals.const("Legal name as registered"),
+										feedback: Signals.const(Success("Verified")),
 									},
 									Forms.text_field(
 										local.signal().map(|s| s.name),
 										{
-											label: Engine.const("Full name"),
+											label: Signals.const("Full name"),
 											label_visibility: AccessibleOnly,
 											clearable: Bool.True,
 											max_length: MaxChars(80),
@@ -1110,10 +1111,10 @@ expect {
 									),
 								),
 								Forms.field_group(
-									{ label: Engine.const("Budget range") },
+									{ label: Signals.const("Budget range") },
 									[
 										Forms.paired_range_slider_f64({
-											label: Engine.const("Price"),
+											label: Signals.const("Price"),
 											value: local.signal().map(|s| s.price),
 											min: 0.0,
 											max: 100.0,
@@ -1136,21 +1137,21 @@ expect {
 
 ## Standalone `Forms.field` mounts cleanly across `Top`, `Left`, and `AccessibleOnly` placements and densities.
 expect {
-	bytes = Engine.mounts(
-		Engine.program(
+	bytes = Program.mounts(
+		Signals.program(
 			|| Primitive.static_box(
 				{ layout: { dir: Column, gap: 8.0 } },
 				[
 					Forms.field(
-						{ label: Engine.const("Top field"), label_placement: Top, density: Standard },
+						{ label: Signals.const("Top field"), label_placement: Top, density: Standard },
 						Primitive.static_text_literal("Control", {}),
 					),
 					Forms.field(
-						{ label: Engine.const("Left field"), label_placement: Left(100), density: Compact },
+						{ label: Signals.const("Left field"), label_placement: Left(100), density: Compact },
 						Primitive.static_text_literal("Control", {}),
 					),
 					Forms.field(
-						{ label: Engine.const("Hidden label"), label_placement: AccessibleOnly, density: Standard },
+						{ label: Signals.const("Hidden label"), label_placement: AccessibleOnly, density: Standard },
 						Primitive.static_text_literal("Control", {}),
 					),
 				],
