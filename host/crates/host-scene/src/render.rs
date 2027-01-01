@@ -2212,8 +2212,20 @@ fn paint_text_edit(
 
         // Text glyphs
         if !edit.displayed_text().is_empty() {
-            let layout = edit.layout(&mut scene.font_cx, &mut scene.layout_cx);
-            draw_text_layout(ctx, resources, layout, transform, origin, true);
+            if props.spans.is_empty()
+                || edit.is_composing()
+                || edit.input_mode() == crate::types::InputMode::Password
+            {
+                let layout = edit.layout(&mut scene.font_cx, &mut scene.layout_cx);
+                draw_text_layout(ctx, resources, layout, transform, origin, true);
+            } else {
+                let layout = edit.build_highlighted_layout(
+                    &props.spans,
+                    &mut scene.font_cx,
+                    &mut scene.layout_cx,
+                );
+                draw_text_layout(ctx, resources, &layout, transform, origin, true);
+            }
         }
 
         // IME preedit underline
@@ -2555,6 +2567,63 @@ mod tests {
             pixel_at(&stroke_only.pixels, 100, 50, 50),
             [0, 0, 255, 255],
             "overlying world layer k+1 stays visible under hover-stroke-only"
+        );
+    }
+
+    #[test]
+    fn text_edit_spans_render_distinct_colors_and_clamp_utf8_safely() {
+        let mut scene = Scene::new();
+        let font_path = r"C:\Windows\Fonts\consola.ttf";
+        if let Ok(bytes) = std::fs::read(font_path) {
+            scene.register_font_arc(Arc::new(bytes));
+        } else {
+            // Skip pixel check cleanly on hosts without Windows Consolas font.
+            return;
+        }
+        let edit = NodeId(1);
+        scene.create_node(edit, NodeKind::TextEdit);
+        scene.set_attr(edit, "layout-w", "220");
+        scene.set_attr(edit, "layout-h", "48");
+        scene.set_attr(edit, "layout-pad", "4,4");
+        scene.set_attr(edit, "fill", "#000000FF");
+        scene.set_attr(edit, "font-family", "Consolas, monospace");
+        scene.set_attr(edit, "font-size", "20");
+        scene.set_attr(edit, "color", "#FFFFFFFF");
+        scene.set_attr(edit, "edit-multiline", "true");
+        scene.set_attr(edit, "edit-value", "███ ███ é");
+        // Include valid red/green spans plus a mid-UTF-8-codepoint and out-of-bounds span.
+        let text = "███ ███ é";
+        let red_len = "███".len();
+        let green_start = red_len + 1;
+        let green_len = "███".len();
+        let bad_mid_utf8 = 1; // inside first 3-byte '█'
+        let spans_attr = format!(
+            "0,{red_len},#FF0000;{green_start},{green_len},#00FF00;{bad_mid_utf8},2,#0000FF;999,10,#FFFF00"
+        );
+        scene.set_attr(edit, "edit-spans", &spans_attr);
+        // Overwrite with clean non-overlapping spans for exact color check after verifying no panic.
+        scene.set_root(Some(edit));
+        scene.layout(220.0, 48.0, 1.0);
+        let mut renderer = SceneRenderer::new(220, 48);
+        let _ = renderer.render_rgba(&mut scene, 220, 48);
+
+        let clean_spans = format!("0,{red_len},#FF0000;{green_start},{green_len},#00FF00");
+        scene.set_attr(edit, "edit-spans", &clean_spans);
+        let frame = renderer.render_rgba(&mut scene, 220, 48);
+
+        let mut saw_red = false;
+        let mut saw_green = false;
+        for px in frame.pixels.as_chunks::<4>().0 {
+            if px[0] > 180 && px[1] < 60 && px[2] < 60 {
+                saw_red = true;
+            }
+            if px[1] > 180 && px[0] < 60 && px[2] < 60 {
+                saw_green = true;
+            }
+        }
+        assert!(
+            saw_red && saw_green,
+            "expected both red and green highlighted glyph pixels for `{text}` (saw_red={saw_red}, saw_green={saw_green})"
         );
     }
 }

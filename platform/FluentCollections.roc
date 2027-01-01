@@ -647,11 +647,11 @@ FluentCollections := [].{
 				}
 
 				header_h = if (props.columns.is_empty()) 0.0 else header_height
-				scroll_layout = collection_scroll_layout(props.height, props.visible_rows, row_h, header_h)
+				scroll_layout = collection_scroll_layout(props.height, props.visible_rows, row_h, header_h + horizontal_scrollbar_gutter_dip)
 
 				AdvancedPrimitives.virtual_scroll(
 					{
-						axis: Y,
+						axis: Both,
 						scrollbar: Gutter,
 						row_height: Signals.const(row_h),
 						window_start: vp.signal().map(|v| v.window_start()),
@@ -1178,7 +1178,7 @@ FluentCollections := [].{
 				}
 
 				header_h = if (props.columns.is_empty()) 0.0 else header_height
-				scroll_layout = collection_scroll_layout(props.height, props.visible_rows, row_h, header_h)
+				scroll_layout = collection_scroll_layout(props.height, props.visible_rows, row_h, header_h + horizontal_scrollbar_gutter_dip)
 
 				AdvancedPrimitives.virtual_scroll(
 					{
@@ -1551,6 +1551,10 @@ max_u32 = 4294967295
 
 header_height : F32
 header_height = 32.0
+
+## Height (DIPs) reserved for the horizontal scrollbar gutter when `axis: Both, scrollbar: Gutter`.
+horizontal_scrollbar_gutter_dip : F32
+horizontal_scrollbar_gutter_dip = 12.0
 
 row_height_dip : FluentCollections.Density -> F32
 row_height_dip = |density| match density {
@@ -2687,9 +2691,35 @@ expect {
 		),
 	)
 	lv_text = Str.from_utf8_lossy(lv_wire)
+	tg_wire = collections_mount_wire_bytes(
+		|| Signals.state(
+			NoSelection,
+			|sel| FluentCollections.tree_grid(
+				{
+					label: Signals.const("Files tree"),
+					columns: cols,
+					selected: sel.signal(),
+					on_select: sel.set_value(|_, next| next),
+					on_toggle: sel.set_value(|cur, _| cur),
+					height: AutoRows,
+					visible_rows: 4,
+				},
+				Signals.const([
+					{ key: "r0", parent: Root, expanded: Bool.False, cells: [{ text: "orders.csv" }, { text: "Manifest" }, { text: "OK" }] },
+				]),
+			),
+		),
+	)
+	tg_text = Str.from_utf8_lossy(tg_wire)
+	expected_auto_h = collection_scroll_layout(AutoRows, 4, row_height_dip(Standard), header_height + horizontal_scrollbar_gutter_dip)
 	tracks == "minmax(120px,1fr) minmax(48px,max-content) minmax(40px,fit-content(220px))"
 		and column_width_word(FitContent) == "fit-content"
 		and lv_text.contains("layout-grid-sync")
+		and lv_text.contains("scroll-axis")
+		and lv_text.contains("both")
+		and tg_text.contains("scroll-axis")
+		and tg_text.contains("both")
+		and expected_auto_h.h == Px(4.0 * 32.0 + 32.0 + 12.0 + 2.0)
 }
 
 ## Table-level `cell_font` applies uniformly across columns (including packaged fonts), while per-column `font` can override it and headers stay `"caption-strong"`.

@@ -1968,7 +1968,44 @@ TeaUi := [].{
 
 	## Wrapped, selectable multiline edit control.
 	text_area : Str, TextAreaProps(msg) -> View(msg)
-	text_area = |value, props| {
+	text_area = |value, props| tea_text_area_view(value, props, PlainTextArea)
+
+	## Semantic syntax-highlighting token categories for `code_area`.
+	CodeToken : Look.CodeToken
+
+	## UTF-8 byte range inside editor text assigned a semantic [CodeToken].
+	CodeSpan : Look.CodeSpan
+
+	## Configuration for a monospace, syntax-highlighted multiline code editor.
+	CodeAreaProps(msg) := {
+		label : Str,
+		rows : U32 ?? 8,
+		height : ControlHeight ?? AutoRows,
+		enabled : Bool ?? Bool.True,
+		mode : [ReadOnly, Editable(Str -> msg)] ?? ReadOnly,
+		reference : Str ?? "",
+		feedback : Feedback ?? Clear,
+		highlight : Str -> List(CodeSpan) ?? |_| [],
+	}
+
+	## Monospace multiline code editor with theme-aware syntax highlighting.
+	code_area : Str, CodeAreaProps(msg) -> View(msg)
+	code_area = |value, props| tea_text_area_view(
+		value,
+		{
+			label: props.label,
+			rows: props.rows,
+			height: props.height,
+			enabled: props.enabled,
+			mode: props.mode,
+			reference: props.reference,
+			feedback: props.feedback,
+		},
+		CodeAreaEditor(props.highlight),
+	)
+
+	tea_text_area_view : Str, TextAreaProps(msg), [PlainTextArea, CodeAreaEditor(Str -> List(CodeSpan))] -> View(msg)
+	tea_text_area_view = |value, props, style_kind| {
 		read_only = match props.mode {
 			ReadOnly => Bool.True
 			Editable(_) => Bool.False
@@ -2023,6 +2060,16 @@ TeaUi := [].{
 		]
 		if !props.label.is_empty() {
 			$edit_attrs = $edit_attrs.append(attr("a11y-name", props.label)).append(attr("a11y-labelled-by", label_id))
+		}
+		match style_kind {
+			PlainTextArea => {}
+			CodeAreaEditor(highlight) => {
+				$edit_attrs = $edit_attrs.append(attr("font-family", Look.code_font_family))
+				spans = Look.encode_code_spans(value, highlight(value), FluentTokens.default_light)
+				if !spans.is_empty() {
+					$edit_attrs = $edit_attrs.append(attr("edit-spans", spans))
+				}
+			}
 		}
 		if !props.enabled {
 			$edit_attrs = $edit_attrs.append(attr("a11y-disabled", "true"))
@@ -2095,7 +2142,13 @@ TeaUi := [].{
 			$kids = $kids.append(tea_feedback_row(props.feedback, feedback_id))
 		}
 		var $outer_attrs = [
-			attr("spec-kind", "text-area"),
+			attr(
+				"spec-kind",
+				match style_kind {
+					PlainTextArea => "text-area"
+					CodeAreaEditor(_) => "code-area"
+				},
+			),
 			attr("layout-dir", "column"),
 			attr("layout-w", "100%"),
 			attr("editable", Look.bool_word(!read_only)),
@@ -8436,6 +8489,7 @@ expect {
 				TeaUi.expander({ title: "Details", expanded: Bool.True }, TeaUi.text("Inner")),
 				TeaUi.text_field("abc", { label: "Name", feedback: Warning("Check") }),
 				TeaUi.text_area("line", { label: "Notes" }),
+				TeaUi.code_area("let x = 1", { label: "Code", highlight: |_| [{ start: 0, len: 3, token: Keyword }] }),
 				TeaUi.search_box("q", { label: "Find" }),
 				TeaUi.radio_group({ label: "Pick", selected: "a" }, TeaUi.radios([{ key: "a", label: "Alpha" }])),
 				TeaUi.tabs({ label: "Tabs", selected: "t1" }, [TeaUi.tab("t1", "T1")], TeaUi.text("One")),
@@ -8468,6 +8522,9 @@ expect {
 		and tea_wire_contains(controls_bytes, "menu-button")
 		and tea_wire_contains(controls_bytes, "date-picker")
 		and tea_wire_contains(controls_bytes, "time-picker")
+		and tea_wire_contains(controls_bytes, "code-area")
+		and tea_wire_contains(controls_bytes, "Cascadia Mono, Consolas, monospace")
+		and tea_wire_contains(controls_bytes, "edit-spans")
 		and !tea_wire_contains(controls_bytes, "ui-vstack")
 }
 

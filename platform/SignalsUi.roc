@@ -1191,6 +1191,40 @@ SignalsUi := [].{
 		},
 	)
 
+	## Semantic syntax-highlighting token categories for `code_area`.
+	CodeToken : Look.CodeToken
+
+	## UTF-8 byte range inside editor text assigned a semantic [CodeToken].
+	CodeSpan : Look.CodeSpan
+
+	## Configuration for a monospace, syntax-highlighted multiline code editor.
+	CodeAreaProps(ctx) := {
+		label : Signal(ctx, Str),
+		rows : U32 ?? 8,
+		height : ControlHeight ?? AutoRows,
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
+		mode : [ReadOnly, Editable(HandlerOf(ctx, Str))] ?? ReadOnly,
+		reference : Str ?? "",
+		feedback : Signal(ctx, Feedback) ?? Signals.const(Clear),
+		highlight : Str -> List(CodeSpan) ?? |_| [],
+	}
+
+	## Monospace multiline code editor with theme-aware syntax highlighting.
+	code_area : Signal(ctx, Str), CodeAreaProps(ctx) -> Elem(ctx)
+	code_area = |value, props| FluentControls.hosted_code_area(
+		value,
+		{
+			label: props.label,
+			rows: props.rows,
+			height: props.height,
+			enabled: props.enabled,
+			mode: props.mode,
+			reference: props.reference,
+			feedback: props.feedback.map(fluent_feedback),
+			highlight: props.highlight,
+		},
+	)
+
 	## Configuration for a Fluent search input with clear button and submit handler.
 	SearchBoxProps(ctx) := {
 		label : Signal(ctx, Str),
@@ -2926,4 +2960,26 @@ expect {
 		and ui_wire_contains(tid_bytes, "row-stack")
 		and ui_wire_contains(tid_bytes, "card-panel")
 		and ui_wire_contains(tid_bytes, "status-badge")
+}
+
+## `SignalsUi.code_area` emits monospace `font-family` and reactive `edit-spans`; plain `text_area` omits `edit-spans`.
+expect {
+	plain_area = ui_mount_wire_bytes(
+		|| SignalsUi.text_area(Signals.const("let x = 1"), { label: Signals.const("Notes") }),
+	)
+	highlighted_area = ui_mount_wire_bytes(
+		|| SignalsUi.code_area(
+			Signals.const("let x = 1"),
+			{
+				label: Signals.const("Expr"),
+				highlight: |_| [{ start: 0, len: 3, token: Keyword }, { start: 8, len: 1, token: NumberLit }],
+			},
+		),
+	)
+	!ui_wire_contains(plain_area, "edit-spans")
+		and ui_wire_contains(highlighted_area, "code-area")
+		and ui_wire_contains(highlighted_area, "Cascadia Mono, Consolas, monospace")
+		and ui_wire_contains(highlighted_area, "edit-spans")
+		and ui_wire_contains(highlighted_area, "0,3,#")
+		and ui_wire_contains(highlighted_area, "8,1,#")
 }

@@ -18,13 +18,13 @@ pub mod viewport;
 
 pub use attrs::{
     DEFAULT_FONT_FAMILY, DEFAULT_VIRTUAL_OVERSCAN, DragProps, DropProps, GradientKind,
-    GradientSpec, InputProps, LayoutProps, MAX_GRID_TRACKS, MAX_VIRTUAL_COUNT,
-    MAX_VIRTUAL_OVERSCAN, PaintProps, ScrollProps, ShapeProps, TextEditProps, TextProps,
+    GradientSpec, InputProps, LayoutProps, MAX_GRID_TRACKS, MAX_TEXT_SPANS, MAX_VIRTUAL_COUNT,
+    MAX_VIRTUAL_OVERSCAN, PaintProps, ScrollProps, ShapeProps, TextEditProps, TextProps, TextSpan,
     parse_a11y_announce, parse_color, parse_drag_axis, parse_drag_ghost, parse_drop_accepts,
     parse_drop_axis, parse_drop_modes, parse_elevation_border, parse_fill_rule, parse_gradient,
     parse_grid_line, parse_grid_span, parse_grid_tracks, parse_max_length, parse_pick,
     parse_scrollbar_mode, parse_selection_range, parse_shadows, parse_sticky, parse_stroke_cap,
-    parse_stroke_dash, parse_stroke_join, parse_stroke_scaling, parse_transform,
+    parse_stroke_dash, parse_stroke_join, parse_stroke_scaling, parse_text_spans, parse_transform,
     parse_virtual_count, parse_virtual_overscan, parse_virtual_row_height, parse_wheel_policy,
     resolve_font_stack,
 };

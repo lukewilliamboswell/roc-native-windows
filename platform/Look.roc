@@ -3353,6 +3353,64 @@ Look := [].{
 		("a11y-name", p.label),
 		("spec-label", p.label),
 	]
+
+	## Semantic syntax-highlighting token categories for `code_area`.
+	CodeToken : [Plain, Keyword, StringLit, NumberLit, Comment, Punctuation, TypeName, Operator, ErrorToken]
+
+	## UTF-8 byte range inside editor text assigned a semantic [CodeToken].
+	CodeSpan : { start : U64, len : U64, token : CodeToken }
+
+	## Default monospace font stack for `code_area`.
+	code_font_family : Str
+	code_font_family = "Cascadia Mono, Consolas, monospace"
+
+	## Resolve a semantic [CodeToken] to a theme-aware foreground color.
+	code_token_color : CodeToken, Fluent.Tokens -> Fluent.Rgba
+	code_token_color = |token, tokens| match token {
+		Plain => tokens.text_primary
+		Keyword => tokens.accent_text
+		StringLit => tokens.badge.positive.text
+		NumberLit => tokens.badge.warning.text
+		Comment => tokens.text_tertiary
+		Punctuation => tokens.text_secondary
+		TypeName =>
+			if tokens.high_contrast {
+				tokens.link.text
+			} else if tokens.dark {
+				Fluent.rgb(0xC5, 0x86, 0xC0)
+			} else {
+				Fluent.rgb(0x82, 0x3A, 0x9E)
+			}
+		Operator =>
+			if tokens.high_contrast {
+				tokens.text_primary
+			} else if tokens.dark {
+				Fluent.rgb(0xF0, 0x9B, 0x67)
+			} else {
+				Fluent.rgb(0xA6, 0x42, 0x00)
+			}
+		ErrorToken => tokens.badge.critical.text
+	}
+
+	## Encode syntax-highlighting spans into the compact `edit-spans` wire format
+	## (`"start,len,#RRGGBBAA;..."`). Skips `Plain`, zero-length, and out-of-bounds
+	## spans and clamps trailing lengths to `text`'s UTF-8 byte length.
+	encode_code_spans : Str, List(CodeSpan), Fluent.Tokens -> Str
+	encode_code_spans = |text, spans, tokens| {
+		total_bytes = Str.count_utf8_bytes(text)
+		if total_bytes == 0 or spans.is_empty() {
+			return ""
+		}
+		var $parts = List.with_capacity(spans.len())
+		for span in spans {
+			if span.token != Plain and span.len > 0 and span.start < total_bytes {
+				eff_len = span.len.min(total_bytes - span.start)
+				color_hex = Fluent.format_rgba(code_token_color(span.token, tokens))
+				$parts = $parts.append("${span.start.to_str()},${eff_len.to_str()},${color_hex}")
+			}
+		}
+		Str.join_with($parts, ";")
+	}
 }
 
 sanitize_filter_label : Str -> Str
@@ -3875,4 +3933,45 @@ expect {
 		and sl.contains(("fill", "@slider.track"))
 		and lnk.contains(("hover-fill", "@subtle.secondary"))
 		and lnk.contains(("focus-border-color", "@stroke.focus.outer"))
+}
+
+## `encode_code_spans` skips Plain/empty/out-of-bounds spans, clamps length, and resolves theme colors.
+expect {
+	light = Fluent.default_light
+	dark = Fluent.default_dark
+	sample = "let x = 42"
+	spans : List(Look.CodeSpan)
+	spans = [
+		{ start: 0, len: 3, token: Keyword },
+		{ start: 3, len: 1, token: Plain },
+		{ start: 6, len: 0, token: Operator },
+		{ start: 8, len: 99, token: NumberLit },
+		{ start: 50, len: 2, token: ErrorToken },
+	]
+	encoded_light = Look.encode_code_spans(sample, spans, light)
+	encoded_dark = Look.encode_code_spans(sample, spans, dark)
+	kw_l = Fluent.format_rgba(Look.code_token_color(Keyword, light))
+	num_l = Fluent.format_rgba(Look.code_token_color(NumberLit, light))
+	kw_d = Fluent.format_rgba(Look.code_token_color(Keyword, dark))
+	num_d = Fluent.format_rgba(Look.code_token_color(NumberLit, dark))
+	encoded_light == "0,3,${kw_l};8,2,${num_l}"
+		and encoded_dark == "0,3,${kw_d};8,2,${num_d}"
+		and encoded_light != encoded_dark
+		and Look.encode_code_spans("", spans, light) == ""
+		and Look.encode_code_spans(sample, [], light) == ""
+}
+
+## Non-comment syntax-highlighting token colors maintain >= 4.5:1 contrast on both light and dark field surfaces.
+expect {
+	light = Fluent.default_light
+	dark = Fluent.default_dark
+	light_bg = Fluent.blend_over(light.field.focused.fill, light.card)
+	dark_bg = Fluent.blend_over(dark.field.focused.fill, dark.card)
+	checked : List(Look.CodeToken)
+	checked = [Plain, Keyword, StringLit, NumberLit, TypeName, Operator, ErrorToken]
+	checked.all(
+		|tok|
+			Fluent.contrast_on(Look.code_token_color(tok, light), light_bg) >= 4.5
+				and Fluent.contrast_on(Look.code_token_color(tok, dark), dark_bg) >= 4.5,
+	)
 }

@@ -7,12 +7,12 @@ use std::ops::Range;
 use kurbo::Rect;
 use parley::setting::Tag;
 use parley::{
-    Alignment, BoundingBox, FontContext, FontFamily, FontFeature, FontFeatures, Layout,
-    LayoutContext, PlainEditor, StyleProperty,
+    Alignment, AlignmentOptions, BoundingBox, FontContext, FontFamily, FontFeature, FontFeatures,
+    Layout, LayoutContext, PlainEditor, StyleProperty,
 };
 use peniko::Color;
 
-use crate::attrs::{TextEditProps, resolve_font_stack};
+use crate::attrs::{TextEditProps, TextSpan, resolve_font_stack};
 use crate::types::{ColorBrush, InputMode, TextAlign};
 
 const TABULAR_NUMS_FEATURES: [FontFeature; 1] = [FontFeature::new(Tag::new(b"tnum"), 1)];
@@ -1296,6 +1296,50 @@ impl TextEditState {
         layout_cx: &mut LayoutContext<ColorBrush>,
     ) -> &'a Layout<ColorBrush> {
         self.editor.layout(font_cx, layout_cx)
+    }
+
+    /// Build a syntax-highlighted `parley::Layout` matching the editor's font,
+    /// size, alignment, tabular numerals, scale, and line-breaking width, with
+    /// per-range foreground colors from `spans`.
+    ///
+    /// Out-of-bounds or mid-UTF-8-codepoint byte offsets are clamped or skipped
+    /// safely so transient mismatches between text and spans never panic.
+    pub fn build_highlighted_layout(
+        &self,
+        spans: &[TextSpan],
+        font_cx: &mut FontContext,
+        layout_cx: &mut LayoutContext<ColorBrush>,
+    ) -> Layout<ColorBrush> {
+        let text = self.displayed_text();
+        let stack = resolve_font_stack(&self.font_family, self.font_size);
+        let mut builder = layout_cx.ranged_builder(font_cx, text, self.scale, true);
+        builder.push_default(StyleProperty::FontFamily(FontFamily::from(stack.as_str())));
+        builder.push_default(StyleProperty::FontSize(self.font_size.max(1.0)));
+        builder.push_default(StyleProperty::Brush(ColorBrush(self.color)));
+        if self.tabular {
+            builder.push_default(StyleProperty::FontFeatures(FontFeatures::List(
+                Cow::Borrowed(&TABULAR_NUMS_FEATURES),
+            )));
+        }
+        let len = text.len();
+        for span in spans {
+            if span.start >= len || span.len == 0 {
+                continue;
+            }
+            let raw_end = span.start.saturating_add(span.len).min(len);
+            let start = clamp_char_boundary(text, span.start);
+            let end = clamp_char_boundary(text, raw_end);
+            if end > start {
+                builder.push(StyleProperty::Brush(ColorBrush(span.color)), start..end);
+            }
+        }
+        let mut layout = builder.build(text);
+        layout.set_alignment(
+            text_align_to_parley(self.align),
+            AlignmentOptions::default(),
+        );
+        layout.break_all_lines(self.width);
+        layout
     }
 
     /// Return the current UTF-8 byte range of the active selection in `displayed_text()`.

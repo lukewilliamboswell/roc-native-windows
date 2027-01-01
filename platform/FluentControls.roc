@@ -3,6 +3,7 @@ import FluentLayout
 import FluentTokens
 import Geometry
 import IconInternal
+import Look
 import Primitive
 import Program
 import Signals exposing [Attr, Elem, Handler, HandlerOf, Signal]
@@ -87,6 +88,12 @@ FluentControls := [].{
 
 	## Editability mode for `FluentControls.text_area`.
 	TextAreaMode(ctx) : [ReadOnly, Editable(HandlerOf(ctx, Str))]
+
+	## Semantic syntax-highlighting token categories for `code_area`.
+	CodeToken : Look.CodeToken
+
+	## UTF-8 byte range inside editor text assigned a semantic [CodeToken].
+	CodeSpan : Look.CodeSpan
 
 	## Accessibility description for `FluentControls.icon`.
 	IconDescription(ctx) : [Decorative, Described({ label : Signal(ctx, Str), details : Signal(ctx, Str) })]
@@ -356,6 +363,18 @@ FluentControls := [].{
 		reference : Str ?? "",
 		feedback : Signal(ctx, Feedback) ?? Signals.const(Clear),
 		on_system_facts : [NoHandler, Handle(Handler(ctx))] ?? NoHandler,
+	}
+
+	## Props for `FluentControls.hosted_code_area`.
+	CodeAreaProps(ctx) := {
+		label : Signal(ctx, Str),
+		rows : U32 ?? 8,
+		height : ControlHeight ?? AutoRows,
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
+		mode : TextAreaMode(ctx) ?? ReadOnly,
+		reference : Str ?? "",
+		feedback : Signal(ctx, Feedback) ?? Signals.const(Clear),
+		highlight : Str -> List(CodeSpan) ?? |_| [],
 	}
 
 	## Props for `FluentControls.icon`.
@@ -3672,9 +3691,58 @@ FluentControls := [].{
 					Signals.attr_presence("a11y-invalid", true_presence(is_invalid)),
 				],
 			},
-			[hosted_text_area_body(value, props)],
+			[hosted_text_area_body(value, props, PlainTextArea)],
 		)
 	}
+
+	## Self-hosted Fluent 2 monospace code editor with reactive theme-aware syntax
+	## highlighting via `edit-spans` (resolved against live `FluentTokens.Tokens`).
+	hosted_code_area : Signal(ctx, Str), CodeAreaProps(ctx) -> Elem(ctx)
+	hosted_code_area = |value, props| with_tokens(
+		|tokens, facts_attr| {
+			value_l = value.lift()
+			lifted_props : TextAreaProps(_)
+			lifted_props = {
+				label: props.label.lift(),
+				rows: props.rows,
+				height: props.height,
+				enabled: props.enabled.lift(),
+				mode: match props.mode {
+					ReadOnly => ReadOnly
+					Editable(h) => Editable(h.lift())
+				},
+				reference: props.reference,
+				feedback: props.feedback.lift(),
+			}
+			editable = match lifted_props.mode {
+				ReadOnly => Bool.False
+				Editable(_) => Bool.True
+			}
+			outer_layout = match lifted_props.height {
+				Fill => Primitive.Layout.{ dir: Column, w: Pct(100.0), h: Pct(100.0), grow: 1.0, min_h: Px(60.0) }
+				AutoRows | Fixed(_) => Primitive.Layout.{ dir: Column, w: Pct(100.0) }
+			}
+			is_invalid = lifted_props.feedback.map(|fb| FluentControls.is_feedback_invalid(fb))
+			Primitive.static_box(
+				{
+					reference: lifted_props.reference,
+					layout: outer_layout,
+					a11y: { read_only: !editable },
+					extra_attrs: [
+						facts_attr,
+						Signals.attr("spec-kind", "code-area"),
+						Signals.attr("editable", bool_word(editable)),
+						Signals.attr("height", FluentControls.control_height_word(lifted_props.height)),
+						Signals.attr("rows", lifted_props.rows.to_str()),
+						Signals.attr_presence("a11y-name", optional_str_sig(lifted_props.label)),
+						Signals.attr_presence("a11y-disabled", disabled_presence(lifted_props.enabled)),
+						Signals.attr_presence("a11y-invalid", true_presence(is_invalid)),
+					],
+				},
+				[hosted_text_area_body(value_l, lifted_props, CodeAreaEditor({ highlight: props.highlight, tokens }))],
+			)
+		},
+	)
 
 	## Pure-Roc Fluent 2 standalone Segoe Fluent Icons vector glyph colored by semantic tone.
 	icon : IconProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
@@ -9608,8 +9676,8 @@ hosted_text_field_body = |value, props| Signals.state(
 	},
 )
 
-hosted_text_area_body : Signal(ctx, Str), FluentControls.TextAreaProps(ctx) -> Elem(ctx)
-hosted_text_area_body = |value, props| Signals.state(
+hosted_text_area_body : Signal(ctx, Str), FluentControls.TextAreaProps(ctx), [PlainTextArea, CodeAreaEditor({ highlight : Str -> List(Look.CodeSpan), tokens : Signal(ctx, FluentTokens.Tokens) })] -> Elem(ctx)
+hosted_text_area_body = |value, props, style_kind| Signals.state(
 	Bool.False,
 	|focused| {
 		value_l = value.lift()
@@ -9776,7 +9844,26 @@ hosted_text_area_body = |value, props| Signals.state(
 						Signals.attr_presence("a11y-invalid", true_presence(is_invalid)),
 						Signals.attr_presence("a11y-labelled-by", labelled_by),
 						Signals.attr_presence("a11y-described-by", described_by),
-					],
+					].concat(
+						match style_kind {
+							PlainTextArea => []
+							CodeAreaEditor({ highlight, tokens }) => {
+								tokens_l = tokens.lift()
+								[
+									Signals.attr("font-family", Look.code_font_family),
+									Signals.attr_presence(
+										"edit-spans",
+										{ text: value_l, tok: tokens_l }.Signals.Signal.map(
+											|{ text, tok }| {
+												encoded = Look.encode_code_spans(text, highlight(text), tok)
+												if (encoded.is_empty()) Absent else Present(encoded)
+											},
+										),
+									),
+								]
+							}
+						},
+					),
 				}),
 				Primitive.static_box(
 					{

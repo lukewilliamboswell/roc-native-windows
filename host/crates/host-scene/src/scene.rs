@@ -24,9 +24,9 @@ use crate::attrs::{
     parse_grid_tracks, parse_image_fit, parse_inset, parse_justify, parse_length_pct_auto,
     parse_max_length, parse_pick, parse_scrollbar_mode, parse_selection_range, parse_shadows,
     parse_shape_bars, parse_signed_edges, parse_state_inherit, parse_sticky, parse_stroke_cap,
-    parse_stroke_dash, parse_stroke_join, parse_stroke_scaling, parse_transform, parse_transitions,
-    parse_virtual_count, parse_virtual_overscan, parse_virtual_row_height, parse_wheel_policy,
-    resolve_font_stack,
+    parse_stroke_dash, parse_stroke_join, parse_stroke_scaling, parse_text_spans, parse_transform,
+    parse_transitions, parse_virtual_count, parse_virtual_overscan, parse_virtual_row_height,
+    parse_wheel_policy, resolve_font_stack,
 };
 use crate::buffer::{BufferErrorCode, PreparedBuffer};
 use crate::canvas::{
@@ -2895,6 +2895,13 @@ impl Scene {
             "caret-color" | "text-edit-caret" => {
                 if let Some(c) = parse_color(value) {
                     node.text_edit_props.caret_color = c;
+                    visual_changed = true;
+                }
+            }
+            "edit-spans" => {
+                let spans = parse_text_spans(value);
+                if node.text_edit_props.spans != spans {
+                    node.text_edit_props.spans = spans;
                     visual_changed = true;
                 }
             }
@@ -8402,8 +8409,15 @@ fn measure_subtree_max_content_width(
 }
 
 /// Resolve synchronized pixel track widths from column kinds, watermarks, and
-/// available inner width `avail_w`.
-fn distribute_synced_columns(kinds: &[SyncColTrack], watermarks: &[f32], avail_w: f32) -> Vec<f32> {
+/// available inner width `avail_w`. When `scrolls_x` is `true`, `FitContent`
+/// columns keep their measured width (clamped by `max_px`) so the container
+/// scrolls horizontally instead of truncating them to fit `avail_w`.
+fn distribute_synced_columns(
+    kinds: &[SyncColTrack],
+    watermarks: &[f32],
+    avail_w: f32,
+    scrolls_x: bool,
+) -> Vec<f32> {
     let n = kinds.len();
     let mut widths = vec![0.0f32; n];
     let mut sum_fixed_and_fit = 0.0f32;
@@ -8475,9 +8489,9 @@ fn distribute_synced_columns(kinds: &[SyncColTrack], watermarks: &[f32], avail_w
                 }
             }
         }
-    } else {
-        // Narrow container: lock flex columns at `min_px` and shrink only the
-        // slack above `min_px` on `FitContent` columns proportionally.
+    } else if !scrolls_x {
+        // Narrow non-scrolling container: lock flex columns at `min_px` and
+        // shrink only the slack above `min_px` on `FitContent` columns proportionally.
         let excess = (sum_fixed_and_fit + sum_flex_min) - avail_w;
         let shrinkable: f32 = kinds
             .iter()
@@ -8606,7 +8620,7 @@ fn resolve_synced_grid_columns(
             }
         }
 
-        let resolved = distribute_synced_columns(&kinds, &state.watermarks, avail_w);
+        let resolved = distribute_synced_columns(&kinds, &state.watermarks, avail_w, scrolls_x);
         let locked_tracks: Vec<taffy::style::GridTemplateComponent<String>> = resolved
             .iter()
             .map(|&w| taffy::style_helpers::length(w))
@@ -10171,7 +10185,7 @@ mod state_paint_tests {
             let mut expected = [100.0, 90.0, 90.0, 90.0];
             expected[wide] = 180.0;
             assert_eq!(
-                distribute_synced_columns(&tracks, &[100.0], 460.0),
+                distribute_synced_columns(&tracks, &[100.0], 460.0, false),
                 expected
             );
         }
@@ -10590,5 +10604,152 @@ mod state_paint_tests {
             dot_rect.center().y,
             thumb_rect.center().y
         );
+    }
+
+    #[test]
+    fn list_view_dual_axis_scroll_wide_narrow_and_fit_content() {
+        let build_list_scene =
+            |tracks: &str, total_min_w: f64, viewport_w: f64, col1_text: &str| {
+                let mut scene = Scene::new();
+                let vp = NodeId(1);
+                let header = NodeId(2);
+                let h0 = NodeId(3);
+                let h0_t = NodeId(4);
+                let h1 = NodeId(5);
+                let h1_t = NodeId(6);
+                let wrap = NodeId(10);
+                let row = NodeId(11);
+                let r0 = NodeId(12);
+                let r0_t = NodeId(13);
+                let r1 = NodeId(14);
+                let r1_t = NodeId(15);
+
+                scene.create_node(vp, NodeKind::Scroll);
+                scene.set_attr(vp, "scroll-axis", "both");
+                scene.set_attr(vp, "scrollbar-mode", "gutter");
+                scene.set_attr(vp, "layout-grid-sync", "true");
+                scene.set_attr(vp, "layout-dir", "column");
+                scene.set_attr(vp, "layout-w", &viewport_w.to_string());
+                scene.set_attr(vp, "layout-h", "140");
+
+                for grid_row in [header, row] {
+                    scene.create_node(grid_row, NodeKind::Box);
+                    scene.set_attr(grid_row, "layout-display", "grid");
+                    scene.set_attr(grid_row, "layout-grid-tracks", tracks);
+                    scene.set_attr(grid_row, "layout-w", "100%");
+                    scene.set_attr(grid_row, "layout-min-w", &total_min_w.to_string());
+                    scene.set_attr(grid_row, "layout-h", "32");
+                }
+
+                scene.create_node(wrap, NodeKind::Box);
+                scene.set_attr(wrap, "layout-dir", "column");
+                scene.set_attr(wrap, "layout-w", "100%");
+                scene.set_attr(wrap, "layout-min-w", &total_min_w.to_string());
+                scene.set_attr(wrap, "layout-h", "32");
+
+                for (cell, text_id, label) in [
+                    (h0, h0_t, "Name"),
+                    (h1, h1_t, "Notes"),
+                    (r0, r0_t, "Row 1"),
+                    (r1, r1_t, col1_text),
+                ] {
+                    scene.create_node(cell, NodeKind::Box);
+                    scene.set_attr(cell, "layout-dir", "row");
+                    scene.set_attr(cell, "layout-min-w", "0");
+                    scene.create_node(text_id, NodeKind::Text);
+                    scene.set_attr(text_id, "font-size", "14");
+                    scene.set_text(text_id, label);
+                    scene.set_children(cell, &[text_id]);
+                }
+
+                scene.set_children(header, &[h0, h1]);
+                scene.set_children(row, &[r0, r1]);
+                scene.set_children(wrap, &[row]);
+                scene.set_children(vp, &[header, wrap]);
+                scene.set_root(Some(vp));
+                scene.layout(viewport_w as f32, 140.0, 1.0);
+                (scene, vp, h1, r1)
+            };
+
+        // 1. Wide viewport: columns fit inside viewport -> no horizontal scrollbar.
+        let (wide, vp_w, _, _) = build_list_scene("minmax(100px,1fr) 120px", 220.0, 400.0, "Short");
+        let (max_x_wide, _) = Scene::scroll_max_offsets(wide.node(vp_w).unwrap());
+        assert!(
+            max_x_wide <= 0.5,
+            "expected no horizontal overflow when columns fit, got max_x={max_x_wide}"
+        );
+        assert!(
+            Scene::scrollbar_geom(wide.node(vp_w).unwrap(), ScrollbarAxis::Horizontal).is_none(),
+            "wide viewport must not emit a horizontal scrollbar"
+        );
+
+        // 2. Narrow viewport: total_min_w > viewport_w -> scrolls header and row in lockstep.
+        let (mut narrow, vp_n, h1_n, r1_n) =
+            build_list_scene("220px 260px", 480.0, 300.0, "Detail");
+        let (max_x_narrow, _) = Scene::scroll_max_offsets(narrow.node(vp_n).unwrap());
+        assert!(
+            max_x_narrow > 180.0,
+            "expected horizontal overflow when total_min_w > viewport_w, got max_x={max_x_narrow}"
+        );
+        assert!(
+            Scene::scrollbar_geom(narrow.node(vp_n).unwrap(), ScrollbarAxis::Horizontal).is_some(),
+            "narrow viewport must emit a horizontal scrollbar"
+        );
+        let h1_before = narrow.node(h1_n).unwrap().abs_rect.x0;
+        let r1_before = narrow.node(r1_n).unwrap().abs_rect.x0;
+        assert!((h1_before - r1_before).abs() < 0.01);
+        narrow.scroll_to(vp_n, 120.0, 0.0);
+        assert!((narrow.node(vp_n).unwrap().scroll_x - 120.0).abs() < 0.01);
+        let h1_after = narrow.node(h1_n).unwrap().abs_rect.x0;
+        let r1_after = narrow.node(r1_n).unwrap().abs_rect.x0;
+        assert!(
+            (h1_after - (h1_before - 120.0)).abs() < 0.01
+                && (r1_after - (r1_before - 120.0)).abs() < 0.01,
+            "header and row cell must scroll in lockstep: h1={h1_before}->{h1_after}, r1={r1_before}->{r1_after}"
+        );
+
+        // 3. FitContent/MaxContent column wider than viewport (with row wrapper like list_view).
+        let (mut fit, vp_f, h1_f, r1_f) = build_list_scene(
+            "minmax(120px,1fr) minmax(60px,max-content)",
+            180.0,
+            300.0,
+            "A very long single-line note that pushes max-content wider than the viewport width",
+        );
+        let (max_x_fit, _) = Scene::scroll_max_offsets(fit.node(vp_f).unwrap());
+        assert!(
+            max_x_fit > 0.5,
+            "FitContent content exceeding viewport must overflow horizontally, got max_x={max_x_fit}"
+        );
+        let hf_before = fit.node(h1_f).unwrap().abs_rect.x0;
+        let rf_before = fit.node(r1_f).unwrap().abs_rect.x0;
+        assert!((hf_before - rf_before).abs() < 0.01);
+        fit.scroll_to(vp_f, max_x_fit, 0.0);
+        assert!(
+            (fit.node(h1_f).unwrap().abs_rect.x0 - fit.node(r1_f).unwrap().abs_rect.x0).abs()
+                < 0.01
+        );
+    }
+
+    #[test]
+    fn edit_spans_attr_parses_skips_malformed_and_clears() {
+        let mut scene = Scene::new();
+        let edit = NodeId(1);
+        scene.create_node(edit, NodeKind::TextEdit);
+        scene.set_attr(
+            edit,
+            "edit-spans",
+            "0,3,#FF0000;bad;4,0,#00FF00;5,2,#0000FF80;9,2,#ZZZZZZ;1,2,3,4;",
+        );
+        let spans = &scene.node(edit).unwrap().text_edit_props.spans;
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].start, 0);
+        assert_eq!(spans[0].len, 3);
+        assert_eq!(spans[0].color, Color::from_rgba8(0xFF, 0x00, 0x00, 0xFF));
+        assert_eq!(spans[1].start, 5);
+        assert_eq!(spans[1].len, 2);
+        assert_eq!(spans[1].color, Color::from_rgba8(0x00, 0x00, 0xFF, 0x80));
+
+        scene.set_attr(edit, "edit-spans", "");
+        assert!(scene.node(edit).unwrap().text_edit_props.spans.is_empty());
     }
 }
