@@ -24,7 +24,7 @@ use crate::scene::{
     SceneImage, SceneNode, ScrollbarAxis, build_parley_text_layout,
 };
 use crate::text_edit::{text_edit_gutter_rows, text_edit_gutter_width};
-use crate::transition::TransitionProp;
+use crate::transition::{Easing, TransitionProp};
 use crate::types::{
     ColorBrush, DragAxis, DragGhost, DropPlacement, EdgeWidths, ElevationAnchor, ElevationBorder,
     ElevationMapping, FillRule, ImageFit, NodeId, NodeKind, ScrollbarMode, ShadowLayer, ShapeKind,
@@ -1748,8 +1748,14 @@ fn paint_node_self(
         // Layers are painted by their canvas, inside its clip.
         NodeKind::Layer => {}
         NodeKind::Box | NodeKind::Scroll | NodeKind::Canvas => {
+            let now_ms = scene.now_ms();
+            let reduced_motion = scene.reduced_motion();
             if let Some(node) = scene.nodes.get(&node_id) {
-                paint_box_chrome(ctx, node, transform);
+                if node.paint_props.progress_sweep {
+                    paint_progress_sweep(ctx, node, transform, now_ms, reduced_motion);
+                } else {
+                    paint_box_chrome(ctx, node, transform);
+                }
             }
         }
         NodeKind::Shape => {
@@ -1842,6 +1848,89 @@ fn paint_node_self(
 
 fn paint_box_chrome(ctx: &mut RenderContext, node: &SceneNode, transform: Affine) {
     paint_box_background(ctx, node, transform);
+    paint_box_border(ctx, node, transform);
+}
+
+const PROGRESS_SWEEP_PERIOD_MS: u64 = 2000;
+
+/// Compute the clipped horizontal pill rectangles for an indeterminate Fluent 2
+/// progress sweep inside `rect` at `elapsed_ms` after sweep start.
+///
+/// Under `reduced_motion`, returns a single calm centered pill spanning
+/// `0.25..0.75` of the track width.
+#[must_use]
+fn progress_sweep_pills(rect: Rect, elapsed_ms: u64, reduced_motion: bool) -> [Option<Rect>; 2] {
+    let w = rect.width();
+    let h = rect.height();
+    if w <= 0.0 || h <= 0.0 {
+        return [None, None];
+    }
+    let clip_pill = |x0: f64, pw: f64| -> Option<Rect> {
+        let cx0 = (rect.x0 + x0).max(rect.x0);
+        let cx1 = (rect.x0 + x0 + pw).min(rect.x1);
+        (cx1 > cx0).then_some(Rect::new(cx0, rect.y0, cx1, rect.y1))
+    };
+    if reduced_motion {
+        return [clip_pill(0.25 * w, 0.50 * w), None];
+    }
+    let period = PROGRESS_SWEEP_PERIOD_MS as f64;
+    let p = ((elapsed_ms % PROGRESS_SWEEP_PERIOD_MS) as f64) / period;
+
+    // Long pulse: p in [0.0, 0.72], width tapering smoothly in 0.28..=0.44 * w.
+    let long = (p <= 0.72)
+        .then(|| {
+            let u = (p / 0.72).clamp(0.0, 1.0);
+            let eased = f64::from(Easing::EaseInOut.sample(u as f32));
+            let pw = w * (0.28 + 0.16 * (std::f64::consts::PI * u).sin());
+            let x0 = (-0.40 + 1.40 * eased) * w;
+            clip_pill(x0, pw)
+        })
+        .flatten();
+
+    // Short pulse: p in [0.36, 1.00], constant width 0.22 * w.
+    let short = (p >= 0.36)
+        .then(|| {
+            let u = ((p - 0.36) / 0.64).clamp(0.0, 1.0);
+            let eased = f64::from(Easing::EaseInOut.sample(u as f32));
+            let pw = 0.22 * w;
+            let x0 = (-0.26 + 1.26 * eased) * w;
+            clip_pill(x0, pw)
+        })
+        .flatten();
+
+    [long, short]
+}
+
+fn paint_progress_sweep(
+    ctx: &mut RenderContext,
+    node: &SceneNode,
+    transform: Affine,
+    now_ms: u64,
+    reduced_motion: bool,
+) {
+    let rect = node.abs_rect;
+    for layer in &node.paint_props.shadows {
+        paint_shadow(ctx, rect, node.effective_radius(), *layer, transform);
+    }
+    let Some(fill) = fill_paint(node, rect) else {
+        return;
+    };
+    let elapsed_ms = now_ms.saturating_sub(node.progress_sweep_start_ms.unwrap_or(0));
+    let base_r = (rect.height() * 0.5) as f32;
+    ctx.set_transform(transform);
+    ctx.set_paint(fill);
+    for pill in progress_sweep_pills(rect, elapsed_ms, reduced_motion)
+        .into_iter()
+        .flatten()
+    {
+        let pill_r = base_r.min((pill.width() * 0.5) as f32);
+        if pill_r <= 0.0 {
+            ctx.fill_rect(&pill);
+        } else {
+            let path = rounded_rect_path(pill, pill_r);
+            ctx.fill_path(&path);
+        }
+    }
     paint_box_border(ctx, node, transform);
 }
 
@@ -2810,5 +2899,194 @@ mod tests {
             saw_gutter_glyph && saw_divider,
             "expected muted gutter glyph and divider pixels (saw_gutter_glyph={saw_gutter_glyph}, saw_divider={saw_divider}, gutter_w={gutter_w})"
         );
+    }
+
+    fn sweep_lit_span(frame: &RenderedFrame, row_y: u32) -> Option<(u32, u32)> {
+        let mut first = None;
+        let mut last = None;
+        for x in 0..frame.width {
+            let idx = ((row_y * frame.width + x) * 4) as usize;
+            let [r, _, b, a] = [
+                frame.pixels[idx],
+                frame.pixels[idx + 1],
+                frame.pixels[idx + 2],
+                frame.pixels[idx + 3],
+            ];
+            if a > 20 && b > r.saturating_add(40) {
+                first.get_or_insert(x);
+                last = Some(x);
+            }
+        }
+        first.zip(last)
+    }
+
+    fn lit_columns(frame: &RenderedFrame, row_y: u32) -> Vec<u32> {
+        (0..frame.width)
+            .filter(|&x| {
+                let idx = ((row_y * frame.width + x) * 4) as usize;
+                let [r, _, b, a] = [
+                    frame.pixels[idx],
+                    frame.pixels[idx + 1],
+                    frame.pixels[idx + 2],
+                    frame.pixels[idx + 3],
+                ];
+                a > 20 && b > r.saturating_add(40)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn progress_sweep_attr_drives_animation_lifecycle_and_reduced_motion() {
+        let mut scene = Scene::new();
+        let root = NodeId(1);
+        let bar = NodeId(2);
+        scene.create_node(root, NodeKind::Box);
+        scene.set_root(Some(root));
+        scene.set_attr(root, "layout-w", "240");
+        scene.set_attr(root, "layout-h", "16");
+
+        scene.create_node(bar, NodeKind::Box);
+        scene.set_children(root, &[bar]);
+        scene.set_attr(bar, "layout-w", "200");
+        scene.set_attr(bar, "layout-h", "4");
+        scene.set_attr(bar, "fill", "#0078D4FF");
+        scene.set_attr(bar, "progress-sweep", "indeterminate");
+        scene.layout(240.0, 16.0, 1.0);
+
+        assert!(scene.node(bar).unwrap().paint_props.progress_sweep);
+        assert!(scene.has_active_transitions());
+
+        // Reduced motion disables the active animation loop and marks damage.
+        scene.clear_damage();
+        scene.set_reduced_motion(true);
+        assert!(!scene.has_active_transitions());
+        assert!(scene.damage().is_dirty());
+        assert!(!scene.step_transitions(500));
+
+        // Re-enabling motion resumes the loop; clearing the attribute stops it.
+        scene.set_reduced_motion(false);
+        assert!(scene.has_active_transitions());
+        scene.set_attr(bar, "progress-sweep", "false");
+        assert!(!scene.node(bar).unwrap().paint_props.progress_sweep);
+        assert!(scene.node(bar).unwrap().progress_sweep_start_ms.is_none());
+        assert!(!scene.has_active_transitions());
+
+        // Setting `"true"` activates it again; removing the node stops it cleanly.
+        scene.set_attr(bar, "progress-sweep", "true");
+        assert!(scene.has_active_transitions());
+        scene.remove_node(bar);
+        assert!(!scene.has_active_transitions());
+    }
+
+    #[test]
+    fn progress_sweep_advances_pixels_and_marks_damage() {
+        let mut scene = Scene::new();
+        scene.set_now_ms(100);
+        let root = NodeId(1);
+        let bar = NodeId(2);
+        scene.create_node(root, NodeKind::Box);
+        scene.set_root(Some(root));
+        scene.set_attr(root, "layout-w", "240");
+        scene.set_attr(root, "layout-h", "20");
+
+        scene.create_node(bar, NodeKind::Box);
+        scene.set_children(root, &[bar]);
+        scene.set_attr(bar, "layout-w", "200");
+        scene.set_attr(bar, "layout-h", "4");
+        scene.set_attr(bar, "radius", "2");
+        scene.set_attr(bar, "fill", "#0078D4FF");
+        scene.set_attr(bar, "progress-sweep", "indeterminate");
+        scene.layout(240.0, 20.0, 1.0);
+
+        let mut renderer = SceneRenderer::new(240, 20);
+        let f0 = renderer.render_rgba(&mut scene, 240, 20);
+
+        scene.clear_damage();
+        assert!(scene.step_transitions(600)); // elapsed = 500ms
+        assert!(scene.damage().is_dirty());
+        let f500 = renderer.render_rgba(&mut scene, 240, 20);
+
+        scene.clear_damage();
+        assert!(scene.step_transitions(1200)); // elapsed = 1100ms
+        assert!(scene.damage().is_dirty());
+        let f1100 = renderer.render_rgba(&mut scene, 240, 20);
+
+        let c0 = lit_columns(&f0, 2);
+        let c500 = lit_columns(&f500, 2);
+        let c1100 = lit_columns(&f1100, 2);
+
+        assert_ne!(c0, c500, "0ms and 500ms must render different sweep frames");
+        assert_ne!(
+            c500, c1100,
+            "500ms and 1100ms must render different sweep frames"
+        );
+        assert!(
+            !c500.is_empty() && !c1100.is_empty(),
+            "expected visible accent pixels at 500ms and 1100ms"
+        );
+        assert!(
+            c1100.iter().copied().max().unwrap() > c500.iter().copied().max().unwrap(),
+            "sweep should advance rightward across the track"
+        );
+
+        // Reduced motion renders a calm single centered pill (0.25..0.75 of 200px).
+        scene.set_reduced_motion(true);
+        let f_rm = renderer.render_rgba(&mut scene, 240, 20);
+        let (x0, x1) = sweep_lit_span(&f_rm, 2).expect("centered pill visible under reduced motion");
+        assert!((48..=52).contains(&x0), "expected left edge ~50, got {x0}");
+        assert!(
+            (147..=151).contains(&x1),
+            "expected right edge ~150, got {x1}"
+        );
+    }
+
+    #[test]
+    fn progress_sweep_scales_cleanly_at_narrow_and_wide_widths() {
+        for track_w in [200u16, 1200u16] {
+            let pad = 20u16;
+            let total_w = track_w + pad * 2;
+            let mut scene = Scene::new();
+            let root = NodeId(1);
+            let track = NodeId(2);
+            let bar = NodeId(3);
+            scene.create_node(root, NodeKind::Box);
+            scene.set_root(Some(root));
+            scene.set_attr(root, "layout-dir", "row");
+            scene.set_attr(root, "layout-pad", &format!("4,{pad},4,{pad}"));
+            scene.set_attr(root, "layout-w", &total_w.to_string());
+            scene.set_attr(root, "layout-h", "12");
+
+            scene.create_node(track, NodeKind::Box);
+            scene.set_children(root, &[track]);
+            scene.set_attr(track, "layout-w", &track_w.to_string());
+            scene.set_attr(track, "layout-h", "4");
+            scene.set_attr(track, "radius", "2");
+            scene.set_attr(track, "clip", "true");
+
+            scene.create_node(bar, NodeKind::Box);
+            scene.set_children(track, &[bar]);
+            scene.set_attr(bar, "layout-w", "100%");
+            scene.set_attr(bar, "layout-h", "100%");
+            scene.set_attr(bar, "fill", "#0078D4FF");
+            scene.set_attr(bar, "progress-sweep", "indeterminate");
+            scene.layout(f32::from(total_w), 12.0, 1.0);
+
+            let mut renderer = SceneRenderer::new(total_w, 12);
+            for t in [350u64, 500, 900, 1100, 1600] {
+                assert!(scene.step_transitions(t));
+                let frame = renderer.render_rgba(&mut scene, total_w, 12);
+                let cols = lit_columns(&frame, 6);
+                assert!(
+                    !cols.is_empty(),
+                    "expected visible sweep at width={track_w} t={t}ms"
+                );
+                let min_x = u32::from(pad);
+                let max_x = u32::from(pad + track_w);
+                assert!(
+                    cols.iter().all(|&x| x >= min_x && x < max_x),
+                    "sweep painted outside track [{min_x}, {max_x}) at width={track_w} t={t}ms"
+                );
+            }
+        }
     }
 }

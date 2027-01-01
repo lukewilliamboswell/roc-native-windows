@@ -298,6 +298,8 @@ pub struct SceneNode {
     pub is_focused: bool,
     /// Whether an ancestor's disabled state is inherited by this node.
     pub is_disabled_inherited: bool,
+    /// Start timestamp in milliseconds for the host-side indeterminate progress sweep.
+    pub progress_sweep_start_ms: Option<u64>,
     /// Whether this node carries `spec-kind="radio-group"` for roving tabindex.
     pub is_radio_group: bool,
 }
@@ -362,6 +364,7 @@ impl SceneNode {
             is_pressed: false,
             is_focused: false,
             is_disabled_inherited: false,
+            progress_sweep_start_ms: None,
             is_radio_group: false,
         }
     }
@@ -1258,6 +1261,7 @@ impl Scene {
             || matches!(self.drag_state, DragState::Dragging { .. })
             || self.nodes.values().any(|n| {
                 n.transitions.has_active()
+                    || (!self.reduced_motion && n.paint_props.progress_sweep)
                     || n.viewport.as_ref().is_some_and(|v| v.needs_step())
                     || n.selection_gesture.as_ref().is_some_and(|g| match g {
                         SelectionGesture::Brush(b) => b.pending_update,
@@ -2366,6 +2370,14 @@ impl Scene {
                 {
                     node.paint_props.clip = clip;
                     layout_changed = true;
+                    visual_changed = true;
+                }
+            }
+            "progress-sweep" => {
+                let active = matches!(value.trim(), "indeterminate" | "true");
+                if node.paint_props.progress_sweep != active {
+                    node.paint_props.progress_sweep = active;
+                    node.progress_sweep_start_ms = active.then_some(now_ms);
                     visual_changed = true;
                 }
             }
@@ -5951,6 +5963,7 @@ impl Scene {
     /// Set the OS reduced-motion preference: it disables inertia and
     /// animated viewport jumps, and ends any coast at once.
     pub fn set_reduced_motion(&mut self, on: bool) {
+        let changed = self.reduced_motion != on;
         self.reduced_motion = on;
         let canvases: Vec<NodeId> = self
             .nodes
@@ -5964,6 +5977,18 @@ impl Scene {
                 state.set_reduced_motion(on, out);
                 before != state.preview
             });
+        }
+        if changed {
+            let mut sweep_rects = Vec::new();
+            for node in self.nodes.values_mut() {
+                if node.paint_props.progress_sweep {
+                    node.content_rev += 1;
+                    sweep_rects.push(node.damage_bounds());
+                }
+            }
+            for rect in sweep_rects {
+                self.damage.mark_rect(rect);
+            }
         }
     }
 
@@ -7779,6 +7804,11 @@ impl Scene {
         }
 
         for node in self.nodes.values_mut() {
+            if !self.reduced_motion && node.paint_props.progress_sweep {
+                any_active = true;
+                node.content_rev += 1;
+                damaged_rects.push(node.damage_bounds());
+            }
             if !node.transitions.has_active() {
                 continue;
             }

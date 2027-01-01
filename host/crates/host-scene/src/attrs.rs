@@ -354,6 +354,8 @@ pub struct PaintProps {
     pub opacity: f32,
     pub scale: f32,
     pub clip: bool,
+    /// Host-side looping Fluent 2 indeterminate progress sweep (`progress-sweep`).
+    pub progress_sweep: bool,
     pub cursor: CursorKind,
     /// Fluent 2 gradient border painted instead of `border_color`
     /// (`paint-elevation-border`).
@@ -400,6 +402,7 @@ impl Default for PaintProps {
             opacity: 1.0,
             scale: 1.0,
             clip: false,
+            progress_sweep: false,
             cursor: CursorKind::Default,
             elevation_border: None,
             shadows: Vec::new(),

@@ -1595,21 +1595,26 @@ FluentControls := [].{
 			},
 			[],
 		)
-		indeterminate_shape = Primitive.shape({
-			layout: Signals.const(
-				Primitive.Layout.{
-					pos: Absolute,
-					inset: Primitive.Insets.{ top: Px(0.0), right: Px(0.0), bottom: Px(0.0), left: Px(0.0) },
-					w: Pct(100.0),
-					h: Pct(100.0),
-				},
-			),
-			shape: fill_color.map(
-				|color| Primitive.ShapePaint.{
-					kind: Bars(indeterminate_progress_bars(color, 1.5)),
-				},
-			),
-		})
+		indeterminate_bar = Primitive.box(
+			{
+				layout: Signals.const(
+					Primitive.Layout.{
+						pos: Absolute,
+						inset: Primitive.Insets.{ top: Px(0.0), right: Px(0.0), bottom: Px(0.0), left: Px(0.0) },
+						w: Pct(100.0),
+						h: Pct(100.0),
+					},
+				),
+				paint: fill_color.map(
+					|color| Primitive.Paint.{
+						fill: Color(color),
+						radius: 1.5,
+					},
+				),
+				extra_attrs: [Signals.attr("progress-sweep", "indeterminate")],
+			},
+			[],
+		)
 		bar_box = Primitive.box(
 			{
 				layout: Signals.const(
@@ -1638,7 +1643,7 @@ FluentControls := [].{
 				),
 				Signals.when(
 					is_indeterminate,
-					|| indeterminate_shape,
+					|| indeterminate_bar,
 					|| determinate_bar,
 				),
 			],
@@ -1724,44 +1729,21 @@ FluentControls := [].{
 			},
 			[],
 		)
-		indeterminate_bars = Primitive.static_box(
+		indeterminate_bar = Primitive.static_box(
 			{
 				layout: {
-					dir: Stack,
 					pos: Absolute,
 					inset: Primitive.Insets.{ top: Px(0.0), right: Px(0.0), bottom: Px(0.0), left: Px(0.0) },
 					w: Pct(100.0),
 					h: Pct(100.0),
 				},
+				paint: { radius: 1.5 },
+				extra_attrs: [
+					Signals.attr("progress-sweep", "indeterminate"),
+					Signals.attr_s("fill", fill_token),
+				],
 			},
-			[
-				Primitive.static_box(
-					{
-						layout: {
-							pos: Absolute,
-							inset: Primitive.Insets.{ top: Px(0.0), left: Pct(8.0) },
-							w: Pct(40.0),
-							h: Pct(100.0),
-						},
-						paint: { radius: 1.5 },
-						extra_attrs: [Signals.attr_s("fill", fill_token)],
-					},
-					[],
-				),
-				Primitive.static_box(
-					{
-						layout: {
-							pos: Absolute,
-							inset: Primitive.Insets.{ top: Px(0.0), left: Pct(58.0) },
-							w: Pct(28.0),
-							h: Pct(100.0),
-						},
-						paint: { radius: 1.5 },
-						extra_attrs: [Signals.attr_s("fill", fill_token)],
-					},
-					[],
-				),
-			],
+			[],
 		)
 		bar_box = Primitive.static_box(
 			{
@@ -1795,7 +1777,7 @@ FluentControls := [].{
 				),
 				Signals.when(
 					is_indeterminate,
-					|| indeterminate_bars,
+					|| indeterminate_bar,
 					|| determinate_bar,
 				),
 			],
@@ -7856,12 +7838,6 @@ histogram_bar_width = 0.90
 histogram_bar_radius : F32
 histogram_bar_radius = 2.0
 
-indeterminate_progress_bars : FluentTokens.Rgba, F32 -> List(Primitive.ShapeBar)
-indeterminate_progress_bars = |color, radius| [
-	Primitive.ShapeBar.{ x: 0.08, y: 0.0, w: 0.4, h: 1.0, r: radius, color },
-	Primitive.ShapeBar.{ x: 0.58, y: 0.0, w: 0.28, h: 1.0, r: radius, color },
-]
-
 is_activation_key : Str -> Bool
 is_activation_key = |key| key == "Enter" or key == " " or key == "Space"
 
@@ -11873,6 +11849,25 @@ expect {
 		and wire_contains(rest_bytes, "@progress.fill")
 		and wire_contains(rest_bytes, "@stroke.divider")
 		and !wire_contains(rest_bytes, "roc-system-facts")
+}
+
+## Indeterminate `progress_bar` and `progress` emit the host-side `progress-sweep` attribute.
+expect {
+	hosted_bytes = mount_wire_bytes(
+		|| FluentControls.hosted_progress_bar(Signals.const(Indeterminate), { label: Signals.const("Loading") }),
+	)
+	pure_bytes = mount_wire_bytes(
+		|| FluentControls.progress(
+			Signals.const(Indeterminate),
+			{ label: Signals.const("Loading") },
+			Signals.const(FluentTokens.default_light),
+		),
+	)
+	wire_contains(hosted_bytes, "progress-sweep")
+		and wire_contains(hosted_bytes, "indeterminate")
+		and wire_contains(hosted_bytes, "@progress.fill")
+		and wire_contains(pure_bytes, "progress-sweep")
+		and wire_contains(pure_bytes, "indeterminate")
 }
 
 ## Memoized `with_tokens` and `with_tokens_handler` compose cleanly for backwards-compatible callers.
