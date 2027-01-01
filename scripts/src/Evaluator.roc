@@ -47,7 +47,7 @@ Evaluator := [].{
 		var $texts = []
 		var $sources = []
 		for name in names {
-			text = Path.read_utf8!(Path.utf8(Evaluator.path(name))) ? |_| Evaluator.stale(name)
+			text = (Path.read_utf8!(Path.utf8(Evaluator.path(name))) ? |_| Evaluator.stale(name)).replace_each("\r\n", "\n")
 			$texts = $texts.append((name, text))
 			for line in text.split_on("\n").take_first(20) {
 				match line.split_on(" ") {
@@ -78,7 +78,8 @@ Evaluator := [].{
 		var $parsed = { name, sources: [], main: "", init: "", step: "", invariants: [], witnesses: [], table: "", lines: [] }
 		var $definitions = Dict.empty()
 		var $table = []
-		for line in text.split_on("\n") {
+		for raw_line in text.replace_each("\r\n", "\n").split_on("\n") {
+			line = raw_line.drop_suffix("\r")
 			{ before: item, after: rest } = line.split_first(" ") ?? { before: "", after: "" }
 			match item {
 				"source" => {
@@ -315,6 +316,10 @@ Evaluator := [].{
 		is_windows = match System.target!().os() {
 			Windows(_) => Bool.True
 			_ => Bool.False
+		}
+		path_tool = if (is_windows) "quint_evaluator.exe" else "quint_evaluator"
+		if Cmd.new(OsStr.from_str(path_tool)).args(["--version"]).stdout(Null).stderr(Null).run!().map_ok(|r| r.status == Exited(0)) ?? Bool.False {
+			return Ok(path_tool)
 		}
 		if is_windows {
 			userprofile = Env.var_str!("USERPROFILE") ?? ""

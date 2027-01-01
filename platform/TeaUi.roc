@@ -2005,183 +2005,6 @@ TeaUi := [].{
 		CodeAreaEditor({ highlight: props.highlight, line_numbers: props.line_numbers }),
 	)
 
-	tea_text_area_view : Str, TextAreaProps(msg), [PlainTextArea, CodeAreaEditor({ highlight : Str -> List(CodeSpan), line_numbers : Bool })] -> View(msg)
-	tea_text_area_view = |value, props, style_kind| {
-		read_only = match props.mode {
-			ReadOnly => Bool.True
-			Editable(_) => Bool.False
-		}
-		listeners = match props.mode {
-			ReadOnly => []
-			Editable(fn) => [{ event: "input", kind: 1, policies: 0, handler: Text(fn) }]
-		}
-		label_id = FluentControls.text_field_a11y_id(props.label, "area-label")
-		feedback_id = FluentControls.text_field_a11y_id(props.label, "area-feedback")
-		has_fb = FluentControls.has_feedback(props.feedback)
-		is_invalid = FluentControls.is_feedback_invalid(props.feedback)
-		min_h_dip = (props.rows.max(2) * 20 + 12).to_str()
-		(box_h_attrs, outer_h_attrs) = match props.height {
-			Fill => ([attr("layout-grow", "1"), attr("layout-shrink", "1"), attr("layout-min-h", "60")], [attr("layout-h", "100%"), attr("layout-grow", "1"), attr("layout-min-h", "60")])
-			Fixed(dip) => ([attr("layout-h", dip.to_str())], [])
-			AutoRows => ([attr("layout-min-h", min_h_dip)], [])
-		}
-		box_border =
-			if !props.enabled {
-				"@field.disabled.border"
-			} else {
-				match FluentControls.feedback_border_token(props.feedback) {
-					OverrideBorder(tok) => tok
-					DefaultBorder => "@field.rest.border"
-				}
-			}
-		bottom_h = if (FluentControls.feedback_border_token(props.feedback) != DefaultBorder) "2" else "1"
-		bottom_fill =
-			if !props.enabled {
-				"@field.disabled.border"
-			} else {
-				match FluentControls.feedback_border_token(props.feedback) {
-					OverrideBorder(tok) => tok
-					DefaultBorder => "@field.rest.bottom"
-				}
-			}
-		var $edit_attrs = [
-			attr("edit-value", value),
-			attr("edit-multiline", "true"),
-			attr("edit-enabled", Look.bool_word(props.enabled)),
-			attr("edit-read-only", Look.bool_word(read_only)),
-			attr("color", if (props.enabled) "@text.primary" else "@text.disabled"),
-			attr("selection-color", "@field.selection"),
-			attr("caret-color", if (props.enabled) "@field.caret" else "@text.disabled"),
-			attr("layout-pad", "6,10,6,10"),
-			attr("layout-w", "100%"),
-			attr("layout-grow", "1"),
-			attr("a11y-role", "text-input"),
-			attr("a11y-multiline", "true"),
-			attr("a11y-read-only", Look.bool_word(read_only)),
-		]
-		if !props.label.is_empty() {
-			$edit_attrs = $edit_attrs.append(attr("a11y-name", props.label)).append(attr("a11y-labelled-by", label_id))
-		}
-		match style_kind {
-			PlainTextArea => {}
-			CodeAreaEditor({ highlight, line_numbers }) => {
-				$edit_attrs = $edit_attrs.append(attr("font-family", Look.code_font_family))
-				spans = Look.encode_code_spans(value, highlight(value), FluentTokens.default_light)
-				if !spans.is_empty() {
-					$edit_attrs = $edit_attrs.append(attr("edit-spans", spans))
-				}
-				if line_numbers {
-					$edit_attrs = $edit_attrs
-						.append(attr("line-numbers", "true"))
-						.append(attr("line-number-color", "@text.secondary"))
-				}
-			}
-		}
-		if !props.enabled {
-			$edit_attrs = $edit_attrs.append(attr("a11y-disabled", "true"))
-		}
-		if is_invalid {
-			$edit_attrs = $edit_attrs.append(attr("a11y-invalid", "true"))
-		}
-		if has_fb {
-			$edit_attrs = $edit_attrs.append(attr("a11y-described-by", feedback_id))
-		}
-		edit_node = TeaRuntime.elem({
-			tag: "prim-text-edit",
-			key: NoKey,
-			attrs: $edit_attrs,
-			props: [],
-			listeners,
-			focus_name: if (props.reference.is_empty()) Unnamed else Named(props.reference),
-			children: [],
-		})
-		field_box = TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: [
-				attr("layout-dir", "stack"),
-				attr("layout-w", "100%"),
-				attr("fill", if (props.enabled) "@field.rest.fill" else "@field.disabled.fill"),
-				attr("hover-fill", if (props.enabled) "@field.hover.fill" else "@field.disabled.fill"),
-				attr("focus-fill", "@field.focused.fill"),
-				attr("disabled-fill", "@field.disabled.fill"),
-				attr("border-color", box_border),
-				attr("hover-border-color", "@field.hover.border"),
-				attr("focus-border-color", "@field.focused.border"),
-				attr("disabled-border-color", "@field.disabled.border"),
-				attr("border-width", "1"),
-				attr("radius", "4"),
-				attr("clip", "true"),
-			].concat(box_h_attrs),
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: [
-				edit_node,
-				TeaRuntime.elem({
-					tag: "prim-box",
-					key: NoKey,
-					attrs: [attr("layout-pos", "absolute"), attr("layout-inset", ",0,0,0"), attr("layout-h", bottom_h), attr("fill", bottom_fill)],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [],
-				}),
-			],
-		})
-		var $kids = []
-		if !props.label.is_empty() {
-			$kids = $kids.append(
-				TeaRuntime.elem({
-					tag: "prim-text",
-					key: NoKey,
-					attrs: [attr("text-style", "body"), attr("color", if (props.enabled) "@text.primary" else "@text.disabled"), attr("layout-margin", "0,0,4,0"), attr("a11y-id", label_id)],
-					props: [],
-					listeners: [],
-					focus_name: Unnamed,
-					children: [TeaRuntime.text(props.label)],
-				}),
-			)
-		}
-		$kids = $kids.append(field_box)
-		if has_fb {
-			$kids = $kids.append(tea_feedback_row(props.feedback, feedback_id))
-		}
-		var $outer_attrs = [
-			attr(
-				"spec-kind",
-				match style_kind {
-					PlainTextArea => "text-area"
-					CodeAreaEditor(_) => "code-area"
-				},
-			),
-			attr("layout-dir", "column"),
-			attr("layout-w", "100%"),
-			attr("editable", Look.bool_word(!read_only)),
-			attr("height", FluentControls.control_height_word(props.height)),
-			attr("rows", props.rows.to_str()),
-			attr("a11y-read-only", Look.bool_word(read_only)),
-		].concat(outer_h_attrs)
-		if !props.label.is_empty() {
-			$outer_attrs = $outer_attrs.append(attr("a11y-name", props.label))
-		}
-		if !props.enabled {
-			$outer_attrs = $outer_attrs.append(attr("a11y-disabled", "true"))
-		}
-		if is_invalid {
-			$outer_attrs = $outer_attrs.append(attr("a11y-invalid", "true"))
-		}
-		TeaRuntime.elem({
-			tag: "prim-box",
-			key: NoKey,
-			attrs: $outer_attrs,
-			props: [],
-			listeners: [],
-			focus_name: Unnamed,
-			children: $kids,
-		})
-	}
-
 	## Tick mark visibility and placement on `range_slider`.
 	TickPlacement : Look.TickPlacement
 
@@ -5678,6 +5501,183 @@ TeaUi := [].{
 		[],
 	)
 	# --- END GENERATED CONTROLS ---
+}
+
+tea_text_area_view : Str, TeaUi.TextAreaProps(msg), [PlainTextArea, CodeAreaEditor({ highlight : Str -> List(Look.CodeSpan), line_numbers : Bool })] -> TeaUi.View(msg)
+tea_text_area_view = |value, props, style_kind| {
+	read_only = match props.mode {
+		ReadOnly => Bool.True
+		Editable(_) => Bool.False
+	}
+	listeners = match props.mode {
+		ReadOnly => []
+		Editable(fn) => [{ event: "input", kind: 1, policies: 0, handler: Text(fn) }]
+	}
+	label_id = FluentControls.text_field_a11y_id(props.label, "area-label")
+	feedback_id = FluentControls.text_field_a11y_id(props.label, "area-feedback")
+	has_fb = FluentControls.has_feedback(props.feedback)
+	is_invalid = FluentControls.is_feedback_invalid(props.feedback)
+	min_h_dip = (props.rows.max(2) * 20 + 12).to_str()
+	(box_h_attrs, outer_h_attrs) = match props.height {
+		Fill => ([attr("layout-grow", "1"), attr("layout-shrink", "1"), attr("layout-min-h", "60")], [attr("layout-h", "100%"), attr("layout-grow", "1"), attr("layout-min-h", "60")])
+		Fixed(dip) => ([attr("layout-h", dip.to_str())], [])
+		AutoRows => ([attr("layout-min-h", min_h_dip)], [])
+	}
+	box_border =
+		if !props.enabled {
+			"@field.disabled.border"
+		} else {
+			match FluentControls.feedback_border_token(props.feedback) {
+				OverrideBorder(tok) => tok
+				DefaultBorder => "@field.rest.border"
+			}
+		}
+	bottom_h = if (FluentControls.feedback_border_token(props.feedback) != DefaultBorder) "2" else "1"
+	bottom_fill =
+		if !props.enabled {
+			"@field.disabled.border"
+		} else {
+			match FluentControls.feedback_border_token(props.feedback) {
+				OverrideBorder(tok) => tok
+				DefaultBorder => "@field.rest.bottom"
+			}
+		}
+	var $edit_attrs = [
+		attr("edit-value", value),
+		attr("edit-multiline", "true"),
+		attr("edit-enabled", Look.bool_word(props.enabled)),
+		attr("edit-read-only", Look.bool_word(read_only)),
+		attr("color", if (props.enabled) "@text.primary" else "@text.disabled"),
+		attr("selection-color", "@field.selection"),
+		attr("caret-color", if (props.enabled) "@field.caret" else "@text.disabled"),
+		attr("layout-pad", "6,10,6,10"),
+		attr("layout-w", "100%"),
+		attr("layout-grow", "1"),
+		attr("a11y-role", "text-input"),
+		attr("a11y-multiline", "true"),
+		attr("a11y-read-only", Look.bool_word(read_only)),
+	]
+	if !props.label.is_empty() {
+		$edit_attrs = $edit_attrs.append(attr("a11y-name", props.label)).append(attr("a11y-labelled-by", label_id))
+	}
+	match style_kind {
+		PlainTextArea => {}
+		CodeAreaEditor({ highlight, line_numbers }) => {
+			$edit_attrs = $edit_attrs.append(attr("font-family", Look.code_font_family))
+			spans = Look.encode_code_spans(value, highlight(value), FluentTokens.default_light)
+			if !spans.is_empty() {
+				$edit_attrs = $edit_attrs.append(attr("edit-spans", spans))
+			}
+			if line_numbers {
+				$edit_attrs = $edit_attrs
+					.append(attr("line-numbers", "true"))
+					.append(attr("line-number-color", "@text.secondary"))
+			}
+		}
+	}
+	if !props.enabled {
+		$edit_attrs = $edit_attrs.append(attr("a11y-disabled", "true"))
+	}
+	if is_invalid {
+		$edit_attrs = $edit_attrs.append(attr("a11y-invalid", "true"))
+	}
+	if has_fb {
+		$edit_attrs = $edit_attrs.append(attr("a11y-described-by", feedback_id))
+	}
+	edit_node = TeaRuntime.elem({
+		tag: "prim-text-edit",
+		key: NoKey,
+		attrs: $edit_attrs,
+		props: [],
+		listeners,
+		focus_name: if (props.reference.is_empty()) Unnamed else Named(props.reference),
+		children: [],
+	})
+	field_box = TeaRuntime.elem({
+		tag: "prim-box",
+		key: NoKey,
+		attrs: [
+			attr("layout-dir", "stack"),
+			attr("layout-w", "100%"),
+			attr("fill", if (props.enabled) "@field.rest.fill" else "@field.disabled.fill"),
+			attr("hover-fill", if (props.enabled) "@field.hover.fill" else "@field.disabled.fill"),
+			attr("focus-fill", "@field.focused.fill"),
+			attr("disabled-fill", "@field.disabled.fill"),
+			attr("border-color", box_border),
+			attr("hover-border-color", "@field.hover.border"),
+			attr("focus-border-color", "@field.focused.border"),
+			attr("disabled-border-color", "@field.disabled.border"),
+			attr("border-width", "1"),
+			attr("radius", "4"),
+			attr("clip", "true"),
+		].concat(box_h_attrs),
+		props: [],
+		listeners: [],
+		focus_name: Unnamed,
+		children: [
+			edit_node,
+			TeaRuntime.elem({
+				tag: "prim-box",
+				key: NoKey,
+				attrs: [attr("layout-pos", "absolute"), attr("layout-inset", ",0,0,0"), attr("layout-h", bottom_h), attr("fill", bottom_fill)],
+				props: [],
+				listeners: [],
+				focus_name: Unnamed,
+				children: [],
+			}),
+		],
+	})
+	var $kids = []
+	if !props.label.is_empty() {
+		$kids = $kids.append(
+			TeaRuntime.elem({
+				tag: "prim-text",
+				key: NoKey,
+				attrs: [attr("text-style", "body"), attr("color", if (props.enabled) "@text.primary" else "@text.disabled"), attr("layout-margin", "0,0,4,0"), attr("a11y-id", label_id)],
+				props: [],
+				listeners: [],
+				focus_name: Unnamed,
+				children: [TeaRuntime.text(props.label)],
+			}),
+		)
+	}
+	$kids = $kids.append(field_box)
+	if has_fb {
+		$kids = $kids.append(tea_feedback_row(props.feedback, feedback_id))
+	}
+	var $outer_attrs = [
+		attr(
+			"spec-kind",
+			match style_kind {
+				PlainTextArea => "text-area"
+				CodeAreaEditor(_) => "code-area"
+			},
+		),
+		attr("layout-dir", "column"),
+		attr("layout-w", "100%"),
+		attr("editable", Look.bool_word(!read_only)),
+		attr("height", FluentControls.control_height_word(props.height)),
+		attr("rows", props.rows.to_str()),
+		attr("a11y-read-only", Look.bool_word(read_only)),
+	].concat(outer_h_attrs)
+	if !props.label.is_empty() {
+		$outer_attrs = $outer_attrs.append(attr("a11y-name", props.label))
+	}
+	if !props.enabled {
+		$outer_attrs = $outer_attrs.append(attr("a11y-disabled", "true"))
+	}
+	if is_invalid {
+		$outer_attrs = $outer_attrs.append(attr("a11y-invalid", "true"))
+	}
+	TeaRuntime.elem({
+		tag: "prim-box",
+		key: NoKey,
+		attrs: $outer_attrs,
+		props: [],
+		listeners: [],
+		focus_name: Unnamed,
+		children: $kids,
+	})
 }
 
 attr : Str, Str -> TeaRuntime.Attr

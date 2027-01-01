@@ -77,17 +77,22 @@ jobs:
       - name: Check API bump against latest final release
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
+          bump_version="$RELEASE_VERSION"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            bump_version="0.0.1-dryrun"
+          fi
           latest=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '[.[] | select(.draft == false and .prerelease == false)] | .[0].tag_name // ""')
           if [ -n "$latest" ]; then
             bundle=$(gh release view "$latest" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -E '^(roc-native-windows-[A-Za-z0-9_.-]+-)?[A-Za-z0-9]{32,44}\.tar\.zst$' | head -n1 || true)
             if [ -n "$bundle" ]; then
-              roc scripts/release.roc -- bump "$RELEASE_VERSION" "$latest" "https://github.com/$GITHUB_REPOSITORY/releases/download/$latest/$bundle"
+              roc scripts/release.roc -- bump "$bump_version" "$latest" "https://github.com/$GITHUB_REPOSITORY/releases/download/$latest/$bundle"
             else
-              roc scripts/release.roc -- bump "$RELEASE_VERSION"
+              roc scripts/release.roc -- bump "$bump_version"
             fi
           else
-            roc scripts/release.roc -- bump "$RELEASE_VERSION"
+            roc scripts/release.roc -- bump "$bump_version"
           fi
       - name: Download the pinned MSI packagers
         env:

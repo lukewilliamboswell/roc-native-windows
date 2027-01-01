@@ -113,6 +113,8 @@ TeaBuilderCost := [].{
 		case("text_field placeholder", (142, 18090, 2365), || Ui.text_field("", { label: "Field", on_input: Handled(|_| Noop), placeholder: "Name" })),
 		case("text_area", (121, 16200, 2000), || Ui.text_area("", { label: "Area", mode: Editable(|_| Noop) })),
 		case("text_area rows", (116, 15705, 1980), || Ui.text_area("", { label: "Area", rows: 8 })),
+		case("code_area", (140, 20000, 2400), || Ui.code_area("", { label: "Code", mode: Editable(|_| Noop) })),
+		case("code_area line_numbers", (140, 20000, 2400), || Ui.code_area("", { label: "Code", line_numbers: Bool.False })),
 		case("search_box", (164, 24465, 2685), || Ui.search_box("", { label: "Search", on_input: Handled(|_| Noop) })),
 		case("search_box placeholder", (164, 24460, 2680), || Ui.search_box("", { label: "Search", on_input: Handled(|_| Noop), placeholder: "Find" })),
 		case("checkbox", (85, 14615, 1375), || Ui.checkbox("Check", { checked: Bool.False, on_change: Handled(|_| Noop) })),

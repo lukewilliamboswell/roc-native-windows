@@ -26,6 +26,15 @@ policy_tool = Recipes.file("https://github.com/lukewilliamboswell/roc-automation
 
 release_package_tool = Recipes.file("https://github.com/lukewilliamboswell/roc-automation/releases/download/tools-0.14.0/release-package-{system}")
 
+quint_evaluator_tool = |system|
+	match system {
+		"aarch64-darwin" => Archive("https://github.com/quint-co/quint/releases/download/evaluator/v0.8.0/quint_evaluator-aarch64-apple-darwin.tar.gz", TarGz, "quint_evaluator")
+		"aarch64-linux" => Archive("https://github.com/quint-co/quint/releases/download/evaluator/v0.8.0/quint_evaluator-aarch64-unknown-linux-gnu.tar.gz", TarGz, "quint_evaluator")
+		"x86_64-linux" => Archive("https://github.com/quint-co/quint/releases/download/evaluator/v0.8.0/quint_evaluator-x86_64-unknown-linux-gnu.tar.gz", TarGz, "quint_evaluator")
+		"x86_64-windows" => Archive("https://github.com/quint-co/quint/releases/download/evaluator/v0.8.0/quint_evaluator-x86_64-pc-windows-msvc.zip", Zip, "quint_evaluator.exe")
+		_ => Unavailable
+	}
+
 # The compiler-pin rules `check`'s `pins` stage enforces with roc-policy,
 # roc-automation's source-policy utility: every script under scripts/ pins
 # `roc-stable`, nothing the package compiler builds pins a compiler, and every
@@ -61,6 +70,7 @@ config = [
 			Programs([
 				Fetch("roc-policy", policy_tool),
 				Fetch("release-package", release_package_tool),
+				Fetch("quint_evaluator", quint_evaluator_tool),
 			]),
 			RocPackages([
 				"https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",

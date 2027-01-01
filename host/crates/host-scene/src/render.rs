@@ -3032,7 +3032,8 @@ mod tests {
         // Reduced motion renders a calm single centered pill (0.25..0.75 of 200px).
         scene.set_reduced_motion(true);
         let f_rm = renderer.render_rgba(&mut scene, 240, 20);
-        let (x0, x1) = sweep_lit_span(&f_rm, 2).expect("centered pill visible under reduced motion");
+        let (x0, x1) =
+            sweep_lit_span(&f_rm, 2).expect("centered pill visible under reduced motion");
         assert!((48..=52).contains(&x0), "expected left edge ~50, got {x0}");
         assert!(
             (147..=151).contains(&x1),
