@@ -375,6 +375,7 @@ FluentControls := [].{
 		reference : Str ?? "",
 		feedback : Signal(ctx, Feedback) ?? Signals.const(Clear),
 		highlight : Str -> List(CodeSpan) ?? |_| [],
+		line_numbers : Bool ?? Bool.True,
 	}
 
 	## Props for `FluentControls.icon`.
@@ -3739,7 +3740,7 @@ FluentControls := [].{
 						Signals.attr_presence("a11y-invalid", true_presence(is_invalid)),
 					],
 				},
-				[hosted_text_area_body(value_l, lifted_props, CodeAreaEditor({ highlight: props.highlight, tokens }))],
+				[hosted_text_area_body(value_l, lifted_props, CodeAreaEditor({ highlight: props.highlight, tokens, line_numbers: props.line_numbers }))],
 			)
 		},
 	)
@@ -9676,7 +9677,7 @@ hosted_text_field_body = |value, props| Signals.state(
 	},
 )
 
-hosted_text_area_body : Signal(ctx, Str), FluentControls.TextAreaProps(ctx), [PlainTextArea, CodeAreaEditor({ highlight : Str -> List(Look.CodeSpan), tokens : Signal(ctx, FluentTokens.Tokens) })] -> Elem(ctx)
+hosted_text_area_body : Signal(ctx, Str), FluentControls.TextAreaProps(ctx), [PlainTextArea, CodeAreaEditor({ highlight : Str -> List(Look.CodeSpan), tokens : Signal(ctx, FluentTokens.Tokens), line_numbers : Bool })] -> Elem(ctx)
 hosted_text_area_body = |value, props, style_kind| Signals.state(
 	Bool.False,
 	|focused| {
@@ -9847,9 +9848,9 @@ hosted_text_area_body = |value, props, style_kind| Signals.state(
 					].concat(
 						match style_kind {
 							PlainTextArea => []
-							CodeAreaEditor({ highlight, tokens }) => {
+							CodeAreaEditor({ highlight, tokens, line_numbers }) => {
 								tokens_l = tokens.lift()
-								[
+								base_attrs = [
 									Signals.attr("font-family", Look.code_font_family),
 									Signals.attr_presence(
 										"edit-spans",
@@ -9861,6 +9862,13 @@ hosted_text_area_body = |value, props, style_kind| Signals.state(
 										),
 									),
 								]
+								if line_numbers {
+									base_attrs
+										.append(Signals.attr("line-numbers", "true"))
+										.append(Signals.attr("line-number-color", "@text.secondary"))
+								} else {
+									base_attrs
+								}
 							}
 						},
 					),

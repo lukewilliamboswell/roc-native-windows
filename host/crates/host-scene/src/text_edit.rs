@@ -20,6 +20,82 @@ const TABULAR_NUMS_FEATURES: [FontFeature; 1] = [FontFeature::new(Tag::new(b"tnu
 /// Default password masking character (`U+2022 BULLET`).
 pub const DEFAULT_PASSWORD_MASK: char = '•';
 
+/// Compute the line-number gutter width in logical DIPs for a `prim-text-edit`.
+///
+/// Returns `0.0` when `props.line_numbers` is `false`. Reserves at least 2 digits
+/// so line counts 1–99 do not shift text width while typing line 10, and widens
+/// cleanly at 100+, 1000+, etc. Trailing newlines count toward the extra blank
+/// final line.
+#[must_use]
+pub fn text_edit_gutter_width(props: &TextEditProps, text: &str) -> f32 {
+    if !props.line_numbers {
+        return 0.0;
+    }
+    let line_count = text.split('\n').count().max(1);
+    let digits = (line_count.ilog10() as usize + 1).max(2);
+    let width = digits as f64 * (f64::from(props.font_size.max(1.0)) * 0.62) + 16.0;
+    width.ceil() as f32
+}
+
+/// Logical `(line_number, baseline)` rows for gutter rendering of `layout`.
+///
+/// Soft-wrapped continuation rows (`line_start > 0 && text.as_bytes()[line_start - 1] != b'\n'`)
+/// are skipped so wrapped lines never bump the logical line number. A trailing
+/// `'\n'` always appends an extra blank final line number even when the shaped
+/// layout omits a zero-glyph trailing line.
+#[must_use]
+pub fn text_edit_gutter_rows(
+    layout: &Layout<ColorBrush>,
+    text: &str,
+    font_size: f32,
+) -> Vec<(usize, f32)> {
+    let text_bytes = text.as_bytes();
+    let total_logical = 1 + text_bytes.iter().filter(|&&b| b == b'\n').count();
+    let mut rows = Vec::new();
+    let mut last_logical = 0usize;
+    let mut last_baseline = 0.0_f32;
+    let mut last_line_step = (font_size.max(1.0) * 1.2).max(12.0);
+    let mut saw_any_line = false;
+
+    for line in layout.lines() {
+        let metrics = line.metrics();
+        last_baseline = metrics.baseline;
+        if metrics.line_height > 1.0 {
+            last_line_step = metrics.line_height;
+        }
+        saw_any_line = true;
+
+        let line_start = line.text_range().start;
+        if line_start > 0 && text_bytes.get(line_start - 1) != Some(&b'\n') {
+            continue;
+        }
+        let prefix_end = line_start.min(text_bytes.len());
+        let logical_line = 1 + text_bytes[..prefix_end]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count();
+        rows.push((logical_line, metrics.baseline));
+        last_logical = logical_line;
+    }
+
+    if !saw_any_line {
+        rows.push((1, 0.0));
+        last_logical = 1;
+    }
+
+    if text_bytes.ends_with(b"\n") && last_logical < total_logical {
+        let missing = total_logical - last_logical;
+        for step in 1..=missing {
+            rows.push((
+                last_logical + step,
+                last_baseline + last_line_step * step as f32,
+            ));
+        }
+    }
+
+    rows
+}
+
 /// Pluggable word-boundary breaker for Ctrl+Left/Right navigation and a11y
 /// word-start metadata.
 ///

@@ -1986,6 +1986,7 @@ TeaUi := [].{
 		reference : Str ?? "",
 		feedback : Feedback ?? Clear,
 		highlight : Str -> List(CodeSpan) ?? |_| [],
+		line_numbers : Bool ?? Bool.True,
 	}
 
 	## Monospace multiline code editor with theme-aware syntax highlighting.
@@ -2001,10 +2002,10 @@ TeaUi := [].{
 			reference: props.reference,
 			feedback: props.feedback,
 		},
-		CodeAreaEditor(props.highlight),
+		CodeAreaEditor({ highlight: props.highlight, line_numbers: props.line_numbers }),
 	)
 
-	tea_text_area_view : Str, TextAreaProps(msg), [PlainTextArea, CodeAreaEditor(Str -> List(CodeSpan))] -> View(msg)
+	tea_text_area_view : Str, TextAreaProps(msg), [PlainTextArea, CodeAreaEditor({ highlight : Str -> List(CodeSpan), line_numbers : Bool })] -> View(msg)
 	tea_text_area_view = |value, props, style_kind| {
 		read_only = match props.mode {
 			ReadOnly => Bool.True
@@ -2063,11 +2064,16 @@ TeaUi := [].{
 		}
 		match style_kind {
 			PlainTextArea => {}
-			CodeAreaEditor(highlight) => {
+			CodeAreaEditor({ highlight, line_numbers }) => {
 				$edit_attrs = $edit_attrs.append(attr("font-family", Look.code_font_family))
 				spans = Look.encode_code_spans(value, highlight(value), FluentTokens.default_light)
 				if !spans.is_empty() {
 					$edit_attrs = $edit_attrs.append(attr("edit-spans", spans))
+				}
+				if line_numbers {
+					$edit_attrs = $edit_attrs
+						.append(attr("line-numbers", "true"))
+						.append(attr("line-number-color", "@text.secondary"))
 				}
 			}
 		}
@@ -8525,7 +8531,19 @@ expect {
 		and tea_wire_contains(controls_bytes, "code-area")
 		and tea_wire_contains(controls_bytes, "Cascadia Mono, Consolas, monospace")
 		and tea_wire_contains(controls_bytes, "edit-spans")
+		and tea_wire_contains(controls_bytes, "line-numbers")
+		and tea_wire_contains(controls_bytes, "line-number-color")
 		and !tea_wire_contains(controls_bytes, "ui-vstack")
+}
+
+## `TeaUi.code_area` omits `line-numbers` when disabled; plain `text_area` omits them too.
+expect {
+	plain_area = tea_mount_wire_bytes(|| TeaUi.text_area("line", { label: "Notes" }))
+	no_gutter_code = tea_mount_wire_bytes(|| TeaUi.code_area("let x = 1", { label: "Code", line_numbers: Bool.False }))
+	!tea_wire_contains(plain_area, "line-numbers")
+		and !tea_wire_contains(plain_area, "line-number-color")
+		and !tea_wire_contains(no_gutter_code, "line-numbers")
+		and !tea_wire_contains(no_gutter_code, "line-number-color")
 }
 
 tea_wire_count_bytes : List(U8), List(U8) -> U64

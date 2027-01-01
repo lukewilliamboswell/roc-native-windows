@@ -23,6 +23,7 @@ use crate::scene::{
     DragState, SCROLLBAR_GUTTER_DIP, SCROLLBAR_THUMB_HOVER_DIP, SCROLLBAR_THUMB_REST_DIP, Scene,
     SceneImage, SceneNode, ScrollbarAxis, build_parley_text_layout,
 };
+use crate::text_edit::{text_edit_gutter_rows, text_edit_gutter_width};
 use crate::transition::TransitionProp;
 use crate::types::{
     ColorBrush, DragAxis, DragGhost, DropPlacement, EdgeWidths, ElevationAnchor, ElevationBorder,
@@ -2157,14 +2158,24 @@ fn paint_text_edit(
     let clip_path = rounded_rect_path(rect, radius);
     ctx.push_clip_layer(&clip_path);
 
-    let origin = Point::new(rect.x0 + f64::from(pad.left), rect.y0 + f64::from(pad.top));
-    let inner_w = (rect.width() - f64::from(pad.left + pad.right)).max(1.0);
-
-    let is_empty = scene
+    let (is_empty, gutter_w) = scene
         .nodes
         .get(&node_id)
         .and_then(|n| n.text_edit.as_ref())
-        .is_none_or(|e| e.displayed_text().is_empty());
+        .map_or_else(
+            || (true, text_edit_gutter_width(&props, props.value.as_str())),
+            |e| {
+                let text = e.displayed_text();
+                (text.is_empty(), text_edit_gutter_width(&props, text))
+            },
+        );
+
+    let origin = Point::new(
+        rect.x0 + f64::from(gutter_w) + f64::from(pad.left),
+        rect.y0 + f64::from(pad.top),
+    );
+    let inner_w = (rect.width() - f64::from(pad.left + gutter_w + pad.right)).max(1.0);
+    let mut placeholder_baseline: Option<f32> = None;
 
     if is_empty && !props.placeholder.is_empty() {
         let placeholder_props = TextProps {
@@ -2186,6 +2197,7 @@ fn paint_text_edit(
             None,
             1.0,
         );
+        placeholder_baseline = layout.lines().next().map(|l| l.metrics().baseline);
         let align_offset = match props.align {
             TextAlign::Start => 0.0,
             TextAlign::Center => ((inner_w - f64::from(layout.width())) * 0.5).max(0.0),
@@ -2195,6 +2207,7 @@ fn paint_text_edit(
         draw_text_layout(ctx, resources, &layout, transform, placeholder_origin, true);
     }
 
+    let mut gutter_rows: Vec<(usize, f32)> = Vec::new();
     if let Some(node) = scene.nodes.get_mut(&node_id)
         && let Some(edit) = node.text_edit.as_mut()
     {
@@ -2216,14 +2229,22 @@ fn paint_text_edit(
                 || edit.is_composing()
                 || edit.input_mode() == crate::types::InputMode::Password
             {
+                let text = edit.displayed_text().to_owned();
                 let layout = edit.layout(&mut scene.font_cx, &mut scene.layout_cx);
+                if gutter_w > 0.0 {
+                    gutter_rows = text_edit_gutter_rows(layout, &text, props.font_size);
+                }
                 draw_text_layout(ctx, resources, layout, transform, origin, true);
             } else {
+                let text = edit.displayed_text().to_owned();
                 let layout = edit.build_highlighted_layout(
                     &props.spans,
                     &mut scene.font_cx,
                     &mut scene.layout_cx,
                 );
+                if gutter_w > 0.0 {
+                    gutter_rows = text_edit_gutter_rows(&layout, &text, props.font_size);
+                }
                 draw_text_layout(ctx, resources, &layout, transform, origin, true);
             }
         }
@@ -2262,6 +2283,66 @@ fn paint_text_edit(
                 ctx.set_paint(props.caret_color);
                 ctx.fill_rect(&fallback);
             }
+        }
+    }
+
+    if gutter_w > 0.0 {
+        let divider_x = rect.x0 + f64::from(gutter_w);
+        ctx.set_transform(transform);
+        ctx.set_paint(props.line_number_color.multiply_alpha(0.28));
+        ctx.fill_rect(&Rect::new(divider_x - 1.0, rect.y0, divider_x, rect.y1));
+
+        let num_font_size = (props.font_size * 0.9).max(10.0);
+        let num_props = TextProps {
+            font_family: props.font_family.clone(),
+            font_size: num_font_size,
+            font_weight: 400,
+            color: props.line_number_color,
+            align: TextAlign::End,
+            wrap: TextWrap::Nowrap,
+            tabular: true,
+            ..TextProps::default()
+        };
+        let gutter_text_w = (f64::from(gutter_w) - 8.0).max(1.0);
+        let rows_to_draw: Vec<(usize, Option<f32>)> = if is_empty {
+            vec![(1, placeholder_baseline)]
+        } else {
+            gutter_rows
+                .into_iter()
+                .map(|(num, baseline)| (num, Some(baseline)))
+                .collect()
+        };
+
+        for (line_num, target_baseline) in rows_to_draw {
+            let label = line_num.to_string();
+            let num_layout = build_parley_text_layout(
+                &mut scene.font_cx,
+                &mut scene.layout_cx,
+                &label,
+                &num_props,
+                props.line_number_color,
+                None,
+                1.0,
+            );
+            let num_x = rect.x0 + (gutter_text_w - f64::from(num_layout.width())).max(0.0);
+            let num_y = match target_baseline {
+                Some(code_baseline) => {
+                    let num_baseline = num_layout
+                        .lines()
+                        .next()
+                        .map_or(code_baseline, |l| l.metrics().baseline);
+                    origin.y + f64::from(code_baseline - num_baseline)
+                }
+                None => origin.y,
+            };
+            draw_text_layout(
+                ctx,
+                resources,
+                &num_layout,
+                transform,
+                Point::new(num_x, num_y),
+                true,
+            );
         }
     }
 
@@ -2624,6 +2705,110 @@ mod tests {
         assert!(
             saw_red && saw_green,
             "expected both red and green highlighted glyph pixels for `{text}` (saw_red={saw_red}, saw_green={saw_green})"
+        );
+    }
+
+    #[test]
+    fn line_numbers_soft_wrap_and_trailing_newline_rows() {
+        let mut scene = Scene::new();
+        let font_path = r"C:\Windows\Fonts\consola.ttf";
+        if let Ok(bytes) = std::fs::read(font_path) {
+            scene.register_font_arc(Arc::new(bytes));
+        } else {
+            return;
+        }
+        let edit = NodeId(1);
+        scene.create_node(edit, NodeKind::TextEdit);
+        scene.set_attr(edit, "layout-w", "140");
+        scene.set_attr(edit, "layout-h", "120");
+        scene.set_attr(edit, "layout-pad", "4,4,4,4");
+        scene.set_attr(edit, "font-family", "Consolas, monospace");
+        scene.set_attr(edit, "font-size", "14");
+        scene.set_attr(edit, "edit-multiline", "true");
+        scene.set_attr(edit, "line-numbers", "true");
+        let text = "alpha beta gamma delta\nsecond\n";
+        scene.set_attr(edit, "edit-value", text);
+        scene.set_root(Some(edit));
+        scene.layout(140.0, 120.0, 1.0);
+
+        let node = scene.nodes.get_mut(&edit).unwrap();
+        let layout = node
+            .text_edit
+            .as_mut()
+            .unwrap()
+            .layout(&mut scene.font_cx, &mut scene.layout_cx);
+        let visual_lines = layout.lines().count();
+        assert!(
+            visual_lines >= 3,
+            "expected first line to soft-wrap so visual_lines >= 3, got {visual_lines}"
+        );
+        let rows = text_edit_gutter_rows(layout, text, 14.0);
+        let numbers: Vec<usize> = rows.iter().map(|&(n, _)| n).collect();
+        assert_eq!(numbers, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn line_numbers_render_muted_gutter_and_divider_pixels() {
+        let mut scene = Scene::new();
+        let font_path = r"C:\Windows\Fonts\consola.ttf";
+        if let Ok(bytes) = std::fs::read(font_path) {
+            scene.register_font_arc(Arc::new(bytes));
+        } else {
+            return;
+        }
+        let edit = NodeId(1);
+        scene.create_node(edit, NodeKind::TextEdit);
+        scene.set_attr(edit, "layout-w", "220");
+        scene.set_attr(edit, "layout-h", "64");
+        scene.set_attr(edit, "layout-pad", "4,4,4,4");
+        scene.set_attr(edit, "fill", "#000000FF");
+        scene.set_attr(edit, "font-family", "Consolas, monospace");
+        scene.set_attr(edit, "font-size", "16");
+        scene.set_attr(edit, "color", "#FFFFFFFF");
+        scene.set_attr(edit, "edit-multiline", "true");
+        scene.set_attr(edit, "edit-value", "code\nline2");
+        scene.set_attr(edit, "line-numbers", "true");
+        scene.set_attr(edit, "line-number-color", "#00C8FFFF");
+        scene.set_root(Some(edit));
+        scene.layout(220.0, 64.0, 1.0);
+
+        let gutter_w =
+            text_edit_gutter_width(&scene.node(edit).unwrap().text_edit_props, "code\nline2")
+                as u32;
+        assert!(gutter_w > 0);
+
+        let mut renderer = SceneRenderer::new(220, 64);
+        let frame = renderer.render_rgba(&mut scene, 220, 64);
+
+        let mut saw_gutter_glyph = false;
+        let mut saw_divider = false;
+        let divider_x = gutter_w - 1;
+        for y in 0..frame.height {
+            let d_idx = ((y * frame.width + divider_x) * 4) as usize;
+            let [dr, dg, db, _] = [
+                frame.pixels[d_idx],
+                frame.pixels[d_idx + 1],
+                frame.pixels[d_idx + 2],
+                frame.pixels[d_idx + 3],
+            ];
+            if db > 30 && dg > 20 && dr < 20 {
+                saw_divider = true;
+            }
+            for x in 0..divider_x {
+                let idx = ((y * frame.width + x) * 4) as usize;
+                let [r, g, b] = [
+                    frame.pixels[idx],
+                    frame.pixels[idx + 1],
+                    frame.pixels[idx + 2],
+                ];
+                if b > 100 && g > 80 && r < 40 {
+                    saw_gutter_glyph = true;
+                }
+            }
+        }
+        assert!(
+            saw_gutter_glyph && saw_divider,
+            "expected muted gutter glyph and divider pixels (saw_gutter_glyph={saw_gutter_glyph}, saw_divider={saw_divider}, gutter_w={gutter_w})"
         );
     }
 }

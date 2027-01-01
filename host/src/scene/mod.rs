@@ -5552,6 +5552,8 @@ fn is_color_attr(key: &str) -> bool {
             | "text-edit-selection"
             | "text-edit-caret"
             | "text-edit-placeholder-color"
+            | "line-number-color"
+            | "text-edit-line-number-color"
             | "layer-fill"
             | "layer-stroke"
             | "layer-hover-fill"

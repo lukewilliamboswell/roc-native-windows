@@ -48,7 +48,8 @@ pub use scene::{A11yMark, ActiveDropTarget, DragState, Scene, SceneNode, Virtual
 pub use spatial::{PackedRTree, SpatialIndex, UniformGridIndex};
 pub use text_edit::{
     DEFAULT_PASSWORD_MASK, DefaultWordBreaker, TextEditState, WordBreaker, char_idx_to_utf8_byte,
-    clamp_char_boundary, truncate_scalars, utf8_byte_to_char_idx, utf16_units_to_utf8_byte,
+    clamp_char_boundary, text_edit_gutter_rows, text_edit_gutter_width, truncate_scalars,
+    utf8_byte_to_char_idx, utf16_units_to_utf8_byte,
 };
 pub use transition::{
     ActiveTransition, AnimValue, Easing, NodeTransitions, TransitionProp, TransitionSpec,

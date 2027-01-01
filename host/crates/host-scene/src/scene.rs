@@ -33,7 +33,7 @@ use crate::canvas::{
     CanvasProps, CanvasTransform, ForcedColors, LayerKind, LayerProps, MOUSE_PICK_RADIUS_DIP,
     MarkHit, MarkSpace, ResolvedLayer, build_label_layouts, pick_layer_counted,
 };
-use crate::text_edit::{DefaultWordBreaker, TextEditState, WordBreaker};
+use crate::text_edit::{DefaultWordBreaker, TextEditState, WordBreaker, text_edit_gutter_width};
 use crate::transition::{AnimValue, NodeTransitions, TransitionProp};
 use crate::types::{
     A11yAnnouncement, A11yChecked, A11yProps, A11yRole, CapturePolicy, ColorBrush, CursorKind,
@@ -1531,6 +1531,7 @@ impl Scene {
                 }
             }
             NodeKind::TextEdit => {
+                let prev_gutter = node_gutter_width(node);
                 node.text_edit_props.value = text.to_owned();
                 let controlled_sel = node.text_edit_props.selection_range;
                 if let Some(edit) = node.text_edit.as_mut()
@@ -1542,6 +1543,14 @@ impl Scene {
                             &mut self.font_cx,
                             &mut self.layout_cx,
                         );
+                    }
+                    if update_text_edit_width_for_gutter(
+                        node,
+                        prev_gutter,
+                        &mut self.font_cx,
+                        &mut self.layout_cx,
+                    ) {
+                        self.layout_dirty = true;
                     }
                     node.content_rev += 1;
                     let bounds = node.damage_bounds();
@@ -2804,6 +2813,7 @@ impl Scene {
 
             // --- Text-edit attrs ---
             "value" | "edit-value" => {
+                let prev_gutter = node_gutter_width(node);
                 node.text_edit_props.value = value.to_owned();
                 let controlled_sel = node.text_edit_props.selection_range;
                 if let Some(edit) = node.text_edit.as_mut()
@@ -2815,6 +2825,14 @@ impl Scene {
                             &mut self.font_cx,
                             &mut self.layout_cx,
                         );
+                    }
+                    if update_text_edit_width_for_gutter(
+                        node,
+                        prev_gutter,
+                        &mut self.font_cx,
+                        &mut self.layout_cx,
+                    ) {
+                        layout_changed = true;
                     }
                     visual_changed = true;
                 }
@@ -2902,6 +2920,23 @@ impl Scene {
                 let spans = parse_text_spans(value);
                 if node.text_edit_props.spans != spans {
                     node.text_edit_props.spans = spans;
+                    visual_changed = true;
+                }
+            }
+            "line-numbers" | "edit-line-numbers" => {
+                if let Some(enabled) = parse_bool(value)
+                    && node.text_edit_props.line_numbers != enabled
+                {
+                    node.text_edit_props.line_numbers = enabled;
+                    layout_changed = true;
+                    visual_changed = true;
+                }
+            }
+            "line-number-color" | "text-edit-line-number-color" => {
+                if let Some(c) = parse_color(value)
+                    && node.text_edit_props.line_number_color != c
+                {
+                    node.text_edit_props.line_number_color = c;
                     visual_changed = true;
                 }
             }
@@ -4172,11 +4207,15 @@ impl Scene {
                 }
             }
             NodeKind::TextEdit => {
-                let pad_h = self
+                let inner_w = self
                     .nodes
                     .get(&node_id)
-                    .map_or(0.0, |n| n.layout_props.pad.left + n.layout_props.pad.right);
-                let inner_w = (width - pad_h).max(1.0);
+                    .map_or(width, |n| {
+                        let pad_h = n.layout_props.pad.left + n.layout_props.pad.right;
+                        let gutter_w = node_gutter_width(n);
+                        width - pad_h - gutter_w
+                    })
+                    .max(1.0);
                 if let Some(node) = self.nodes.get_mut(&node_id)
                     && let Some(edit) = node.text_edit.as_mut()
                 {
@@ -4958,7 +4997,9 @@ impl Scene {
             if let Some(node) = self.nodes.get_mut(&focus_target)
                 && node.kind == NodeKind::TextEdit
             {
-                let local_x = x_dip - node.abs_rect.x0 as f32 - node.layout_props.pad.left;
+                let gutter_w = node_gutter_width(node);
+                let local_x =
+                    x_dip - node.abs_rect.x0 as f32 - node.layout_props.pad.left - gutter_w;
                 let local_y = y_dip - node.abs_rect.y0 as f32 - node.layout_props.pad.top;
                 if let Some(edit) = node.text_edit.as_mut() {
                     edit.move_to_point(
@@ -5159,7 +5200,8 @@ impl Scene {
             && let Some(node) = self.nodes.get_mut(&target)
             && node.kind == NodeKind::TextEdit
         {
-            let local_x = x_dip - node.abs_rect.x0 as f32 - node.layout_props.pad.left;
+            let gutter_w = node_gutter_width(node);
+            let local_x = x_dip - node.abs_rect.x0 as f32 - node.layout_props.pad.left - gutter_w;
             let local_y = y_dip - node.abs_rect.y0 as f32 - node.layout_props.pad.top;
             if let Some(edit) = node.text_edit.as_mut() {
                 edit.move_to_point(
@@ -7089,9 +7131,11 @@ impl Scene {
 
         let mut text_changed: Option<String> = None;
         let mut selection_changed: Option<(usize, usize)> = None;
+        let mut gutter_changed = false;
         if let Some(node) = self.nodes.get_mut(&focused)
             && node.kind == NodeKind::TextEdit
         {
+            let prev_gutter = node_gutter_width(node);
             let bounds = node.damage_bounds();
             let mut touched = false;
             if let Some(edit) = node.text_edit.as_mut() {
@@ -7167,8 +7211,21 @@ impl Scene {
                 }
             }
             if touched {
+                if text_changed.is_some()
+                    && update_text_edit_width_for_gutter(
+                        node,
+                        prev_gutter,
+                        &mut self.font_cx,
+                        &mut self.layout_cx,
+                    )
+                {
+                    gutter_changed = true;
+                }
                 self.damage.mark_rect(bounds);
             }
+        }
+        if gutter_changed {
+            self.layout_dirty = true;
         }
 
         if let Some(text) = text_changed {
@@ -7230,11 +7287,19 @@ impl Scene {
         if node.kind != NodeKind::TextEdit || !node.is_enabled() || node.is_read_only() {
             return;
         }
+        let prev_gutter = node_gutter_width(node);
+        let mut gutter_changed = false;
         if let Some(edit) = node.text_edit.as_mut()
             && edit.insert_str(text, &mut self.font_cx, &mut self.layout_cx)
         {
             let committed = edit.committed_text();
             let selection_changed = edit.take_selection_change();
+            gutter_changed = update_text_edit_width_for_gutter(
+                node,
+                prev_gutter,
+                &mut self.font_cx,
+                &mut self.layout_cx,
+            );
             let bounds = node.damage_bounds();
             self.damage.mark_rect(bounds);
             self.events.push(SceneEvent::TextInput {
@@ -7248,6 +7313,9 @@ impl Scene {
                     focus,
                 });
             }
+        }
+        if gutter_changed {
+            self.layout_dirty = true;
         }
     }
 
@@ -7275,12 +7343,22 @@ impl Scene {
         if node.kind != NodeKind::TextEdit || !node.is_enabled() || node.is_read_only() {
             return None;
         }
+        let prev_gutter = node_gutter_width(node);
         let edit = node.text_edit.as_mut()?;
         let cut = edit.cut_selected_text(&mut self.font_cx, &mut self.layout_cx)?;
         let committed = edit.committed_text();
         let selection_changed = edit.take_selection_change();
+        let gutter_changed = update_text_edit_width_for_gutter(
+            node,
+            prev_gutter,
+            &mut self.font_cx,
+            &mut self.layout_cx,
+        );
         let bounds = node.damage_bounds();
         self.damage.mark_rect(bounds);
+        if gutter_changed {
+            self.layout_dirty = true;
+        }
         self.events.push(SceneEvent::TextInput {
             node: focused,
             text: committed,
@@ -7310,13 +7388,23 @@ impl Scene {
         if node.kind != NodeKind::TextEdit || !node.is_enabled() || node.is_read_only() {
             return false;
         }
+        let prev_gutter = node_gutter_width(node);
         if let Some(edit) = node.text_edit.as_mut()
             && edit.insert_str(text, &mut self.font_cx, &mut self.layout_cx)
         {
             let committed = edit.committed_text();
             let selection_changed = edit.take_selection_change();
+            let gutter_changed = update_text_edit_width_for_gutter(
+                node,
+                prev_gutter,
+                &mut self.font_cx,
+                &mut self.layout_cx,
+            );
             let bounds = node.damage_bounds();
             self.damage.mark_rect(bounds);
+            if gutter_changed {
+                self.layout_dirty = true;
+            }
             self.events.push(SceneEvent::TextInput {
                 node: focused,
                 text: committed,
@@ -7463,7 +7551,7 @@ impl Scene {
     /// the active IME / focused `prim-text-edit` caret or composition area.
     pub fn ime_caret_rect_dip(&mut self) -> Option<(f32, f32, f32, f32)> {
         let target = self.ime_node.or(self.focused)?;
-        let (abs_rect, pad, font_size) = {
+        let (abs_rect, pad, font_size, gutter_w) = {
             let node = self.nodes.get(&target)?;
             if node.kind != NodeKind::TextEdit {
                 return None;
@@ -7472,9 +7560,10 @@ impl Scene {
                 node.abs_rect,
                 node.layout_props.pad,
                 node.text_edit_props.font_size,
+                node_gutter_width(node),
             )
         };
-        let origin_x = abs_rect.x0 as f32 + pad.left;
+        let origin_x = abs_rect.x0 as f32 + pad.left + gutter_w;
         let origin_y = abs_rect.y0 as f32 + pad.top;
         let mut edit_opt = self.nodes.get_mut(&target).and_then(|n| n.text_edit.take());
         let local_rect = if let Some(mut edit) = edit_opt.take() {
@@ -8907,10 +8996,11 @@ fn measure_text_edit_node(
     known_dims: Size<Option<f32>>,
     avail_space: Size<AvailableSpace>,
 ) -> Size<f32> {
+    let gutter_w = node_gutter_width(node);
     let default_w = match avail_space.width {
         AvailableSpace::Definite(w) => w.max(0.0),
         AvailableSpace::MinContent => 0.0,
-        AvailableSpace::MaxContent => 180.0,
+        AvailableSpace::MaxContent => 180.0 + gutter_w,
     };
     let line_h = (node.text_edit_props.font_size * 1.4).ceil();
     let pad_v = node.layout_props.pad.top + node.layout_props.pad.bottom;
@@ -9112,6 +9202,35 @@ pub(crate) fn build_parley_text_layout(
     layout.set_alignment(alignment, AlignmentOptions::default());
     layout.break_all_lines(max_advance);
     layout
+}
+
+fn node_gutter_width(node: &SceneNode) -> f32 {
+    let text = node.text_edit.as_ref().map_or(
+        node.text_edit_props.value.as_str(),
+        TextEditState::displayed_text,
+    );
+    text_edit_gutter_width(&node.text_edit_props, text)
+}
+
+fn update_text_edit_width_for_gutter(
+    node: &mut SceneNode,
+    prev_gutter: f32,
+    font_cx: &mut FontContext,
+    layout_cx: &mut LayoutContext<ColorBrush>,
+) -> bool {
+    let next_gutter = node_gutter_width(node);
+    if (next_gutter - prev_gutter).abs() <= f32::EPSILON {
+        return false;
+    }
+    let width = node.abs_rect.width() as f32;
+    if width > 0.0
+        && let Some(edit) = node.text_edit.as_mut()
+    {
+        let pad_h = node.layout_props.pad.left + node.layout_props.pad.right;
+        let inner_w = (width - pad_h - next_gutter).max(1.0);
+        edit.set_layout_metrics(Some(inner_w), 1.0, font_cx, layout_cx);
+    }
+    true
 }
 
 fn apply_node_text_edit_props(
@@ -10751,5 +10870,92 @@ mod state_paint_tests {
 
         scene.set_attr(edit, "edit-spans", "");
         assert!(scene.node(edit).unwrap().text_edit_props.spans.is_empty());
+    }
+
+    #[test]
+    fn line_numbers_gutter_width_zero_disabled_and_widens_at_100_lines() {
+        let mut props = TextEditProps {
+            font_size: 14.0,
+            ..TextEditProps::default()
+        };
+        assert_eq!(text_edit_gutter_width(&props, "a\nb\nc"), 0.0);
+
+        props.line_numbers = true;
+        let w_1 = text_edit_gutter_width(&props, "");
+        let w_9 = text_edit_gutter_width(&props, &"x\n".repeat(8));
+        let w_10 = text_edit_gutter_width(&props, &"x\n".repeat(9));
+        let w_99 = text_edit_gutter_width(&props, &"x\n".repeat(98));
+        let w_100 = text_edit_gutter_width(&props, &"x\n".repeat(99));
+        let w_1000 = text_edit_gutter_width(&props, &"x\n".repeat(999));
+
+        assert!(w_1 > 0.0);
+        // 1..99 lines all reserve 2 digits so typing line 10 does not shift width.
+        assert_eq!(w_1, w_9);
+        assert_eq!(w_9, w_10);
+        assert_eq!(w_10, w_99);
+        assert!(w_100 > w_99);
+        assert!(w_1000 > w_100);
+        // Trailing newline counts toward the extra blank final line (99 '\n' => 100 lines).
+        assert_eq!(
+            w_100,
+            text_edit_gutter_width(&props, &format!("{}x", "x\n".repeat(99)))
+        );
+    }
+
+    #[test]
+    fn line_numbers_hit_test_and_ime_caret_shift_by_gutter_width() {
+        let mut scene = Scene::new();
+        let font_path = r"C:\Windows\Fonts\consola.ttf";
+        if let Ok(bytes) = std::fs::read(font_path) {
+            scene.register_font_arc(Arc::new(bytes));
+        } else {
+            return;
+        }
+        let edit = NodeId(1);
+        scene.create_node(edit, NodeKind::TextEdit);
+        scene.set_attr(edit, "layout-w", "260");
+        scene.set_attr(edit, "layout-h", "60");
+        scene.set_attr(edit, "layout-pad", "4,4,4,6");
+        scene.set_attr(edit, "font-family", "Consolas, monospace");
+        scene.set_attr(edit, "font-size", "16");
+        scene.set_attr(edit, "edit-multiline", "true");
+        scene.set_attr(edit, "edit-value", "abcdef");
+        scene.set_attr(edit, "line-numbers", "true");
+        scene.set_root(Some(edit));
+        scene.layout(260.0, 60.0, 1.0);
+
+        let gutter_w = node_gutter_width(scene.node(edit).unwrap());
+        assert!(gutter_w > 0.0);
+
+        // Clicking just inside the start of text (gutter_w + pad.left + 1) places caret at index 0.
+        scene.pointer_down(gutter_w + 6.0 + 1.0, 10.0, PointerButton::Primary);
+        let sel_start = scene
+            .node(edit)
+            .unwrap()
+            .text_edit
+            .as_ref()
+            .unwrap()
+            .selection_char_range();
+        assert_eq!(sel_start, (0, 0));
+
+        // Clicking inside the gutter also clamps to index 0 (never shifts right).
+        scene.pointer_down(4.0, 10.0, PointerButton::Primary);
+        let sel_gutter = scene
+            .node(edit)
+            .unwrap()
+            .text_edit
+            .as_ref()
+            .unwrap()
+            .selection_char_range();
+        assert_eq!(sel_gutter, (0, 0));
+
+        // IME caret X is shifted by gutter_w + pad.left.
+        let caret = scene.ime_caret_rect_dip().unwrap();
+        assert!(
+            caret.0 >= gutter_w + 6.0 - 0.5,
+            "expected IME caret x >= {}, got {}",
+            gutter_w + 6.0,
+            caret.0
+        );
     }
 }

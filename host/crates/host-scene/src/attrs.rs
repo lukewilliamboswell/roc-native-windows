@@ -639,6 +639,10 @@ pub struct TextEditProps {
     pub selection_range: Option<(usize, usize)>,
     /// Optional per-range syntax-highlighting color spans (`edit-spans="start,len,#RRGGBB;..."`).
     pub spans: Vec<TextSpan>,
+    /// Whether to render a built-in logical line-number gutter (`line-numbers="true|false"`).
+    pub line_numbers: bool,
+    /// Foreground color for logical line numbers and divider (`line-number-color`).
+    pub line_number_color: Color,
 }
 
 impl Default for TextEditProps {
@@ -661,6 +665,8 @@ impl Default for TextEditProps {
             max_length: None,
             selection_range: None,
             spans: Vec::new(),
+            line_numbers: false,
+            line_number_color: Color::from_rgba8(160, 160, 160, 200),
         }
     }
 }

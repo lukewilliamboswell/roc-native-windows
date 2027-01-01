@@ -1207,6 +1207,7 @@ SignalsUi := [].{
 		reference : Str ?? "",
 		feedback : Signal(ctx, Feedback) ?? Signals.const(Clear),
 		highlight : Str -> List(CodeSpan) ?? |_| [],
+		line_numbers : Bool ?? Bool.True,
 	}
 
 	## Monospace multiline code editor with theme-aware syntax highlighting.
@@ -1222,6 +1223,7 @@ SignalsUi := [].{
 			reference: props.reference,
 			feedback: props.feedback.map(fluent_feedback),
 			highlight: props.highlight,
+			line_numbers: props.line_numbers,
 		},
 	)
 
@@ -2962,7 +2964,7 @@ expect {
 		and ui_wire_contains(tid_bytes, "status-badge")
 }
 
-## `SignalsUi.code_area` emits monospace `font-family` and reactive `edit-spans`; plain `text_area` omits `edit-spans`.
+## `SignalsUi.code_area` emits monospace `font-family`, reactive `edit-spans`, and optional `line-numbers`; plain `text_area` omits them.
 expect {
 	plain_area = ui_mount_wire_bytes(
 		|| SignalsUi.text_area(Signals.const("let x = 1"), { label: Signals.const("Notes") }),
@@ -2976,10 +2978,25 @@ expect {
 			},
 		),
 	)
+	no_gutter_area = ui_mount_wire_bytes(
+		|| SignalsUi.code_area(
+			Signals.const("let x = 1"),
+			{
+				label: Signals.const("Expr"),
+				line_numbers: Bool.False,
+			},
+		),
+	)
 	!ui_wire_contains(plain_area, "edit-spans")
+		and !ui_wire_contains(plain_area, "line-numbers")
 		and ui_wire_contains(highlighted_area, "code-area")
 		and ui_wire_contains(highlighted_area, "Cascadia Mono, Consolas, monospace")
 		and ui_wire_contains(highlighted_area, "edit-spans")
 		and ui_wire_contains(highlighted_area, "0,3,#")
 		and ui_wire_contains(highlighted_area, "8,1,#")
+		and ui_wire_contains(highlighted_area, "line-numbers")
+		and ui_wire_contains(highlighted_area, "line-number-color")
+		and ui_wire_contains(highlighted_area, "@text.secondary")
+		and !ui_wire_contains(no_gutter_area, "line-numbers")
+		and !ui_wire_contains(no_gutter_area, "line-number-color")
 }
