@@ -266,6 +266,7 @@ impl Folder {
         stop: &AtomicBool,
     ) -> io::Result<(Vec<Entry>, u8)> {
         let limit = limit.clamp(1, MAX_RESULTS);
+        super::potato::delay_folder_op();
         let handle = self.0.lock().unwrap();
         let (names, mut issues) = candidates(&handle, limit, after, EntryFilter::FilesOnly, stop)?;
         let mut files = Vec::new();
@@ -286,6 +287,7 @@ impl Folder {
         stop: &AtomicBool,
     ) -> io::Result<(Vec<Entry>, Vec<u8>, u8)> {
         let limit = limit.clamp(1, MAX_RESULTS);
+        super::potato::delay_folder_op();
         let handle = self.0.lock().unwrap();
         let (names, mut issues) =
             candidates(&handle, limit, after, EntryFilter::FilesAndDirs, stop)?;
@@ -321,6 +323,7 @@ impl Folder {
         stop: &AtomicBool,
     ) -> io::Result<(Vec<Entry>, u8)> {
         let limit = limit.clamp(1, MAX_RESULTS);
+        super::potato::delay_folder_op();
         let handle = self.0.lock().unwrap();
         let (names, mut issues) = candidates(&handle, limit, after, EntryFilter::DirsOnly, stop)?;
         let mut folders = Vec::with_capacity(names.len());
@@ -342,6 +345,7 @@ impl Folder {
     ) -> io::Result<(Vec<WalkEntry>, u8)> {
         let max_entries = max_entries.clamp(1, MAX_WALK_ENTRIES);
         let max_depth = max_depth.clamp(1, MAX_WALK_DEPTH);
+        super::potato::delay_folder_op();
         let handle = self.0.lock().unwrap();
         let mut out = Vec::new();
         let mut issues = 0u8;
@@ -367,6 +371,7 @@ impl Folder {
         let mut iter = segments.into_iter();
         let (mut last_name, first_units) = iter.next().ok_or(OpenError::InvalidName)?;
         check_open_cancelled(stop)?;
+        super::potato::delay_folder_op();
         let mut current = {
             let root = self.0.lock().unwrap();
             open_relative_dir(&root, first_units, true, 0)?
@@ -387,6 +392,7 @@ impl Folder {
         let mut segments = parse_rel_path(rel_path)?;
         let (leaf_name, leaf_units) = segments.pop().ok_or(OpenError::InvalidName)?;
         check_open_cancelled(stop)?;
+        super::potato::delay_folder_op();
         if segments.is_empty() {
             let root = self.0.lock().unwrap();
             let (file, size) = open_relative_file(&root, leaf_units, true, 0)?;

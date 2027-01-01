@@ -331,6 +331,7 @@ impl Entry {
     /// growing `Vec` plus a copy of it.
     pub(super) fn read_range_into(&self, start: u64, out: &mut [u8]) -> io::Result<()> {
         self.check_range(start, out.len() as u64)?;
+        super::potato::delay_file_read(out.len());
         let mut file = self.lock_file()?;
         file.seek(SeekFrom::Start(start))?;
         file.read_exact(out).map_err(|error| {

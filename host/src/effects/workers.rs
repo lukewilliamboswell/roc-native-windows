@@ -581,6 +581,7 @@ struct RequestBody {
 
 impl JobBody for RequestBody {
     fn execute(&mut self) {
+        super::potato::delay_worker();
         // Borrow `&self.request` from `RunPart` on the heap (Rule R1: zero owned
         // request data on the fiber stack!).
         let call_result = call_request_on_fiber(&self.request);

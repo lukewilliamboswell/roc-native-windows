@@ -21,6 +21,7 @@ mod label_widths;
 mod media_stream;
 mod pickers;
 mod pool;
+mod potato;
 pub(crate) mod preempt;
 mod reactor;
 pub(crate) mod scheduler;
