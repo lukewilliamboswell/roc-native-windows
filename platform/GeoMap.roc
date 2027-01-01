@@ -12,7 +12,6 @@ import Signals exposing [Elem, HandlerOf, Signal]
 import SignalsUi
 import SystemFacts
 import Tea
-import TeaUi
 
 ## Display projected geographic data and pair it with an accessible table.
 ##
@@ -3781,25 +3780,22 @@ expect {
 			MapEv(ClearSelection) => ({ ..m, selected: 0 }, Tea.none())
 			MapEv(_) => (m, Tea.none())
 		},
-		view: |m| TeaUi.window(
-			{},
-			GeoMap.tea_view({
-				description: Described({ label: "World map", details: NoDetails }),
-				world: Canvas.world_rect(0.0, 0.0, 100.0, 100.0),
-				viewport: m.viewport,
-				selection_count: m.selected,
-				layers: [
-					BaseOutline({
-						key: "land",
-						geometry: InlineGeometry(Geometry.unit_square),
-						fill_token: "@map.land",
-						stroke_token: "@map.land.stroke",
-						stroke_width: 1.0,
-					}),
-				],
-				on_event: Handle(|ev| MapEv(ev)),
-			}),
-		),
+		view: |m| GeoMap.tea_view({
+			description: Described({ label: "World map", details: NoDetails }),
+			world: Canvas.world_rect(0.0, 0.0, 100.0, 100.0),
+			viewport: m.viewport,
+			selection_count: m.selected,
+			layers: [
+				BaseOutline({
+					key: "land",
+					geometry: InlineGeometry(Geometry.unit_square),
+					fill_token: "@map.land",
+					stroke_token: "@map.land.stroke",
+					stroke_width: 1.0,
+				}),
+			],
+			on_event: Handle(|ev| MapEv(ev)),
+		}),
 	})
 	Program.mounts(prog) > 0
 }

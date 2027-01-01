@@ -7,7 +7,6 @@ import Program
 import ServiceWire
 import Signals exposing [Elem, HandlerOf, Signal]
 import Tea
-import TeaUi
 
 ## Local video playback through Windows Media Foundation.
 ##
@@ -418,14 +417,11 @@ expect {
 		update: |m, msg| match msg {
 			VideoStatus(s) => ({ ..m, status: Str.inspect(s.state) }, Tea.none())
 		},
-		view: |_| TeaUi.window(
-			{},
-			Video.tea_view({
-				source: AssetSource("demo"),
-				playback: Playing,
-				on_status: Handle(|s| VideoStatus(s)),
-			}),
-		),
+		view: |_| Video.tea_view({
+			source: AssetSource("demo"),
+			playback: Playing,
+			on_status: Handle(|s| VideoStatus(s)),
+		}),
 	})
 	Program.mounts(prog) > 0
 }

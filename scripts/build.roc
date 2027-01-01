@@ -476,7 +476,8 @@ star_campaign! = |roc, can_fuzz, name, source| {
 		dir = "build/star/${name}"
 		mkdir!(dir)?
 		exe = star_executable!(dir, "campaign")?
-		step!(roc, ["build", "--fuzz", source, "--output=${exe.display()}"])?
+		# TODO(slow-lambda-sets)
+		step!(roc, ["build", "--fuzz", "--specialize=no", source, "--output=${exe.display()}"])?
 		run!(
 			command(exe.display(), ["run", "--seed=1", "--runs=10000", "--agent"]).cwd(Path.utf8(dir)),
 			"${name} roc-star campaign",

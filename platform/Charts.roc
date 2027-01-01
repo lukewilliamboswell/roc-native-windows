@@ -17,7 +17,6 @@ import Signals exposing [Elem, HandlerOf, Signal]
 import SignalsUi
 import SystemFacts
 import Tea
-import TeaUi
 import Viz
 
 ## Draw charts in Fluent 2 controls or share a chart plan with other views.
@@ -59,7 +58,7 @@ Charts := [].{
 	signals_view = Viz.signals_view
 
 	## Render a pure chart [Viz.Plan] inside a TEA `view`.
-	tea_view : Viz.Plan, TeaProps(msg) -> TeaUi.View(msg)
+	tea_view : Viz.Plan, TeaProps(msg) -> Tea.View(msg)
 	tea_view = Viz.tea_view
 
 	## Prepare a keyed paired-dot comparison for Viz.view or Viz.svg.
@@ -4907,10 +4906,7 @@ expect {
 	prog = Tea.program({
 		init: || (init_pick, Tea.none()),
 		update: |_, next| (next, Tea.none()),
-		view: |picked| TeaUi.window(
-			{},
-			Charts.tea_view(plan, { selection: Controlled({ value: picked, on_change: |p| p }) }),
-		),
+		view: |picked| Charts.tea_view(plan, { selection: Controlled({ value: picked, on_change: |p| p }) }),
 	})
 	Program.mounts(prog) > 0
 }

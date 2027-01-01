@@ -10,7 +10,6 @@ import Program
 import Signals exposing [Elem, HandlerOf, Signal]
 import SystemFacts
 import Tea
-import TeaUi
 
 ## Shared geometry, diagnostics and linked interaction for charts and diagrams.
 ##
@@ -416,7 +415,7 @@ Viz := [].{
 	})
 
 	## Render a pure [Viz.Plan] inside a TEA `view` using a live [Viz.island].
-	tea_view : Plan, TeaProps(msg) -> TeaUi.View(msg)
+	tea_view : Plan, TeaProps(msg) -> Tea.View(msg)
 	tea_view = |plan, props| {
 		w : [Fixed(U32), Fill]
 		w = match props.width {
@@ -1199,10 +1198,7 @@ expect {
 	prog = Tea.program({
 		init: || (init_pick, Tea.none()),
 		update: |_, next| (next, Tea.none()),
-		view: |picked| TeaUi.window(
-			{},
-			Viz.tea_view(plan, { selection: Controlled({ value: picked, on_change: |p| p }) }),
-		),
+		view: |picked| Viz.tea_view(plan, { selection: Controlled({ value: picked, on_change: |p| p }) }),
 	})
 	Program.mounts(prog) > 0
 }

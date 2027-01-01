@@ -1,6 +1,6 @@
 import PlotFrame
 import Signals
-import TeaUi
+import Tea
 import Viz
 import PlotMap
 import PlotRisk
@@ -33,7 +33,7 @@ Plots := [].{
 	signals_view = Viz.signals_view
 
 	## Render a quantitative plot plan inside a TEA `view`.
-	tea_view : Viz.Plan, TeaProps(msg) -> TeaUi.View(msg)
+	tea_view : Viz.Plan, TeaProps(msg) -> Tea.View(msg)
 	tea_view = Viz.tea_view
 
 	## Title, dimensions, locale and snapshot revision for all plot families.

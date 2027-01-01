@@ -1017,6 +1017,7 @@ fn build_fill(fill: &'static str) -> impl FnOnce(&mut SceneHost) {
 
 #[test]
 fn live_flyout_and_tooltip_present_capture_place_and_light_dismiss() {
+    let _uia_guard = super::a11y::lock_live_uia_test();
     let owner = create_owner(w!("Overlay Flyout Live Test"));
     let owner_rect = window_rect(owner);
     let stack = OverlayStack::new(owner);
@@ -1168,6 +1169,7 @@ fn owner_enabled(owner: HWND) -> bool {
 
 #[test]
 fn live_dialog_disables_owner_and_always_reenables_it() {
+    let _uia_guard = super::a11y::lock_live_uia_test();
     let owner = create_owner(w!("Overlay Dialog Live Test"));
     let owner_rect = window_rect(owner);
 
@@ -1405,6 +1407,7 @@ fn live_uia_overlay_button_invoke_and_status() {
 
 #[test]
 fn unified_scene_popup_shares_overlay_class_and_non_activating_discipline() {
+    let _uia_guard = super::a11y::lock_live_uia_test();
     use super::popup::{PopupConfig, ScenePopup};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetClassNameW, WM_LBUTTONDOWN, WM_LBUTTONUP,
@@ -1804,6 +1807,7 @@ fn bridge_parses_all_overlay_wire_attributes_and_theme_carrier() {
 
 #[test]
 fn bridge_sync_opens_reuses_nests_submenus_and_closes_cleanly() {
+    let _uia_guard = super::a11y::lock_live_uia_test();
     use super::overlay::bridge::OverlayBridge;
     use crate::wire::Tree as WireTree;
     use crate::wire_builder::Commands;
@@ -1973,6 +1977,7 @@ fn bridge_sync_opens_reuses_nests_submenus_and_closes_cleanly() {
 
 #[test]
 fn bridge_live_dcomp_menu_renders_clicks_items_and_dismisses() {
+    let _uia_guard = super::a11y::lock_live_uia_test();
     use super::overlay::bridge::{OVERLAY_TOOLTIP_TIMER_ID, OverlayBridge};
     use crate::wire::Tree as WireTree;
     use crate::wire_builder::Commands;
@@ -2110,6 +2115,7 @@ fn bridge_live_dcomp_menu_renders_clicks_items_and_dismisses() {
 
 #[test]
 fn bridge_live_modal_dialog_disables_owner_and_handles_close_and_drop() {
+    let _uia_guard = super::a11y::lock_live_uia_test();
     use super::overlay::bridge::OverlayBridge;
     use crate::wire::Tree as WireTree;
     use crate::wire_builder::Commands;
@@ -2861,6 +2867,7 @@ fn bridge_live_uia_focus_bookmark_controller_for_and_lifecycle_events() {
 
 #[test]
 fn bridge_hosted_menu_with_in_scene_fallback_insets_renders_visible_items_and_text() {
+    let _uia_guard = super::a11y::lock_live_uia_test();
     use super::overlay::bridge::OverlayBridge;
     use super::tokens::SceneTokens;
     use crate::wire::Tree as WireTree;
@@ -3097,6 +3104,7 @@ fn bridge_hosted_menu_with_in_scene_fallback_insets_renders_visible_items_and_te
 #[test]
 fn bridge_hosted_flyout_tooltip_submenu_and_context_menu_with_fallback_insets_render_visible_text()
 {
+    let _uia_guard = super::a11y::lock_live_uia_test();
     use super::overlay::bridge::OverlayBridge;
     use super::tokens::SceneTokens;
     use crate::wire::Tree as WireTree;
@@ -3600,6 +3608,7 @@ fn bridge_parses_extended_placements_gap_override_and_dialog_bounds() {
 
 #[test]
 fn bridge_dialog_clamps_to_owner_inset_traps_modal_tab_and_restores_focus() {
+    let _uia_guard = super::a11y::lock_live_uia_test();
     use super::overlay::bridge::OverlayBridge;
     use super::overlay::owner_client_screen_rect;
     use crate::wire::Tree as WireTree;

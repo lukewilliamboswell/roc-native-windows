@@ -10,7 +10,6 @@ import Program
 import Signals exposing [Attr, Elem, HandlerOf, Signal]
 import SystemFacts
 import Tea
-import TeaUi
 
 ## Render and edit a window of rows from a keyed or user-ordered table.
 ## The controller tracks selection, edits and the visual column order
@@ -4577,24 +4576,21 @@ expect {
 			GridEv(CellCommitted({ value, .. })) => ({ ..m, last_edit: value }, Tea.none())
 			GridEv(_) => (m, Tea.none())
 		},
-		view: |m| TeaUi.window(
-			{},
-			FluentDataGrid.tea_view({
-				id: "tea-stock",
-				label: "Inventory",
-				columns: [
-					FluentDataGrid.TeaColumn.{ key: "item", heading: "Item", sortable: Bool.True },
-					FluentDataGrid.TeaColumn.{ key: "qty", heading: "Qty", editable: Bool.True, align: End },
-				],
-				rows: [
-					FluentDataGrid.TeaRow.{ key: "r1", cells: [FluentDataGrid.TeaCell.{ text: "Bolts" }, FluentDataGrid.TeaCell.{ text: "42" }] },
-					FluentDataGrid.TeaRow.{ key: "r2", cells: [FluentDataGrid.TeaCell.{ text: "Nuts" }, FluentDataGrid.TeaCell.{ text: "19" }] },
-				],
-				selection_mode: SingleRow,
-				selected_row: m.selected,
-				on_event: Handle(|ev| GridEv(ev)),
-			}),
-		),
+		view: |m| FluentDataGrid.tea_view({
+			id: "tea-stock",
+			label: "Inventory",
+			columns: [
+				FluentDataGrid.TeaColumn.{ key: "item", heading: "Item", sortable: Bool.True },
+				FluentDataGrid.TeaColumn.{ key: "qty", heading: "Qty", editable: Bool.True, align: End },
+			],
+			rows: [
+				FluentDataGrid.TeaRow.{ key: "r1", cells: [FluentDataGrid.TeaCell.{ text: "Bolts" }, FluentDataGrid.TeaCell.{ text: "42" }] },
+				FluentDataGrid.TeaRow.{ key: "r2", cells: [FluentDataGrid.TeaCell.{ text: "Nuts" }, FluentDataGrid.TeaCell.{ text: "19" }] },
+			],
+			selection_mode: SingleRow,
+			selected_row: m.selected,
+			on_event: Handle(|ev| GridEv(ev)),
+		}),
 	})
 	Program.mounts(prog) > 0
 }

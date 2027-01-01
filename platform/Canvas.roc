@@ -15,7 +15,6 @@ import Signals exposing [Elem, HandlerOf, Signal]
 import SignalsUi
 import SystemFacts
 import Tea
-import TeaUi
 
 ## Draw vector graphics in layers that support pan and zoom.
 ##
@@ -1858,24 +1857,21 @@ expect {
 			CanvasEv(Mark(ev)) => ({ ..m, last_mark: ev.id }, Tea.none())
 			CanvasEv(_) => (m, Tea.none())
 		},
-		view: |m| TeaUi.window(
-			{},
-			Canvas.tea_view(
-				{
-					description: Described({ label: "Interactive map", details: NoDetails }),
-					world: Canvas.world_rect(0.0, 0.0, 100.0, 100.0),
-					interaction: Interactive(Canvas.TeaInteraction.{ viewport: m.viewport }),
-					on_event: Handle(|ev| CanvasEv(ev)),
+		view: |m| Canvas.tea_view(
+			{
+				description: Described({ label: "Interactive map", details: NoDetails }),
+				world: Canvas.world_rect(0.0, 0.0, 100.0, 100.0),
+				interaction: Interactive(Canvas.TeaInteraction.{ viewport: m.viewport }),
+				on_event: Handle(|ev| CanvasEv(ev)),
+			},
+			[
+				Primitive.TeaLayerProps.{
+					key: "pts",
+					kind: Rects({ x: [10.0, 20.0], y: Same(15.0), w: Same(8.0), h: Same(8.0) }),
+					fill: Same(Token("@viz.1")),
+					pick: PickFill,
 				},
-				[
-					Primitive.TeaLayerProps.{
-						key: "pts",
-						kind: Rects({ x: [10.0, 20.0], y: Same(15.0), w: Same(8.0), h: Same(8.0) }),
-						fill: Same(Token("@viz.1")),
-						pick: PickFill,
-					},
-				],
-			),
+			],
 		),
 	})
 	Program.mounts(prog) > 0

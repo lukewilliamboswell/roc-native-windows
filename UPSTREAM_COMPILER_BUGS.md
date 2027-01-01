@@ -15,8 +15,8 @@ include the Roc version pinned by `Blueprint.roc`.
 
 - Name: `slow-lambda-sets`
 - Seen with: 0.1.0
-- Marked in: `cli/BuildProfile.roc`, `scripts/src/BuildProfile.roc`,
-  `scripts/src/Repo.roc`
+- Marked in: `cli/BuildProfile.roc`, `scripts/build.roc`,
+  `scripts/src/BuildProfile.roc`, `scripts/src/Repo.roc`
 - Upstream: [roc#13412](https://github.com/roc-lang/roc/issues/13412),
   [roc#13413](https://github.com/roc-lang/roc/issues/13413).
 

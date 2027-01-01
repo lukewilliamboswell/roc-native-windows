@@ -7461,6 +7461,7 @@ mod turn_tests {
 
     #[test]
     fn single_surface_spec_runner_supports_overlay_dialog_drop_files_and_focus_steps() {
+        let _uia_guard = crate::scene::a11y::lock_live_uia_test();
         use crate::spec::plan::Step;
         use crate::wire_builder::Commands;
 

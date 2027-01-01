@@ -5,7 +5,7 @@ import DiagramSchedule
 import DiagramGraph
 import DiagramState
 import Signals
-import TeaUi
+import Tea
 import Viz
 import Charts
 
@@ -37,7 +37,7 @@ Diagrams := [].{
 	signals_view = Viz.signals_view
 
 	## Render a diagram plan inside a TEA `view`.
-	tea_view : Viz.Plan, TeaProps(msg) -> TeaUi.View(msg)
+	tea_view : Viz.Plan, TeaProps(msg) -> Tea.View(msg)
 	tea_view = Viz.tea_view
 
 	## Input to a driver, issue or organisation tree. Each node has one

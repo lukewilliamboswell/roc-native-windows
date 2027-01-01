@@ -1387,6 +1387,7 @@ fn scene_popup_rect_clamps_and_flips_within_work_area() {
 
 #[test]
 fn scene_popup_opens_renders_and_dismisses_on_escape() {
+    let _uia_guard = super::a11y::lock_live_uia_test();
     use super::popup::{DismissReason, PopupConfig, ScenePopup};
     use std::cell::Cell;
     use std::rc::Rc;
@@ -2206,6 +2207,7 @@ fn scene_host_synthesizes_click_for_menu_item_and_honors_disabled() {
 
 #[test]
 fn scene_host_non_activating_suppresses_set_focus_while_handling_pointer_events() {
+    let _uia_guard = super::a11y::lock_live_uia_test();
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
     use windows_sys::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE};
 
