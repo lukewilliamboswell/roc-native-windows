@@ -125,14 +125,41 @@ FluentCollections := [].{
 	## One node of a flat tree description: siblings keep list order.
 	TreeEntry : { key : Str, parent : TreeParent, expanded : Bool }
 
-	## One item rendered by `tree_view`: flat key/parent/expanded plus label, optional icon, and text tone.
+	## Payload for a subtle pill badge displayed on a `TreeItem`.
+	TreeItemBadgeProps := { label : Str, tone : SemanticTone ?? Secondary }.{
+		is_eq : _
+	}
+
+	## Optional subtle pill badge displayed on a `TreeItem`.
+	TreeItemBadge := [NoBadge, Badge(TreeItemBadgeProps)].{
+		is_eq : _
+	}
+
+	## Payload for a trailing status indicator displayed on a `TreeItem`.
+	## `icon` is either `""`, `"glyph:<ch>"`, or a packaged `.ico`/`.png` asset path.
+	TreeItemStatusProps := { icon : Str, tone : SemanticTone, tooltip : Str ?? "" }.{
+		is_eq : _
+	}
+
+	## Optional trailing status indicator displayed on a `TreeItem`.
+	TreeItemStatus := [NoStatus, Status(TreeItemStatusProps)].{
+		is_eq : _
+	}
+
+	## One item rendered by `tree_view`: flat key/parent/expanded plus label, optional icon,
+	## icon tone, label tone, trailing metadata, subtle pill badge, trailing status icon, and tooltip.
 	TreeItem := {
 		key : Str,
 		label : Str,
 		parent : TreeParent,
 		expanded : Bool ?? Bool.False,
 		icon : Str ?? "",
+		icon_tone : SemanticTone ?? Secondary,
 		tone : SemanticTone ?? Primary,
+		metadata : Str ?? "",
+		badge : TreeItemBadge ?? NoBadge,
+		status : TreeItemStatus ?? NoStatus,
+		tooltip : Str ?? "",
 	}.{
 		is_eq : _
 	}
@@ -706,10 +733,11 @@ FluentCollections := [].{
 
 	## Pure-Roc virtualized Fluent 2 `tree_view` built on
 	## `AdvancedPrimitives.virtual_scroll`. Flattens visible rows via
-	## `flatten_tree_visible`, renders 16 DIP/level indentation + 24 DIP chevron
-	## (`U+E70D`/`U+E76C`) + optional icon, emits full UIA `tree` / `tree-item`
-	## hierarchy attributes (`a11y-level`, `a11y-expanded`, `a11y-pos-in-set`,
-	## `a11y-set-size`), and supports full keyboard navigation (`step_tree_key`).
+	## `flatten_tree_visible`, renders 24 DIP/level indentation + 24 DIP chevron
+	## (`U+E70D`/`U+E76C`) + optional icon + label + optional badge/metadata/status,
+	## emits full UIA `tree` / `tree-item` hierarchy attributes (`a11y-level`,
+	## `a11y-expanded`, `a11y-pos-in-set`, `a11y-set-size`), and supports full
+	## keyboard navigation (`step_tree_key`).
 	tree_view : TreeViewProps(ctx), Signal(ctx, List(TreeItem)) -> Elem(ctx)
 	tree_view = |props, items| {
 		row_h = row_height_dip(props.density)
@@ -778,7 +806,7 @@ FluentCollections := [].{
 						indent_elem = Signals.element(
 							"prim-box",
 							[
-								Signals.attr_s("layout-w", entry_sig.map(|e| (e.row.depth * 16).to_str())),
+								Signals.attr_s("layout-w", entry_sig.map(|e| (e.row.depth * 24).to_str())),
 								Signals.attr("layout-shrink", "0"),
 							],
 							[],
@@ -804,7 +832,7 @@ FluentCollections := [].{
 										"prim-text",
 										[
 											Signals.attr("font-family", "Segoe Fluent Icons"),
-											Signals.attr("font-size", "10"),
+											Signals.attr("font-size", "12"),
 											Signals.attr("color", "@text.secondary"),
 										],
 										[Signals.text_s(entry_sig.map(|e| FluentCollections.tree_chevron_glyph(e.row)))],
@@ -823,7 +851,48 @@ FluentCollections := [].{
 								[],
 							),
 						)
-						icon_elem = render_optional_icon(entry_sig.map(|e| e.icon))
+						icon_elem = Signals.each(
+							entry_sig.map(|e| Signals.Rows.distinct(tree_leading_slots(e), tree_leading_key)),
+							|slot_ref| {
+								slot_sig = slot_ref.item()
+								Signals.element(
+									"prim-box",
+									[
+										Signals.attr("layout-dir", "row"),
+										Signals.attr("layout-align", "center"),
+										Signals.attr("layout-shrink", "0"),
+										Signals.attr("a11y-hidden", "true"),
+									],
+									[
+										Signals.when(
+											slot_sig.map(is_glyph_leading_slot),
+											|| Signals.element(
+												"prim-text",
+												[
+													Signals.attr("font-family", "Segoe Fluent Icons"),
+													Signals.attr("font-size", "16"),
+													Signals.attr_s("color", slot_sig.map(leading_slot_color)),
+													Signals.attr("layout-shrink", "0"),
+													Signals.attr("a11y-hidden", "true"),
+												],
+												[Signals.text_s(slot_sig.map(leading_slot_text))],
+											),
+											|| Signals.element(
+												"prim-image",
+												[
+													Signals.attr_s("src", slot_sig.map(leading_slot_text)),
+													Signals.attr("layout-w", "16"),
+													Signals.attr("layout-h", "16"),
+													Signals.attr("layout-shrink", "0"),
+													Signals.attr("a11y-hidden", "true"),
+												],
+												[],
+											),
+										),
+									],
+								)
+							},
+						)
 						pill_elem = Signals.element(
 							"prim-box",
 							[
@@ -846,6 +915,89 @@ FluentCollections := [].{
 							],
 							[Signals.text_s(r_label)],
 						)
+						trailing_elem = Signals.each(
+							entry_sig.map(|e| Signals.Rows.distinct(tree_trailing_slots(e), tree_trailing_key)),
+							|slot_ref| {
+								slot_sig = slot_ref.item()
+								Signals.element(
+									"prim-box",
+									[
+										Signals.attr("layout-dir", "row"),
+										Signals.attr("layout-align", "center"),
+										Signals.attr("layout-shrink", "0"),
+									],
+									[
+										Signals.when(
+											slot_sig.map(is_badge_trailing_slot),
+											|| Signals.element(
+												"prim-box",
+												[
+													Signals.attr("layout-dir", "row"),
+													Signals.attr("layout-align", "center"),
+													Signals.attr("layout-justify", "center"),
+													Signals.attr("layout-h", "19"),
+													Signals.attr("layout-pad", "0,6"),
+													Signals.attr("radius", "4"),
+													Signals.attr("layout-shrink", "0"),
+													Signals.attr_s("fill", slot_sig.map(trailing_badge_fill)),
+												],
+												[
+													Signals.element(
+														"prim-text",
+														[
+															Signals.attr("text-style", "caption"),
+															Signals.attr_s("color", slot_sig.map(trailing_badge_text_color)),
+														],
+														[Signals.text_s(slot_sig.map(trailing_slot_text))],
+													),
+												],
+											),
+											|| Signals.when(
+												slot_sig.map(is_meta_trailing_slot),
+												|| Signals.element(
+													"prim-text",
+													[
+														Signals.attr("text-style", "caption"),
+														Signals.attr("color", "@text.secondary"),
+														Signals.attr("text-tabular", "true"),
+														Signals.attr("layout-shrink", "0"),
+													],
+													[Signals.text_s(slot_sig.map(trailing_slot_text))],
+												),
+												|| Signals.when(
+													slot_sig.map(is_glyph_status_slot),
+													|| Signals.element(
+														"prim-text",
+														[
+															Signals.attr("font-family", "Segoe Fluent Icons"),
+															Signals.attr("font-size", "14"),
+															Signals.attr_s("color", slot_sig.map(trailing_status_color)),
+															Signals.attr("layout-shrink", "0"),
+															Signals.attr("a11y-hidden", "true"),
+															Signals.attr_presence("tooltip", slot_sig.map(trailing_status_tooltip)),
+														],
+														[Signals.text_s(slot_sig.map(trailing_status_glyph))],
+													),
+													|| Signals.element(
+														"prim-image",
+														[
+															Signals.attr_s("src", slot_sig.map(trailing_slot_text)),
+															Signals.attr("layout-w", "14"),
+															Signals.attr("layout-h", "14"),
+															Signals.attr("layout-shrink", "0"),
+															Signals.attr("a11y-hidden", "true"),
+															Signals.attr_presence("tooltip", slot_sig.map(trailing_status_tooltip)),
+														],
+														[],
+													),
+												),
+											),
+										),
+									],
+								)
+							},
+						)
+						a11y_name_sig = entry_sig.map(|e| FluentCollections.tree_row_a11y_name(e.label, e.badge, e.metadata))
 
 						Signals.element(
 							"prim-box",
@@ -868,15 +1020,16 @@ FluentCollections := [].{
 								Signals.attr("layout-dir", "row"),
 								Signals.attr("layout-align", "center"),
 								Signals.attr("layout-pad", "0,8,0,4"),
-								Signals.attr("layout-gap", "4"),
+								Signals.attr("layout-gap", "8"),
 								Signals.attr("layout-h", row_h.to_str()),
 								Signals.attr("layout-w", "100%"),
 								Signals.attr("radius", "4"),
 								Signals.attr_s("fill", r_selected.map(|on| if (on) "@grid.row.selected" else "@grid.row.bg")),
 								Signals.attr("hover-fill", "@grid.row.hover"),
 								Signals.attr("cursor", "pointer"),
+								Signals.attr_presence("tooltip", entry_sig.map(|e| non_empty_presence(e.tooltip))),
 								Signals.attr("a11y-role", "tree-item"),
-								Signals.attr_s("a11y-name", r_label),
+								Signals.attr_s("a11y-name", a11y_name_sig),
 								Signals.attr_s("a11y-level", entry_sig.map(|e| (e.row.depth + 1).to_str())),
 								Signals.attr_s("a11y-pos-in-set", entry_sig.map(|e| e.row.position.to_str())),
 								Signals.attr_s("a11y-set-size", entry_sig.map(|e| e.row.set_size.to_str())),
@@ -894,7 +1047,7 @@ FluentCollections := [].{
 								Signals.on("a11y-expand", r_expand_h),
 								Signals.on("a11y-collapse", r_collapse_h),
 							],
-							[pill_elem, indent_elem, chevron_elem, icon_elem, label_elem],
+							[pill_elem, indent_elem, chevron_elem, icon_elem, label_elem, trailing_elem],
 						)
 					},
 				)
@@ -1491,9 +1644,47 @@ FluentCollections := [].{
 			"\u(E76C)"
 		}
 
-	## Left offset in DIPs of a tree row's content (`4 + 16 * depth + 40`).
+	## Left offset in DIPs of a tree row's content (`4 + 24 * depth + 40`).
 	tree_content_offset : U32 -> U32
-	tree_content_offset = |depth| 4 + 16 * depth + 40
+	tree_content_offset = |depth| 4 + 24 * depth + 40
+
+	## Compose the accessible name of a tree row from its label, optional badge label, and optional metadata.
+	tree_row_a11y_name : Str, TreeItemBadge, Str -> Str
+	tree_row_a11y_name = |label, badge, metadata| {
+		var $parts = [label]
+		match badge {
+			Badge({ label: badge_label, .. }) if !badge_label.is_empty() => {
+				$parts = $parts.append(badge_label)
+			}
+			_ => {}
+		}
+		if !metadata.is_empty() {
+			$parts = $parts.append(metadata)
+		}
+		Str.join_with($parts, ", ")
+	}
+
+	## Subtle pill fill token for a tree item badge (`@subtle.secondary` for `Secondary`).
+	tree_badge_fill_token : SemanticTone -> Str
+	tree_badge_fill_token = |tone| match tone {
+		Primary => "@badge.primary.fill"
+		Secondary => "@subtle.secondary"
+		Accent => "@badge.accent.fill"
+		Positive => "@badge.success.fill"
+		Warning => "@badge.warning.fill"
+		Critical => "@badge.critical.fill"
+	}
+
+	## Readable text token for a tree item badge (`@text.secondary` for `Secondary`).
+	tree_badge_text_token : SemanticTone -> Str
+	tree_badge_text_token = |tone| match tone {
+		Primary => "@badge.primary.text"
+		Secondary => "@text.secondary"
+		Accent => "@badge.accent.text"
+		Positive => "@badge.success.text"
+		Warning => "@badge.warning.text"
+		Critical => "@badge.critical.text"
+	}
 
 	## Sort indicator string (`""`, `+key`, `-key`).
 	sort_word : ColumnSort -> Str
@@ -2111,7 +2302,142 @@ pill_fill_token = |tone, pres| match pres {
 	Plain | Heat1 | Heat2 | Heat3 | Heat4 | Heat5 | Heat6 => "#00000000"
 }
 
-FlatTreeRow : { row : FluentCollections.VisibleTreeRow, label : Str, icon : Str, tone : FluentCollections.SemanticTone }
+TreeLeadingSlot : [GlyphIcon({ text : Str, color : Str }), AssetIcon(Str)]
+
+tree_leading_slots : FlatTreeRow -> List(TreeLeadingSlot)
+tree_leading_slots = |e|
+	if e.icon.is_empty() {
+		[]
+	} else if e.icon.starts_with("glyph:") {
+		[GlyphIcon({ text: e.icon.drop_prefix("glyph:"), color: tone_token(e.icon_tone) })]
+	} else {
+		[AssetIcon(e.icon)]
+	}
+
+tree_leading_key : TreeLeadingSlot -> Str
+tree_leading_key = |slot| match slot {
+	GlyphIcon(_) => "glyph"
+	AssetIcon(_) => "asset"
+}
+
+is_glyph_leading_slot : TreeLeadingSlot -> Bool
+is_glyph_leading_slot = |slot| match slot {
+	GlyphIcon(_) => Bool.True
+	AssetIcon(_) => Bool.False
+}
+
+leading_slot_text : TreeLeadingSlot -> Str
+leading_slot_text = |slot| match slot {
+	GlyphIcon({ text, .. }) => text
+	AssetIcon(path) => path
+}
+
+leading_slot_color : TreeLeadingSlot -> Str
+leading_slot_color = |slot| match slot {
+	GlyphIcon({ color, .. }) => color
+	AssetIcon(_) => "@text.secondary"
+}
+
+TreeTrailingSlot : [
+	BadgeSlot({ label : Str, tone : FluentCollections.SemanticTone }),
+	MetadataSlot(Str),
+	StatusSlot({ icon : Str, tone : FluentCollections.SemanticTone, tooltip : Str }),
+]
+
+tree_trailing_slots : FlatTreeRow -> List(TreeTrailingSlot)
+tree_trailing_slots = |e| {
+	var $slots = []
+	match e.badge {
+		Badge({ label, tone }) if !label.is_empty() => {
+			$slots = $slots.append(BadgeSlot({ label, tone }))
+		}
+		_ => {}
+	}
+	if !e.metadata.is_empty() {
+		$slots = $slots.append(MetadataSlot(e.metadata))
+	}
+	match e.status {
+		Status({ icon, tone, tooltip }) if !icon.is_empty() => {
+			$slots = $slots.append(StatusSlot({ icon, tone, tooltip }))
+		}
+		_ => {}
+	}
+	$slots
+}
+
+tree_trailing_key : TreeTrailingSlot -> Str
+tree_trailing_key = |slot| match slot {
+	BadgeSlot(_) => "badge"
+	MetadataSlot(_) => "meta"
+	StatusSlot(_) => "status"
+}
+
+is_badge_trailing_slot : TreeTrailingSlot -> Bool
+is_badge_trailing_slot = |slot| match slot {
+	BadgeSlot(_) => Bool.True
+	MetadataSlot(_) | StatusSlot(_) => Bool.False
+}
+
+is_meta_trailing_slot : TreeTrailingSlot -> Bool
+is_meta_trailing_slot = |slot| match slot {
+	MetadataSlot(_) => Bool.True
+	BadgeSlot(_) | StatusSlot(_) => Bool.False
+}
+
+is_glyph_status_slot : TreeTrailingSlot -> Bool
+is_glyph_status_slot = |slot| match slot {
+	StatusSlot({ icon, .. }) => icon.starts_with("glyph:")
+	BadgeSlot(_) | MetadataSlot(_) => Bool.False
+}
+
+trailing_slot_text : TreeTrailingSlot -> Str
+trailing_slot_text = |slot| match slot {
+	BadgeSlot({ label, .. }) => label
+	MetadataSlot(text) => text
+	StatusSlot({ icon, .. }) => icon
+}
+
+trailing_badge_fill : TreeTrailingSlot -> Str
+trailing_badge_fill = |slot| match slot {
+	BadgeSlot({ tone, .. }) => FluentCollections.tree_badge_fill_token(tone)
+	MetadataSlot(_) | StatusSlot(_) => "#00000000"
+}
+
+trailing_badge_text_color : TreeTrailingSlot -> Str
+trailing_badge_text_color = |slot| match slot {
+	BadgeSlot({ tone, .. }) => FluentCollections.tree_badge_text_token(tone)
+	MetadataSlot(_) | StatusSlot(_) => "@text.secondary"
+}
+
+trailing_status_color : TreeTrailingSlot -> Str
+trailing_status_color = |slot| match slot {
+	StatusSlot({ tone, .. }) => tone_token(tone)
+	BadgeSlot(_) | MetadataSlot(_) => "@text.secondary"
+}
+
+trailing_status_glyph : TreeTrailingSlot -> Str
+trailing_status_glyph = |slot| match slot {
+	StatusSlot({ icon, .. }) => icon.drop_prefix("glyph:")
+	BadgeSlot(_) | MetadataSlot(_) => ""
+}
+
+trailing_status_tooltip : TreeTrailingSlot -> [Absent, Present(Str)]
+trailing_status_tooltip = |slot| match slot {
+	StatusSlot({ tooltip, .. }) => non_empty_presence(tooltip)
+	BadgeSlot(_) | MetadataSlot(_) => Absent
+}
+
+FlatTreeRow : {
+	row : FluentCollections.VisibleTreeRow,
+	label : Str,
+	icon : Str,
+	icon_tone : FluentCollections.SemanticTone,
+	tone : FluentCollections.SemanticTone,
+	metadata : Str,
+	badge : FluentCollections.TreeItemBadge,
+	status : FluentCollections.TreeItemStatus,
+	tooltip : Str,
+}
 
 flatten_tree_items : List(FluentCollections.TreeItem) -> { visible : List(FlatTreeRow), expanded_keys : Str, all_keys : Str }
 flatten_tree_items = |items| {
@@ -2140,8 +2466,28 @@ flatten_tree_items = |items| {
 	visible = fresh_map(
 		visible_vrows,
 		|vrow| match $by_key.get(vrow.key) {
-			Ok(it) => { row: vrow, label: it.label, icon: it.icon, tone: it.tone }
-			Err(_) => { row: vrow, label: vrow.key, icon: "", tone: Primary }
+			Ok(it) => {
+				row: vrow,
+				label: it.label,
+				icon: it.icon,
+				icon_tone: it.icon_tone,
+				tone: it.tone,
+				metadata: it.metadata,
+				badge: it.badge,
+				status: it.status,
+				tooltip: it.tooltip,
+			}
+			Err(_) => {
+				row: vrow,
+				label: vrow.key,
+				icon: "",
+				icon_tone: Secondary,
+				tone: Primary,
+				metadata: "",
+				badge: NoBadge,
+				status: NoStatus,
+				tooltip: "",
+			}
 		},
 	)
 	{
@@ -2370,7 +2716,7 @@ expect {
 		and rows.map(|row| row.position) == [1, 1, 2, 2]
 		and rows.map(|row| row.set_size) == [2, 2, 2, 2]
 		and rows.map(FluentCollections.tree_chevron_glyph) == ["\u(E70D)", "", "\u(E76C)", "\u(E76C)"]
-		and [0, 1, 2].map(FluentCollections.tree_content_offset) == [44, 60, 76]
+		and [0, 1, 2].map(FluentCollections.tree_content_offset) == [44, 68, 92]
 }
 
 ## Malformed trees are rejected with structured errors: empty or duplicate keys, orphans, and cycles.
@@ -2780,4 +3126,98 @@ expect {
 		and pkg_text.contains("fonts/FiraCode-Regular.ttf")
 		and pkg_text.contains("Fira Code")
 		and pkg_text.contains("caption-strong")
+}
+
+## Fluent 2 tree_view uses 24 DIP indentation, omits optional badge/metadata/status/tooltip on default items,
+## and emits badge pill, tabular metadata, trailing status glyph, tooltip, and combined a11y-name when populated.
+expect {
+	default_wire = collections_mount_wire_bytes(
+		|| Signals.state(
+			NoSelection,
+			|sel| FluentCollections.tree_view(
+				{
+					label: Signals.const("Files"),
+					selected: sel.signal(),
+					on_select: sel.set_value(|_, next| next),
+					on_toggle: sel.set_value(|cur, _| cur),
+				},
+				Signals.const([
+					{ key: "root", label: "Project", parent: Root, expanded: Bool.True },
+					{ key: "child", label: "notes.txt", parent: ChildOf("root") },
+				]),
+			),
+		),
+	)
+	rich_wire = collections_mount_wire_bytes(
+		|| Signals.state(
+			Selected("sell"),
+			|sel| FluentCollections.tree_view(
+				{
+					label: Signals.const("Ratecards"),
+					selected: sel.signal(),
+					on_select: sel.set_value(|_, next| next),
+					on_toggle: sel.set_value(|cur, _| cur),
+				},
+				Signals.const([
+					{
+						key: "group",
+						label: "Rates",
+						parent: Root,
+						expanded: Bool.True,
+						icon: "glyph:\u(E8B7)",
+					},
+					{
+						key: "sell",
+						label: "ratecard_sell.csv",
+						parent: ChildOf("group"),
+						icon: "glyph:\u(E8A5)",
+						icon_tone: Accent,
+						metadata: "18 rows",
+						badge: Badge({ label: "Sell" }),
+						status: Status({ icon: "glyph:\u(E7BA)", tone: Warning, tooltip: "2 warnings" }),
+						tooltip: "rates/ratecard_sell.csv",
+					},
+				]),
+			),
+		),
+	)
+	default_leaf_wire = collections_mount_wire_bytes(
+		|| Signals.state(
+			NoSelection,
+			|sel| FluentCollections.tree_view(
+				{
+					label: Signals.const("Leaves"),
+					selected: sel.signal(),
+					on_select: sel.set_value(|_, next| next),
+					on_toggle: sel.set_value(|cur, _| cur),
+				},
+				Signals.const([{ key: "child", label: "notes.txt", parent: Root }]),
+			),
+		),
+	)
+	default_text = Str.from_utf8_lossy(default_wire)
+	default_leaf_text = Str.from_utf8_lossy(default_leaf_wire)
+	rich_text = Str.from_utf8_lossy(rich_wire)
+
+	FluentCollections.tree_row_a11y_name("notes.txt", NoBadge, "") == "notes.txt"
+		and FluentCollections.tree_row_a11y_name("ratecard_sell.csv", Badge({ label: "Sell" }), "18 rows") == "ratecard_sell.csv, Sell, 18 rows"
+		and FluentCollections.tree_badge_fill_token(Secondary) == "@subtle.secondary"
+		and FluentCollections.tree_badge_text_token(Secondary) == "@text.secondary"
+		and FluentCollections.tree_badge_fill_token(Warning) == "@badge.warning.fill"
+		and FluentCollections.tree_badge_text_token(Warning) == "@badge.warning.text"
+		and default_text.contains("24")
+		and default_text.contains("12")
+		and !default_text.contains("rates/")
+		and !default_text.contains("text-tabular")
+		and !default_leaf_text.contains("@subtle.secondary")
+		and rich_text.contains("24")
+		and rich_text.contains("Sell")
+		and rich_text.contains("@subtle.secondary")
+		and rich_text.contains("18 rows")
+		and rich_text.contains("text-tabular")
+		and rich_text.contains("\u(E7BA)")
+		and rich_text.contains("@text.warning")
+		and rich_text.contains("2 warnings")
+		and rich_text.contains("rates/ratecard_sell.csv")
+		and rich_text.contains("ratecard_sell.csv, Sell, 18 rows")
 }

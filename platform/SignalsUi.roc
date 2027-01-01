@@ -1901,6 +1901,18 @@ SignalsUi := [].{
 	list_cell : Str, ListCellProps -> ListCell
 	list_cell = |value, props| FluentCollections.ListCell.{ text: value, tone: props.tone, presentation: props.presentation, tooltip: props.tooltip }
 
+	## Payload for a subtle pill badge displayed on a `TreeNode`.
+	TreeBadgeProps : Look.TreeBadgeProps
+
+	## Optional subtle pill badge displayed on a `TreeNode`.
+	TreeBadge : Look.TreeBadge
+
+	## Payload for a trailing status indicator displayed on a `TreeNode`.
+	TreeStatusProps : Look.TreeStatusProps
+
+	## Optional trailing status indicator displayed on a `TreeNode`.
+	TreeStatus : Look.TreeStatus
+
 	## Flat node descriptor passed to `tree_nodes`.
 	TreeNode : Look.TreeNode
 
@@ -1961,7 +1973,12 @@ SignalsUi := [].{
 						label: item.label,
 						parent: item.parent,
 						icon: command_icon_display(item.icon),
+						icon_tone: item.icon_tone,
 						tone: item.tone,
+						metadata: item.metadata,
+						badge: tree_badge_to_item(item.badge),
+						status: tree_status_to_item(item.status),
+						tooltip: item.tooltip,
 						expanded: open.contains(item.key),
 					},
 				),
@@ -2560,6 +2577,18 @@ command_icon_display = |icon| match icon {
 	IconGlyph(glyph) => "glyph:${FluentControls.glyph_to_str(glyph)}"
 }
 
+tree_badge_to_item : Look.TreeBadge -> FluentCollections.TreeItemBadge
+tree_badge_to_item = |badge| match badge {
+	NoBadge => NoBadge
+	Badge({ label, tone }) => Badge({ label, tone })
+}
+
+tree_status_to_item : Look.TreeStatus -> FluentCollections.TreeItemStatus
+tree_status_to_item = |status| match status {
+	NoStatus => NoStatus
+	Status({ icon, tone, tooltip }) => Status({ icon: command_icon_display(icon), tone, tooltip })
+}
+
 close_listener : HandlerOf(ctx, {}) -> Signals.Attr(ctx)
 close_listener = |handler| Signals.on("close-request", handler.from_payload_by(Signals.const({}), |_, _| {}))
 
@@ -2999,4 +3028,70 @@ expect {
 		and ui_wire_contains(highlighted_area, "@text.secondary")
 		and !ui_wire_contains(no_gutter_area, "line-numbers")
 		and !ui_wire_contains(no_gutter_area, "line-number-color")
+}
+
+## `SignalsUi.tree_nodes` forwards optional badge, metadata, status, icon tone, and tooltip fields cleanly.
+expect {
+	default_wire = ui_mount_wire_bytes(
+		|| Signals.state(
+			NoSelection,
+			|sel| SignalsUi.tree_view(
+				{
+					label: Signals.const("Workspace"),
+					selected: sel.signal(),
+					on_select: sel.set_value(|_, next| next),
+					on_expand: sel.set_value(|cur, _| cur),
+				},
+				SignalsUi.tree_nodes(
+					Signals.const([
+						SignalsUi.TreeNode.{ key: "root", label: "Root", parent: Root },
+						SignalsUi.TreeNode.{ key: "leaf", label: "plain.csv", parent: ChildOf("root") },
+					]),
+					Signals.const(Set.single("root")),
+				),
+			),
+		),
+	)
+	rich_wire = ui_mount_wire_bytes(
+		|| Signals.state(
+			Selected("sell"),
+			|sel| SignalsUi.tree_view(
+				{
+					label: Signals.const("Ratecards"),
+					selected: sel.signal(),
+					on_select: sel.set_value(|_, next| next),
+					on_expand: sel.set_value(|cur, _| cur),
+				},
+				SignalsUi.tree_nodes(
+					Signals.const([
+						SignalsUi.TreeNode.{ key: "grp", label: "Rates", parent: Root, icon: IconGlyph(Folder) },
+						SignalsUi.TreeNode.{
+							key: "sell",
+							label: "ratecard_sell.csv",
+							parent: ChildOf("grp"),
+							icon: IconGlyph(File),
+							icon_tone: Accent,
+							metadata: "18 rows",
+							badge: Badge({ label: "Sell" }),
+							status: Status({ icon: IconGlyph(Warning), tone: Warning, tooltip: "Missing zone" }),
+							tooltip: "rates/ratecard_sell.csv",
+						},
+					]),
+					Signals.const(Set.single("grp")),
+				),
+			),
+		),
+	)
+	!ui_wire_contains(default_wire, "text-tabular")
+		and !ui_wire_contains(default_wire, "rates/")
+		and ui_wire_contains(default_wire, "24")
+		and ui_wire_contains(rich_wire, "Sell")
+		and ui_wire_contains(rich_wire, "18 rows")
+		and ui_wire_contains(rich_wire, "text-tabular")
+		and ui_wire_contains(rich_wire, "@text.accent")
+		and ui_wire_contains(rich_wire, "@text.warning")
+		and ui_wire_contains(rich_wire, "\u(E7BA)")
+		and ui_wire_contains(rich_wire, "Missing zone")
+		and ui_wire_contains(rich_wire, "rates/ratecard_sell.csv")
+		and ui_wire_contains(rich_wire, "ratecard_sell.csv, Sell, 18 rows")
 }

@@ -3655,6 +3655,18 @@ TeaUi := [].{
 	list_cell : Str, ListCellProps -> ListCell
 	list_cell = |value, props| FluentCollections.ListCell.{ text: value, tone: props.tone, presentation: props.presentation, tooltip: props.tooltip }
 
+	## Payload for a subtle pill badge displayed on a `TreeNode`.
+	TreeBadgeProps : Look.TreeBadgeProps
+
+	## Optional subtle pill badge displayed on a `TreeNode`.
+	TreeBadge : Look.TreeBadge
+
+	## Payload for a trailing status indicator displayed on a `TreeNode`.
+	TreeStatusProps : Look.TreeStatusProps
+
+	## Optional trailing status indicator displayed on a `TreeNode`.
+	TreeStatus : Look.TreeStatus
+
 	## Flat node descriptor passed to `tree_nodes`.
 	TreeNode : Look.TreeNode
 
@@ -3705,9 +3717,24 @@ TeaUi := [].{
 		}
 		row_elems = visible_rows.map(
 			|vrow| {
-				item = item_map.get(vrow.key) ?? FluentCollections.TreeItem.{ key: vrow.key, label: vrow.key, parent: vrow.parent, expanded: vrow.is_expanded, icon: "", tone: Primary }
+				item = item_map.get(vrow.key) ?? FluentCollections.TreeItem.{ key: vrow.key, label: vrow.key, parent: vrow.parent, expanded: vrow.is_expanded, icon: "", icon_tone: Secondary, tone: Primary, metadata: "", badge: NoBadge, status: NoStatus, tooltip: "" }
 				is_sel = props.selected == Selected(vrow.key)
-				indent = TeaRuntime.elem({ tag: "prim-box", key: NoKey, attrs: [attr("layout-w", (vrow.depth * 16).to_str()), attr("layout-shrink", "0")], props: [], listeners: [], focus_name: Unnamed, children: [] })
+				pill = TeaRuntime.elem({
+					tag: "prim-box",
+					key: NoKey,
+					attrs: [
+						attr("layout-w", "3"),
+						attr("layout-h", "16"),
+						attr("radius", "1.5"),
+						attr("layout-shrink", "0"),
+						attr("fill", if (is_sel) "@accent.default" else "#00000000"),
+					],
+					props: [],
+					listeners: [],
+					focus_name: Unnamed,
+					children: [],
+				})
+				indent = TeaRuntime.elem({ tag: "prim-box", key: NoKey, attrs: [attr("layout-w", (vrow.depth * 24).to_str()), attr("layout-shrink", "0")], props: [], listeners: [], focus_name: Unnamed, children: [] })
 				chevron =
 					if vrow.has_children {
 						chev_ls = match props.on_expand {
@@ -3735,7 +3762,7 @@ TeaUi := [].{
 								TeaRuntime.elem({
 									tag: "prim-text",
 									key: NoKey,
-									attrs: [attr("font-family", "Segoe Fluent Icons"), attr("font-size", "10"), attr("color", "@text.secondary")],
+									attrs: [attr("font-family", "Segoe Fluent Icons"), attr("font-size", "12"), attr("color", "@text.secondary")],
 									props: [],
 									listeners: [],
 									focus_name: Unnamed,
@@ -3744,19 +3771,31 @@ TeaUi := [].{
 							],
 						})
 					} else {
-						TeaRuntime.elem({ tag: "prim-box", key: NoKey, attrs: [attr("layout-w", "24"), attr("layout-h", "24"), attr("layout-shrink", "0")], props: [], listeners: [], focus_name: Unnamed, children: [] })
+						TeaRuntime.elem({ tag: "prim-box", key: NoKey, attrs: [attr("layout-w", "24"), attr("layout-h", "24"), attr("layout-shrink", "0"), attr("pick", "none"), attr("a11y-hidden", "true")], props: [], listeners: [], focus_name: Unnamed, children: [] })
 					}
-				var $row_kids = [indent, chevron]
+				var $row_kids = [pill, indent, chevron]
 				if item.icon.starts_with("glyph:") {
 					$row_kids = $row_kids.append(
 						TeaRuntime.elem({
 							tag: "prim-text",
 							key: NoKey,
-							attrs: [attr("font-family", "Segoe Fluent Icons"), attr("font-size", "14"), attr("color", "@text.secondary"), attr("layout-margin", "0,6,0,0"), attr("layout-shrink", "0")],
+							attrs: [attr("font-family", "Segoe Fluent Icons"), attr("font-size", "16"), attr("color", semantic_text_color_token(item.icon_tone)), attr("layout-shrink", "0"), attr("a11y-hidden", "true")],
 							props: [],
 							listeners: [],
 							focus_name: Unnamed,
 							children: [TeaRuntime.text(item.icon.drop_prefix("glyph:"))],
+						}),
+					)
+				} else if !item.icon.is_empty() {
+					$row_kids = $row_kids.append(
+						TeaRuntime.elem({
+							tag: "prim-image",
+							key: NoKey,
+							attrs: [attr("src", item.icon), attr("layout-w", "16"), attr("layout-h", "16"), attr("layout-shrink", "0"), attr("a11y-hidden", "true")],
+							props: [],
+							listeners: [],
+							focus_name: Unnamed,
+							children: [],
 						}),
 					)
 				}
@@ -3764,13 +3803,98 @@ TeaUi := [].{
 					TeaRuntime.elem({
 						tag: "prim-text",
 						key: NoKey,
-						attrs: [attr("text-style", "body"), attr("color", semantic_text_color_token(item.tone)), attr("text-wrap", "ellipsis"), attr("layout-grow", "1")],
+						attrs: [attr("text-style", "body"), attr("color", semantic_text_color_token(item.tone)), attr("text-wrap", "ellipsis"), attr("layout-grow", "1"), attr("layout-min-w", "0")],
 						props: [],
 						listeners: [],
 						focus_name: Unnamed,
 						children: [TeaRuntime.text(item.label)],
 					}),
 				)
+				match item.badge {
+					Badge({ label: badge_label, tone: badge_tone }) if !badge_label.is_empty() => {
+						$row_kids = $row_kids.append(
+							TeaRuntime.elem({
+								tag: "prim-box",
+								key: NoKey,
+								attrs: [
+									attr("layout-dir", "row"),
+									attr("layout-align", "center"),
+									attr("layout-justify", "center"),
+									attr("layout-h", "19"),
+									attr("layout-pad", "0,6"),
+									attr("radius", "4"),
+									attr("layout-shrink", "0"),
+									attr("fill", FluentCollections.tree_badge_fill_token(badge_tone)),
+								],
+								props: [],
+								listeners: [],
+								focus_name: Unnamed,
+								children: [
+									TeaRuntime.elem({
+										tag: "prim-text",
+										key: NoKey,
+										attrs: [attr("text-style", "caption"), attr("color", FluentCollections.tree_badge_text_token(badge_tone))],
+										props: [],
+										listeners: [],
+										focus_name: Unnamed,
+										children: [TeaRuntime.text(badge_label)],
+									}),
+								],
+							}),
+						)
+					}
+					_ => {}
+				}
+				if !item.metadata.is_empty() {
+					$row_kids = $row_kids.append(
+						TeaRuntime.elem({
+							tag: "prim-text",
+							key: NoKey,
+							attrs: [attr("text-style", "caption"), attr("color", "@text.secondary"), attr("text-tabular", "true"), attr("layout-shrink", "0")],
+							props: [],
+							listeners: [],
+							focus_name: Unnamed,
+							children: [TeaRuntime.text(item.metadata)],
+						}),
+					)
+				}
+				match item.status {
+					Status({ icon: status_icon, tone: status_tone, tooltip: status_tooltip }) if !status_icon.is_empty() => {
+						var $status_attrs = [
+							attr("layout-shrink", "0"),
+							attr("a11y-hidden", "true"),
+						]
+						if !status_tooltip.is_empty() {
+							$status_attrs = $status_attrs.append(attr("tooltip", status_tooltip))
+						}
+						if status_icon.starts_with("glyph:") {
+							$row_kids = $row_kids.append(
+								TeaRuntime.elem({
+									tag: "prim-text",
+									key: NoKey,
+									attrs: [attr("font-family", "Segoe Fluent Icons"), attr("font-size", "14"), attr("color", semantic_text_color_token(status_tone))].concat($status_attrs),
+									props: [],
+									listeners: [],
+									focus_name: Unnamed,
+									children: [TeaRuntime.text(status_icon.drop_prefix("glyph:"))],
+								}),
+							)
+						} else {
+							$row_kids = $row_kids.append(
+								TeaRuntime.elem({
+									tag: "prim-image",
+									key: NoKey,
+									attrs: [attr("src", status_icon), attr("layout-w", "14"), attr("layout-h", "14")].concat($status_attrs),
+									props: [],
+									listeners: [],
+									focus_name: Unnamed,
+									children: [],
+								}),
+							)
+						}
+					}
+					_ => {}
+				}
 				var $row_listeners = []
 				match props.on_select {
 					Ignored => {}
@@ -3795,20 +3919,25 @@ TeaUi := [].{
 					attr("spec-expanded", if (!vrow.has_children) "leaf" else if (vrow.is_expanded) "true" else "false"),
 					attr("layout-dir", "row"),
 					attr("layout-align", "center"),
-					attr("layout-pad", "0,8"),
+					attr("layout-pad", "0,8,0,4"),
+					attr("layout-gap", "8"),
 					attr("layout-h", row_h.to_str()),
 					attr("layout-w", "100%"),
+					attr("radius", "4"),
 					attr("fill", if (is_sel) "@grid.row.selected" else "@grid.row.bg"),
 					attr("hover-fill", "@grid.row.hover"),
 					attr("cursor", "pointer"),
 					attr("a11y-role", "tree-item"),
-					attr("a11y-name", item.label),
+					attr("a11y-name", FluentCollections.tree_row_a11y_name(item.label, item.badge, item.metadata)),
 					attr("a11y-level", (vrow.depth + 1).to_str()),
 					attr("a11y-pos-in-set", vrow.position.to_str()),
 					attr("a11y-set-size", vrow.set_size.to_str()),
 					attr("a11y-selected", Look.bool_word(is_sel)),
 					attr("a11y-actions", if (vrow.has_children) "select,click,expand,collapse" else "select,click"),
 				]
+				if !item.tooltip.is_empty() {
+					$row_attrs = $row_attrs.append(attr("tooltip", item.tooltip))
+				}
 				if vrow.has_children {
 					$row_attrs = $row_attrs.append(attr("a11y-expanded", Look.bool_word(vrow.is_expanded)))
 				}
@@ -3909,8 +4038,13 @@ TeaUi := [].{
 				key: item.key,
 				label: item.label,
 				parent: item.parent,
-				icon: IconInternal.command_icon_wire(item.icon),
+				icon: command_icon_display(item.icon),
+				icon_tone: item.icon_tone,
 				tone: item.tone,
+				metadata: item.metadata,
+				badge: tree_badge_to_item(item.badge),
+				status: tree_status_to_item(item.status),
+				tooltip: item.tooltip,
 				expanded: expanded.contains(item.key),
 			},
 		)
@@ -8059,6 +8193,25 @@ flatten_tree = |items, parent|
 		},
 	)
 
+command_icon_display : Look.CommandIcon -> Str
+command_icon_display = |icon| match icon {
+	NoIcon => ""
+	IconAsset(path) => path
+	IconGlyph(glyph) => "glyph:${FluentControls.glyph_to_str(glyph)}"
+}
+
+tree_badge_to_item : Look.TreeBadge -> FluentCollections.TreeItemBadge
+tree_badge_to_item = |badge| match badge {
+	NoBadge => NoBadge
+	Badge({ label, tone }) => Badge({ label, tone })
+}
+
+tree_status_to_item : Look.TreeStatus -> FluentCollections.TreeItemStatus
+tree_status_to_item = |status| match status {
+	NoStatus => NoStatus
+	Status({ icon, tone, tooltip }) => Status({ icon: command_icon_display(icon), tone, tooltip })
+}
+
 tea_menu_row_view : Str, Str, Bool, Bool, Bool, Look.CommandIcon, [NoSubmenu, Submenu(List(TeaRuntime.VNode(msg)))], List(TeaRuntime.Listener(msg)) -> TeaRuntime.VNode(msg)
 tea_menu_row_view = |label, shortcut, enabled, checked, is_toggle, icon, submenu, listeners| {
 	glyph_text = if checked {
@@ -8681,4 +8834,51 @@ expect {
 	$tab_ignored
 		and Box.unbox(s2.model).updates == 1
 		and Box.unbox(s2.model).selected == "a"
+}
+
+## `TeaUi.tree_nodes` and `TeaUi.tree_view` preserve minimal default nodes with 24 DIP indentation and render badge, metadata, status glyph, tooltip, and combined `a11y-name`.
+expect {
+	tree_wire = |nodes| {
+		prog = Tea.program({
+			init: || (NoSelection, Tea.none()),
+			update: |_, next| (next, Tea.none()),
+			view: |sel| TeaUi.tree_view(
+				{ label: "Ratecards", selected: sel },
+				TeaUi.tree_nodes(nodes, Set.single("grp")),
+			),
+		})
+		d = Program.driver(prog)
+		(_, bytes, _) = (d.init)([], [])
+		bytes
+	}
+	default_wire = tree_wire([
+		TeaUi.TreeNode.{ key: "grp", label: "Rates", parent: Root },
+		TeaUi.TreeNode.{ key: "leaf", label: "plain.csv", parent: ChildOf("grp") },
+	])
+	rich_wire = tree_wire([
+		TeaUi.TreeNode.{ key: "grp", label: "Rates", parent: Root, icon: IconGlyph(Folder) },
+		TeaUi.TreeNode.{
+			key: "sell",
+			label: "ratecard_sell.csv",
+			parent: ChildOf("grp"),
+			icon: IconGlyph(File),
+			icon_tone: Accent,
+			metadata: "18 rows",
+			badge: Badge({ label: "Sell" }),
+			status: Status({ icon: IconGlyph(Warning), tone: Warning, tooltip: "Missing zone" }),
+			tooltip: "rates/ratecard_sell.csv",
+		},
+	])
+	!tea_wire_contains(default_wire, "tooltip")
+		and !tea_wire_contains(default_wire, "text-tabular")
+		and tea_wire_contains(default_wire, "24")
+		and tea_wire_contains(rich_wire, "Sell")
+		and tea_wire_contains(rich_wire, "18 rows")
+		and tea_wire_contains(rich_wire, "text-tabular")
+		and tea_wire_contains(rich_wire, "@text.accent")
+		and tea_wire_contains(rich_wire, "@text.warning")
+		and tea_wire_contains(rich_wire, "\u(E7BA)")
+		and tea_wire_contains(rich_wire, "Missing zone")
+		and tea_wire_contains(rich_wire, "rates/ratecard_sell.csv")
+		and tea_wire_contains(rich_wire, "ratecard_sell.csv, Sell, 18 rows")
 }

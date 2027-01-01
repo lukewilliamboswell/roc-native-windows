@@ -2629,8 +2629,39 @@ Look := [].{
 		is_eq : _
 	}
 
+	## Payload for a subtle pill badge displayed on a `TreeNode`.
+	TreeBadgeProps := { label : Str, tone : SemanticTone ?? Secondary }.{
+		is_eq : _
+	}
+
+	## Optional subtle pill badge displayed on a `TreeNode`.
+	TreeBadge := [NoBadge, Badge(TreeBadgeProps)].{
+		is_eq : _
+	}
+
+	## Payload for a trailing status indicator displayed on a `TreeNode`.
+	TreeStatusProps := { icon : CommandIcon, tone : SemanticTone, tooltip : Str ?? "" }.{
+		is_eq : _
+	}
+
+	## Optional trailing status indicator displayed on a `TreeNode`.
+	TreeStatus := [NoStatus, Status(TreeStatusProps)].{
+		is_eq : _
+	}
+
 	## Flat tree node descriptor passed to `tree_nodes`.
-	TreeNode := { key : Str, label : Str, parent : [Root, ChildOf(Str)], icon : CommandIcon ?? NoIcon, tone : SemanticTone ?? Primary }.{
+	TreeNode := {
+		key : Str,
+		label : Str,
+		parent : [Root, ChildOf(Str)],
+		icon : CommandIcon ?? NoIcon,
+		icon_tone : SemanticTone ?? Secondary,
+		tone : SemanticTone ?? Primary,
+		metadata : Str ?? "",
+		badge : TreeBadge ?? NoBadge,
+		status : TreeStatus ?? NoStatus,
+		tooltip : Str ?? "",
+	}.{
 		is_eq : _
 	}
 
