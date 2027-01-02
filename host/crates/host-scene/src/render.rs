@@ -1939,19 +1939,17 @@ fn paint_node_self(
                     let inner_w = (rect.width()
                         - f64::from(node.layout_props.pad.left + node.layout_props.pad.right))
                     .max(0.0);
-                    let align_dx = if matches!(
-                        node.text_props.wrap,
-                        TextWrap::Ellipsis | TextWrap::Nowrap
-                    ) {
-                        let layout_w = f64::from(layout.full_width().max(layout.width()));
-                        match node.text_props.align {
-                            TextAlign::Start => 0.0,
-                            TextAlign::Center => ((inner_w - layout_w) * 0.5).max(0.0),
-                            TextAlign::End => (inner_w - layout_w).max(0.0),
-                        }
-                    } else {
-                        0.0
-                    };
+                    let align_dx =
+                        if matches!(node.text_props.wrap, TextWrap::Ellipsis | TextWrap::Nowrap) {
+                            let layout_w = f64::from(layout.full_width().max(layout.width()));
+                            match node.text_props.align {
+                                TextAlign::Start => 0.0,
+                                TextAlign::Center => ((inner_w - layout_w) * 0.5).max(0.0),
+                                TextAlign::End => (inner_w - layout_w).max(0.0),
+                            }
+                        } else {
+                            0.0
+                        };
                     let origin = Point::new(
                         rect.x0 + f64::from(node.layout_props.pad.left) + align_dx,
                         rect.y0 + f64::from(node.layout_props.pad.top),

@@ -4522,18 +4522,17 @@ impl Scene {
                 if track_len <= 0.0 {
                     return None;
                 }
-                let view_len = node
-                    .virtual_scroll
-                    .as_deref()
-                    .map_or((r.height() - top_chrome_h - bottom_chrome_h).max(1.0), |vs| {
-                        vs.body_view_h.max(1.0)
-                    });
+                let view_len = node.virtual_scroll.as_deref().map_or(
+                    (r.height() - top_chrome_h - bottom_chrome_h).max(1.0),
+                    |vs| vs.body_view_h.max(1.0),
+                );
                 let content_len = node
                     .virtual_scroll
                     .as_deref()
-                    .map_or((node.content_h - top_chrome_h - bottom_chrome_h).max(view_len), |vs| {
-                        (vs.total_rows as f64) * vs.row_height.max(1.0)
-                    })
+                    .map_or(
+                        (node.content_h - top_chrome_h - bottom_chrome_h).max(view_len),
+                        |vs| (vs.total_rows as f64) * vs.row_height.max(1.0),
+                    )
                     .max(view_len);
                 let thumb_len = ((view_len / content_len) * track_len)
                     .clamp(SCROLLBAR_MIN_THUMB_DIP.min(track_len), track_len);
