@@ -34,7 +34,7 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// Built at finalize; see schema.sql.
 const DEFERRED_INDEXES: &str =
     "CREATE INDEX IF NOT EXISTS allocations_by_address ON allocations (address, ts_ns)";
-const SCHEMA_VERSION: u32 = 3;
+const SCHEMA_VERSION: u32 = 15;
 const WAIT: Duration = Duration::from_millis(50);
 /// The most detail chunks (4 MiB) one transaction writes, so the summary
 /// lane, samples and gaps are committed often even under a backlog.
@@ -124,11 +124,12 @@ impl Clock {
 /// One bound parameter.
 enum V<'a> {
     I(i64),
+    R(f64),
     T(&'a str),
     Null,
 }
 
-use V::{I, Null, T};
+use V::{I, Null, R, T};
 
 fn u(value: u64) -> V<'static> {
     I(value as i64)
@@ -143,11 +144,42 @@ fn put(stmt: &mut Stmt, values: &[V<'_>]) -> Result<(), String> {
     for (i, value) in values.iter().enumerate() {
         match *value {
             I(value) => stmt.bind_i64(i + 1, value)?,
+            R(value) => stmt.bind_f64(i + 1, value)?,
             T(value) => stmt.bind_text(i + 1, value)?,
             Null => stmt.bind_null(i + 1)?,
         }
     }
     stmt.run()
+}
+
+fn thread_role_from_name(name: &str) -> &'static str {
+    if name == "ui" || name == "main" || name == "crashing-ui" {
+        "main"
+    } else if name == "engine" || name == "roc-engine" {
+        "engine"
+    } else if name.starts_with("worker") || name.starts_with("roc-worker") {
+        "worker"
+    } else {
+        "other"
+    }
+}
+
+fn log_kind(level: super::LogLevel) -> &'static str {
+    match level {
+        super::LogLevel::Dbg => "dbg",
+        super::LogLevel::Expect => "expect_failed",
+        super::LogLevel::Crash => "crashed",
+        super::LogLevel::Notice => "notice",
+    }
+}
+
+fn spec_step_span_phase(span: crate::work::Span) -> &'static str {
+    match span {
+        crate::work::Span::Turn => "engine",
+        crate::work::Span::Apply => "apply",
+        crate::work::Span::Layout => "layout",
+        other => other.name(),
+    }
 }
 
 fn insert_sql(table: &str, columns: &[&str]) -> String {
@@ -183,6 +215,8 @@ struct Statements {
     preempt_ticker: Stmt,
     worker_budget: Stmt,
     arena_released: Stmt,
+    spec_rule: Stmt,
+    transition: Stmt,
     gap: Stmt,
     sample: Stmt,
     thread_sample: Stmt,
@@ -195,9 +229,9 @@ impl Statements {
         let insert = |table: &str, columns: &[&str]| db.prepare(&insert_sql(table, columns));
         Ok(Statements {
             thread: db.prepare(
-                "INSERT INTO threads (id, os_tid, name, first_ns, exited_ns) \
-                 VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (id) DO UPDATE SET \
-                 name = excluded.name, exited_ns = excluded.exited_ns",
+                "INSERT INTO threads (id, os_tid, name, role, first_ns, started_ns, exited_ns) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT (id) DO UPDATE SET \
+                 name = excluded.name, role = excluded.role, exited_ns = excluded.exited_ns",
             )?,
             tick: insert(
                 "ticks",
@@ -234,6 +268,8 @@ impl Statements {
                     "kind",
                     "start_ns",
                     "end_ns",
+                    "engine_ns",
+                    "apply_ns",
                     "node",
                     "handler",
                     "effect_id",
@@ -242,6 +278,10 @@ impl Statements {
                     "alloc_bytes",
                     "alloc_calls",
                     "coalesced",
+                    "answers",
+                    "effects_started",
+                    "effects_start_ns",
+                    "readers_tested",
                 ],
             )?,
             sync: insert(
@@ -272,16 +312,32 @@ impl Statements {
                  ON CONFLICT (sync_id, op) DO UPDATE SET count = count + excluded.count",
             )?,
             finding: insert("findings", &["sync_id", "kind", "op", "value", "per_node"])?,
-            log: insert("logs", &["thread_id", "ts_ns", "level", "text"])?,
+            log: insert(
+                "logs",
+                &[
+                    "thread_id",
+                    "turn_id",
+                    "at_ns",
+                    "kind",
+                    "message",
+                    "ts_ns",
+                    "level",
+                    "text",
+                ],
+            )?,
             spec_step: insert(
                 "spec_steps",
                 &[
                     "spec",
+                    "spec_file",
                     "test",
+                    "test_name",
                     "step",
+                    "step_text",
                     "args",
                     "line",
                     "column",
+                    "col",
                     "start_ns",
                     "end_ns",
                     "gdi_before",
@@ -289,6 +345,7 @@ impl Statements {
                     "user_before",
                     "user_after",
                     "peak_working_set",
+                    "peak_rss_bytes",
                     "expectation",
                     "passed",
                 ],
@@ -298,8 +355,8 @@ impl Statements {
                  ON CONFLICT (step_id, op) DO UPDATE SET count = count + excluded.count",
             )?,
             spec_step_span: db.prepare(
-                "INSERT INTO spec_step_spans (step_id, span, total_ns, calls) \
-                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT (step_id, span) DO UPDATE SET \
+                "INSERT INTO spec_step_spans (step_id, span, total_ns, calls, phase) \
+                 VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (step_id, span) DO UPDATE SET \
                  total_ns = total_ns + excluded.total_ns, calls = calls + excluded.calls",
             )?,
             effect: insert(
@@ -307,6 +364,7 @@ impl Statements {
                 &[
                     "thread_id",
                     "effect_id",
+                    "request",
                     "kind",
                     "event",
                     "ts_ns",
@@ -463,9 +521,37 @@ impl Statements {
                 "arena_released",
                 &["thread_id", "ts_ns", "job_id", "usable_bytes", "blocks"],
             )?,
+            spec_rule: db.prepare(
+                "INSERT INTO spec_rules (rule, place, measure, most, fix) \
+                 VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (rule, place, measure) DO UPDATE SET \
+                 most = excluded.most, fix = excluded.fix",
+            )?,
+            transition: insert(
+                "transitions",
+                &[
+                    "seq",
+                    "thread_id",
+                    "at_ns",
+                    "turn_id",
+                    "kind",
+                    "model",
+                    "instance",
+                    "action",
+                    "args",
+                ],
+            )?,
             gap: insert(
                 "gaps",
-                &["thread_id", "family", "lost", "first_ns", "last_ns"],
+                &[
+                    "seq_start",
+                    "seq_end",
+                    "thread_id",
+                    "family",
+                    "lost",
+                    "dropped",
+                    "first_ns",
+                    "last_ns",
+                ],
             )?,
             sample: insert(
                 "samples",
@@ -496,7 +582,7 @@ impl Statements {
             )?,
             status: db.prepare(
                 "UPDATE measurement_status SET status = ?2, reason = ?3, \
-                 rows_recorded = ?4, omitted_events = ?5 WHERE family = ?1",
+                 rows_recorded = ?4, omitted_events = ?5, dropped = ?5 WHERE family = ?1",
             )?,
         })
     }
@@ -508,6 +594,8 @@ struct Tally {
     records: [u64; FAMILIES],
     rows: u64,
     samples: u64,
+    spec_step_work_rows: u64,
+    spec_step_span_rows: u64,
     threads: Vec<u32>,
 }
 
@@ -531,6 +619,11 @@ struct Writer {
     unflushed: [u64; FAMILIES],
     threads_written: HashSet<u32>,
     samples: u64,
+    spec_step_work_rows: u64,
+    spec_step_span_rows: u64,
+    next_gap_seq: u64,
+    max_transition_seq: u64,
+    base_nodes_removed: u64,
     rows_written: u64,
     transactions: u64,
     corrupt_chunks: u64,
@@ -603,6 +696,11 @@ impl Writer {
             unflushed: [0; FAMILIES],
             threads_written: HashSet::new(),
             samples: 0,
+            spec_step_work_rows: 0,
+            spec_step_span_rows: 0,
+            next_gap_seq: 1,
+            max_transition_seq: 0,
+            base_nodes_removed: crate::wire::nodes_removed_total(),
             rows_written: 0,
             transactions: 0,
             corrupt_chunks: 0,
@@ -641,6 +739,9 @@ impl Writer {
         let chunk_bytes = super::buffer::CHUNK_BYTES;
         let entries: Vec<(&str, String)> = vec![
             ("schema_version", SCHEMA_VERSION.to_string()),
+            ("platform", "windows".into()),
+            ("pressure", config.pressure.as_str().into()),
+            ("work_counters", crate::work::Op::names()),
             ("host_version", env!("CARGO_PKG_VERSION").into()),
             ("wire_version", crate::wire::VERSION.to_string()),
             ("app_name", super::config::app_name()),
@@ -683,6 +784,7 @@ impl Writer {
             ("path", config.path.display().to_string()),
             ("clean_shutdown", "0".into()),
             ("final_state", "recording".into()),
+            ("stopped_seq", "0".into()),
         ];
         for (key, value) in &entries {
             put(&mut self.stmts.metadata, &[T(key), T(value)])?;
@@ -706,24 +808,65 @@ impl Writer {
                 ],
             )?;
         }
-        put(
-            &mut seed,
-            &[
-                T("samples"),
-                T("summary"),
-                T("unfinalized"),
-                T("the session has not finished"),
-            ],
-        )?;
-        put(
-            &mut seed,
-            &[
-                T("gpu_timing"),
-                T("full"),
-                T("unavailable"),
-                T("the host does not time GPU work"),
-            ],
-        )
+        for (family, detail, status, reason) in [
+            (
+                "samples",
+                "summary",
+                "unfinalized",
+                "the session has not finished",
+            ),
+            (
+                "spec_step_work",
+                "summary",
+                "unfinalized",
+                "the session has not finished",
+            ),
+            (
+                "spec_step_spans",
+                "summary",
+                "unfinalized",
+                "the session has not finished",
+            ),
+            (
+                "main_thread",
+                "summary",
+                "not_recorded",
+                "This family is not recorded on Windows.",
+            ),
+            (
+                "input_waits",
+                "summary",
+                "not_recorded",
+                "This family is not recorded on Windows.",
+            ),
+            (
+                "request_work",
+                "summary",
+                "not_recorded",
+                "This family is not recorded on Windows.",
+            ),
+            (
+                "idle_work",
+                "standard",
+                "not_recorded",
+                "This family is not recorded on Windows.",
+            ),
+            (
+                "surface_frames",
+                "standard",
+                "not_recorded",
+                "This family is not recorded on Windows.",
+            ),
+            (
+                "gpu_timing",
+                "full",
+                "unavailable",
+                "the host does not time GPU work",
+            ),
+        ] {
+            put(&mut seed, &[T(family), T(detail), T(status), T(reason)])?;
+        }
+        Ok(())
     }
 
     /// Run `body` in one `BEGIN IMMEDIATE` ... `COMMIT`.
@@ -827,6 +970,8 @@ impl Writer {
                     }
                     self.rows_written += tally.rows;
                     self.samples += tally.samples;
+                    self.spec_step_work_rows += tally.spec_step_work_rows;
+                    self.spec_step_span_rows += tally.spec_step_span_rows;
                     self.threads_written.extend(tally.threads);
                 }
                 Err(error) => {
@@ -894,6 +1039,7 @@ impl Writer {
                 continue;
             }
             let name = entry.name();
+            let role = thread_role_from_name(&name);
             let first = self.clock.at(entry.first);
             let exited = entry.exited_at().map(|at| self.clock.at(at));
             let written = put(
@@ -902,6 +1048,8 @@ impl Writer {
                     I(entry.id.into()),
                     I(entry.os_tid.into()),
                     T(&name),
+                    T(role),
+                    I(first),
                     I(first),
                     opt(exited),
                 ],
@@ -926,7 +1074,8 @@ impl Writer {
             };
             bytes = &bytes[len..];
             let family = record.family();
-            tally.rows += self.insert(chunk.thread, record)?;
+            let rows = self.insert(chunk.thread, record, Some(tally))?;
+            tally.rows += rows;
             tally.records[family as usize] += 1;
         }
         Ok(())
@@ -944,13 +1093,19 @@ impl Writer {
             return Ok(());
         };
         let family = record.family();
-        tally.rows += self.insert(thread, record)?;
+        let rows = self.insert(thread, record, Some(tally))?;
+        tally.rows += rows;
         tally.records[family as usize] += 1;
         Ok(())
     }
 
     /// Insert one record's rows; returns how many.
-    fn insert(&mut self, thread: u32, record: Record) -> Result<u64, String> {
+    fn insert(
+        &mut self,
+        thread: u32,
+        record: Record,
+        tally: Option<&mut Tally>,
+    ) -> Result<u64, String> {
         let c = self.clock;
         let t = I(thread.into());
         let s = &mut self.stmts;
@@ -960,16 +1115,22 @@ impl Writer {
                 os_tid,
                 name,
                 first,
-            } => put(
-                &mut s.thread,
-                &[
-                    I(id.into()),
-                    I(os_tid.into()),
-                    T(&name),
-                    I(c.at(first)),
-                    Null,
-                ],
-            )?,
+            } => {
+                let first_ns = c.at(first);
+                let role = thread_role_from_name(&name);
+                put(
+                    &mut s.thread,
+                    &[
+                        I(id.into()),
+                        I(os_tid.into()),
+                        T(&name),
+                        T(role),
+                        I(first_ns),
+                        I(first_ns),
+                        Null,
+                    ],
+                )?;
+            }
             Record::Tick(k) => put(
                 &mut s.tick,
                 &[
@@ -1005,14 +1166,24 @@ impl Writer {
                     T(k.kind.name()),
                     I(c.at(k.start)),
                     I(c.at(k.end)),
+                    I(c.dur(k.engine_ticks)),
+                    I(c.dur(k.apply_ticks)),
                     I(k.node.into()),
                     I(k.handler.into()),
-                    I(k.effect_id.into()),
+                    u(k.effect_id),
                     I(k.payload_bytes.into()),
                     I(k.command_bytes.into()),
                     u(k.alloc_bytes),
                     u(k.alloc_calls),
                     I(k.coalesced.into()),
+                    I(k.answers.into()),
+                    I(k.effects_started.into()),
+                    I(if k.effects_start > 0 {
+                        c.at(k.effects_start)
+                    } else {
+                        0
+                    }),
+                    I(k.readers_tested.into()),
                 ],
             )?,
             Record::Sync(k) => put(
@@ -1076,18 +1247,41 @@ impl Writer {
                     u(per_node),
                 ],
             )?,
-            Record::Log { at, level, text } => {
-                put(&mut s.log, &[t, I(c.at(at)), T(level.name()), T(&text)])?
+            Record::Log {
+                at,
+                turn_id,
+                level,
+                text,
+            } => {
+                let at_ns = c.at(at);
+                let kind = log_kind(level);
+                put(
+                    &mut s.log,
+                    &[
+                        t,
+                        u(turn_id),
+                        I(at_ns),
+                        T(kind),
+                        T(&text),
+                        I(at_ns),
+                        T(level.name()),
+                        T(&text),
+                    ],
+                )?;
             }
             Record::SpecStep(step) => {
                 put(
                     &mut s.spec_step,
                     &[
                         T(&step.spec),
+                        T(&step.spec),
                         T(&step.test),
+                        T(&step.test),
+                        T(&step.step),
                         T(&step.step),
                         T(&json_strings(&step.args)),
                         I(step.line.into()),
+                        I(step.column.into()),
                         I(step.column.into()),
                         I(c.at(step.start)),
                         I(c.at(step.end)),
@@ -1095,6 +1289,7 @@ impl Writer {
                         I(step.gdi_after.into()),
                         I(step.user_before.into()),
                         I(step.user_after.into()),
+                        u(step.peak_working_set),
                         u(step.peak_working_set),
                         T(&step.expectation),
                         I(step.passed.into()),
@@ -1107,8 +1302,18 @@ impl Writer {
                 for &(span, total, calls) in &step.spans {
                     put(
                         &mut s.spec_step_span,
-                        &[I(id), T(span.name()), I(c.dur(total)), u(calls)],
+                        &[
+                            I(id),
+                            T(span.name()),
+                            I(c.dur(total)),
+                            u(calls),
+                            T(spec_step_span_phase(span)),
+                        ],
                     )?;
+                }
+                if let Some(tally) = tally {
+                    tally.spec_step_work_rows += step.work.len() as u64;
+                    tally.spec_step_span_rows += step.spans.len() as u64;
                 }
                 return Ok(1 + (step.work.len() + step.spans.len()) as u64);
             }
@@ -1116,7 +1321,8 @@ impl Writer {
                 &mut s.effect,
                 &[
                     t,
-                    I(e.effect_id.into()),
+                    u(e.effect_id),
+                    u(e.effect_id),
                     I(e.kind.into()),
                     T(e.event.name()),
                     I(c.at(e.at)),
@@ -1233,7 +1439,7 @@ impl Writer {
                 &mut s.worker_job,
                 &[
                     t,
-                    I(job.effect_id.into()),
+                    u(job.effect_id),
                     T(&job.task),
                     I(c.at(job.queued)),
                     I(c.at(job.started)),
@@ -1270,7 +1476,7 @@ impl Writer {
                 &[
                     t,
                     u(slice.job_id),
-                    I(slice.effect_id.into()),
+                    u(slice.effect_id),
                     I(c.at(slice.start)),
                     I(c.at(slice.end)),
                     T(slice.end_reason.name()),
@@ -1317,6 +1523,33 @@ impl Writer {
                     u(released.blocks),
                 ],
             )?,
+            Record::SpecRule(rule) => put(
+                &mut s.spec_rule,
+                &[
+                    T(&rule.rule),
+                    T(&rule.place),
+                    T(&rule.measure),
+                    R(f64::from_bits(rule.most_bits)),
+                    T(&rule.fix),
+                ],
+            )?,
+            Record::Transition(tr) => {
+                self.max_transition_seq = self.max_transition_seq.max(tr.seq);
+                put(
+                    &mut s.transition,
+                    &[
+                        u(tr.seq),
+                        t,
+                        I(c.at(tr.at)),
+                        u(tr.turn_id),
+                        T(tr.kind.name()),
+                        T(&tr.model),
+                        T(&tr.instance),
+                        T(&tr.action),
+                        T(&tr.args),
+                    ],
+                )?;
+            }
         }
         Ok(1)
     }
@@ -1330,11 +1563,17 @@ impl Writer {
         last: u64,
     ) -> Result<(), String> {
         let c = self.clock;
+        let seq_start = self.next_gap_seq;
+        let seq_end = seq_start + lost.saturating_sub(1);
+        self.next_gap_seq = seq_end + 1;
         put(
             &mut self.stmts.gap,
             &[
+                u(seq_start),
+                u(seq_end),
                 I(thread.into()),
                 T(family.name()),
+                u(lost),
                 u(lost),
                 I(c.at(first)),
                 I(c.at(last)),
@@ -1481,11 +1720,13 @@ impl Writer {
                     w.db.prepare("UPDATE recorder_health SET writer_error = ?1 WHERE id = 1")?;
                 put(&mut update, &[T(&error)])?;
             }
+            let stopped_seq = w.max_transition_seq.max(super::last_transition_seq());
             let drain = stop.at.elapsed().as_nanos().to_string();
-            let entries = [
+            let mut entries = vec![
                 ("clean_shutdown", if clean { "1" } else { "0" }.to_string()),
                 ("final_state", final_state.into()),
                 ("ending", stop.ending.name().into()),
+                ("stopped_seq", stopped_seq.to_string()),
                 ("rows_written", w.rows_written.to_string()),
                 ("drain_ns", drain),
                 (
@@ -1497,6 +1738,13 @@ impl Writer {
                 ("writer_priority_raised", w.pressured.to_string()),
                 ("deferred_indexes", deferred.into()),
             ];
+            if clean {
+                let removed =
+                    crate::wire::nodes_removed_total().saturating_sub(w.base_nodes_removed);
+                let kept = crate::wire::nodes_kept_total();
+                entries.push(("nodes_removed", removed.to_string()));
+                entries.push(("nodes_kept", kept.to_string()));
+            }
             for (key, value) in &entries {
                 put(&mut w.stmts.metadata, &[T(key), T(value)])?;
             }
@@ -1543,6 +1791,28 @@ impl Writer {
                 &mut self.stmts.status,
                 &[T(family.name()), T(status), T(&reason), u(rows), u(lost)],
             )?;
+            if family == Family::SpecStep {
+                put(
+                    &mut self.stmts.status,
+                    &[
+                        T("spec_step_work"),
+                        T(status),
+                        T(&reason),
+                        u(self.spec_step_work_rows),
+                        u(lost),
+                    ],
+                )?;
+                put(
+                    &mut self.stmts.status,
+                    &[
+                        T("spec_step_spans"),
+                        T(status),
+                        T(&reason),
+                        u(self.spec_step_span_rows),
+                        u(lost),
+                    ],
+                )?;
+            }
         }
         let samples_lost = self.shared.samples_lost();
         let (status, reason) = match &failed {

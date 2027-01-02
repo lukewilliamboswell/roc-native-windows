@@ -9,15 +9,16 @@ import Series
 import pf.Canvas
 import pf.Charts
 import pf.Dashboard
-import pf.Engine exposing [Elem, HandlerOf, Signal]
 import pf.Files
 import pf.Format
 import pf.GeoMap
 import pf.Grants
 import pf.Print
-import pf.Ui
+import pf.Program
+import pf.Signals as Engine exposing [Elem, HandlerOf, Signal]
+import pf.SignalsUi as Ui
 
-main : Engine.Program(_)
+main : Program.Program(_)
 main = Engine.program_store({}, |_| store, |_| view())
 
 grants = Grants.use([Grants.clipboard, Grants.files, Grants.print])
@@ -48,6 +49,7 @@ store = Engine.store(
 	{
 		page: Engine.cell("series"),
 		series_view: Engine.cell(Canvas.viewport_rest),
+		series_width: Engine.cell(Series.chart_width),
 		series_crosshair: Engine.cell(initial_crosshair),
 		series_brush: Engine.cell(initial_brush),
 		export_seq: Engine.cell(0.U64),
@@ -61,14 +63,14 @@ store = Engine.store(
 		graph_hover: Engine.cell(NoNode),
 		map_view: Engine.cell(Canvas.viewport_rest),
 		map_size: Engine.cell({ width: 520.U32, height: 400.U32 }),
-		region_selected: Engine.cell(Ui.Selection.NoSelection),
+		region_selected: Engine.cell(NoSelection),
 		region_selected_ids: Engine.cell(initial_selected_ids),
 		region_hover: Engine.cell(NoRegion),
 		rainfall_range: Engine.cell(Ui.RangeValue.{ low: Regions.rainfall_min, high: Regions.rainfall_max }),
 		map_gesture_note: Engine.cell("Shift+drag box or Alt+drag lasso to multi-select regions"),
 		map_selection_mode: Engine.cell("none"),
 		analytics_visibility: Engine.cell(Charts.Core.SeriesVisibility.all_visible),
-		analytics_selected: Engine.cell(Ui.Selection.NoSelection),
+		analytics_selected: Engine.cell(NoSelection),
 		analytics_svg_status: Engine.cell("Click Export SVG or Show data table"),
 		analytics_svg_state: Engine.cell("idle"),
 		analytics_print_seq: Engine.cell(0.U64),
@@ -346,6 +348,7 @@ clamp_series_viewport = |vp| {
 series_page : () -> Elem(Engine.StoreRoot(_))
 series_page = || {
 	viewport = cells.series_view.signal()
+	canvas_width = cells.series_width.signal()
 	crosshair = cells.series_crosshair.signal()
 	brush = cells.series_brush.signal()
 	line = viewport.map(
@@ -354,29 +357,35 @@ series_page = || {
 			Series.decimate(Series.samples, range.first, range.last, range.buckets)
 		},
 	)
-	ticks = viewport.map(|v| Series.ticks(v.tx, v.scale_x))
-	window = viewport.map(|v| Series.window(v.tx, v.scale_x))
-	spark = Series.sparkline(Series.samples)
 	w = Series.chart_width
 	h = Series.chart_height
-	plot_clip = Engine.const(Charts.Core.PlotFrame.clip(Series.plot_frame))
+	screen_frame = canvas_width.map(Series.plot_frame_for)
+	scale_dip = canvas_width.map(|cw| cw / w)
+	ticks = viewport.map2(
+		scale_dip,
+		|v, sd| Series.ticks(v.tx, v.scale_x).map(|t| { sample: t.sample, screen_x: t.screen_x * sd }),
+	)
+	window = viewport.map(|v| Series.window(v.tx, v.scale_x))
+	spark = Series.sparkline(Series.samples)
+	plot_clip = screen_frame.map(Charts.Core.PlotFrame.clip)
 	crosshair_markers = crosshair.map(
 		|st| match st {
 			NoCrosshair => []
 			ActiveCrosshair(pt) => [{ y_dip: pt.y_dip, token: "@viz.5" }]
 		},
 	)
-	crosshair_overlay_layers = Charts.Core.crosshair_layers(Series.plot_frame, crosshair, crosshair_markers)
+	crosshair_overlay_layers = Charts.Core.crosshair_layers_s(screen_frame, crosshair, crosshair_markers)
 	tooltip_open = crosshair.map(
 		|st| match st {
 			NoCrosshair => Bool.False
 			ActiveCrosshair(_) => Bool.True
 		},
 	)
-	tooltip_anchor = crosshair.map(
-		|st| match Charts.Core.crosshair_anchor(Series.plot_frame, st) {
+	tooltip_anchor = screen_frame.map2(
+		crosshair,
+		|frame, st| match Charts.Core.crosshair_anchor(frame, st) {
 			NoAnchor => Ui.AnchorRect.{ x: 0.0, y: 0.0 }
-			Anchor(rect) => rect
+			Anchor(rect) => Ui.AnchorRect.{ x: rect.x, y: rect.y, w: rect.w, h: rect.h }
 		},
 	)
 	tooltip_text = crosshair.map(
@@ -401,9 +410,9 @@ series_page = || {
 		},
 	)
 	on_pointer_move = Engine.handle_by(
-		viewport,
-		|v, ev| match ev {
-			Ok(ptr) => [cells.series_crosshair.set(ActiveCrosshair(Series.crosshair_at(ptr.x_dip.to_f32_wrap(), v)))]
+		viewport.map2(canvas_width, |v, cw| (v, cw)),
+		|(v, cw), ev| match ev {
+			Ok(ptr) => [cells.series_crosshair.set(ActiveCrosshair(Series.crosshair_at_width(ptr.x_dip.to_f32_wrap(), cw, v)))]
 			Err(_) => []
 		},
 	)
@@ -436,7 +445,7 @@ series_page = || {
 			]
 		},
 	)
-	y_grid_xs = Series.y_ticks.fold([], |acc, _| acc.append(0.0).append(w))
+	y_grid_xs = screen_frame.map(|f| Series.y_ticks.fold([], |acc, _| acc.append(f.plot.x).append(f.width)))
 	y_grid_ys = Series.y_ticks.fold([], |acc, t| acc.append(t.y).append(t.y))
 	y_grid_runs = Series.y_ticks.map(|_| 2.U32)
 	series_base_layers : List(Canvas.Layer(_))
@@ -444,7 +453,7 @@ series_page = || {
 		{
 			key: "y-gridlines",
 			kind: Lines({
-				x: Engine.const(y_grid_xs),
+				x: y_grid_xs,
 				y: Engine.const(y_grid_ys),
 				runs: Engine.const(y_grid_runs),
 			}),
@@ -454,7 +463,7 @@ series_page = || {
 		},
 		{
 			key: "normal-band",
-			kind: Rects({ x: Engine.const([0.0]), y: Same(Engine.const(120.0)), w: Same(Engine.const(w)), h: Same(Engine.const(50.0)) }),
+			kind: Rects({ x: Engine.const([Series.plot_left]), y: Same(Engine.const(120.0)), w: Same(Engine.const(w - Series.plot_left)), h: Same(Engine.const(50.0)) }),
 			fill_gradient: FillGradient(
 				Engine.const(
 					Gradient(
@@ -482,7 +491,7 @@ series_page = || {
 		{
 			key: "axis-rule",
 			kind: Lines({
-				x: Engine.const([0.0, w]),
+				x: screen_frame.map(|f| [f.plot.x, f.width]),
 				y: Engine.const([Series.axis_height, Series.axis_height]),
 				runs: Engine.const([2.U32]),
 			}),
@@ -498,7 +507,6 @@ series_page = || {
 				text: ticks.map(|list| list.map(|t| Format.integer(t.sample.to_i64_wrap(), {}))),
 				font_size: Same(Engine.const(11.0)),
 				numerals: Tabular,
-				rotation: Same(Engine.const(-0.18)),
 				anchor: Left,
 				offset_x: 4.0,
 			}),
@@ -519,13 +527,12 @@ series_page = || {
 		{
 			key: "y-ticks",
 			kind: Labels({
-				x: Engine.const(Series.y_ticks.map(|_| 6.0)),
+				x: screen_frame.map(|f| Series.y_ticks.map(|_| f.plot.x - 6.0)),
 				y: Engine.const(Series.y_ticks.map(|t| t.y)),
 				text: Engine.const(Series.y_ticks.map(|t| Format.integer(t.value, {}))),
 				font_size: Same(Engine.const(10.0)),
 				numerals: Tabular,
-				anchor: Top,
-				offset_y: 2.0,
+				anchor: Right,
 			}),
 			fill: Same(Engine.const(Token("@viz.label"))),
 			space: ScreenSpace,
@@ -534,13 +541,14 @@ series_page = || {
 	series_canvas = Canvas.view(
 		{
 			description: Described({ label: Engine.const("Sensor readings"), details: Engine.const(Details("12,000 samples, decimated to the chart's width")) }),
-			width: 720,
+			width: Fill,
 			height: Fixed(260),
 			world: Engine.const(Canvas.world_rect(0.0, 0.0, w, h)),
 			fit: Fill,
 			reference: "series-chart",
 			test_id: "series-chart",
 			brush_bounds: BrushBounds(plot_clip),
+			on_size: Handle(Engine.handle(|sz| [cells.series_width.set(sz.width.to_f32().max(Series.plot_left + 1.0))])),
 			interaction: Interactive({
 				viewport,
 				motion: animated_motion,
@@ -573,8 +581,9 @@ series_page = || {
 			NoBrush => "Shift+drag horizontally on the chart to brush-zoom"
 			Brushing(_) => "Brushing sample window..."
 			Brushed(r) => {
-				lo = (r.x0 / w.to_f64() * Series.count.to_f64()).round_to_i64_try() ?? 0
-				hi = (r.x1 / w.to_f64() * Series.count.to_f64()).round_to_i64_try() ?? 0
+				plot_w = (w - Series.plot_left).to_f64()
+				lo = ((r.x0 - Series.plot_left.to_f64()) / plot_w * Series.count.to_f64()).round_to_i64_try() ?? 0
+				hi = ((r.x1 - Series.plot_left.to_f64()) / plot_w * Series.count.to_f64()).round_to_i64_try() ?? 0
 				"Brushed samples ${Format.integer(lo.max(0), {})}–${Format.integer(hi.min(11_999), {})}"
 			}
 		},
@@ -665,9 +674,9 @@ series_page = || {
 				Canvas.view(
 					{
 						description: Described({ label: Engine.const("Whole series with the visible window") }),
-						width: 720,
+						width: Fill,
 						height: Fixed(48),
-						world: Engine.const(Canvas.world_rect(0.0, 0.0, w, Series.spark_height)),
+						world: Engine.const(Canvas.world_rect(Series.plot_left, 0.0, w - Series.plot_left, Series.spark_height)),
 						fit: Fill,
 						test_id: "series-sparkline",
 					},

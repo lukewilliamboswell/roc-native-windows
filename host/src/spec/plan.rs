@@ -139,6 +139,171 @@ impl<'a> Locator<'a> {
     }
 }
 
+/// Growth expectation rule parsed from `(expect-growth constant|linear ...)` steps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GrowthOrder {
+    Constant,
+    Linear,
+}
+
+impl GrowthOrder {
+    pub(crate) fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "constant" => Ok(Self::Constant),
+            "linear" => Ok(Self::Linear),
+            other => Err(format!(
+                "expect-growth order must be constant or linear, got {other:?}"
+            )),
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            Self::Constant => "constant",
+            Self::Linear => "linear",
+        }
+    }
+}
+
+/// Parsed `(sizes "key" SMALL MEDIUM LARGE)` declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SizesSpec<'a> {
+    pub(crate) key: &'a str,
+    pub(crate) small: u64,
+    pub(crate) medium: u64,
+    pub(crate) large: u64,
+}
+
+impl<'a> SizesSpec<'a> {
+    pub(crate) fn parse(args: &[&'a str]) -> Result<Self> {
+        let [key, s, m, l] = args else {
+            return Err("sizes expects (sizes \"key\" SMALL MEDIUM LARGE)".into());
+        };
+        if key.is_empty() {
+            return Err("sizes storage key must not be empty".into());
+        }
+        let small = s
+            .parse::<u64>()
+            .ok()
+            .filter(|&v| v > 0)
+            .ok_or("sizes SMALL must be a positive integer")?;
+        let medium = m
+            .parse::<u64>()
+            .ok()
+            .filter(|&v| v > 0)
+            .ok_or("sizes MEDIUM must be a positive integer")?;
+        let large = l
+            .parse::<u64>()
+            .ok()
+            .filter(|&v| v > 0)
+            .ok_or("sizes LARGE must be a positive integer")?;
+        if !(small < medium && medium < large) {
+            return Err("sizes must satisfy SMALL < MEDIUM < LARGE".into());
+        }
+        Ok(Self {
+            key,
+            small,
+            medium,
+            large,
+        })
+    }
+}
+
+/// A rule line declared in spec setup and recorded in `spec_rules`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SpecRuleDef {
+    pub(crate) rule: String,
+    pub(crate) place: String,
+    pub(crate) measure: String,
+    pub(crate) most: f64,
+    pub(crate) fix: String,
+}
+
+impl SpecRuleDef {
+    pub(crate) fn from_setup(command: &str, args: &[&str]) -> Result<Option<Self>> {
+        match (command, args) {
+            ("setup-limit", [place, measure, most_str, fix]) => {
+                let most = most_str
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|&v| v.is_finite() && v > 0.0)
+                    .ok_or("setup-limit expects a positive number")?;
+                Ok(Some(Self {
+                    rule: "limit".into(),
+                    place: (*place).into(),
+                    measure: (*measure).into(),
+                    most,
+                    fix: (*fix).into(),
+                }))
+            }
+            ("setup-most-for-each", [place, measure, most_str]) => {
+                let count = most_str
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .ok_or("setup-most-for-each expects a positive integer")?;
+                Ok(Some(Self {
+                    rule: "most-for-each".into(),
+                    place: (*place).into(),
+                    measure: (*measure).into(),
+                    most: count as f64,
+                    fix: String::new(),
+                }))
+            }
+            ("setup-spec-digest", [digest]) => {
+                if digest.is_empty() {
+                    return Err("setup-spec-digest expects a non-empty digest".into());
+                }
+                Ok(Some(Self {
+                    rule: "digest".into(),
+                    place: String::new(),
+                    measure: (*digest).into(),
+                    most: 1.0,
+                    fix: String::new(),
+                }))
+            }
+            ("setup-expect-jobs", [outcome, count_str]) => {
+                let count = count_str
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .ok_or("setup-expect-jobs expects a positive count")?;
+                Ok(Some(Self {
+                    rule: "jobs".into(),
+                    place: String::new(),
+                    measure: (*outcome).into(),
+                    most: count as f64,
+                    fix: String::new(),
+                }))
+            }
+            (
+                "setup-limit" | "setup-most-for-each" | "setup-spec-digest" | "setup-expect-jobs",
+                _,
+            ) => Err(format!("{command}: invalid arguments")),
+            _ => Ok(None),
+        }
+    }
+}
+
+/// Format an `expect-growth` step expectation string as `(expect-growth ...)`.
+pub(crate) fn format_growth_expectation(args: &[&str]) -> Result<String> {
+    if args.is_empty() {
+        return Err("expect-growth expects an order (constant or linear)".into());
+    }
+    if args.len() == 1 && args[0].starts_with("(expect-growth ") {
+        return Ok(args[0].to_owned());
+    }
+    let order = GrowthOrder::parse(args[0])?;
+    if args.len() == 1 {
+        return Ok(format!("(expect-growth {})", order.as_str()));
+    }
+    Ok(format!(
+        "(expect-growth {} {})",
+        order.as_str(),
+        args[1..].join(" ")
+    ))
+}
+
 fn positive(field: Option<&str>) -> Option<usize> {
     field?.parse().ok().filter(|&n| n != 0)
 }
@@ -374,5 +539,84 @@ mod tests {
         ] {
             assert!(Plan::read(&plan(fields)).is_err());
         }
+    }
+
+    #[test]
+    fn parses_sizes_expect_growth_and_spec_rules() {
+        let sizes = SizesSpec::parse(&["count", "16", "64", "256"]).unwrap();
+        assert_eq!(sizes.key, "count");
+        assert_eq!((sizes.small, sizes.medium, sizes.large), (16, 64, 256));
+        assert!(SizesSpec::parse(&["count", "64", "64", "256"]).is_err());
+        assert!(SizesSpec::parse(&["", "16", "64", "256"]).is_err());
+
+        let limit = SpecRuleDef::from_setup(
+            "setup-limit",
+            &["growth 1", "alloc-calls", "1.3", "fixed-work"],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(limit.rule, "limit");
+        assert_eq!(limit.place, "growth 1");
+        assert_eq!(limit.measure, "alloc-calls");
+        assert!((limit.most - 1.3).abs() < f64::EPSILON);
+        assert_eq!(limit.fix, "fixed-work");
+
+        let most = SpecRuleDef::from_setup("setup-most-for-each", &["growth 2", "set-text", "4"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(most.rule, "most-for-each");
+        assert_eq!(most.most as u64, 4);
+
+        let digest = SpecRuleDef::from_setup("setup-spec-digest", &["sha256:abc"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(digest.rule, "digest");
+        assert_eq!(digest.measure, "sha256:abc");
+
+        let jobs = SpecRuleDef::from_setup("setup-expect-jobs", &["cancelled", "2"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(jobs.rule, "jobs");
+        assert_eq!(jobs.measure, "cancelled");
+        assert_eq!(jobs.most as u64, 2);
+
+        assert!(SpecRuleDef::from_setup("setup-limit", &["growth 1"]).is_err());
+        assert_eq!(
+            format_growth_expectation(&["constant"]).unwrap(),
+            "(expect-growth constant)"
+        );
+        assert_eq!(
+            format_growth_expectation(&["linear", "(view-create <= 2 :times size)"]).unwrap(),
+            "(expect-growth linear (view-create <= 2 :times size))"
+        );
+        assert!(format_growth_expectation(&["quadratic"]).is_err());
+
+        let source = plan(&[
+            PROTOCOL,
+            "test",
+            "growth",
+            "1",
+            "2",
+            "3",
+            "setup-spec-source",
+            "tests/specs/list.scm",
+            "scrolls",
+            "2",
+            "2",
+            "5",
+            "setup-limit",
+            "growth 1",
+            "alloc-calls",
+            "1.25",
+            "list.md",
+            "3",
+            "2",
+            "2",
+            "expect-growth",
+            "constant",
+        ]);
+        let parsed = Plan::read(&source).unwrap();
+        assert_eq!(parsed.steps.len(), 3);
+        assert_eq!(parsed.steps[2].command, "expect-growth");
     }
 }

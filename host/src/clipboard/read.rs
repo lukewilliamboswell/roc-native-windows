@@ -91,8 +91,8 @@ pub(crate) fn remove_listener(hwnd: HWND) -> bool {
 }
 
 /// Open the clipboard with brief retry to ride out transient contention right
-/// after `WM_CLIPBOARDUPDATE`.
-fn open_clipboard_with_retry(hwnd: HWND) -> Option<Clipboard> {
+/// after `WM_CLIPBOARDUPDATE` or when another application holds the lock.
+pub(super) fn open_clipboard_with_retry(hwnd: HWND) -> Option<Clipboard> {
     for attempt in 0..OPEN_CLIPBOARD_ATTEMPTS {
         // SAFETY: Called on the UI thread with the app's own HWND.
         if unsafe { OpenClipboard(hwnd) != 0 } {
@@ -333,7 +333,7 @@ fn decode_encoded_image(bytes: &[u8]) -> Result<Arc<crate::raster::Pixels>, u8> 
     })
 }
 
-struct Clipboard;
+pub(super) struct Clipboard;
 
 impl Drop for Clipboard {
     fn drop(&mut self) {

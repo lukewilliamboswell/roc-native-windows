@@ -348,7 +348,7 @@ draw_cell = |column, p| {
 				zero = Frame.project(scale, 0.0)
 				x = Frame.project(scale, n)
 				if x != zero {
-					$marks = $marks.append(Viz.Mark.{ key, part: metric.key, label, token: "@viz.1*0.32", shape: Box({ x: x.min(zero), y: r.y + 2, w: (x - zero).abs(), h: r.h - 4 }) })
+					$marks = $marks.append(Viz.Mark.{ token: "@viz.1*0.32", shape: Box({ x: x.min(zero), y: r.y + 2, w: (x - zero).abs(), h: r.h - 4 }) })
 				}
 				$marks = $marks.append(Frame.rule({ x1: zero, y1: r.y, x2: zero, y2: r.y + r.h }))
 			}
@@ -363,7 +363,7 @@ draw_cell = |column, p| {
 				}
 				if level > 0 {
 					wedge = [Viz.Point.{ x: cx, y: middle }].concat($circle.take_first(level * 8 + 1))
-					$marks = $marks.append({ ..base, shape: Polygon(wedge), token: "@viz.1" })
+					$marks = $marks.append(Viz.Mark.{ shape: Polygon(wedge), token: "@viz.1" })
 				}
 				$marks = $marks.append(Viz.Mark.{ shape: Line($circle), token: "@viz.axis" })
 				$x = center + 12
@@ -372,7 +372,7 @@ draw_cell = |column, p| {
 				$caption = $note
 			}
 			(Sparkline, _) if value.history.len() > 1 => {
-				trace = sparkline(value.history, { rect: r, bounds: column.bounds, base })
+				trace = sparkline(value.history, { rect: r, bounds: column.bounds })
 				$marks = $marks.concat(trace)
 				$x = r.x + r.w - 21
 				$space = 42
@@ -385,7 +385,7 @@ draw_cell = |column, p| {
 	{ marks: $marks, note: $note }
 }
 
-sparkline : List(Scorecards.Amount), { rect : Viz.Rect, bounds : Frame.Domain, base : Viz.Mark } -> List(Viz.Mark)
+sparkline : List(Scorecards.Amount), { rect : Viz.Rect, bounds : Frame.Domain } -> List(Viz.Mark)
 sparkline = |points, p| {
 	r = p.rect
 	step = (r.w - 48) / (points.len() - 1).to_f32()
@@ -401,7 +401,7 @@ sparkline = |points, p| {
 				match $prior {
 					Gap => {}
 					At(pt) => {
-						$marks = $marks.append({ ..p.base, shape: Line([pt, next]), token: "@viz.2", foreground: Bool.True })
+						$marks = $marks.append(Viz.Mark.{ shape: Line([pt, next]), token: "@viz.2", foreground: Bool.True })
 					}
 				}
 				$marks = $marks.append(Viz.Mark.{ shape: Dot({ x: $x, y, r: 1.8 }), token: "@viz.2" })
@@ -445,6 +445,35 @@ expect {
 				_ => Bool.False
 			},
 		) and plan.rows.first().map_ok(|row| row.cells) == Ok(["20 → Missing · not filed → 40"])
+		Err(_) => Bool.False
+	}
+}
+
+## Each scorecard cell emits exactly one keyed mark so selection borders never double up.
+expect {
+	match Scorecards.scorecard({
+		frame: { title: "Committee" },
+		measures: [
+			{ key: "impact", label: "Impact", unit: "pts", encoding: Magnitude, direction: HigherBetter },
+			{ key: "ready", label: "Ready", unit: "lvl", encoding: Quarters, direction: HigherBetter },
+			{ key: "trend", label: "Trend", unit: "pts", encoding: Sparkline, direction: HigherBetter },
+		],
+		participants: [
+			{
+				key: "a",
+				label: "Alpha",
+				role: Peer,
+				readings: [
+					{ metric: "impact", value: Value(75) },
+					{ metric: "ready", value: Value(3) },
+					{ metric: "trend", value: History([Value(60), Value(75), Value(80)]) },
+				],
+			},
+		],
+	}) {
+		Ok(plan) => plan.marks.count_if(|m| m.key == "a" and m.part == "impact") == 1
+			and plan.marks.count_if(|m| m.key == "a" and m.part == "ready") == 1
+			and plan.marks.count_if(|m| m.key == "a" and m.part == "trend") == 1
 		Err(_) => Bool.False
 	}
 }

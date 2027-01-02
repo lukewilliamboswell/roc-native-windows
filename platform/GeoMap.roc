@@ -1,11 +1,17 @@
 import engine.EngineHost
 import Canvas
-import Engine exposing [Elem, HandlerOf, Signal]
+import Effect
+import FluentLayout
+import FluentOverlays
 import FluentTokens
 import Geometry
+import Look
 import Primitive
+import Program
+import Signals exposing [Elem, HandlerOf, Signal]
+import SignalsUi
 import SystemFacts
-import Ui
+import Tea
 
 ## Display projected geographic data and pair it with an accessible table.
 ##
@@ -49,9 +55,9 @@ GeoMap := [].{
 
 	## Floating Fluent 2 Acrylic tooltip anchored to a live coordinate rectangle.
 	AnchoredTooltipProps(ctx) := {
-		anchor : Signal(ctx, [NoAnchor, Anchor(Ui.AnchorRect)]),
+		anchor : Signal(ctx, [NoAnchor, Anchor(FluentOverlays.AnchorRect)]),
 		content : Elem(ctx),
-		placement : Ui.OverlayPlacement ?? Top,
+		placement : FluentOverlays.Placement ?? Top,
 		gap_dip : U32 ?? 8,
 	}
 
@@ -73,6 +79,8 @@ GeoMap := [].{
 		tooltip : Str ?? "",
 	}.{
 		is_eq : _
+		encoder_for : _
+		parser_for : _
 	}
 
 	## Arrangement of a synchronized Companion Table Twin relative to the map canvas.
@@ -86,7 +94,7 @@ GeoMap := [].{
 		min_table_dip : U32 ?? 140,
 		table : Canvas.DataTableProps(ctx),
 		table_ref : Str ?? "",
-		feature_bounds : Signal(ctx, Dict(Str, Geometry.WorldRect)) ?? Engine.const(Dict.empty()),
+		feature_bounds : Signal(ctx, Dict(Str, Geometry.WorldRect)) ?? Signals.const(Dict.empty()),
 		on_zoom_to_feature : [NoHandler, Handle(HandlerOf(ctx, Geometry.WorldRect))] ?? NoHandler,
 	}
 
@@ -98,10 +106,10 @@ GeoMap := [].{
 
 	## Top-level configuration for `GeoMap.map`.
 	MapProps(ctx) := {
-		description : Ui.GraphicDescription(ctx),
+		description : FluentLayout.GraphicDescription(ctx),
 		world : Signal(ctx, Geometry.WorldRect),
-		width : Ui.Width ?? Fill,
-		height : Ui.SizeSpec ?? Fill,
+		width : Look.Width ?? Fill,
+		height : Look.SizeSpec ?? Fill,
 		fit : Canvas.Fit ?? Contain,
 		y_axis : Canvas.YAxis ?? YUp,
 		viewport : Signal(ctx, Canvas.Viewport),
@@ -113,14 +121,14 @@ GeoMap := [].{
 		layers : List(MapLayer(ctx)),
 		selection_gestures : SelectionGestures(ctx) ?? ClickOnly,
 		on_mark : [NoHandler, Handle(HandlerOf(ctx, Try(Canvas.MarkEvent, Canvas.MarkDecodeError))), Activate(HandlerOf(ctx, Try(Canvas.MarkEvent, Canvas.MarkDecodeError)))] ?? NoHandler,
-		selection_count : Signal(ctx, U64) ?? Engine.const(0),
+		selection_count : Signal(ctx, U64) ?? Signals.const(0),
 		on_clear_selection : [NoHandler, Handle(HandlerOf(ctx, {}))] ?? NoHandler,
-		high_contrast : Signal(ctx, Bool) ?? Engine.const(Bool.False),
+		high_contrast : Signal(ctx, Bool) ?? Signals.const(Bool.False),
 		jumps : List(JumpPreset) ?? [],
 		on_jump : [NoHandler, Handle(HandlerOf(ctx, Geometry.WorldRect))] ?? NoHandler,
 		show_zoom_controls : Bool ?? Bool.True,
 		scale_bar : ScaleBarConfig ?? NoScaleBar,
-		legend : Signal(ctx, [NoLegend, Legend(LegendSpec)]) ?? Engine.const(NoLegend),
+		legend : Signal(ctx, [NoLegend, Legend(LegendSpec)]) ?? Signals.const(NoLegend),
 		attribution : Str ?? "",
 		on_attribution_press : [NoHandler, Handle(HandlerOf(ctx, {}))] ?? NoHandler,
 		hover_tooltip : HoverTooltip(ctx) ?? NoTooltip,
@@ -130,13 +138,18 @@ GeoMap := [].{
 		test_id : Str ?? "",
 	}
 
+	## Alias for [GeoMap.map] matching the `*.signals_view` convention across widgets.
+	signals_view : MapProps(ctx) -> Elem(ctx)
+		where [ctx.outside_rows : () -> Signals.OutsideRows(ctx)]
+	signals_view = map
+
 	## Render an interactive Fluent 2 thematic geographic map combining
 	## `Canvas.view`, `Canvas.hud` (jump chips, active selection count chip,
 	## zoom and reset controls, corner legend, and attribution), a host-painted
-	## `scale_bar`, an optional `Ui.anchored_tooltip`, and an optional
+	## `scale_bar`, an optional `SignalsUi.anchored_tooltip`, and an optional
 	## `Canvas.with_table` twin.
 	map : MapProps(ctx) -> Elem(ctx)
-		where [ctx.outside_rows : () -> Engine.OutsideRows(ctx)]
+		where [ctx.outside_rows : () -> Signals.OutsideRows(ctx)]
 	map = |props| {
 		compiled_layers = GeoMap.compile_layers(props.layers, props.viewport, props.high_contrast)
 		has_twin = match props.table_twin {
@@ -159,13 +172,13 @@ GeoMap := [].{
 				cfg.lasso_step_dip,
 				Handle(
 					cfg.on_rect.from_payload_by(
-						Engine.const({}),
+						Signals.const({}),
 						|_, ev| map_rect_selection(ev),
 					),
 				),
 				Handle(
 					cfg.on_lasso.from_payload_by(
-						Engine.const({}),
+						Signals.const({}),
 						|_, ev| map_lasso_selection(ev),
 					),
 				),
@@ -201,7 +214,7 @@ GeoMap := [].{
 				world: props.world,
 				fit: props.fit,
 				y_axis: props.y_axis,
-				scale_bar: ShowScaleBar(Engine.const(effective_scale_bar)),
+				scale_bar: ShowScaleBar(Signals.const(effective_scale_bar)),
 				reference: effective_canvas_ref,
 				a11y_threshold: props.a11y_threshold,
 				test_id: props.test_id,
@@ -261,11 +274,11 @@ GeoMap := [].{
 				)
 				anchor_rect = tip.anchor.map(
 					|state| match state {
-						NoAnchor => Ui.AnchorRect.{ x: 0.0, y: 0.0 }
+						NoAnchor => FluentOverlays.AnchorRect.{ x: 0.0, y: 0.0 }
 						Anchor(rect) => rect
 					},
 				)
-				tooltip_elem = Ui.anchored_tooltip(
+				tooltip_elem = FluentOverlays.hosted_anchored_tooltip(
 					{
 						open,
 						anchor: anchor_rect,
@@ -647,6 +660,8 @@ GeoMap := [].{
 		dash : DashStyle ?? Solid,
 	}.{
 		is_eq : _
+		encoder_for : _
+		parser_for : _
 	}
 
 	## Parameters controlling quadratic Bézier arc curvature, sampling, and width scaling.
@@ -796,6 +811,8 @@ GeoMap := [].{
 		dash : DashStyle ?? Solid,
 	}.{
 		is_eq : _
+		encoder_for : _
+		parser_for : _
 	}
 
 	## One proportional-symbol diameter reference inside a [LegendSpec].
@@ -804,6 +821,8 @@ GeoMap := [].{
 		diameter_dip : F32,
 	}.{
 		is_eq : _
+		encoder_for : _
+		parser_for : _
 	}
 
 	## Continuous color ramp strip inside a [LegendSpec].
@@ -813,6 +832,8 @@ GeoMap := [].{
 		colors : List(Canvas.MarkColor),
 	}.{
 		is_eq : _
+		encoder_for : _
+		parser_for : _
 	}
 
 	## Built-in HUD legend specification rendered inside `Canvas.hud`'s bottom-left slot.
@@ -825,6 +846,8 @@ GeoMap := [].{
 		footnote : Str ?? "",
 	}.{
 		is_eq : _
+		encoder_for : _
+		parser_for : _
 	}
 
 	# --- All 8 Declarative MapLayer Variants + CustomLayer Escape Hatch ---
@@ -838,6 +861,8 @@ GeoMap := [].{
 		image_id : U32,
 	}.{
 		is_eq : _
+		encoder_for : _
+		parser_for : _
 	}
 
 	## Props for `MapLayer.RasterUnderlay` (`LayerKind.Images`).
@@ -845,7 +870,7 @@ GeoMap := [].{
 		key : Str,
 		quads : Signal(ctx, List(RasterQuad)),
 		images : Signal(ctx, List(Canvas.LayerImageEntry)),
-		opacity : Signal(ctx, F32) ?? Engine.const(1.0),
+		opacity : Signal(ctx, F32) ?? Signals.const(1.0),
 		sampling : Canvas.ImageSampling ?? Linear,
 	}
 
@@ -870,7 +895,7 @@ GeoMap := [].{
 		separator_stroke_token : Str ?? "@map.separator",
 		separator_width : F32 ?? 0.75,
 		high_contrast_outline_terciles : Bool ?? Bool.True,
-		hover : Signal(ctx, Canvas.HoverStyle) ?? Engine.const(Canvas.HoverStyle.{ stroke: Token("@map.selection") }),
+		hover : Signal(ctx, Canvas.HoverStyle) ?? Signals.const(Canvas.HoverStyle.{ stroke: Token("@map.selection") }),
 		pickable : Bool ?? Bool.True,
 		a11y : Canvas.LayerA11y(ctx) ?? Unlabelled,
 	}
@@ -879,19 +904,19 @@ GeoMap := [].{
 	## descending draw order, and multi-glyph `symbol_index` atlas support).
 	ProportionalSymbolsProps(ctx) := {
 		key : Str,
-		symbol_atlas : Signal(ctx, Canvas.GeometrySource) ?? Engine.const(InlineGeometry(Geometry.unit_circle)),
-		symbol_index : Canvas.Channel(ctx, U32) ?? Same(Engine.const(0)),
+		symbol_atlas : Signal(ctx, Canvas.GeometrySource) ?? Signals.const(InlineGeometry(Geometry.unit_circle)),
+		symbol_index : Canvas.Channel(ctx, U32) ?? Same(Signals.const(0)),
 		x : Signal(ctx, List(F32)),
 		y : Signal(ctx, List(F32)),
 		ids : Canvas.MarkIds(ctx) ?? DefaultIds,
 		values : Signal(ctx, List(F64)),
 		max_radius_dip : F32 ?? 24.0,
 		min_radius_dip : F32 ?? 3.0,
-		fill : Canvas.Channel(ctx, Canvas.MarkColor) ?? Same(Engine.const(Token("@viz.5"))),
-		stroke : Canvas.Channel(ctx, Canvas.MarkColor) ?? Same(Engine.const(Token("@map.separator"))),
+		fill : Canvas.Channel(ctx, Canvas.MarkColor) ?? Same(Signals.const(Token("@viz.5"))),
+		stroke : Canvas.Channel(ctx, Canvas.MarkColor) ?? Same(Signals.const(Token("@map.separator"))),
 		stroke_width : F32 ?? 1.0,
-		opacity : Canvas.Channel(ctx, F32) ?? Same(Engine.const(0.88)),
-		hover : Signal(ctx, Canvas.HoverStyle) ?? Engine.const(Canvas.HoverStyle.{ stroke: Token("@map.selection") }),
+		opacity : Canvas.Channel(ctx, F32) ?? Same(Signals.const(0.88)),
+		hover : Signal(ctx, Canvas.HoverStyle) ?? Signals.const(Canvas.HoverStyle.{ stroke: Token("@map.selection") }),
 		pickable : Bool ?? Bool.True,
 		a11y : Canvas.LayerA11y(ctx) ?? Unlabelled,
 	}
@@ -906,9 +931,9 @@ GeoMap := [].{
 		width_range_dip : (F32, F32) ?? (1.2, 12.0),
 		show_arrowheads : Bool ?? Bool.True,
 		arrowhead_size_dip : F32 ?? 9.0,
-		stroke : Canvas.Channel(ctx, Canvas.MarkColor) ?? Same(Engine.const(Token("@viz.5"))),
-		opacity : Signal(ctx, F32) ?? Engine.const(0.78),
-		hover : Signal(ctx, Canvas.HoverStyle) ?? Engine.const(Canvas.HoverStyle.{ stroke: Token("@map.selection") }),
+		stroke : Canvas.Channel(ctx, Canvas.MarkColor) ?? Same(Signals.const(Token("@viz.5"))),
+		opacity : Signal(ctx, F32) ?? Signals.const(0.78),
+		hover : Signal(ctx, Canvas.HoverStyle) ?? Signals.const(Canvas.HoverStyle.{ stroke: Token("@map.selection") }),
 		pickable : Bool ?? Bool.True,
 		a11y : Canvas.LayerA11y(ctx) ?? Unlabelled,
 	}
@@ -922,6 +947,8 @@ GeoMap := [].{
 		glyph_index : [NoGlyph, Glyph(U32)] ?? NoGlyph,
 	}.{
 		is_eq : _
+		encoder_for : _
+		parser_for : _
 	}
 
 	## Optional centroid glyph atlas for `MapLayer.Coverage`.
@@ -945,9 +972,9 @@ GeoMap := [].{
 		swatches : List(CoverageSwatch),
 		stroke_token : Str ?? "@map.land.stroke",
 		stroke_width : F32 ?? 1.25,
-		opacity : Signal(ctx, F32) ?? Engine.const(0.75),
+		opacity : Signal(ctx, F32) ?? Signals.const(0.75),
 		glyph_atlas : CoverageGlyphAtlas(ctx) ?? NoAtlas,
-		hover : Signal(ctx, Canvas.HoverStyle) ?? Engine.const(Canvas.HoverStyle.{ stroke: Token("@map.selection") }),
+		hover : Signal(ctx, Canvas.HoverStyle) ?? Signals.const(Canvas.HoverStyle.{ stroke: Token("@map.selection") }),
 		pickable : Bool ?? Bool.True,
 		a11y : Canvas.LayerA11y(ctx) ?? Unlabelled,
 	}
@@ -998,6 +1025,965 @@ GeoMap := [].{
 	compile_layers : List(MapLayer(ctx)), Signal(ctx, Canvas.Viewport), Signal(ctx, Bool) -> List(Canvas.Layer(ctx))
 	compile_layers = |layers, viewport, high_contrast|
 		layers.fold([], |acc, layer| acc.concat(compile_one_layer(layer, viewport, high_contrast)))
+
+	## Accessible description for `GeoMap.tea_view` and `GeoMap.island`.
+	TeaDescription : Canvas.TeaDescription
+
+	## `Wire.Sendable` color palette specification for [GeoMap.tea_view] and [GeoMap.island].
+	TeaPaletteSpec : [
+		ViridisLight,
+		ViridisDark,
+		PuOr5,
+		PuOr7,
+		OkabeIto,
+		CategoricalTokens,
+		Custom(List(Primitive.TeaRgba)),
+	]
+
+	## `Wire.Sendable` categorical coverage swatch for [GeoMap.tea_view] and [GeoMap.island].
+	TeaCoverageSwatch := {
+		label : Str,
+		fill : Primitive.TeaMarkColor,
+		dash : DashStyle ?? Solid,
+		glyph_index : [NoGlyph, Glyph(U32)] ?? NoGlyph,
+	}.{
+		is_eq : _
+		encoder_for : _
+		parser_for : _
+	}
+
+	## `Wire.Sendable` legend swatch entry for [GeoMap.tea_view] and [GeoMap.island].
+	TeaLegendSwatch := {
+		label : Str,
+		color : Primitive.TeaMarkColor,
+		dash : DashStyle ?? Solid,
+	}.{
+		is_eq : _
+		encoder_for : _
+		parser_for : _
+	}
+
+	## `Wire.Sendable` continuous color ramp for [GeoMap.tea_view] and [GeoMap.island].
+	TeaLegendRamp := {
+		min_label : Str,
+		max_label : Str,
+		colors : List(Primitive.TeaMarkColor),
+	}.{
+		is_eq : _
+		encoder_for : _
+		parser_for : _
+	}
+
+	## `Wire.Sendable` legend configuration for [GeoMap.tea_view] and [GeoMap.island].
+	TeaLegendSpec := {
+		title : Str,
+		subtitle : Str ?? "",
+		ramp : [NoRamp, Ramp(TeaLegendRamp)] ?? NoRamp,
+		swatches : List(TeaLegendSwatch) ?? [],
+		size_refs : List(LegendSizeRef) ?? [],
+		footnote : Str ?? "",
+	}.{
+		is_eq : _
+		encoder_for : _
+		parser_for : _
+	}
+
+	## Declarative `Wire.Sendable` thematic map layer for [GeoMap.tea_view] and [GeoMap.island].
+	TeaLayer : [
+		RasterUnderlay(
+			{
+				key : Str,
+				quads : List(RasterQuad),
+				images : List(Canvas.LayerImageEntry),
+				opacity : F32,
+				sampling : Canvas.ImageSampling,
+			},
+		),
+		BaseOutline(
+			{
+				key : Str,
+				geometry : Canvas.GeometrySource,
+				fill_token : Str,
+				stroke_token : Str,
+				stroke_width : F32,
+			},
+		),
+		Choropleth(
+			{
+				key : Str,
+				geometry : Canvas.GeometrySource,
+				values : List(Try(F64, [Missing, Insufficient])),
+				alpha_weights : [Opaque, AlphaBy(List(F64))],
+				classify : ClassifyMode,
+				palette : TeaPaletteSpec,
+				separator_stroke_token : Str,
+				separator_width : F32,
+				high_contrast_outline_terciles : Bool,
+				hover : Primitive.TeaHoverStyle,
+				pickable : Bool,
+				a11y : Primitive.TeaLayerA11y,
+			},
+		),
+		ProportionalSymbols(
+			{
+				key : Str,
+				symbol_atlas : Canvas.GeometrySource,
+				symbol_index : Canvas.TeaChannel(U32),
+				x : List(F32),
+				y : List(F32),
+				ids : [DefaultIds, Ids(List(U32))],
+				values : List(F64),
+				max_radius_dip : F32,
+				min_radius_dip : F32,
+				fill : Canvas.TeaChannel(Primitive.TeaMarkColor),
+				stroke : Canvas.TeaChannel(Primitive.TeaMarkColor),
+				stroke_width : F32,
+				opacity : Canvas.TeaChannel(F32),
+				hover : Primitive.TeaHoverStyle,
+				pickable : Bool,
+				a11y : Primitive.TeaLayerA11y,
+			},
+		),
+		FlowLines(
+			{
+				key : Str,
+				flows : List(FlowRecord),
+				curve_offset_ratio : F32,
+				arc_segments : U32,
+				width_range_dip : (F32, F32),
+				show_arrowheads : Bool,
+				arrowhead_size_dip : F32,
+				stroke : Canvas.TeaChannel(Primitive.TeaMarkColor),
+				opacity : F32,
+				hover : Primitive.TeaHoverStyle,
+				pickable : Bool,
+				a11y : Primitive.TeaLayerA11y,
+			},
+		),
+		Coverage(
+			{
+				key : Str,
+				geometry : Canvas.GeometrySource,
+				classes : List(U32),
+				swatches : List(TeaCoverageSwatch),
+				stroke_token : Str,
+				stroke_width : F32,
+				opacity : F32,
+				hover : Primitive.TeaHoverStyle,
+				pickable : Bool,
+				a11y : Primitive.TeaLayerA11y,
+			},
+		),
+		SelectionHighlight(
+			{
+				key : Str,
+				geometry : Canvas.GeometrySource,
+				selected_ids : List(U32),
+				stroke_token : Str,
+				stroke_width : F32,
+				fill : Primitive.TeaMarkColor,
+			},
+		),
+		Labels(
+			{
+				key : Str,
+				x : List(F32),
+				y : List(F32),
+				text : List(Str),
+				priority : [NaturalPriority, Priority(List(F32))],
+				font_size : F32,
+				font_weight : U16,
+				anchor : Canvas.LabelAnchor,
+				offset_x : F32,
+				offset_y : F32,
+				padding : F32,
+				fill_token : Str,
+				halo_token : Str,
+				halo_width : F32,
+				collide : Canvas.LabelCollide,
+			},
+		),
+		CustomLayer(Canvas.TeaLayer),
+	]
+
+	## Optional hover tooltip state for [GeoMap.tea_view] and [GeoMap.island].
+	TeaHoverTooltip : [
+		NoTooltip,
+		AnchoredTooltip(
+			{
+				anchor : [NoAnchor, Anchor(Look.AnchorRect)],
+				text : Str,
+				placement : FluentOverlays.Placement,
+				gap_dip : U32,
+			},
+		),
+	]
+
+	## Internal `Wire.Sendable` hover tooltip wire payload for [GeoMap.IslandProps].
+	TeaWireHoverTooltip : [
+		NoTooltip,
+		AnchoredTooltip(
+			{
+				anchor : [NoAnchor, Anchor({ x : F32, y : F32, w : F32, h : F32 })],
+				text : Str,
+				placement : FluentOverlays.Placement,
+				gap_dip : U32,
+			},
+		),
+	]
+
+	## Events emitted by [GeoMap.tea_view] and [GeoMap.island] to the parent TEA update loop.
+	TeaEvent : [
+		ViewportChanged(Canvas.ViewportChange),
+		RectSelected(RectSelection),
+		LassoSelected(LassoSelection),
+		Mark(Canvas.MarkEvent),
+		JumpSelected(Geometry.WorldRect),
+		ClearSelection,
+		AttributionPressed,
+		CanvasResized({ width : U32, height : U32 }),
+	]
+
+	## `Wire.Sendable` props payload accepted by [GeoMap.island].
+	IslandProps : {
+		description : TeaDescription,
+		world : Geometry.WorldRect,
+		width : [Fixed(U32), Fill],
+		height : Look.SizeSpec,
+		fit : Canvas.Fit,
+		y_axis : Canvas.YAxis,
+		viewport : Canvas.Viewport,
+		zoom_range : { min : F32, max : F32 },
+		wheel : Canvas.WheelMode,
+		motion : Canvas.ViewportMotion,
+		layers : List(TeaLayer),
+		allow_rect_and_lasso : Bool,
+		lasso_step_dip : F32,
+		selection_count : U64,
+		high_contrast : Bool,
+		jumps : List(JumpPreset),
+		show_zoom_controls : Bool,
+		scale_bar : ScaleBarConfig,
+		legend : [NoLegend, Legend(TeaLegendSpec)],
+		attribution : Str,
+		hover_tooltip : TeaWireHoverTooltip,
+		reference : Str,
+		a11y_threshold : U32,
+		test_id : Str,
+		track_events : Bool,
+	}
+
+	## Configuration for embedding an interactive thematic map inside TEA via [GeoMap.tea_view].
+	TeaProps(msg) := {
+		key : Str ?? "geomap",
+		description : TeaDescription ?? Decorative,
+		world : Geometry.WorldRect,
+		width : Look.Width ?? Fill,
+		height : Look.SizeSpec ?? Fill,
+		fit : Canvas.Fit ?? Contain,
+		y_axis : Canvas.YAxis ?? YUp,
+		viewport : Canvas.Viewport ?? Canvas.viewport_rest,
+		zoom_range : { min : F32, max : F32 } ?? { min: 1.0, max: 256.0 },
+		wheel : Canvas.WheelMode ?? CtrlWheelZooms,
+		motion : Canvas.ViewportMotion ?? Animate({ duration_ms: 200, ease: EaseOut }),
+		layers : List(TeaLayer) ?? [],
+		allow_rect_and_lasso : Bool ?? Bool.False,
+		lasso_step_dip : F32 ?? 4.0,
+		selection_count : U64 ?? 0,
+		high_contrast : Bool ?? Bool.False,
+		jumps : List(JumpPreset) ?? [],
+		show_zoom_controls : Bool ?? Bool.True,
+		scale_bar : ScaleBarConfig ?? NoScaleBar,
+		legend : [NoLegend, Legend(LegendSpec)] ?? NoLegend,
+		attribution : Str ?? "",
+		hover_tooltip : TeaHoverTooltip ?? NoTooltip,
+		reference : Str ?? "",
+		a11y_threshold : U32 ?? 500,
+		test_id : Str ?? "",
+		on_event : [Ignore, Handle(TeaEvent -> msg)] ?? Ignore,
+	}
+
+	## Compile declarative [TeaLayer] entries into [Canvas.TeaLayer] specs.
+	compile_tea_layers : List(TeaLayer), Canvas.Viewport, Bool -> List(Canvas.TeaLayer)
+	compile_tea_layers = |layers, _viewport, high_contrast|
+		layers.fold([], |acc, layer| acc.concat(compile_tea_one_layer(layer, high_contrast)))
+
+	## Live Signals-inside-TEA island mounting an interactive thematic geographic map.
+	island : Tea.Island(IslandProps, TeaEvent)
+	island = Tea.island_store({
+		start: || geo_island_store.sending([
+			geo_island_cells.emit.sent_by(
+				Signals.on_post(
+					|ev| [Effect.command(Tea.emit_to_tea(ev))],
+					Signals.ignore({}),
+				),
+			),
+		]),
+		view: || {
+			p_sig = geo_island_cells.props.signal()
+			fallback_layer = Primitive.TeaLayerProps.{ key: "__empty", kind: Shapes(NoGeometry) }
+			compiled_layers = p_sig.map(|p| GeoMap.compile_tea_layers(p.layers, p.viewport, p.high_contrast))
+			emit_if = |make_ev| Signals.handle_by(
+				p_sig.map(|p| p.track_events),
+				|track, ev| if (track) [geo_island_cells.emit.post(make_ev(ev))] else [],
+			)
+			emit_if_nested = |make_ev| Signals.handle_by(
+				p_sig.lift_row().map(|p| p.track_events),
+				|track, ev| if (track) [geo_island_cells.emit.post(make_ev(ev))] else [],
+			)
+			emit_res_if = |make_ev| Signals.handle_by(
+				p_sig.map(|p| p.track_events),
+				|track, res| match (track, res) {
+					(Bool.True, Ok(ev)) => [geo_island_cells.emit.post(make_ev(ev))]
+					_ => []
+				},
+			)
+			a11y = p_sig.map(
+				|p| match p.description {
+					Decorative => Primitive.A11y.{ hidden: Bool.True }
+					Described({ label, details }) => Primitive.A11y.{
+						role: Role(GraphicsDocument),
+						name: label,
+						description: match details {
+							NoDetails => ""
+							Details(text) => text
+						},
+					}
+				},
+			)
+			layout = p_sig.map(
+				|p| Primitive.Layout.{
+					w: match p.width {
+						Fixed(dip) => Px(dip.to_f32())
+						Fill => Pct(100.0)
+					},
+					h: match p.height {
+						Fixed(dip) => Px(dip.to_f32())
+						Natural => Px(320.0)
+						Fill => Pct(100.0)
+					},
+					grow: if (p.height == Fill) 1.0 else 0.0,
+				},
+			)
+			effective_scale_bar = p_sig.map(
+				|p| match p.scale_bar {
+					NoScaleBar => NoScaleBar
+					ScaleBar(sb) =>
+						if !p.attribution.is_empty() and sb.anchor == BottomRight and sb.margin_y < 50.0 {
+							ScaleBar(
+								Primitive.ScaleBarSpec.{
+									meters_per_world_unit: sb.meters_per_world_unit,
+									units: sb.units,
+									anchor: sb.anchor,
+									margin_x: sb.margin_x,
+									margin_y: sb.margin_y + 38.0,
+									max_width_dip: sb.max_width_dip,
+								},
+							)
+						} else {
+							ScaleBar(sb)
+						}
+				},
+			)
+			paint = p_sig.map(
+				|p| match p.motion {
+					Instant => Primitive.Paint.{}
+					Animate({ duration_ms, ease }) =>
+						Primitive.Paint.{ transitions: [Primitive.Transition.{ prop: "viewport", duration_ms, ease }] }
+				},
+			)
+			interaction_word = p_sig.map(
+				|p| Primitive.encode_interaction(
+					Primitive.Interaction.{
+						pan: Pan(ClampToWorld),
+						zoom: Zoom(p.zoom_range),
+						wheel: p.wheel,
+						inertia: Bool.True,
+						shift_brush: if (p.allow_rect_and_lasso) ShiftBrush(BrushXY) else NoShiftBrush,
+						alt_lasso: if (p.allow_rect_and_lasso) AltLassoPoly else NoAltLasso,
+						lasso_step_dip: p.lasso_step_dip,
+					},
+				),
+			)
+			canvas_elem = Signals.switch(
+				compiled_layers.map(|ls| ls.len().min(16)),
+				[0.U64, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+				|count| {
+					layer_elems = [0.U64, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15].take_first(count).map(
+						|idx| Primitive.mount_tea_layer(compiled_layers.map(|ls| ls.get(idx) ?? fallback_layer)),
+					)
+					Primitive.canvas(
+						{
+							world: p_sig.map(|p| p.world),
+							fit: Contain,
+							y_axis: YDown,
+							viewport: p_sig.map(|p| p.viewport),
+							viewport_motion: Instant,
+							interaction: Primitive.Interaction.{},
+							cache: AutoCache,
+							brush_bounds: Signals.const(NoClip),
+							brush_style: Signals.const(HostBrushStyle),
+							scale_bar: effective_scale_bar,
+							reference: "",
+							a11y_threshold: 500,
+							focus_ring: Signals.const(HostFocusRing),
+							layout,
+							paint,
+							a11y,
+							input: { focusable: Signals.const(Bool.True) },
+							on_mark: Handle(emit_res_if(|ev| Mark(ev))),
+							on_viewport: Handle(emit_res_if(|ev| ViewportChanged(ev))),
+							on_brush: Handle(
+								Signals.handle_by(
+									p_sig.map(|p| p.track_events),
+									|track, res| if (track) [geo_island_cells.emit.post(RectSelected(map_rect_selection(res)))] else [],
+								),
+							),
+							on_lasso: Handle(
+								Signals.handle_by(
+									p_sig.map(|p| p.track_events),
+									|track, res| if (track) [geo_island_cells.emit.post(LassoSelected(map_lasso_selection(res)))] else [],
+								),
+							),
+							extra_attrs: [
+								Signals.attr_presence("ref", p_sig.map(|p| if (p.reference.is_empty()) Absent else Present(p.reference))),
+								Signals.attr_presence("canvas-ref", p_sig.map(|p| if (p.reference.is_empty()) Absent else Present(p.reference))),
+								Signals.attr_presence("test-id", p_sig.map(|p| if (p.test_id.is_empty()) Absent else Present(p.test_id))),
+								Signals.attr_presence("canvas-fit", p_sig.map(|p| if (p.fit == Contain) Absent else Present(Primitive.encode_canvas_fit(p.fit)))),
+								Signals.attr_presence("canvas-y", p_sig.map(|p| if (p.y_axis == YUp) Present("up") else Absent)),
+								Signals.attr_presence("canvas-a11y-threshold", p_sig.map(|p| if (p.a11y_threshold != 500) Present(p.a11y_threshold.min(2000).to_str()) else Absent)),
+								Signals.attr_presence("canvas-interaction", interaction_word.map(|w| if (w == "none") Absent else Present(w))),
+								Signals.on_size(
+									Signals.handle_by(
+										p_sig.map(|p| p.track_events),
+										|track, sz| if (track) [geo_island_cells.emit.post(CanvasResized({ width: sz.width, height: sz.height }))] else [],
+									),
+								),
+							],
+						},
+						layer_elems,
+					)
+				},
+			)
+			backdrop_layout = p_sig.map(
+				|p| match p.height {
+					Fill => Primitive.Layout.{ dir: Column, align: Stretch, w: Pct(100.0), h: Pct(100.0), grow: 1.0 }
+					Fixed(dip) => Primitive.Layout.{ dir: Column, align: Stretch, w: Pct(100.0), h: Px(dip.to_f32()) }
+					Natural => Primitive.Layout.{ dir: Column, align: Stretch, w: Pct(100.0), h: Px(320.0) }
+				},
+			)
+			water_backdrop = Primitive.box(
+				{
+					layout: backdrop_layout,
+					paint: Signals.const(Primitive.Paint.{ fill_token: "@map.water", clip: Bool.True }),
+				},
+				[canvas_elem],
+			)
+			jumps_hud = Signals.each(
+				p_sig.map(|p| Signals.Rows.distinct(p.jumps, |j| j.id)),
+				|row| {
+					preset = row.item()
+					btn = SignalsUi.button(
+						preset.map(|j| j.label),
+						{
+							on_press: emit_if_nested(|j| JumpSelected(j)).from_payload_by(preset, |j, _| j.bounds),
+							emphasis: Subtle,
+						},
+					)
+					SignalsUi.tooltip({ text: preset.map(|j| j.tooltip) }, btn)
+				},
+			)
+			zoom_hud = Signals.when(
+				p_sig.map(|p| p.show_zoom_controls),
+				|| {
+					p_lift = p_sig
+					vp_sig = p_lift.map(|p| p.viewport)
+					zr_sig = p_lift.map(|p| p.zoom_range)
+					on_vp = emit_res_if(|ev| ViewportChanged(ev))
+					zoom_in = on_vp.from_payload_by(
+						{ vp: vp_sig, zr: zr_sig }.Signals.Signal,
+						|{ vp, zr }, _| Ok(
+							Canvas.ViewportChange.{
+								phase: End,
+								viewport: zoom_viewport_by(vp, 2.0, zr),
+								source: App,
+								momentum: Bool.False,
+							},
+						),
+					)
+					zoom_out = on_vp.from_payload_by(
+						{ vp: vp_sig, zr: zr_sig }.Signals.Signal,
+						|{ vp, zr }, _| Ok(
+							Canvas.ViewportChange.{
+								phase: End,
+								viewport: zoom_viewport_by(vp, 0.5, zr),
+								source: App,
+								momentum: Bool.False,
+							},
+						),
+					)
+					reset_view = on_vp.from_payload_by(
+						Signals.const({}),
+						|_, _| Ok(
+							Canvas.ViewportChange.{
+								phase: End,
+								viewport: Canvas.viewport_rest,
+								source: App,
+								momentum: Bool.False,
+							},
+						),
+					)
+					hud_card(
+						[
+							SignalsUi.tooltip({ text: Signals.const("Zoom in") }, SignalsUi.button(Signals.const("+"), { on_press: zoom_in, emphasis: Subtle })),
+							SignalsUi.tooltip({ text: Signals.const("Zoom out") }, SignalsUi.button(Signals.const("-"), { on_press: zoom_out, emphasis: Subtle })),
+							SignalsUi.tooltip({ text: Signals.const("Reset map view") }, SignalsUi.button(Signals.const("Reset"), { on_press: reset_view, emphasis: Subtle })),
+						],
+						Row,
+					)
+				},
+				|| SignalsUi.empty(),
+			)
+			attribution_hud = Signals.when(
+				p_sig.map(|p| !p.attribution.is_empty()),
+				|| hud_card(
+					[
+						SignalsUi.link(
+							p_sig.map(|p| p.attribution),
+							{
+								on_press: emit_if(|_| AttributionPressed).from_payload_by(Signals.const({}), |_, _| {}),
+							},
+						),
+					],
+					Row,
+				),
+				|| SignalsUi.empty(),
+			)
+			hud_map = Canvas.hud(
+				water_backdrop,
+				{
+					top_left: [jumps_hud],
+					top_right: [zoom_hud],
+					bottom_left: [build_legend_hud(p_sig.map(|p| tea_legend_to_legend(p.legend)))],
+					bottom_center: [
+						build_selection_chip_hud(
+							p_sig.map(|p| p.selection_count),
+							Handle(emit_if(|_| ClearSelection)),
+						),
+					],
+					bottom_right: [attribution_hud],
+				},
+			)
+			tip_open = p_sig.map(
+				|p| match p.hover_tooltip {
+					AnchoredTooltip({ anchor: Anchor(_), .. }) => Bool.True
+					_ => Bool.False
+				},
+			)
+			tip_anchor = p_sig.map(
+				|p| match p.hover_tooltip {
+					AnchoredTooltip({ anchor: Anchor(r), .. }) => Look.AnchorRect.{ x: r.x, y: r.y, w: r.w, h: r.h }
+					_ => Look.AnchorRect.{ x: 0.0, y: 0.0 }
+				},
+			)
+			tip_text = p_sig.map(
+				|p| match p.hover_tooltip {
+					AnchoredTooltip({ text, .. }) => text
+					NoTooltip => ""
+				},
+			)
+			tip_elem = FluentOverlays.hosted_anchored_tooltip(
+				{
+					open: tip_open,
+					anchor: tip_anchor,
+					placement: Top,
+					gap_dip: 8,
+				},
+				SignalsUi.text(tip_text),
+			)
+			Primitive.static_box({}, [hud_map, tip_elem])
+		},
+		on_props: Signals.handle(|p| [geo_island_cells.props.set(p)]),
+	})
+
+	## Embed an interactive thematic geographic map inside a TEA `view`.
+	tea_view : TeaProps(msg) -> Tea.View(msg)
+	tea_view = |props| {
+		w : [Fixed(U32), Fill]
+		w = match props.width {
+			Fixed(n) => Fixed(n)
+			Fill => Fill
+		}
+		(track_events, on_emit) = match props.on_event {
+			Ignore => (Bool.False, |_| crash "unreachable: GeoMap.tea_view event emitted while Ignore")
+			Handle(to_msg) => (Bool.True, to_msg)
+		}
+		Tea.island({
+			key: props.key,
+			props: {
+				description: props.description,
+				world: props.world,
+				width: w,
+				height: props.height,
+				fit: props.fit,
+				y_axis: props.y_axis,
+				viewport: props.viewport,
+				zoom_range: props.zoom_range,
+				wheel: props.wheel,
+				motion: props.motion,
+				layers: props.layers,
+				allow_rect_and_lasso: props.allow_rect_and_lasso,
+				lasso_step_dip: props.lasso_step_dip,
+				selection_count: props.selection_count,
+				high_contrast: props.high_contrast,
+				jumps: props.jumps,
+				show_zoom_controls: props.show_zoom_controls,
+				scale_bar: props.scale_bar,
+				legend: legend_to_tea_legend(props.legend),
+				attribution: props.attribution,
+				hover_tooltip: hover_tooltip_to_wire(props.hover_tooltip),
+				reference: props.reference,
+				a11y_threshold: props.a11y_threshold,
+				test_id: props.test_id,
+				track_events,
+			},
+			mount: island,
+			on_emit,
+		})
+	}
+}
+
+geo_mark_color_to_tea : Canvas.MarkColor -> Primitive.TeaMarkColor
+geo_mark_color_to_tea = |color| match color {
+	NoColor => NoColor
+	Color(c) => Color({ r: c.r, g: c.g, b: c.b, a: c.a })
+	Token(tok) => Token(tok)
+}
+
+geo_tea_color_to_mark : Primitive.TeaMarkColor -> Canvas.MarkColor
+geo_tea_color_to_mark = |color| match color {
+	NoColor => NoColor
+	Color({ r, g, b, a }) => Color(SystemFacts.rgba(r, g, b, a))
+	Token(tok) => Token(tok)
+}
+
+hover_tooltip_to_wire : GeoMap.TeaHoverTooltip -> GeoMap.TeaWireHoverTooltip
+hover_tooltip_to_wire = |tip| match tip {
+	NoTooltip => NoTooltip
+	AnchoredTooltip({ anchor, text, placement, gap_dip }) => AnchoredTooltip({
+		anchor: match anchor {
+			NoAnchor => NoAnchor
+			Anchor(r) => Anchor({ x: r.x, y: r.y, w: r.w, h: r.h })
+		},
+		text,
+		placement,
+		gap_dip,
+	})
+}
+
+legend_to_tea_legend : [NoLegend, Legend(GeoMap.LegendSpec)] -> [NoLegend, Legend(GeoMap.TeaLegendSpec)]
+legend_to_tea_legend = |leg| match leg {
+	NoLegend => NoLegend
+	Legend(LegendSpec.({ title, subtitle, ramp, swatches, size_refs, footnote })) => Legend(
+		GeoMap.TeaLegendSpec.{
+			title,
+			subtitle,
+			ramp: match ramp {
+				NoRamp => NoRamp
+				Ramp(LegendRamp.({ min_label, max_label, colors })) => Ramp(
+					GeoMap.TeaLegendRamp.{ min_label, max_label, colors: colors.map(geo_mark_color_to_tea) },
+				)
+			},
+			swatches: swatches.map(|LegendSwatch.({ label, color, dash })| GeoMap.TeaLegendSwatch.{ label, color: geo_mark_color_to_tea(color), dash }),
+			size_refs,
+			footnote,
+		},
+	)
+}
+
+tea_legend_to_legend : [NoLegend, Legend(GeoMap.TeaLegendSpec)] -> [NoLegend, Legend(GeoMap.LegendSpec)]
+tea_legend_to_legend = |leg| match leg {
+	NoLegend => NoLegend
+	Legend(TeaLegendSpec.({ title, subtitle, ramp, swatches, size_refs, footnote })) => Legend(
+		GeoMap.LegendSpec.{
+			title,
+			subtitle,
+			ramp: match ramp {
+				NoRamp => NoRamp
+				Ramp(TeaLegendRamp.({ min_label, max_label, colors })) => Ramp(
+					GeoMap.LegendRamp.{ min_label, max_label, colors: colors.map(geo_tea_color_to_mark) },
+				)
+			},
+			swatches: swatches.map(|TeaLegendSwatch.({ label, color, dash })| GeoMap.LegendSwatch.{ label, color: geo_tea_color_to_mark(color), dash }),
+			size_refs,
+			footnote,
+		},
+	)
+}
+
+GeoIslandTag := [GeoTeaIsland]
+
+default_geo_island_props : GeoMap.IslandProps
+default_geo_island_props = {
+	description: Decorative,
+	world: Geometry.WorldRect.square(0.0, 0.0, 100.0),
+	width: Fill,
+	height: Fill,
+	fit: Contain,
+	y_axis: YUp,
+	viewport: Canvas.viewport_rest,
+	zoom_range: { min: 1.0, max: 256.0 },
+	wheel: CtrlWheelZooms,
+	motion: Animate({ duration_ms: 200, ease: EaseOut }),
+	layers: [],
+	allow_rect_and_lasso: Bool.False,
+	lasso_step_dip: 4.0,
+	selection_count: 0,
+	high_contrast: Bool.False,
+	jumps: [],
+	show_zoom_controls: Bool.True,
+	scale_bar: NoScaleBar,
+	legend: NoLegend,
+	attribution: "",
+	hover_tooltip: NoTooltip,
+	reference: "",
+	a11y_threshold: 500,
+	test_id: "",
+	track_events: Bool.False,
+}
+
+geo_island_store = Signals.store(
+	GeoIslandTag.GeoTeaIsland,
+	{
+		props: Signals.cell(default_geo_island_props),
+		emit: Signals.outbox_cell({}),
+	}.Signals.Cells,
+)
+
+geo_island_cells : {
+	props : Signals.Cell(_, GeoMap.IslandProps),
+	emit : Signals.OutboxCell(_, GeoMap.TeaEvent),
+}
+geo_island_cells = geo_island_store.cells()
+
+compile_tea_one_layer : GeoMap.TeaLayer, Bool -> List(Canvas.TeaLayer)
+compile_tea_one_layer = |layer, high_contrast| match layer {
+	RasterUnderlay(p) => [
+		Primitive.TeaLayerProps.{
+			key: p.key,
+			kind: Images({
+				x: p.quads.map(|q| q.x),
+				y: PerMark(p.quads.map(|q| q.y)),
+				w: PerMark(p.quads.map(|q| q.w)),
+				h: PerMark(p.quads.map(|q| q.h)),
+				image_ids: p.quads.map(|q| q.image_id),
+				images: ImageEntries(p.images),
+				sampling: p.sampling,
+			}),
+			opacity: Same(p.opacity),
+			pick: NotPickable,
+		},
+	]
+
+	BaseOutline(p) => [
+		Primitive.TeaLayerProps.{
+			key: p.key,
+			kind: Shapes(p.geometry),
+			fill: Same(Token(p.fill_token)),
+			stroke: Same(Token(p.stroke_token)),
+			stroke_width: Same(p.stroke_width),
+			stroke_scaling: Screen,
+			pick: NotPickable,
+		},
+	]
+
+	Choropleth(p) => {
+		pal : PaletteSpec
+		pal = match p.palette {
+			ViridisLight => ViridisLight
+			ViridisDark => ViridisDark
+			PuOr5 => PuOr5
+			PuOr7 => PuOr7
+			OkabeIto => OkabeIto
+			CategoricalTokens => CategoricalTokens
+			Custom(cs) => Custom(cs.map(|c| SystemFacts.rgba(c.r, c.g, c.b, c.a)))
+		}
+		classified = GeoMap.classify(p.values, p.classify, pal)
+		opacity = match p.alpha_weights {
+			Opaque => Same(1.0.F32)
+			AlphaBy(ws) => PerMark(normalize_alpha_weights(ws))
+		}
+		stroke =
+			if p.high_contrast_outline_terciles and high_contrast {
+				Same(Token("@map.land.stroke"))
+			} else {
+				Same(Token(p.separator_stroke_token))
+			}
+		stroke_width =
+			if p.high_contrast_outline_terciles and high_contrast {
+				PerMark(GeoMap.tercile_stroke_widths(classified.bin_indices, classified.stops.len().to_u32_wrap()))
+			} else if p.high_contrast_outline_terciles {
+				PerMark(classified.bin_indices.map(|_| p.separator_width))
+			} else {
+				Same(p.separator_width)
+			}
+		[
+			Primitive.TeaLayerProps.{
+				key: p.key,
+				kind: Shapes(p.geometry),
+				fill: PerMark(classified.colors.map(geo_mark_color_to_tea)),
+				opacity,
+				stroke,
+				stroke_width,
+				stroke_scaling: Screen,
+				hover: p.hover,
+				pick: if (p.pickable) PickFill else NotPickable,
+				preserve_color_in_high_contrast: !p.high_contrast_outline_terciles,
+				a11y: p.a11y,
+			},
+		]
+	}
+
+	ProportionalSymbols(p) => [
+		Primitive.TeaLayerProps.{
+			key: p.key,
+			kind: Symbols({
+				symbol: p.symbol_atlas,
+				x: p.x,
+				y: p.y,
+				size: PerMark(GeoMap.proportional_diameters(p.values, p.min_radius_dip, p.max_radius_dip)),
+				rotation: Default,
+				symbol_index: p.symbol_index,
+				size_space: Screen,
+			}),
+			fill: p.fill,
+			stroke: p.stroke,
+			stroke_width: Same(p.stroke_width),
+			stroke_scaling: Screen,
+			opacity: p.opacity,
+			hover: p.hover,
+			pick: if (p.pickable) PickFill else NotPickable,
+			order: GeoMap.descending_draw_order(p.values),
+			ids: p.ids,
+			a11y: p.a11y,
+		},
+	]
+
+	FlowLines(p) => {
+		arc_cfg = GeoMap.FlowArcConfig.{
+			curve_offset_ratio: p.curve_offset_ratio,
+			segments: p.arc_segments,
+			width_range_dip: p.width_range_dip,
+		}
+		geom = GeoMap.build_flow_arcs(p.flows, arc_cfg)
+		line_layer = Primitive.TeaLayerProps.{
+			key: p.key,
+			kind: Lines({ x: geom.x, y: geom.y, runs: geom.runs }),
+			stroke: p.stroke,
+			stroke_width: PerMark(geom.widths),
+			stroke_scaling: Screen,
+			cap: Round,
+			join: Round,
+			dash_palette: GeoMap.dash_palette,
+			dash_index: PerMark(geom.dash_indices),
+			opacity: Same(p.opacity),
+			hover: p.hover,
+			pick: if (p.pickable) PickStroke else NotPickable,
+			ids: Ids(geom.ids),
+			a11y: p.a11y,
+		}
+		if p.show_arrowheads {
+			arrow_layer = Primitive.TeaLayerProps.{
+				key: "${p.key}-arrows",
+				kind: Symbols({
+					symbol: InlineGeometry(GeoMap.arrowhead_geometry),
+					x: geom.arrow_x,
+					y: geom.arrow_y,
+					size: Same(p.arrowhead_size_dip),
+					rotation: PerMark(geom.arrow_rotations),
+					symbol_index: Default,
+					size_space: Screen,
+				}),
+				fill: p.stroke,
+				opacity: Same(p.opacity),
+				pick: NotPickable,
+			}
+			[line_layer, arrow_layer]
+		} else {
+			[line_layer]
+		}
+	}
+
+	Coverage(p) => {
+		fills = p.classes.map(
+			|cls| match p.swatches.get(cls.to_u64()) {
+				Ok(sw) => sw.fill
+				Err(_) => Token("@map.land")
+			},
+		)
+		dashes = p.classes.map(
+			|cls| match p.swatches.get(cls.to_u64()) {
+				Ok(sw) => GeoMap.dash_style_index(sw.dash)
+				Err(_) => 0.U32
+			},
+		)
+		[
+			Primitive.TeaLayerProps.{
+				key: p.key,
+				kind: Shapes(p.geometry),
+				fill: PerMark(fills),
+				stroke: Same(Token(p.stroke_token)),
+				stroke_width: Same(p.stroke_width),
+				stroke_scaling: Screen,
+				dash_palette: GeoMap.dash_palette,
+				dash_index: PerMark(dashes),
+				opacity: Same(p.opacity),
+				hover: p.hover,
+				pick: if (p.pickable) PickFill else NotPickable,
+				a11y: p.a11y,
+			},
+		]
+	}
+
+	SelectionHighlight(p) => [
+		Primitive.TeaLayerProps.{
+			key: p.key,
+			kind: Shapes(p.geometry),
+			fill: Same(p.fill),
+			stroke: Same(Token(p.stroke_token)),
+			stroke_width: Same(p.stroke_width),
+			stroke_scaling: Screen,
+			visible: OnlyIds(p.selected_ids),
+			pick: NotPickable,
+		},
+	]
+
+	Labels(p) => [
+		Primitive.TeaLayerProps.{
+			key: p.key,
+			kind: Labels({
+				x: p.x,
+				y: p.y,
+				text: p.text,
+				font_size: Same(p.font_size),
+				font_weight: p.font_weight,
+				numerals: Proportional,
+				rotation: Default,
+				priority: p.priority,
+				anchor: p.anchor,
+				offset_x: p.offset_x,
+				offset_y: p.offset_y,
+				padding: p.padding,
+				collide: p.collide,
+			}),
+			fill: Same(Token(p.fill_token)),
+			stroke: if (p.halo_token.is_empty()) Same(NoColor) else Same(Token(p.halo_token)),
+			stroke_width: Same(p.halo_width),
+			pick: NotPickable,
+		},
+	]
+
+	CustomLayer(custom) => [custom]
 }
 
 # ---------------------------------------------------------------------------
@@ -1665,9 +2651,9 @@ compile_one_layer = |layer, viewport, high_contrast| match layer {
 		{
 			key: p.key,
 			kind: Shapes(p.geometry),
-			fill: Same(Engine.const(Token(p.fill_token))),
-			stroke: Same(Engine.const(Token(p.stroke_token))),
-			stroke_width: Same(Engine.const(p.stroke_width)),
+			fill: Same(Signals.const(Token(p.fill_token))),
+			stroke: Same(Signals.const(Token(p.stroke_token))),
+			stroke_width: Same(Signals.const(p.stroke_width)),
 			stroke_scaling: Screen,
 			pick: NotPickable,
 		},
@@ -1676,7 +2662,7 @@ compile_one_layer = |layer, viewport, high_contrast| match layer {
 	Choropleth(p) => {
 		classified = p.values.map(|vs| GeoMap.classify(vs, p.classify, p.palette))
 		opacity = match p.alpha_weights {
-			Opaque => Same(Engine.const(1.0.F32))
+			Opaque => Same(Signals.const(1.0.F32))
 			AlphaBy(ws) => PerMark(ws.map(normalize_alpha_weights))
 		}
 		stroke =
@@ -1687,12 +2673,12 @@ compile_one_layer = |layer, viewport, high_contrast| match layer {
 					),
 				)
 			} else {
-				Same(Engine.const(Token(p.separator_stroke_token)))
+				Same(Signals.const(Token(p.separator_stroke_token)))
 			}
 		stroke_width =
 			if p.high_contrast_outline_terciles {
 				PerMark(
-					{ cls: classified, hc: high_contrast }.Engine.Signal.map(
+					{ cls: classified, hc: high_contrast }.Signals.Signal.map(
 						|{ cls, hc }|
 							if hc {
 								GeoMap.tercile_stroke_widths(cls.bin_indices, cls.stops.len().to_u32_wrap())
@@ -1702,7 +2688,7 @@ compile_one_layer = |layer, viewport, high_contrast| match layer {
 					),
 				)
 			} else {
-				Same(Engine.const(p.separator_width))
+				Same(Signals.const(p.separator_width))
 			}
 		[
 			{
@@ -1734,7 +2720,7 @@ compile_one_layer = |layer, viewport, high_contrast| match layer {
 			}),
 			fill: p.fill,
 			stroke: p.stroke,
-			stroke_width: Same(Engine.const(p.stroke_width)),
+			stroke_width: Same(Signals.const(p.stroke_width)),
 			stroke_scaling: Screen,
 			opacity: p.opacity,
 			hover: Hover(p.hover),
@@ -1778,10 +2764,10 @@ compile_one_layer = |layer, viewport, high_contrast| match layer {
 			arrow_layer = {
 				key: "${p.key}-arrows",
 				kind: Symbols({
-					symbol: Engine.const(InlineGeometry(GeoMap.arrowhead_geometry)),
+					symbol: Signals.const(InlineGeometry(GeoMap.arrowhead_geometry)),
 					x: geom.map(|g| g.arrow_x),
 					y: geom.map(|g| g.arrow_y),
-					size: Same(Engine.const(p.arrowhead_size_dip)),
+					size: Same(Signals.const(p.arrowhead_size_dip)),
 					rotation: PerMark(geom.map(|g| g.arrow_rotations)),
 					size_space: Screen,
 				}),
@@ -1818,8 +2804,8 @@ compile_one_layer = |layer, viewport, high_contrast| match layer {
 			key: p.key,
 			kind: Shapes(p.geometry),
 			fill: PerMark(fills),
-			stroke: Same(Engine.const(Token(p.stroke_token))),
-			stroke_width: Same(Engine.const(p.stroke_width)),
+			stroke: Same(Signals.const(Token(p.stroke_token))),
+			stroke_width: Same(Signals.const(p.stroke_width)),
 			stroke_scaling: Screen,
 			dash_palette: GeoMap.dash_palette,
 			dash_index: PerMark(dashes),
@@ -1842,7 +2828,7 @@ compile_one_layer = |layer, viewport, high_contrast| match layer {
 						},
 					),
 				)
-				glyph_vis = { cs: p.classes, vp: viewport }.Engine.Signal.map(
+				glyph_vis = { cs: p.classes, vp: viewport }.Signals.Signal.map(
 					|{ cs, vp }|
 						if vp.scale_x < atlas.min_zoom_for_glyphs {
 							VisibleMask(cs.map(|_| Bool.False))
@@ -1864,13 +2850,13 @@ compile_one_layer = |layer, viewport, high_contrast| match layer {
 						symbol: atlas.geometry,
 						x: atlas.centroids_x,
 						y: atlas.centroids_y,
-						size: Same(Engine.const(atlas.glyph_size_dip)),
+						size: Same(Signals.const(atlas.glyph_size_dip)),
 						symbol_index: PerMark(glyph_indices),
 						size_space: Screen,
 					}),
-					fill: Same(Engine.const(Token("@map.label"))),
-					stroke: Same(Engine.const(Token("@map.label.halo"))),
-					stroke_width: Same(Engine.const(1.0)),
+					fill: Same(Signals.const(Token("@map.label"))),
+					stroke: Same(Signals.const(Token("@map.label.halo"))),
+					stroke_width: Same(Signals.const(1.0)),
 					visible: Visible(glyph_vis),
 					pick: NotPickable,
 				}
@@ -1883,9 +2869,9 @@ compile_one_layer = |layer, viewport, high_contrast| match layer {
 		{
 			key: p.key,
 			kind: Shapes(p.geometry),
-			fill: Same(Engine.const(p.fill)),
-			stroke: Same(Engine.const(Token(p.stroke_token))),
-			stroke_width: Same(Engine.const(p.stroke_width)),
+			fill: Same(Signals.const(p.fill)),
+			stroke: Same(Signals.const(Token(p.stroke_token))),
+			stroke_width: Same(Signals.const(p.stroke_width)),
 			stroke_scaling: Screen,
 			visible: Visible(p.selected_ids.map(|ids| OnlyIds(ids))),
 			pick: NotPickable,
@@ -1899,7 +2885,7 @@ compile_one_layer = |layer, viewport, high_contrast| match layer {
 				x: p.x,
 				y: p.y,
 				text: p.text,
-				font_size: Same(Engine.const(p.font_size)),
+				font_size: Same(Signals.const(p.font_size)),
 				font_weight: p.font_weight,
 				priority: p.priority,
 				anchor: p.anchor,
@@ -1908,9 +2894,9 @@ compile_one_layer = |layer, viewport, high_contrast| match layer {
 				padding: p.padding,
 				collide: p.collide,
 			}),
-			fill: Same(Engine.const(Token(p.fill_token))),
-			stroke: if (p.halo_token.is_empty()) Same(Engine.const(NoColor)) else Same(Engine.const(Token(p.halo_token))),
-			stroke_width: Same(Engine.const(p.halo_width)),
+			fill: Same(Signals.const(Token(p.fill_token))),
+			stroke: if (p.halo_token.is_empty()) Same(Signals.const(NoColor)) else Same(Signals.const(Token(p.halo_token))),
+			stroke_width: Same(Signals.const(p.halo_width)),
 			pick: NotPickable,
 		},
 	]
@@ -1942,7 +2928,7 @@ normalize_alpha_weights = |weights| {
 # ---------------------------------------------------------------------------
 # HUD Chrome, Gestures & Table Twin Helpers
 
-map_backdrop_layout : Ui.SizeSpec -> Primitive.Layout
+map_backdrop_layout : Look.SizeSpec -> Primitive.Layout
 map_backdrop_layout = |height| match height {
 	Fill => Primitive.Layout.{ dir: Column, align: Stretch, w: Pct(100.0), h: Pct(100.0), grow: 1.0, min_w: Px(0.0), min_h: Px(0.0) }
 	Fixed(dip) => Primitive.Layout.{ dir: Column, align: Stretch, w: Pct(100.0), h: Px(dip.to_f32()), min_w: Px(0.0) }
@@ -2013,15 +2999,16 @@ build_top_left_hud = |jumps, on_jump| {
 	if !jumps.is_empty() {
 		buttons = jumps.map(
 			|preset| match on_jump {
-				Handle(handler) =>
-					Ui.button(
-						Engine.const(preset.label),
+				Handle(handler) => {
+					btn = SignalsUi.button(
+						Signals.const(preset.label),
 						{
-							on_press: handler.from_payload_by(Engine.const({}), |_, _| preset.bounds),
+							on_press: handler.from_payload_by(Signals.const({}), |_, _| preset.bounds),
 							emphasis: Subtle,
-							tooltip: Engine.const(preset.tooltip),
 						},
 					)
+					if (preset.tooltip.is_empty()) btn else SignalsUi.tooltip({ text: Signals.const(preset.tooltip) }, btn)
+				}
 				NoHandler =>
 					Primitive.static_text_literal(
 						preset.label,
@@ -2036,10 +3023,10 @@ build_top_left_hud = |jumps, on_jump| {
 
 build_selection_chip_hud : Signal(ctx, U64), [NoHandler, Handle(HandlerOf(ctx, {}))] -> Elem(ctx)
 build_selection_chip_hud = |selection_count, on_clear_selection|
-	Engine.when(
+	Signals.when(
 		selection_count.map(|n| n > 0),
 		|| {
-			label = Ui.text_with(
+			label = SignalsUi.text_with(
 				selection_count.map(|n| "${n.to_str()} selected"),
 				{ style: Caption, tone: AccentText },
 			)
@@ -2047,10 +3034,10 @@ build_selection_chip_hud = |selection_count, on_clear_selection|
 				NoHandler => [label]
 				Handle(clear_handler) => [
 					label,
-					Ui.button(
-						Engine.const("Clear"),
+					SignalsUi.button(
+						Signals.const("Clear"),
 						{
-							on_press: clear_handler.from_payload_by(Engine.const({}), |_, _| {}),
+							on_press: clear_handler.from_payload_by(Signals.const({}), |_, _| {}),
 							emphasis: Subtle,
 						},
 					),
@@ -2058,7 +3045,7 @@ build_selection_chip_hud = |selection_count, on_clear_selection|
 			}
 			hud_card(chip_children, Row)
 		},
-		|| Ui.empty(),
+		|| SignalsUi.empty(),
 	)
 
 build_zoom_controls : Signal(ctx, Canvas.Viewport), { min : F32, max : F32 }, HandlerOf(ctx, Try(Canvas.ViewportChange, Canvas.ViewportDecodeError)) -> Elem(ctx)
@@ -2086,7 +3073,7 @@ build_zoom_controls = |viewport, zoom_range, on_viewport| {
 		),
 	)
 	reset_view = on_viewport.from_payload_by(
-		Engine.const({}),
+		Signals.const({}),
 		|_, _| Ok(
 			Primitive.ViewportChange.{
 				phase: End,
@@ -2098,9 +3085,9 @@ build_zoom_controls = |viewport, zoom_range, on_viewport| {
 	)
 	hud_card(
 		[
-			Ui.button(Engine.const("+"), { on_press: zoom_in, emphasis: Subtle, tooltip: Engine.const("Zoom in") }),
-			Ui.button(Engine.const("-"), { on_press: zoom_out, emphasis: Subtle, tooltip: Engine.const("Zoom out") }),
-			Ui.button(Engine.const("Reset"), { on_press: reset_view, emphasis: Subtle, tooltip: Engine.const("Reset map view") }),
+			SignalsUi.tooltip({ text: Signals.const("Zoom in") }, SignalsUi.button(Signals.const("+"), { on_press: zoom_in, emphasis: Subtle })),
+			SignalsUi.tooltip({ text: Signals.const("Zoom out") }, SignalsUi.button(Signals.const("-"), { on_press: zoom_out, emphasis: Subtle })),
+			SignalsUi.tooltip({ text: Signals.const("Reset map view") }, SignalsUi.button(Signals.const("Reset"), { on_press: reset_view, emphasis: Subtle })),
 		],
 		Row,
 	)
@@ -2129,7 +3116,7 @@ dash_tag_label = |dash| match dash {
 
 build_legend_hud : Signal(ctx, [NoLegend, Legend(GeoMap.LegendSpec)]) -> Elem(ctx)
 build_legend_hud = |legend_sig|
-	Engine.when(
+	Signals.when(
 		legend_sig.map(|l| l != NoLegend),
 		|| {
 			title = legend_sig.map(
@@ -2180,7 +3167,7 @@ build_legend_hud = |legend_sig|
 					}
 				},
 			)
-			ramp_elem = Engine.when(
+			ramp_elem = Signals.when(
 				ramp_colors.map(|cs| !cs.is_empty()),
 				|| Primitive.static_box(
 					{ layout: Primitive.Layout.{ dir: Column, gap: 3.0, w: Px(144.0) } },
@@ -2188,13 +3175,13 @@ build_legend_hud = |legend_sig|
 						Primitive.static_box(
 							{ layout: Primitive.Layout.{ dir: Row, w: Pct(100.0), h: Px(10.0) } },
 							[
-								Engine.each(
-									ramp_colors.map(|cs| Engine.Rows.by_position(cs.map_with_index(|c, idx| { idx, color: c }))),
+								Signals.each(
+									ramp_colors.map(|cs| Signals.Rows.by_position(cs.map_with_index(|c, idx| { idx, color: c }))),
 									|row| {
 										item = row.item()
 										Primitive.box(
 											{
-												layout: Engine.const(Primitive.Layout.{ grow: 1.0, h: Px(10.0) }),
+												layout: Signals.const(Primitive.Layout.{ grow: 1.0, h: Px(10.0) }),
 												paint: item.map(|e| mark_color_to_paint(e.color, Solid)),
 											},
 											[],
@@ -2206,21 +3193,21 @@ build_legend_hud = |legend_sig|
 						Primitive.static_box(
 							{ layout: Primitive.Layout.{ dir: Row, justify: Between, w: Pct(100.0) } },
 							[
-								Ui.text_with(ramp_labels.map(|(lo, _)| lo), { style: Caption, tone: SecondaryText }),
-								Ui.text_with(ramp_labels.map(|(_, hi)| hi), { style: Caption, tone: SecondaryText }),
+								SignalsUi.text_with(ramp_labels.map(|(lo, _)| lo), { style: Caption, tone: SecondaryText }),
+								SignalsUi.text_with(ramp_labels.map(|(_, hi)| hi), { style: Caption, tone: SecondaryText }),
 							],
 						),
 					],
 				),
-				|| Ui.empty(),
+				|| SignalsUi.empty(),
 			)
-			swatches_elem = Engine.when(
+			swatches_elem = Signals.when(
 				swatches.map(|ss| !ss.is_empty()),
 				|| Primitive.static_box(
 					{ layout: Primitive.Layout.{ dir: Column, gap: 4.0 } },
 					[
-						Engine.each(
-							swatches.map(|ss| Engine.Rows.by_position(ss.map_with_index(|s, idx| { idx, swatch: s }))),
+						Signals.each(
+							swatches.map(|ss| Signals.Rows.by_position(ss.map_with_index(|s, idx| { idx, swatch: s }))),
 							|row| {
 								item = row.item()
 								Primitive.static_box(
@@ -2228,12 +3215,12 @@ build_legend_hud = |legend_sig|
 									[
 										Primitive.box(
 											{
-												layout: Engine.const(Primitive.Layout.{ w: Px(12.0), h: Px(12.0) }),
+												layout: Signals.const(Primitive.Layout.{ w: Px(12.0), h: Px(12.0) }),
 												paint: item.map(|e| mark_color_to_paint(e.swatch.color, e.swatch.dash)),
 											},
 											[],
 										),
-										Ui.text_with(
+										SignalsUi.text_with(
 											item.map(|e| "${e.swatch.label}${dash_tag_label(e.swatch.dash)}"),
 											{ style: Caption },
 										),
@@ -2243,15 +3230,15 @@ build_legend_hud = |legend_sig|
 						),
 					],
 				),
-				|| Ui.empty(),
+				|| SignalsUi.empty(),
 			)
-			sizes_elem = Engine.when(
+			sizes_elem = Signals.when(
 				size_refs.map(|sr| !sr.is_empty()),
 				|| Primitive.static_box(
 					{ layout: Primitive.Layout.{ dir: Row, gap: 8.0, align: End } },
 					[
-						Engine.each(
-							size_refs.map(|sr| Engine.Rows.by_position(sr.map_with_index(|s, idx| { idx, ref_item: s }))),
+						Signals.each(
+							size_refs.map(|sr| Signals.Rows.by_position(sr.map_with_index(|s, idx| { idx, ref_item: s }))),
 							|row| {
 								item = row.item()
 								Primitive.static_box(
@@ -2279,36 +3266,36 @@ build_legend_hud = |legend_sig|
 											},
 											[],
 										),
-										Ui.text_with(item.map(|e| e.ref_item.label), { style: Caption, tone: SecondaryText }),
+										SignalsUi.text_with(item.map(|e| e.ref_item.label), { style: Caption, tone: SecondaryText }),
 									],
 								)
 							},
 						),
 					],
 				),
-				|| Ui.empty(),
+				|| SignalsUi.empty(),
 			)
 			hud_card(
 				[
-					Ui.text_with(title, { style: BodyStrong }),
-					Engine.when(
+					SignalsUi.text_with(title, { style: BodyStrong }),
+					Signals.when(
 						subtitle.map(|s| !s.is_empty()),
-						|| Ui.text_with(subtitle, { style: Caption, tone: SecondaryText }),
-						|| Ui.empty(),
+						|| SignalsUi.text_with(subtitle, { style: Caption, tone: SecondaryText }),
+						|| SignalsUi.empty(),
 					),
 					ramp_elem,
 					swatches_elem,
 					sizes_elem,
-					Engine.when(
+					Signals.when(
 						footnote.map(|s| !s.is_empty()),
-						|| Ui.text_with(footnote, { style: Caption, tone: SecondaryText }),
-						|| Ui.empty(),
+						|| SignalsUi.text_with(footnote, { style: Caption, tone: SecondaryText }),
+						|| SignalsUi.empty(),
 					),
 				],
 				Column,
 			)
 		},
-		|| Ui.empty(),
+		|| SignalsUi.empty(),
 	)
 
 build_attribution_hud : Str, [NoHandler, Handle(HandlerOf(ctx, {}))] -> List(Elem(ctx))
@@ -2323,9 +3310,9 @@ build_attribution_hud = |attribution, on_press| {
 				{ style: Primitive.TextPaint.{ text_style: "caption", text_tone: "secondary" } },
 			)
 		Handle(handler) =>
-			Ui.link(
-				Engine.const(attribution),
-				{ on_press: handler.from_payload_by(Engine.const({}), |_, _| {}) },
+			SignalsUi.link(
+				Signals.const(attribution),
+				{ on_press: handler.from_payload_by(Signals.const({}), |_, _| {}) },
 			)
 	}
 	[hud_card([content], Row)]
@@ -2336,7 +3323,7 @@ wire_table_activate = |table, feature_bounds, home_world, zoom_handler| match zo
 	NoHandler => table
 	Handle(zoom) => {
 		zoom_on_key = zoom.from_payload_by(
-			{ bounds: feature_bounds, home: home_world }.Engine.Signal,
+			{ bounds: feature_bounds, home: home_world }.Signals.Signal,
 			|{ bounds, home }, key| bounds.get(key) ?? home,
 		)
 		combined = match table.on_activate {
@@ -2350,7 +3337,7 @@ wire_table_activate = |table, feature_bounds, home_world, zoom_handler| match zo
 # ---------------------------------------------------------------------------
 # Expect Tests
 
-geomap_mount_wire_bytes : (() -> Elem(Engine.Root)) -> List(U8)
+geomap_mount_wire_bytes : (() -> Elem(Signals.Root)) -> List(U8)
 geomap_mount_wire_bytes = |view| {
 	(_, commands, _) = (EngineHost.driver(EngineHost.program_raw({ max_inflight: 0 }, |_| view())).init)([])
 	commands
@@ -2526,7 +3513,7 @@ expect {
 	])
 		?? Geometry.unit_circle
 	bytes = geomap_mount_wire_bytes(
-		|| Engine.state(
+		|| Signals.state(
 			{
 				viewport: Canvas.viewport_rest,
 				selected: NoSelection,
@@ -2546,8 +3533,8 @@ expect {
 				on_clear = local.set_value(|s, _| { ..s, selected: NoSelection, selected_ids: [] })
 				on_select = local.set_value(|s, sel| { ..s, selected: sel })
 				GeoMap.map({
-					description: Described({ label: Engine.const("National freight map"), details: Engine.const(Details("All 8 layers + table twin")) }),
-					world: Engine.const(Canvas.world_rect(0.0, 0.0, 100.0, 60.0)),
+					description: Described({ label: Signals.const("National freight map"), details: Signals.const(Details("All 8 layers + table twin")) }),
+					world: Signals.const(Canvas.world_rect(0.0, 0.0, 100.0, 60.0)),
 					viewport: local.signal().map(|s| s.viewport),
 					on_viewport,
 					reference: "freight-map",
@@ -2561,7 +3548,7 @@ expect {
 						GeoMap.JumpPreset.{ id: "north", label: "North", bounds: Canvas.world_rect(0.0, 0.0, 45.0, 45.0), tooltip: "Zoom to North" },
 					],
 					on_jump: Handle(on_jump),
-					legend: Engine.const(
+					legend: Signals.const(
 						Legend(
 							GeoMap.LegendSpec.{
 								title: "Freight Volume",
@@ -2575,85 +3562,85 @@ expect {
 					),
 					attribution: "Map data: Test Atlas",
 					hover_tooltip: AnchoredTooltip({
-						anchor: Engine.const(Anchor(Ui.AnchorRect.{ x: 24.0, y: 16.0 })),
-						content: Ui.text(Engine.const("Region 10")),
+						anchor: Signals.const(Anchor(FluentOverlays.AnchorRect.{ x: 24.0, y: 16.0 })),
+						content: SignalsUi.text(Signals.const("Region 10")),
 					}),
 					layers: [
 						RasterUnderlay({
 							key: "underlay",
-							quads: Engine.const([GeoMap.RasterQuad.{ x: 0.0, y: 0.0, w: 100.0, h: 60.0, image_id: 1 }]),
-							images: Engine.const([Canvas.LayerImageEntry.{ id: 1, source: PackagedImage("base-tile") }]),
+							quads: Signals.const([GeoMap.RasterQuad.{ x: 0.0, y: 0.0, w: 100.0, h: 60.0, image_id: 1 }]),
+							images: Signals.const([Canvas.LayerImageEntry.{ id: 1, source: PackagedImage("base-tile") }]),
 						}),
 						BaseOutline({
 							key: "base",
-							geometry: Engine.const(InlineGeometry(regions)),
+							geometry: Signals.const(InlineGeometry(regions)),
 						}),
 						Choropleth({
 							key: "choropleth",
-							geometry: Engine.const(InlineGeometry(regions)),
-							values: Engine.const([Ok(24.0), Ok(88.0)]),
+							geometry: Signals.const(InlineGeometry(regions)),
+							values: Signals.const([Ok(24.0), Ok(88.0)]),
 							classify: Quantile(2),
 							palette: ViridisLight,
-							a11y: Labelled({ name: "Regions", role_description: "region", labels: Engine.const(["North, 24", "South, 88"]) }),
+							a11y: Labelled({ name: "Regions", role_description: "region", labels: Signals.const(["North, 24", "South, 88"]) }),
 						}),
 						ProportionalSymbols({
 							key: "hubs",
-							symbol_atlas: Engine.const(InlineGeometry(atlas)),
-							symbol_index: PerMark(Engine.const([0, 1])),
-							x: Engine.const([20.0, 70.0]),
-							y: Engine.const([20.0, 20.0]),
-							values: Engine.const([100.0, 25.0]),
+							symbol_atlas: Signals.const(InlineGeometry(atlas)),
+							symbol_index: PerMark(Signals.const([0, 1])),
+							x: Signals.const([20.0, 70.0]),
+							y: Signals.const([20.0, 20.0]),
+							values: Signals.const([100.0, 25.0]),
 						}),
 						FlowLines({
 							key: "lanes",
-							flows: Engine.const([GeoMap.FlowRecord.{ id: 1, x0: 20.0, y0: 20.0, x1: 70.0, y1: 20.0, value: 42.0, dash: Dotted }]),
+							flows: Signals.const([GeoMap.FlowRecord.{ id: 1, x0: 20.0, y0: 20.0, x1: 70.0, y1: 20.0, value: 42.0, dash: Dotted }]),
 						}),
 						Coverage({
 							key: "coverage",
-							geometry: Engine.const(InlineGeometry(regions)),
-							classes: Engine.const([0, 1]),
+							geometry: Signals.const(InlineGeometry(regions)),
+							classes: Signals.const([0, 1]),
 							swatches: [
 								GeoMap.CoverageSwatch.{ label: "Direct", fill: Token("@viz.1"), dash: Solid, glyph_index: Glyph(0) },
 								GeoMap.CoverageSwatch.{ label: "Partner", fill: Token("@viz.2"), dash: Dashed, glyph_index: Glyph(1) },
 							],
 							glyph_atlas: Atlas({
-								geometry: Engine.const(InlineGeometry(atlas)),
-								centroids_x: Engine.const([20.0, 70.0]),
-								centroids_y: Engine.const([20.0, 20.0]),
+								geometry: Signals.const(InlineGeometry(atlas)),
+								centroids_x: Signals.const([20.0, 70.0]),
+								centroids_y: Signals.const([20.0, 20.0]),
 							}),
 						}),
 						SelectionHighlight({
 							key: "selected",
-							geometry: Engine.const(InlineGeometry(regions)),
+							geometry: Signals.const(InlineGeometry(regions)),
 							selected_ids: local.signal().map(|s| s.selected_ids),
 						}),
 						Labels({
 							key: "labels",
-							x: Engine.const([20.0, 70.0]),
-							y: Engine.const([20.0, 20.0]),
-							text: Engine.const(["North", "South"]),
+							x: Signals.const([20.0, 70.0]),
+							y: Signals.const([20.0, 20.0]),
+							text: Signals.const(["North", "South"]),
 						}),
 						CustomLayer({
 							key: "custom-grid",
-							kind: Rects({ x: Engine.const([1.0]), y: Same(Engine.const(1.0)), w: Same(Engine.const(2.0)), h: Same(Engine.const(2.0)) }),
-							fill: Same(Engine.const(Token("@viz.3"))),
+							kind: Rects({ x: Signals.const([1.0]), y: Same(Signals.const(1.0)), w: Same(Signals.const(2.0)), h: Same(Signals.const(2.0)) }),
+							fill: Same(Signals.const(Token("@viz.3"))),
 						}),
 					],
 					table_twin: SplitTableTwin({
 						orientation: BelowCanvas,
 						initial_map_dip: 360,
-						feature_bounds: Engine.const(
+						feature_bounds: Signals.const(
 							Dict.empty()
 								.insert("10", Canvas.world_rect(0.0, 0.0, 40.0, 40.0))
 								.insert("11", Canvas.world_rect(50.0, 0.0, 40.0, 40.0)),
 						),
 						table: {
-							label: Engine.const("Map regions"),
+							label: Signals.const("Map regions"),
 							columns: [
-								{ key: "name", heading: "Region", values: Engine.const(["North", "South"]) },
-								{ key: "vol", heading: "Volume", values: Engine.const(["24", "88"]), align: End, numerals: Tabular },
+								{ key: "name", heading: "Region", values: Signals.const(["North", "South"]) },
+								{ key: "vol", heading: "Volume", values: Signals.const(["24", "88"]), align: End, numerals: Tabular },
 							],
-							ids: Ids(Engine.const([10, 11])),
+							ids: Ids(Signals.const([10, 11])),
 							selected: local.signal().map(|s| s.selected),
 							on_select,
 						},
@@ -2703,32 +3690,32 @@ expect {
 	regions = Geometry.unit_square
 	compiled = GeoMap.compile_layers(
 		[
-			BaseOutline({ key: "base", geometry: Engine.const(InlineGeometry(regions)) }),
+			BaseOutline({ key: "base", geometry: Signals.const(InlineGeometry(regions)) }),
 			FlowLines({
 				key: "flows",
-				flows: Engine.const([GeoMap.FlowRecord.{ id: 1, x0: 0.0, y0: 0.0, x1: 10.0, y1: 10.0, value: 5.0 }]),
+				flows: Signals.const([GeoMap.FlowRecord.{ id: 1, x0: 0.0, y0: 0.0, x1: 10.0, y1: 10.0, value: 5.0 }]),
 			}),
 			Coverage({
 				key: "cov",
-				geometry: Engine.const(InlineGeometry(regions)),
-				classes: Engine.const([0]),
+				geometry: Signals.const(InlineGeometry(regions)),
+				classes: Signals.const([0]),
 				swatches: [GeoMap.CoverageSwatch.{ label: "A", fill: Token("@viz.1"), glyph_index: Glyph(0) }],
 				glyph_atlas: Atlas({
-					geometry: Engine.const(InlineGeometry(Geometry.unit_circle)),
-					centroids_x: Engine.const([5.0]),
-					centroids_y: Engine.const([5.0]),
+					geometry: Signals.const(InlineGeometry(Geometry.unit_circle)),
+					centroids_x: Signals.const([5.0]),
+					centroids_y: Signals.const([5.0]),
 				}),
 			}),
 		],
-		Engine.const(Canvas.viewport_rest),
-		Engine.const(Bool.True),
+		Signals.const(Canvas.viewport_rest),
+		Signals.const(Bool.True),
 	)
 	minimal_bytes = geomap_mount_wire_bytes(
-		|| Engine.state(
+		|| Signals.state(
 			Canvas.viewport_rest,
 			|vp| GeoMap.map({
-				description: Described({ label: Engine.const("Minimal map") }),
-				world: Engine.const(Canvas.world_rect(0.0, 0.0, 10.0, 10.0)),
+				description: Described({ label: Signals.const("Minimal map") }),
+				world: Signals.const(Canvas.world_rect(0.0, 0.0, 10.0, 10.0)),
 				viewport: vp.signal(),
 				on_viewport: vp.set_value(
 					|old, res| match res {
@@ -2738,7 +3725,7 @@ expect {
 				),
 				show_zoom_controls: Bool.False,
 				layers: [
-					BaseOutline({ key: "land", geometry: Engine.const(InlineGeometry(regions)) }),
+					BaseOutline({ key: "land", geometry: Signals.const(InlineGeometry(regions)) }),
 				],
 			}),
 		),
@@ -2752,11 +3739,11 @@ expect {
 expect {
 	regions = Geometry.unit_square
 	hud_bytes = geomap_mount_wire_bytes(
-		|| Engine.state(
+		|| Signals.state(
 			Canvas.viewport_rest,
 			|vp| GeoMap.map({
-				description: Described({ label: Engine.const("Narrow map") }),
-				world: Engine.const(Canvas.world_rect(0.0, 0.0, 10.0, 10.0)),
+				description: Described({ label: Signals.const("Narrow map") }),
+				world: Signals.const(Canvas.world_rect(0.0, 0.0, 10.0, 10.0)),
 				viewport: vp.signal(),
 				on_viewport: vp.set_value(
 					|old, res| match res {
@@ -2768,11 +3755,11 @@ expect {
 					GeoMap.JumpPreset.{ id: "all", label: "All", bounds: Canvas.world_rect(0.0, 0.0, 10.0, 10.0) },
 					GeoMap.JumpPreset.{ id: "north", label: "North", bounds: Canvas.world_rect(0.0, 0.0, 5.0, 5.0) },
 				],
-				selection_count: Engine.const(2),
+				selection_count: Signals.const(2),
 				on_clear_selection: Handle(vp.set_value(|old, _| old)),
 				show_zoom_controls: Bool.True,
 				layers: [
-					BaseOutline({ key: "land", geometry: Engine.const(InlineGeometry(regions)) }),
+					BaseOutline({ key: "land", geometry: Signals.const(InlineGeometry(regions)) }),
 				],
 			}),
 		),
@@ -2782,4 +3769,33 @@ expect {
 		and geomap_wire_contains(hud_bytes, "Reset")
 		and geomap_wire_contains(hud_bytes, "layout-wrap")
 		and geomap_wire_contains(hud_bytes, "between")
+}
+
+## GeoMap.tea_view embeds a live Signals thematic map island inside a TEA view and mounts cleanly.
+expect {
+	prog = Tea.program({
+		init: || ({ viewport: Canvas.viewport_rest, selected: 0.U64 }, Tea.none()),
+		update: |m, msg| match msg {
+			MapEv(ViewportChanged(ch)) => ({ ..m, viewport: ch.viewport }, Tea.none())
+			MapEv(ClearSelection) => ({ ..m, selected: 0 }, Tea.none())
+			MapEv(_) => (m, Tea.none())
+		},
+		view: |m| GeoMap.tea_view({
+			description: Described({ label: "World map", details: NoDetails }),
+			world: Canvas.world_rect(0.0, 0.0, 100.0, 100.0),
+			viewport: m.viewport,
+			selection_count: m.selected,
+			layers: [
+				BaseOutline({
+					key: "land",
+					geometry: InlineGeometry(Geometry.unit_square),
+					fill_token: "@map.land",
+					stroke_token: "@map.land.stroke",
+					stroke_width: 1.0,
+				}),
+			],
+			on_event: Handle(|ev| MapEv(ev)),
+		}),
+	})
+	Program.mounts(prog) > 0
 }

@@ -4,16 +4,20 @@ import Bench exposing [Config]
 import BenchStyle
 import pf.Canvas
 import pf.Charts
-import pf.Engine exposing [Elem, Signal]
+import pf.Clock
+import pf.FluentDataGrid
 import pf.Format
 import pf.GeoMap
 import pf.Grants
-import pf.Ui
+import pf.Look
+import pf.Program
+import pf.Signals as Engine exposing [Elem, Signal]
+import pf.SignalsUi as Ui
 import pf.Viz
 
 ## One app per benchmark scenario. Boot storage picks the scenario and its
 ## size, and every scenario shares the commands that change its rows.
-main : Engine.Program(_)
+main : Program.Program(_)
 main = Engine.program_store(
 	{ storage_keys: [Bench.scenario_key, Bench.size_key], max_inflight: 1_000_000 },
 	|boot| store.with_initial(cells.items, Bench.items(Bench.row_count(Bench.from_boot(boot)))),
@@ -35,8 +39,8 @@ store = Engine.store(
 	BenchRoom,
 	{
 		items: Engine.table(Engine.Table.empty({})),
-		grid: Engine.cell(Ui.GridController.init({ target: "bench-grid" })),
-		virtual_grid: Engine.cell(Ui.GridController.init({ target: "bench-virtual-grid" })),
+		grid: Engine.cell(FluentDataGrid.GridController.init({ target: "bench-grid" })),
+		virtual_grid: Engine.cell(FluentDataGrid.GridController.init({ target: "bench-virtual-grid" })),
 		query: Engine.cell({ reverse: Bool.False, evens: Bool.False }),
 		shown: Engine.cell(Bool.True),
 		dark: Engine.cell(Bool.False),
@@ -48,7 +52,7 @@ store = Engine.store(
 		brush: Engine.cell(initial_brush),
 		export_seq: Engine.cell(0.U64),
 		export_status: Engine.cell("idle"),
-		map_selected: Engine.cell(Ui.Selection.NoSelection),
+		map_selected: Engine.cell(NoSelection),
 		map_selected_ids: Engine.cell(initial_map_selected),
 		map_gesture: Engine.cell("none"),
 	}.Engine.Cells,
@@ -76,7 +80,7 @@ view = |config| match config.scenario {
 	_ => Ui.window({ appearance: appearance(), title: Engine.const(Title("Bench")) }, page(config))
 }
 
-appearance = || cells.dark.signal().map(|dark| Ui.AppearanceProps.{ scheme: if (dark) Dark else Light })
+appearance = || cells.dark.signal().map(|dark| Look.AppearanceProps.{ scheme: if (dark) Dark else Light })
 
 page_chrome = |config, body| Ui.vstack(
 	design.page,
@@ -156,7 +160,7 @@ scenario = |config| match config.scenario {
 			},
 		),
 	)
-	Grid => Ui.data_grid({
+	Grid => FluentDataGrid.signals_view({
 		id: "cells",
 		label: "Cells",
 		controller: cells.grid,
@@ -233,7 +237,7 @@ scenario = |config| match config.scenario {
 		design.rows,
 		[
 			Ui.text_with(cells.ticks.signal().map(|ticks| "Ticks: ${ticks.to_str()}"), design.ticker),
-			Engine.watch(Engine.const({}), |_| [Engine.interval(100)], Engine.react(|_, _| [cells.ticks.update(|ticks| ticks + 1)])),
+			Engine.watch(Engine.const({}), |_| [Clock.interval(100)], Engine.react(|_, _| [cells.ticks.update(|ticks| ticks + 1)])),
 			rows(|key, row| Ui.text(item_label(key, row))),
 		],
 	)
@@ -295,7 +299,7 @@ scenario = |config| match config.scenario {
 						Ui.text(item_label(key, row)),
 						Engine.watch(
 							Engine.const({}),
-							|_| [Engine.interval(1000)],
+							|_| [Clock.interval(1000)],
 							Engine.react_by(key, |index, _, _| [cells.items.update(|table| table.update(index, |value| value + 1))]),
 						),
 					],
@@ -346,7 +350,7 @@ scenario = |config| match config.scenario {
 
 virtual_summary_grid = |size, with_summary| {
 	summary_total = if (with_summary) Summary(Engine.const("Rows: ${Format.integer(size.to_i64_wrap(), {})}")) else NoSummary
-	Ui.data_grid({
+	FluentDataGrid.signals_view({
 		id: "virtual",
 		label: Engine.const("Virtual cells"),
 		controller: cells.virtual_grid,
@@ -472,7 +476,7 @@ selection_bench = |size| {
 							Ui.text(value.map(|v| "Selected ${Viz.key(v)}")),
 						],
 					),
-					Viz.view({ plan: Engine.const(plan), width: Fixed(640), height: Fixed(360), selection: Controlled({ value, on_change: selected.set_value(|_, v| v) }), test_id: "bench-canvas" }),
+					Viz.signals_view({ plan: Engine.const(plan), width: Fixed(640), height: Fixed(360), selection: Controlled({ value, on_change: selected.set_value(|_, v| v) }), test_id: "bench-canvas" }),
 				],
 			)
 		},
@@ -1222,4 +1226,4 @@ shader_parameters = |phase| [
 	{ name: "track_opacity", value: 0.25 },
 ]
 
-expect Engine.mounts(main) > 0
+expect Program.mounts(main) > 0

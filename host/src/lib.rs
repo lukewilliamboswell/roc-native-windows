@@ -150,4 +150,9 @@ pub(crate) enum Event {
         record: Vec<u8>,
         handles: effects::FileHandles,
     },
+    Answer {
+        id: u64,
+        record: Vec<u8>,
+        handles: effects::FileHandles,
+    },
 }

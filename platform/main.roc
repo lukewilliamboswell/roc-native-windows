@@ -1,33 +1,35 @@
 ## Build desktop apps for Windows x64 and ARM64 in Roc.
 ##
-## Import modules from the platform, for example `import pf.Ui`.
-## Define `main` with `Engine.program` or `Engine.program_store`, build
-## a window with `Ui.window` and export a `grants` configuration.
+## Import modules from the platform, for example `import pf.Tea` and `import pf.TeaUi`
+## (or `import pf.Signals` and `import pf.SignalsUi`).
+## Define `main` with `Tea.program` or `Signals.program` (plus `Program.with_workers`),
+## build a window with `TeaUi.window` / `SignalsUi.window`, and export `grants`.
 ##
 ## Use `Grants.none` when the app needs no grants. Check each module's
 ## requirements before adding a capability with `Grants.use`. For example,
 ## a chart can draw without grants, but saving it through a Windows file
 ## dialog requires `Grants.files`.
+# TODO(fmt-requires)
 platform ""
-	requires {
-		[Store : st] for main : Engine.Program(st),
-		grants : Grants.Config
-	}
-	exposes [Advanced, Audio, Canvas, Charts, Clipboard, Cmd, Dashboard, Diagrams, Engine, Evidence, Files, Format, Forms, GeoMap, Grants, Hid, Notifications, Plots, Print, Pty, Reports, Serial, SingleInstance, Sqlite, System, SystemFacts, Tcp, Telemetry, Tray, Ui, Video, Viz, Worker]
+	requires { [State : st] for grants : Grants.Config, main : Program.Program(State) }
+	exposes [App, Audio, Canvas, Charts, Clipboard, Clock, Cmd, Dashboard, Diagrams, Effect, Evidence, Files, FluentDataGrid, Format, Forms, GeoMap, Grants, Hid, Http, Layout, Look, Notifications, Plots, Print, Program, Pty, Reports, RowSet, Serial, Signals, SignalsUi, SingleInstance, Sqlite, Storage, System, SystemFacts, Tcp, Tea, TeaUi, Telemetry, Tray, Versioned, Video, Viz, Wire, Worker]
 	packages {
-		engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.10.0/engine-DEgjeYswFwzf74NtPnnwgoTVc2rToDkrsjxUhHRS5nAF.tar.zst",
+		engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.12.0-rc1/engine-owLCHocYdfCxmR9gPQ1CovP1yASHdcndf9YXpCXxHzC.tar.zst",
 		layout: "https://github.com/lukewilliamboswell/roc-graph-layout/releases/download/0.4.0/layout-21Hp5xxSFLU3WN25NxREEzxZ8JHqEBTt9j3VNRJkLCL4.tar.zst",
+		time: "https://github.com/lukewilliamboswell/roc-time/releases/download/0.6.1/roc-time-BXJSgpnY5WHHL3ww6LnqE4M8K3uYU8p9G5bvvn2pdQAb.tar.zst",
 	}
 	provides {
 		"roc_engine_ask": ask_for_host!,
+		"roc_engine_collect": collect_for_host,
 		"roc_engine_drop": drop_for_host,
 		"roc_engine_event": event_for_host,
-		"roc_engine_files": files_for_host,
 		"roc_engine_forget": forget_for_host,
+		"roc_engine_handles": handles_for_host,
 		"roc_engine_init": init_for_host!,
 		"roc_engine_keys": keys_for_host,
 		"roc_engine_prepare": prepare_for_host!,
 		"roc_engine_register": register_for_host!,
+		"roc_engine_settle": settle_for_host,
 		"roc_engine_version": version_for_host,
 		"roc_engine_work": work_for_host!,
 	}
@@ -105,28 +107,23 @@ platform ""
 		arm64mingw: { inputs: ["crt2.obj", "libhost.a", "windows.res", app, "runtime.lib"] },
 	}
 
-import engine.EngineHost
-import Advanced
+import App
 import Audio
 import AudioHost
 import Canvas
 import Charts
 import Clipboard
+import Clock
 import Cmd
 import CmdHost
 import Dashboard
 import DeviceHost
 import Diagrams
+import Effect
 import Effects
-import Engine
 import Evidence
 import Files
-import FluentCollections
-import FluentControls
 import FluentDataGrid
-import FluentLayout
-import FluentOverlays
-import FluentPickers
 import Format
 import Forms
 import GeoMap
@@ -134,51 +131,61 @@ import GrantHost
 import Grants
 import Hid
 import Hosted
+import Http
 import JobInputHost
+import Layout
+import Look
 import Notifications
 import Plots
 import Print
-import ProgramCore
+import Program
 import Pty
 import PtyHost
 import Reports
+import RowSet
 import Serial
+import Signals
+import SignalsUi
 import SingleInstance
-import StreamHost
-import System
 import Sqlite
 import SqliteHost
+import Storage
+import StreamHost
+import System
 import SystemFacts
 import Tcp
 import TcpHost
+import Tea
+import TeaUi
 import Telemetry
 import Tray
-import Ui
+import Versioned
 import Video
 import Viz
 import WaitHost
+import Wire
 import Worker
 import WorkerRuntime
 
 ## One host call's result: the state (owned by the host until the next call),
 ## this turn's command bytes and the instance's work record (both owned
 ## by the host and passed back into the next call for reuse).
-Step : { cmds : List(U8), state : Handle, work : List(U8) }
+Step : Program.HostStep(State)
 
-## The host keeps the boxed engine state between calls. It passes the box
-## back to Roc without reading its contents.
-Handle : Box(EngineHost.App(Store))
+## The host owns one opaque box containing the application state.
+## The host neither inspects nor shares it.
+Handle : Box(State)
 
 ## The wire protocol version the engine speaks.
 version_for_host : () -> U32
-version_for_host = || (ProgramCore.driver(main)).version
+version_for_host = || (Program.driver(main)).version
 
 ## The program's declaration sections (2, 6, 10, 11, 12, 14, 15 and 16), which tell
 ## the host what to read before mount: storage keys, media queries, the zone
 ## span, session keys, declared environment variables, the startup profile,
 ## the worker memory budget, and launch URL schemes / file handling.
 keys_for_host : () -> List(U8)
-keys_for_host = || ((ProgramCore.driver(main)).keys)()
+keys_for_host = || ((Program.driver(main)).keys)()
 
 ## The startup pass: run the app's `grants` registrations in list order and
 ## answer each one's result byte. The host calls this once, on the window
@@ -188,39 +195,40 @@ register_for_host! = || GrantHost.run_all!(grants)
 
 ## Mount with the boot bytes and staged launch file handles the host prepared.
 init_for_host! : List(U8), List(Box(U64)) => Step
-init_for_host! = |boot, launch_handles| {
-	(state, cmds, work) = ProgramCore.init_with_handles(main, boot, launch_handles)
-	{ cmds, state: Box.box(state), work }
-}
+init_for_host! = |boot, launch_handles| ((Program.host(main)).init)(boot, launch_handles)
 
 ## Route an event (node id, handler number, payload bytes) through one
 ## turn, reusing the previous call's command and work buffers.
 event_for_host : Handle, List(U8), List(U8), U32, U32, List(U8) -> Step
-event_for_host = |boxed, buf, wbuf, node, handler, payload| {
-	(next, cmds, work) = ((ProgramCore.driver(main)).event)(Box.unbox(boxed), buf, wbuf, node, handler, payload)
-	{ cmds, state: Box.box(next), work }
-}
+event_for_host = |boxed, buf, wbuf, node, handler, payload| ((Program.host(main)).event)(boxed, buf, wbuf, node, handler, payload)
 
-## Route a handle-bearing event or service result (node id, handler number,
-## record bytes, and staged handles) through one turn.
-files_for_host : Handle, List(U8), List(U8), U32, U32, List(U8), List(Box(U64)) -> Step
-files_for_host = |boxed, buf, wbuf, node, handler, record, blobs| {
-	(next, cmds, work) = ((ProgramCore.driver(main)).handles)(Box.unbox(boxed), buf, wbuf, node, handler, record, blobs)
-	{ cmds, state: Box.box(next), work }
-}
+## Route a handle-bearing UI event (node id, handler number, record bytes,
+## and staged handles) through one turn.
+handles_for_host : Handle, List(U8), List(U8), U32, U32, List(U8), List(Box(U64)) -> Step
+handles_for_host = |boxed, buf, wbuf, node, handler, record, blobs| ((Program.host(main)).handles)(boxed, buf, wbuf, node, handler, record, blobs)
+
+## Collect one service answer (64-bit request id, record bytes, and staged
+## handles) without advancing the view or settling commands.
+collect_for_host : Handle, U64, List(U8), List(Box(U64)) -> Handle
+collect_for_host = |boxed, id, record, blobs| ((Program.host(main)).collect)(boxed, id, record, blobs)
+
+## Settle after collecting one or more service answers, emitting commands and
+## the instance's work record.
+settle_for_host : Handle, List(U8), List(U8) -> Step
+settle_for_host = |boxed, buf, wbuf| ((Program.host(main)).settle)(boxed, buf, wbuf)
 
 ## A worker instance's job: run the task named in the payload (`name:str
 ## input:rest`) with the handles the host minted for the job's files, which
 ## move into Roc with the call, and return its answer, `n:u32 (token:u64)*
 ## output:rest`.
 work_for_host! : List(U8), List(Box(U64)) => List(U8)
-work_for_host! = |payload, handles| WorkerRuntime.work!(ProgramCore.workers(main), Effects.job, payload, handles)
+work_for_host! = |payload, handles| WorkerRuntime.work!(Program.workers(main), Effects.job, payload, handles)
 
 ## A worker instance's preparation: run the preparation named in
 ## `prep:str init:rest` with the handles of its files and return the state the
 ## instance keeps.
 prepare_for_host! : List(U8), List(Box(U64)) => Box(WorkerRuntime.Kept)
-prepare_for_host! = |payload, handles| Box.box(WorkerRuntime.work_prepare!(ProgramCore.workers(main), Effects.job, payload, handles))
+prepare_for_host! = |payload, handles| Box.box(WorkerRuntime.work_prepare!(Program.workers(main), Effects.job, payload, handles))
 
 ## A job of a preparation's task on the held state; the state moves in and
 ## back out with the job's answer.

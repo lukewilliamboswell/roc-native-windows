@@ -1,6 +1,6 @@
 import Radix
 import Canvas
-import Engine exposing [Signal]
+import Signals exposing [Signal]
 import FluentOverlays
 import FluentTokens
 import Format
@@ -747,7 +747,7 @@ ChartCore := [].{
 		## `title`) for a static [PlotFrame].
 		axis_layers : PlotFrame, AxisSpec, Signal(ctx, List(Tick)) -> List(Canvas.Layer(ctx))
 		axis_layers = |frame, spec, ticks_sig|
-			PlotFrame.axis_layers_s(Engine.const(frame), spec, ticks_sig)
+			PlotFrame.axis_layers_s(Signals.const(frame), spec, ticks_sig)
 
 		## Build screen-space axis layers (`grid`, `rule`, `labels`, and optional
 		## `title`) for a reactive [PlotFrame] signal (used by responsive `Fill` charts).
@@ -763,7 +763,7 @@ ChartCore := [].{
 
 			# Gridlines
 			if spec.show_gridlines {
-				grid_geom = { f: frame_sig, ts: ticks_sig }.Engine.Signal.map(
+				grid_geom = { f: frame_sig, ts: ticks_sig }.Signals.Signal.map(
 					|{ f, ts }| build_gridline_columns(f.plot, spec.placement, ts),
 				)
 				$layers = $layers.append(
@@ -774,8 +774,8 @@ ChartCore := [].{
 							y: grid_geom.map(|g| g.y),
 							runs: grid_geom.map(|g| g.runs),
 						}),
-						stroke: Same(Engine.const(Token("@viz.gridline"))),
-						stroke_width: Same(Engine.const(1.0)),
+						stroke: Same(Signals.const(Token("@viz.gridline"))),
+						stroke_width: Same(Signals.const(1.0)),
 						space: ScreenSpace,
 					},
 				)
@@ -783,7 +783,7 @@ ChartCore := [].{
 
 			# Domain line + tick marks
 			if spec.show_domain_line or spec.show_tick_marks {
-				axis_geom = { f: frame_sig, ts: ticks_sig }.Engine.Signal.map(
+				axis_geom = { f: frame_sig, ts: ticks_sig }.Signals.Signal.map(
 					|{ f, ts }| build_axis_rule_columns(f.plot, spec.placement, spec.show_domain_line, spec.show_tick_marks, ts),
 				)
 				$layers = $layers.append(
@@ -794,15 +794,15 @@ ChartCore := [].{
 							y: axis_geom.map(|g| g.y),
 							runs: axis_geom.map(|g| g.runs),
 						}),
-						stroke: Same(Engine.const(Token("@viz.axis"))),
-						stroke_width: Same(Engine.const(1.0)),
+						stroke: Same(Signals.const(Token("@viz.axis"))),
+						stroke_width: Same(Signals.const(1.0)),
 						space: ScreenSpace,
 					},
 				)
 			}
 
 			# Tick labels
-			label_cols = { f: frame_sig, ts: ticks_sig }.Engine.Signal.map(
+			label_cols = { f: frame_sig, ts: ticks_sig }.Signals.Signal.map(
 				|{ f, ts }| build_axis_label_columns(f.plot, spec.placement, spec.format_value, ts),
 			)
 			anchor = match spec.placement {
@@ -819,14 +819,14 @@ ChartCore := [].{
 						x: label_cols.map(|c| c.x),
 						y: label_cols.map(|c| c.y),
 						text: label_cols.map(|c| c.text),
-						font_size: Same(Engine.const(11.0)),
+						font_size: Same(Signals.const(11.0)),
 						numerals: Tabular,
-						rotation: Same(Engine.const(rot_rad)),
+						rotation: Same(Signals.const(rot_rad)),
 						anchor,
 						padding: 2.0,
 						collide: NoCollide,
 					}),
-					fill: Same(Engine.const(Token("@viz.label"))),
+					fill: Same(Signals.const(Token("@viz.label"))),
 					space: ScreenSpace,
 				},
 			)
@@ -852,14 +852,14 @@ ChartCore := [].{
 						kind: Labels({
 							x: title_pos.map(|p| [p.0]),
 							y: title_pos.map(|p| [p.1]),
-							text: Engine.const([spec.title]),
-							font_size: Same(Engine.const(11.5)),
+							text: Signals.const([spec.title]),
+							font_size: Same(Signals.const(11.5)),
 							font_weight: 600,
-							rotation: Same(Engine.const(trot)),
+							rotation: Same(Signals.const(trot)),
 							anchor: Center,
 							collide: NoCollide,
 						}),
-						fill: Same(Engine.const(Token("@viz.title"))),
+						fill: Same(Signals.const(Token("@viz.title"))),
 						space: ScreenSpace,
 					},
 				)
@@ -1263,18 +1263,18 @@ ChartCore := [].{
 	## Paints uncached above world layers so cached world layers stay valid.
 	crosshair_layers : PlotFrame, Signal(ctx, CrosshairState), Signal(ctx, List({ y_dip : F32, token : Str })) -> List(Canvas.Layer(ctx))
 	crosshair_layers = |frame, state_sig, markers_sig|
-		ChartCore.crosshair_layers_s(Engine.const(frame), state_sig, markers_sig)
+		ChartCore.crosshair_layers_s(Signals.const(frame), state_sig, markers_sig)
 
 	## Reactive screen-space crosshair line and marker layers tracking a `PlotFrame` signal.
 	crosshair_layers_s : Signal(ctx, PlotFrame), Signal(ctx, CrosshairState), Signal(ctx, List({ y_dip : F32, token : Str })) -> List(Canvas.Layer(ctx))
 	crosshair_layers_s = |frame_sig, state_sig, markers_sig| {
-		line_cols = { f: frame_sig, st: state_sig }.Engine.Signal.map(
+		line_cols = { f: frame_sig, st: state_sig }.Signals.Signal.map(
 			|{ f, st }| match st {
 				NoCrosshair => { x: [], y: [], runs: [] }
 				ActiveCrosshair(pt) => { x: [pt.x_dip, pt.x_dip], y: [f.plot.y, f.plot.y + f.plot.h], runs: [2.U32] }
 			},
 		)
-		ring_cols = { state: state_sig, markers: markers_sig }.Engine.Signal.map(
+		ring_cols = { state: state_sig, markers: markers_sig }.Signals.Signal.map(
 			|{ state, markers }| match state {
 				NoCrosshair => { x: [], y: [], fills: [] }
 				ActiveCrosshair(pt) => {
@@ -1292,23 +1292,23 @@ ChartCore := [].{
 					y: line_cols.map(|c| c.y),
 					runs: line_cols.map(|c| c.runs),
 				}),
-				stroke: Same(Engine.const(Token("@viz.crosshair"))),
-				stroke_width: Same(Engine.const(1.0)),
+				stroke: Same(Signals.const(Token("@viz.crosshair"))),
+				stroke_width: Same(Signals.const(1.0)),
 				dash: [4.0, 3.0],
 				space: ScreenSpace,
 			},
 			Primitive.LayerProps.{
 				key: "crosshair-dots",
 				kind: Symbols({
-					symbol: Engine.const(InlineGeometry(Geometry.unit_circle)),
+					symbol: Signals.const(InlineGeometry(Geometry.unit_circle)),
 					x: ring_cols.map(|c| c.x),
 					y: ring_cols.map(|c| c.y),
-					size: Same(Engine.const(8.0)),
+					size: Same(Signals.const(8.0)),
 					size_space: Screen,
 				}),
 				fill: PerMark(ring_cols.map(|c| c.fills)),
-				stroke: Same(Engine.const(Token("@card.default"))),
-				stroke_width: Same(Engine.const(2.0)),
+				stroke: Same(Signals.const(Token("@card.default"))),
+				stroke_width: Same(Signals.const(2.0)),
 				space: ScreenSpace,
 			},
 		]

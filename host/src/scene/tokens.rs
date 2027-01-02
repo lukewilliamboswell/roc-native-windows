@@ -1366,7 +1366,7 @@ impl SceneTokens {
         let text_on_accent_disabled = if dark {
             rgba(0xFF, 0xFF, 0xFF, 0x87)
         } else {
-            WHITE
+            rgba(0x00, 0x00, 0x00, 0x87)
         };
 
         // Semantic system colors (`FluentTokens.roc` lines 1528-1539).
@@ -2810,6 +2810,12 @@ mod tests {
                 assert!(
                     accent_cr >= 4.5,
                     "{name} (dark={dark}) Accent button contrast {accent_cr:.2} < 4.5"
+                );
+                let accent_dis_fill = blend_over(t.accent_disabled, ground);
+                let accent_dis_cr = contrast_on(t.text_on_accent_disabled, accent_dis_fill);
+                assert!(
+                    accent_dis_cr >= 3.0,
+                    "{name} (dark={dark}) Disabled Accent button contrast {accent_dis_cr:.2} < 3.0"
                 );
                 assert_eq!(
                     t.toggle_on_fill, t.accent_default,

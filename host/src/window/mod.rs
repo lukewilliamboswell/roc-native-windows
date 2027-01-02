@@ -47,8 +47,8 @@ use input_runtime::InputState;
 #[cfg(test)]
 pub(crate) use input_runtime::queue_surface_mouse;
 use turn_executor::{
-    BatchState, DirtyGuard, HeldInputQueue, InFlightMeta, PumpState, QueuedEvent, TurnCompletion,
-    TurnExecutor, is_client_input,
+    AnswerTurns, BatchState, DirtyGuard, HeldInputQueue, InFlightMeta, PumpState, QueuedEvent,
+    TurnCompletion, TurnExecutor, is_client_input,
 };
 
 const PUMP: usize = 1;
@@ -159,6 +159,16 @@ fn decode_scene_scroll_command(body: &mut Reader<'_>) -> Result<crate::scene::Sc
     }
 }
 
+/// A posted service request held by opcode 34 (`SERVICE_WAIT`) until opcode 35
+/// (`SERVICE_SEND`) starts it or opcode 36 (`SERVICE_DROP`) forgets it.
+struct WaitingService {
+    kind: u16,
+    progress_ms: u32,
+    handles: Vec<u64>,
+    body: Vec<u8>,
+    user_gesture: bool,
+}
+
 struct App {
     executor: TurnExecutor,
     tree: Tree,
@@ -186,6 +196,7 @@ struct App {
     pump_state: PumpState,
     in_flight: Option<InFlightMeta>,
     batch: BatchState,
+    answer_turns: AnswerTurns,
     dirty: DirtyGuard,
     driven: bool,
     display_settings: DisplaySettings,
@@ -198,7 +209,10 @@ struct App {
     /// One-shot compute/export effect IDs started inside a user gesture turn
     /// (such as `Canvas.export_png` or worker jobs) whose completion turn
     /// inherits transient user-gesture authority for chained saves.
-    gesture_effect_ids: HashSet<u32>,
+    gesture_effect_ids: HashSet<u64>,
+    /// Posted service requests held by `SERVICE_WAIT` (opcode 34) awaiting
+    /// `SERVICE_SEND` (opcode 35) or `SERVICE_DROP` (opcode 36).
+    waiting_services: HashMap<u64, WaitingService>,
     pump_armed: bool,
     idle_ticks: u8,
     /// Names disproportionate syncs in a running app; see `sentry_enabled`.
@@ -282,12 +296,14 @@ impl App {
             pump_state: PumpState::Idle,
             in_flight: None,
             batch: BatchState::default(),
+            answer_turns: AnswerTurns::default(),
             dirty: DirtyGuard::default(),
             driven,
             display_settings,
             unsynced: false,
             user_gesture_depth: 0,
             gesture_effect_ids: HashSet::new(),
+            waiting_services: HashMap::new(),
             pump_armed: true,
             idle_ticks: 0,
             sentry: sentry_enabled(driven).then(Sentry::default),
@@ -337,7 +353,7 @@ impl App {
             |key| app.effects.boot_env(key),
         )?;
         let _tick = recording::tick(crate::observe::TickKind::Deliver);
-        let turn = recording::turn(None, false);
+        let mut turn = recording::turn(None, false);
         // Mount stays on the window thread, where the startup pass set the
         // registered features' window-thread state (§4.10).
         let output = {
@@ -348,10 +364,14 @@ impl App {
             let _ = launch_handles.take();
             res
         };
-        if let Some(turn) = turn {
-            turn.finish(output.len());
+        if let Some(turn) = turn.as_mut() {
+            turn.begin_apply(output.len(), crate::work::ticks(), 0, None);
         }
-        app.apply(&output)?;
+        let apply_result = app.apply(&output);
+        if let Some(turn) = turn {
+            turn.finish();
+        }
+        apply_result?;
         app.drain_private()?;
         if !driven {
             app.executor.promote_to_engine_thread(app.pump.0)?;
@@ -444,7 +464,7 @@ impl App {
             if !self.private.is_empty() && !self.batch.is_open() {
                 self.batch.open();
             }
-            let Some(next) = self.pop_next_queued_event() else {
+            let Some(mut next) = self.pop_next_queued_event() else {
                 self.close_batch_and_flush(true)?;
                 self.finish_idle_housekeeping()?;
                 if self.pump_state == PumpState::Idle && self.has_queued_events() && !self.exited()
@@ -453,10 +473,93 @@ impl App {
                 }
                 return Ok(());
             };
+            if matches!(next.event, Event::Answer { .. }) && self.can_batch_answers() {
+                let limit = self.answer_turns.limit();
+                let mut batch = vec![next];
+                while batch.len() < limit
+                    && matches!(
+                        self.pending_events.front(),
+                        Some(queued) if matches!(queued.event, Event::Answer { .. })
+                    )
+                {
+                    if let Some(queued) = self.pending_events.pop_front() {
+                        batch.push(queued);
+                    }
+                }
+                if batch.len() > 1 {
+                    let Some(completion) = self.start_answers(batch)? else {
+                        return Ok(());
+                    };
+                    self.finish_turn(completion)?;
+                    continue;
+                }
+                next = batch.into_iter().next().expect("single queued answer");
+            }
             let Some(completion) = self.start_turn(next)? else {
                 return Ok(());
             };
             self.finish_turn(completion)?;
+        }
+    }
+
+    fn can_batch_answers(&self) -> bool {
+        #[cfg(test)]
+        if self.script.is_some() {
+            return false;
+        }
+        true
+    }
+
+    fn start_answers(&mut self, batch: Vec<QueuedEvent>) -> Result<Option<TurnCompletion>> {
+        debug_assert_eq!(self.pump_state, PumpState::Idle);
+        let coalesced = self.batch.is_open();
+        let is_remote = self.executor.is_async();
+        let mut turn_scope = if is_remote {
+            recording::turn_remote(Some(&batch[0].event), coalesced)
+        } else {
+            recording::turn(Some(&batch[0].event), coalesced)
+        };
+        if let Some(turn) = &mut turn_scope {
+            if let Some(id) = turn.effect_id() {
+                turn.set_effect_kind(self.effects.kind_of(id));
+            }
+            for queued in &batch[1..] {
+                if let Event::Answer { id, record, .. } = &queued.event {
+                    turn.push_answer(*id, self.effects.kind_of(*id), record);
+                }
+            }
+        }
+        let observe_turn_id = turn_scope.as_ref().map_or(0, recording::TurnScope::id);
+        let turn_start_focus = self.dirty.focus_counter();
+        let mut user_gesture = false;
+        for queued in &batch {
+            let inherited = matches!(
+                &queued.event,
+                Event::Answer { id, .. } if self.gesture_effect_ids.remove(id)
+            );
+            if queued.user_gesture || inherited {
+                user_gesture = true;
+            }
+        }
+        let answer_batch_len = batch.len();
+        self.pump_state = PumpState::InFlight;
+        self.in_flight = Some(InFlightMeta {
+            turn_scope,
+            dirty_clear: None,
+            turn_start_focus,
+            is_remote,
+            user_gesture,
+            answer_batch_len,
+            turn_started_ticks: crate::work::ticks(),
+        });
+        let events = batch.into_iter().map(|q| q.event).collect();
+        match self.executor.begin_answers(events, observe_turn_id) {
+            Ok(result) => Ok(result),
+            Err(err) => {
+                self.in_flight.take();
+                self.pump_state = PumpState::Idle;
+                Err(err)
+            }
         }
     }
 
@@ -478,8 +581,7 @@ impl App {
         let turn_start_focus = self.dirty.focus_counter();
         let inherited_gesture = matches!(
             &queued.event,
-            Event::Turn { node, handler, .. }
-                if *node == EFFECT_NODE && self.gesture_effect_ids.remove(handler)
+            Event::Answer { id, .. } if self.gesture_effect_ids.remove(id)
         );
         let user_gesture = queued.user_gesture || inherited_gesture;
         self.pump_state = PumpState::InFlight;
@@ -489,6 +591,8 @@ impl App {
             turn_start_focus,
             is_remote,
             user_gesture,
+            answer_batch_len: usize::from(matches!(queued.event, Event::Answer { .. })),
+            turn_started_ticks: crate::work::ticks(),
         });
 
         #[cfg(test)]
@@ -537,16 +641,26 @@ impl App {
             );
         }
 
+        if meta.answer_batch_len > 1 {
+            let ticks_elapsed = crate::work::ticks().saturating_sub(meta.turn_started_ticks);
+            let freq = crate::work::frequency().max(1);
+            let elapsed_ns = (u128::from(ticks_elapsed) * 1_000_000_000 / u128::from(freq)) as u64;
+            self.answer_turns
+                .observe_duration(elapsed_ns, meta.answer_batch_len);
+        }
+
         let command_bytes = completion.output.as_ref().map_or(0, Vec::len);
-        if let Some(turn_scope) = meta.turn_scope {
+        let mut turn_scope = meta.turn_scope;
+        if let Some(turn_scope) = turn_scope.as_mut() {
             if meta.is_remote {
-                turn_scope.finish_remote(
+                turn_scope.begin_apply(
                     command_bytes,
                     completion.metrics.end_ticks,
-                    completion.metrics.alloc,
+                    completion.metrics.turn_ticks,
+                    Some(completion.metrics.alloc),
                 );
             } else {
-                turn_scope.finish(command_bytes);
+                turn_scope.begin_apply(command_bytes, crate::work::ticks(), 0, None);
             }
         }
 
@@ -564,6 +678,9 @@ impl App {
         })();
         if meta.user_gesture {
             self.user_gesture_depth = self.user_gesture_depth.saturating_sub(1);
+        }
+        if let Some(turn_scope) = turn_scope {
+            turn_scope.finish();
         }
 
         self.pump_state = PumpState::Idle;
@@ -786,7 +903,7 @@ impl App {
             let start = reader.rest();
             let opcode = reader.u8()?;
             if self.tree.command(opcode, &mut reader)? {
-                listeners |= opcode == LISTEN;
+                listeners |= opcode == LISTEN || opcode == UNLISTEN;
                 let command = &start[..start.len() - reader.rest().len()];
                 crate::wire::record_command(command);
                 if let Some(commands) = &mut commands {
@@ -796,7 +913,7 @@ impl App {
             }
             match opcode {
                 14 => {
-                    let id = reader.u32()?;
+                    let id = reader.u64()?;
                     self.gesture_effect_ids.remove(&id);
                     self.effects.cancel(id);
                     self.dialogs.retain(|dialog| dialog.ask_id() != Some(id));
@@ -834,8 +951,7 @@ impl App {
                     }
                 }
                 32 => {
-                    recording::effect_requested();
-                    let id = reader.u32()?;
+                    let id = reader.u64()?;
                     let kind = reader.u16()?;
                     let progress_ms = reader.u32()?;
                     let count = reader.u32()? as usize;
@@ -844,77 +960,71 @@ impl App {
                         handles.push(reader.u64()?);
                     }
                     let len = reader.u32()? as usize;
-                    let mut body = Reader::new(reader.raw(len)?);
-                    if matches!(kind, 59 | 60) {
-                        let owner = self
-                            .surface
-                            .handle(self.surface.selected())
-                            .or_else(|| self.surface.legacy_handle())
-                            .unwrap_or(null_mut());
-                        if let Some(dialog) = self
-                            .effects
-                            .prepare_picker(id, kind, owner, &handles, &mut body)?
-                        {
-                            self.queue_dialog(dialog)?;
-                        }
-                    } else if kind == crate::effects::SAVE_FILE_KIND {
-                        let owner = self
-                            .surface
-                            .handle(self.surface.selected())
-                            .or_else(|| self.surface.legacy_handle())
-                            .unwrap_or(null_mut());
-                        if let Some(dialog) = self.effects.prepare_save_file(
-                            id,
-                            owner,
-                            self.user_gesture_depth > 0,
-                            &handles,
-                            &mut body,
-                        )? {
-                            self.queue_dialog(dialog)?;
-                        }
-                    } else if kind == crate::effects::CANVAS_EXPORT_PNG_KIND {
-                        if self.user_gesture_depth > 0 {
-                            self.gesture_effect_ids.insert(id);
-                        }
-                        self.handle_canvas_export_png(id, &handles, &mut body)?;
-                    } else if kind == crate::effects::CANVAS_COPY_IMAGE_KIND {
-                        self.handle_canvas_copy_image(id, &handles, &mut body)?;
-                    } else if crate::print::is_print_service_kind(kind) {
-                        let owner = self
-                            .surface
-                            .handle(self.surface.selected())
-                            .or_else(|| self.surface.legacy_handle())
-                            .unwrap_or(null_mut());
-                        let screen_tokens = self
-                            .surface
-                            .at(self.surface.selected())
-                            .map(|s| s.overlays().tokens().clone())
-                            .unwrap_or_else(crate::scene::tokens::SceneTokens::default_light);
-                        let viewport = (
-                            self.effects.media_snapshot().width_dip.max(320.0),
-                            self.effects.media_snapshot().height_dip.max(240.0),
-                        );
-                        if let Some(dialog) = self.effects.prepare_print(
-                            id,
-                            kind,
-                            owner,
-                            &handles,
-                            &mut body,
-                            &self.tree,
-                            &screen_tokens,
-                            viewport,
-                        )? {
-                            self.queue_dialog(dialog)?;
-                        }
-                    } else {
-                        if self.user_gesture_depth > 0 && matches!(kind, 8 | 11 | 13) {
-                            self.gesture_effect_ids.insert(id);
-                        }
-                        self.effects
-                            .start(id, kind, progress_ms, &handles, &mut body)?;
+                    let body = reader.raw(len)?;
+                    self.start_service_fx(
+                        id,
+                        kind,
+                        progress_ms,
+                        &handles,
+                        body,
+                        self.user_gesture_depth > 0,
+                    )?;
+                }
+                34 => {
+                    let ticket = reader.u64()?;
+                    let kind = reader.u16()?;
+                    let progress_ms = reader.u32()?;
+                    let count = reader.u32()? as usize;
+                    let mut handles = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        handles.push(reader.u64()?);
                     }
-                    if !body.done() {
-                        return Err(format!("trailing bytes in service request {kind}"));
+                    let len = reader.u32()? as usize;
+                    let body = reader.raw(len)?.to_vec();
+                    let waiting = WaitingService {
+                        kind,
+                        progress_ms,
+                        handles,
+                        body,
+                        user_gesture: self.user_gesture_depth > 0,
+                    };
+                    if self.waiting_services.insert(ticket, waiting).is_some() {
+                        return Err(format!("duplicate waiting service ticket {ticket}"));
+                    }
+                }
+                35 => {
+                    let ticket = reader.u64()?;
+                    let id = reader.u64()?;
+                    let waiting = self
+                        .waiting_services
+                        .remove(&ticket)
+                        .ok_or_else(|| format!("unknown waiting service ticket {ticket}"))?;
+                    self.start_service_fx(
+                        id,
+                        waiting.kind,
+                        waiting.progress_ms,
+                        &waiting.handles,
+                        &waiting.body,
+                        waiting.user_gesture || self.user_gesture_depth > 0,
+                    )?;
+                }
+                36 => {
+                    let ticket = reader.u64()?;
+                    if self.waiting_services.remove(&ticket).is_none() {
+                        return Err(format!("unknown waiting service ticket {ticket}"));
+                    }
+                }
+                37 => {
+                    let text = reader.str()?;
+                    if crate::observe::on() {
+                        crate::observe::emit(crate::observe::Record::Log {
+                            at: crate::work::ticks(),
+                            turn_id: crate::observe::current_turn(),
+                            level: crate::observe::LogLevel::Notice,
+                            text,
+                        });
+                    } else {
+                        eprintln!("roc-signals notice: {text}");
                     }
                 }
                 33 => {
@@ -1012,6 +1122,10 @@ impl App {
             if let Some(commands) = &mut commands {
                 commands.add(opcode, start.len() - reader.rest().len());
             }
+        }
+        let removed_listeners = self.tree.take_removed_listeners();
+        if !removed_listeners.is_empty() {
+            self.cleanup_unlistened(&removed_listeners);
         }
         if let Some(commands) = commands {
             commands.finish();
@@ -1119,7 +1233,14 @@ impl App {
                     continue;
                 }
                 let key_dirty = self.dirty.is_dirty(key);
-                surface.reference_guarded(&self.tree, op, key, focus_changed, key_dirty)?;
+                surface.reference_guarded(
+                    &self.tree,
+                    op,
+                    key,
+                    focus_changed,
+                    key_dirty,
+                    self.driven,
+                )?;
             }
         }
         if let Some(start) = probe {
@@ -1636,9 +1757,114 @@ impl App {
             })
     }
 
+    fn start_service_fx(
+        &mut self,
+        id: u64,
+        kind: u16,
+        progress_ms: u32,
+        handles: &[u64],
+        raw_body: &[u8],
+        user_gesture: bool,
+    ) -> Result<()> {
+        recording::effect_requested();
+        let mut body = Reader::new(raw_body);
+        if matches!(kind, 59 | 60) {
+            let owner = self
+                .surface
+                .handle(self.surface.selected())
+                .or_else(|| self.surface.legacy_handle())
+                .unwrap_or(null_mut());
+            if let Some(dialog) = self
+                .effects
+                .prepare_picker(id, kind, owner, handles, &mut body)?
+            {
+                self.queue_dialog(dialog)?;
+            }
+        } else if kind == crate::effects::SAVE_FILE_KIND {
+            let owner = self
+                .surface
+                .handle(self.surface.selected())
+                .or_else(|| self.surface.legacy_handle())
+                .unwrap_or(null_mut());
+            if let Some(dialog) =
+                self.effects
+                    .prepare_save_file(id, owner, user_gesture, handles, &mut body)?
+            {
+                self.queue_dialog(dialog)?;
+            }
+        } else if kind == crate::effects::PICK_SAVE_TARGET_KIND {
+            let owner = self
+                .surface
+                .handle(self.surface.selected())
+                .or_else(|| self.surface.legacy_handle())
+                .unwrap_or(null_mut());
+            if let Some(dialog) = self.effects.prepare_pick_save_target(
+                id,
+                owner,
+                user_gesture,
+                handles,
+                &mut body,
+            )? {
+                self.queue_dialog(dialog)?;
+            }
+        } else if kind == crate::clipboard::KIND_WRITE_HTML {
+            let owner = self
+                .surface
+                .handle(self.surface.selected())
+                .or_else(|| self.surface.legacy_handle())
+                .unwrap_or(null_mut());
+            self.effects
+                .write_clipboard_html(id, owner, user_gesture, handles, &mut body)?;
+        } else if kind == crate::effects::CANVAS_EXPORT_PNG_KIND {
+            if user_gesture {
+                self.gesture_effect_ids.insert(id);
+            }
+            self.handle_canvas_export_png(id, handles, &mut body)?;
+        } else if kind == crate::effects::CANVAS_COPY_IMAGE_KIND {
+            self.handle_canvas_copy_image(id, handles, &mut body)?;
+        } else if crate::print::is_print_service_kind(kind) {
+            let owner = self
+                .surface
+                .handle(self.surface.selected())
+                .or_else(|| self.surface.legacy_handle())
+                .unwrap_or(null_mut());
+            let screen_tokens = self
+                .surface
+                .at(self.surface.selected())
+                .map(|s| s.overlays().tokens().clone())
+                .unwrap_or_else(crate::scene::tokens::SceneTokens::default_light);
+            let viewport = (
+                self.effects.media_snapshot().width_dip.max(320.0),
+                self.effects.media_snapshot().height_dip.max(240.0),
+            );
+            if let Some(dialog) = self.effects.prepare_print(
+                id,
+                kind,
+                owner,
+                handles,
+                &mut body,
+                &self.tree,
+                &screen_tokens,
+                viewport,
+            )? {
+                self.queue_dialog(dialog)?;
+            }
+        } else {
+            if user_gesture && matches!(kind, 8 | 11 | 13) {
+                self.gesture_effect_ids.insert(id);
+            }
+            self.effects
+                .start(id, kind, progress_ms, handles, &mut body)?;
+        }
+        if !body.done() {
+            return Err(format!("trailing bytes in service request {kind}"));
+        }
+        Ok(())
+    }
+
     fn handle_canvas_export_png(
         &mut self,
-        id: u32,
+        id: u64,
         handles: &[u64],
         body: &mut Reader<'_>,
     ) -> Result<()> {
@@ -1658,7 +1884,7 @@ impl App {
 
     fn handle_canvas_copy_image(
         &mut self,
-        id: u32,
+        id: u64,
         handles: &[u64],
         body: &mut Reader<'_>,
     ) -> Result<()> {
@@ -1801,6 +2027,27 @@ impl App {
         }
     }
 
+    fn find_scene_host_copy_html(
+        &self,
+        mut key: crate::wire::Key,
+    ) -> Option<(crate::wire::Key, String, String)> {
+        loop {
+            if !self.tree.contains(key) {
+                return None;
+            }
+            let node = self.tree.node(key);
+            if !matches!(&node.kind, crate::wire::Kind::Element(tag) if crate::scene::is_primitive_tag(tag))
+            {
+                return None;
+            }
+            if let Some(html) = node.attr("host-copy-html") {
+                let text = node.attr("host-copy-html-text").unwrap_or("").to_owned();
+                return Some((key, html.to_owned(), text));
+            }
+            key = self.tree.parent(key)?;
+        }
+    }
+
     fn find_scene_host_picker(
         &self,
         mut key: crate::wire::Key,
@@ -1817,6 +2064,7 @@ impl App {
             match node.attr("spec-kind") {
                 Some("file-button") => return Some((key, "file-button")),
                 Some("folder-button") => return Some((key, "folder-button")),
+                Some("save-file-button") => return Some((key, "save-file-button")),
                 _ => {}
             }
             key = self.tree.parent(key)?;
@@ -1895,6 +2143,25 @@ impl App {
             let report = self.copy_canvas_from_button(hwnd, &spec);
             return self.deliver_control_event(copy_key, "host-copy-result", report.into());
         }
+        if let Some((copy_key, html, text)) = self.find_scene_host_copy_html(key) {
+            let owner = self
+                .surface
+                .for_key(&self.tree, copy_key)
+                .unwrap_or_else(|| self.surface.selected());
+            if self.window_blocked(owner)
+                || self
+                    .surface
+                    .at(owner)
+                    .is_some_and(|s| s.spec_disabled(&self.tree, copy_key).unwrap_or(false))
+            {
+                return Ok(());
+            }
+            let Some(hwnd) = self.surface.handle(owner) else {
+                return Ok(());
+            };
+            let report = self.effects.copy_html_from_button(hwnd, &html, &text);
+            return self.deliver_control_event(copy_key, "host-copy-result", report.into());
+        }
         if let Some((copy_key, text)) = self.find_scene_host_copy(key) {
             let owner = self
                 .surface
@@ -1951,6 +2218,28 @@ impl App {
                         multiple,
                         filters,
                     })?;
+                } else if kind == "save-file-button" {
+                    let picker_node = self.tree.node(picker_key);
+                    let suggested_name =
+                        picker_node.attr("suggested-name").unwrap_or("").to_owned();
+                    let filters = picker_node
+                        .attr("filters")
+                        .map(crate::effects::parse_filters)
+                        .unwrap_or_default();
+                    let default_extension = picker_node
+                        .attr("default-extension")
+                        .filter(|ext| !ext.is_empty())
+                        .map(str::to_owned);
+                    if let Some(dialog) = self.effects.prepare_save_file_button(
+                        owner_hwnd,
+                        node,
+                        listener.handler,
+                        suggested_name,
+                        filters,
+                        default_extension,
+                    )? {
+                        self.queue_dialog(dialog)?;
+                    }
                 } else {
                     self.queue_dialog(crate::effects::ModalDialog::Folder {
                         owner: owner_hwnd,
@@ -2198,9 +2487,46 @@ fn full_sync() -> bool {
 /// Whether a view command can add, remove or move nodes or listeners.
 /// Those turns sync at once, so raster bindings, exits and window changes
 /// keep their per-turn order; text and attribute turns may share a sync.
-/// Opcode 11 adds a listener. It changes no child list, but routing and
-/// raster binding read listeners, so a turn with one still syncs at once.
+/// Opcode 11 adds a listener and opcode 38 removes one. They change no child list,
+/// but routing, chrome, and raster binding read listeners, so a turn with one still syncs at once.
 const LISTEN: u8 = 11;
+const UNLISTEN: u8 = 38;
+
+impl App {
+    fn cleanup_unlistened(&mut self, removed: &[crate::wire::RemovedListener]) {
+        for item in removed {
+            let target_handler = item.listener.handler;
+            let match_event = |event: &Event| match event {
+                Event::Turn { node, handler, .. } | Event::Files { node, handler, .. } => {
+                    *handler == target_handler
+                        && (item.route == Some(*node) || item.id == Some(*node))
+                }
+                Event::Answer { .. } => false,
+            };
+            self.pending_events.retain(|q| !match_event(&q.event));
+            self.private.retain(|ev| !match_event(ev));
+            if matches!(
+                item.name.as_str(),
+                "pointer-down" | "pointer-move" | "pointer-up" | "pointer-cancel" | "pointer"
+            ) {
+                self.release_drag_for_unlisten(item.key);
+            }
+            if let Some(surface_id) = self.surface.for_key(&self.tree, item.key)
+                && let Some(surface) = self.surface.at_mut(surface_id)
+            {
+                surface.clear_unlistened_scene_state(item.key, &item.name);
+            }
+            if item.name == "close-request" {
+                let surface_id = self.surface.for_key(&self.tree, item.key);
+                self.close_requests
+                    .retain(|(k, _)| *k != item.key && Some(*k) != surface_id);
+            }
+            if item.name == SYSTEM_FACTS_EVENT {
+                self.delivered_system_facts.remove(&item.key);
+            }
+        }
+    }
+}
 
 fn effect_event(payload: Vec<u8>) -> Event {
     Event::Turn {
@@ -2494,6 +2820,7 @@ fn stop_recording(mode: ExecutionMode, result: &Result<i32>) {
             if crate::observe::on() {
                 crate::observe::emit(Record::Log {
                     at: crate::work::ticks(),
+                    turn_id: 0,
                     level: if scenario {
                         LogLevel::Notice
                     } else {
@@ -2523,6 +2850,7 @@ fn install_panic_hook() {
             if crate::observe::on() {
                 crate::observe::emit(crate::observe::Record::Log {
                     at: crate::work::ticks(),
+                    turn_id: crate::observe::current_turn(),
                     level: crate::observe::LogLevel::Crash,
                     text: format!("host panic: {info}"),
                 });
@@ -4058,12 +4386,14 @@ mod turn_tests {
             pump_state: PumpState::Idle,
             in_flight: None,
             batch: BatchState::default(),
+            answer_turns: AnswerTurns::default(),
             dirty: DirtyGuard::default(),
             driven: true,
             display_settings: DisplaySettings::new(),
             unsynced: false,
             user_gesture_depth: 0,
             gesture_effect_ids: HashSet::new(),
+            waiting_services: HashMap::new(),
             pump_armed: true,
             idle_ticks: 0,
             sentry: None,
@@ -5180,7 +5510,7 @@ mod turn_tests {
         app.surface
             .at_mut(0)
             .unwrap()
-            .reference_guarded(&app.tree, 1, slider_key, false, false)
+            .reference_guarded(&app.tree, 1, slider_key, false, false, false)
             .unwrap();
         assert!(app.surface.at(0).unwrap().has_scene_host());
     }
@@ -5292,12 +5622,14 @@ mod turn_tests {
             pump_state: PumpState::Idle,
             in_flight: None,
             batch: BatchState::default(),
+            answer_turns: AnswerTurns::default(),
             dirty: DirtyGuard::default(),
             driven: true,
             display_settings: DisplaySettings::new(),
             unsynced: false,
             user_gesture_depth: 0,
             gesture_effect_ids: HashSet::new(),
+            waiting_services: HashMap::new(),
             pump_armed: true,
             idle_ticks: 0,
             sentry: None,
@@ -5484,9 +5816,9 @@ mod turn_tests {
         // Opcode 14 cancels both the active ask (42) and the queued ask (43).
         let mut cancel_cmd = vec![0];
         cancel_cmd.push(14);
-        cancel_cmd.extend(42u32.to_le_bytes());
+        cancel_cmd.extend(42u64.to_le_bytes());
         cancel_cmd.push(14);
-        cancel_cmd.extend(43u32.to_le_bytes());
+        cancel_cmd.extend(43u64.to_le_bytes());
         app.apply(&cancel_cmd).unwrap();
         assert!(app.dialogs.is_empty());
 
@@ -5515,9 +5847,55 @@ mod turn_tests {
             .incoming
             .try_recv()
             .expect("uncancelled picker ask should deliver");
-        assert!(matches!(event, Event::Files { handler: 44, .. }));
+        assert!(matches!(event, Event::Answer { id: 44, .. }));
         assert!(crate::effects::file_handle_live(live_tokens[0]));
         crate::effects::discard_test_file_handles(live_tokens);
+    }
+
+    #[test]
+    fn protocol_28_service_wait_send_drop_and_notice_work_with_64bit_ids() {
+        let (mut app, _send) = scripted_app();
+        let big_id: u64 = (1u64 << 33) + 7;
+        let ticket_send: u64 = 101;
+        let ticket_drop: u64 = 102;
+
+        // SERVICE_WAIT (34) queues two timer requests without starting them yet.
+        let mut wait_batch = vec![0];
+        for ticket in [ticket_send, ticket_drop] {
+            wait_batch.push(34);
+            wait_batch.extend(ticket.to_le_bytes());
+            wait_batch.extend(3u16.to_le_bytes()); // Timer kind 3
+            wait_batch.extend(0u32.to_le_bytes()); // progress_ms
+            wait_batch.extend(0u32.to_le_bytes()); // nhandles
+            wait_batch.extend(4u32.to_le_bytes()); // body len
+            wait_batch.extend(60_000u32.to_le_bytes()); // 60s timer
+        }
+        // NOTICE (37) is accepted without error.
+        wait_batch.push(37);
+        crate::wire::put_str(&mut wait_batch, "subscription cap notice");
+        app.apply(&wait_batch).unwrap();
+        assert_eq!(app.waiting_services.len(), 2);
+        assert_eq!(app.effects.pending(), 0);
+
+        // SERVICE_DROP (36) forgets ticket_drop without starting it.
+        let mut drop_batch = vec![0, 36];
+        drop_batch.extend(ticket_drop.to_le_bytes());
+        app.apply(&drop_batch).unwrap();
+        assert_eq!(app.waiting_services.len(), 1);
+        assert_eq!(app.effects.pending(), 0);
+
+        // SERVICE_SEND (35) starts ticket_send under a 64-bit id, and CANCEL (14) stops it.
+        let mut send_batch = vec![0, 35];
+        send_batch.extend(ticket_send.to_le_bytes());
+        send_batch.extend(big_id.to_le_bytes());
+        app.apply(&send_batch).unwrap();
+        assert!(app.waiting_services.is_empty());
+        assert_eq!(app.effects.pending(), 1);
+
+        let mut cancel_batch = vec![0, 14];
+        cancel_batch.extend(big_id.to_le_bytes());
+        app.apply(&cancel_batch).unwrap();
+        assert_eq!(app.effects.pending(), 0);
     }
 
     #[test]
@@ -7090,6 +7468,7 @@ mod turn_tests {
 
     #[test]
     fn single_surface_spec_runner_supports_overlay_dialog_drop_files_and_focus_steps() {
+        let _uia_guard = crate::scene::a11y::lock_live_uia_test();
         use crate::spec::plan::Step;
         use crate::wire_builder::Commands;
 
@@ -7136,12 +7515,14 @@ mod turn_tests {
             pump_state: PumpState::Idle,
             in_flight: None,
             batch: BatchState::default(),
+            answer_turns: AnswerTurns::default(),
             dirty: DirtyGuard::default(),
             driven: true,
             display_settings: DisplaySettings::new(),
             unsynced: false,
             user_gesture_depth: 0,
             gesture_effect_ids: HashSet::new(),
+            waiting_services: HashMap::new(),
             pump_armed: true,
             idle_ticks: 0,
             sentry: None,
@@ -7196,6 +7577,7 @@ mod turn_tests {
                             .borrow_mut()
                             .push((*handler, format!("files:{}", handles.len())));
                     }
+                    Event::Answer { .. } => {}
                 }
                 let mut out = vec![0];
                 out.extend_from_slice(cmds.bytes());
@@ -7820,5 +8202,195 @@ mod turn_tests {
         // 3. Clearing bounds restores default passthrough behavior.
         clear_window_bounds(hwnd);
         assert_eq!(crate::surfaces::get_window_bounds(hwnd), None);
+    }
+
+    #[test]
+    fn unlisten_clears_pending_events_and_host_state() {
+        let (mut app, _send) = scripted_app();
+        let mut cmds = crate::wire_builder::Commands::new();
+        cmds.element(55, 3, 0, "prim-box")
+            .listen(55, 42, "click")
+            .listen(1, 43, "close-request")
+            .listen(55, 44, SYSTEM_FACTS_EVENT);
+        let mut setup = vec![0u8];
+        setup.extend_from_slice(cmds.bytes());
+        app.apply(&setup).unwrap();
+        let key1 = app.tree.key(1).unwrap();
+        let key55 = app.tree.key(55).unwrap();
+
+        app.delivered_system_facts
+            .insert(key55, (44, "facts".into()));
+        app.close_requests.push_back((key1, 0x1234));
+        app.pending_events
+            .push_back(QueuedEvent::plain(Event::Turn {
+                node: 55,
+                handler: 42,
+                payload: vec![1, 2, 3],
+            }));
+        app.pending_events
+            .push_back(QueuedEvent::plain(Event::Turn {
+                node: 55,
+                handler: 99,
+                payload: vec![4],
+            }));
+
+        let mut unlisten = vec![0u8];
+        for (node_id, name) in [
+            (55u32, "click"),
+            (1u32, "close-request"),
+            (55u32, SYSTEM_FACTS_EVENT),
+        ] {
+            unlisten.push(38u8);
+            unlisten.extend_from_slice(&node_id.to_le_bytes());
+            crate::wire::put_str(&mut unlisten, name);
+        }
+        app.apply(&unlisten).unwrap();
+
+        // Stale event for unlistened handler 42 is purged while handler 99 survives.
+        assert_eq!(app.pending_events.len(), 1);
+        match &app.pending_events[0].event {
+            Event::Turn { handler, .. } => assert_eq!(*handler, 99),
+            _ => panic!("expected queued turn for surviving handler"),
+        }
+        assert!(app.close_requests.is_empty());
+        assert!(!app.delivered_system_facts.contains_key(&key55));
+        assert!(!app.tree.node(key55).listens("click"));
+    }
+
+    #[test]
+    fn batched_answer_turns_collect_and_settle_together() {
+        let answers_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let answers_ref = std::sync::Arc::clone(&answers_seen);
+        let (mut app, _send) = async_app(move |event| {
+            if let Event::Answer { .. } = event {
+                answers_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(vec![0u8])
+        });
+
+        for id in 10u64..14 {
+            app.pending_events
+                .push_back(QueuedEvent::plain(Event::Answer {
+                    id,
+                    record: vec![32, 1, 0, 0, 0, 0, 0, 0],
+                    handles: crate::effects::FileHandles::new(Vec::new()),
+                }));
+        }
+        // Only one batch is started on the async engine thread for all 4 consecutive answers.
+        app.step_pump().unwrap();
+        assert_eq!(app.pending_events.len(), 0);
+        assert_eq!(app.pump_state, PumpState::InFlight);
+        assert_eq!(app.in_flight.as_ref().unwrap().answer_batch_len, 4);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while app.pump_state != PumpState::Idle && std::time::Instant::now() < deadline {
+            let _ = app.on_turn_complete();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(app.pump_state, PumpState::Idle);
+        assert_eq!(answers_seen.load(std::sync::atomic::Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn turn_scope_stays_active_across_apply_sync_and_effects() {
+        use crate::observe::config::Pressure;
+        use crate::observe::sqlite::{self, Db};
+        use crate::observe::{Config, Detail, Ending};
+        use crate::wire_builder::Commands;
+
+        let _session = crate::observe::tests::session_lock();
+        if let Err(error) = sqlite::available() {
+            eprintln!("skipping: {error}");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("roc-turn-active-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("capture.db");
+        crate::observe::start(Config {
+            pressure: Pressure::Wait,
+            ..Config::new(path.clone(), Detail::Standard)
+        })
+        .unwrap();
+        crate::observe::name_thread("turn-active-test");
+
+        let (mut app, _send) = scripted_app();
+        // Replace script so a Turn creates a child element (triggering sync) AND
+        // posts opcode 32 (timer effect id=777, kind=3, delay=10ms).
+        app.script = Some(Box::new(|_event| {
+            let mut cmds = Commands::new();
+            cmds.element(777, 3, 0, "prim-box");
+            let mut out = vec![0u8];
+            out.extend_from_slice(cmds.bytes());
+            // Opcode 32: effect_id:u64, kind:u16, progress_ms:u32, handles:u32, body_len:u32, body
+            out.push(32u8);
+            out.extend_from_slice(&777u64.to_le_bytes());
+            out.extend_from_slice(&3u16.to_le_bytes()); // timer
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&4u32.to_le_bytes());
+            out.extend_from_slice(&10u32.to_le_bytes());
+            out
+        }));
+
+        let event = QueuedEvent::plain(Event::Turn {
+            node: 1,
+            handler: 9,
+            payload: Vec::new(),
+        });
+        let completion = app.start_turn(event).unwrap().expect("inline completion");
+        app.finish_turn(completion).unwrap();
+        crate::observe::flush_thread();
+        drop(app);
+        crate::observe::stop(Ending::Normal);
+
+        let db = Db::open(&path, sqlite::OPEN_READONLY).unwrap();
+        let mine = "thread_id = (SELECT id FROM threads WHERE name = 'turn-active-test')";
+        let turn_row = db
+            .query_rows(
+                &format!(
+                    "SELECT id, start_ns, end_ns, apply_ns, effects_started, effects_start_ns \
+                     FROM turns WHERE {mine} ORDER BY id DESC LIMIT 1"
+                ),
+                6,
+            )
+            .unwrap();
+        let turn_id: i64 = turn_row[0][0].as_deref().unwrap().parse().unwrap();
+        let turn_start: i64 = turn_row[0][1].as_deref().unwrap().parse().unwrap();
+        let turn_end: i64 = turn_row[0][2].as_deref().unwrap().parse().unwrap();
+        let apply_ns: i64 = turn_row[0][3].as_deref().unwrap().parse().unwrap();
+        let effects_started: i64 = turn_row[0][4].as_deref().unwrap().parse().unwrap();
+        let effects_start_ns: i64 = turn_row[0][5].as_deref().unwrap().parse().unwrap();
+        assert!(turn_id > 0);
+        assert!(turn_end >= turn_start);
+        assert!(apply_ns >= 0);
+        assert_eq!(effects_started, 1);
+        assert!(effects_start_ns >= turn_start && effects_start_ns <= turn_end);
+
+        let sync_row = db
+            .query_rows(
+                &format!(
+                    "SELECT start_ns, end_ns FROM syncs WHERE {mine} ORDER BY id DESC LIMIT 1"
+                ),
+                2,
+            )
+            .unwrap();
+        let sync_end: i64 = sync_row[0][1].as_deref().unwrap().parse().unwrap();
+        assert!(
+            turn_end >= sync_end,
+            "turn_end ({turn_end}) must cover apply/sync ({sync_end})"
+        );
+
+        let eff_row = db
+            .query_rows(
+                &format!(
+                    "SELECT turn_id FROM effects WHERE {mine} AND effect_id = 777 AND event = 'requested'"
+                ),
+                1,
+            )
+            .unwrap();
+        assert_eq!(eff_row[0][0].as_deref(), Some(turn_id.to_string().as_str()));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

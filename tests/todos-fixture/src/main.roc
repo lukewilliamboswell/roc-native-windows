@@ -1,21 +1,25 @@
 app [grants, main] {
 	pf: platform "../../../platform/main.roc",
-	time: "https://github.com/lukewilliamboswell/roc-time/releases/download/0.6.0/roc-time-EPUCLzWt4R5qArvySKHuGM1HM5Hc5q1X7pQwoQzx93jd.tar.zst",
+	time: "https://github.com/lukewilliamboswell/roc-time/releases/download/0.6.1/roc-time-BXJSgpnY5WHHL3ww6LnqE4M8K3uYU8p9G5bvvn2pdQAb.tar.zst",
 }
 
-import pf.Advanced
+import pf.App
+import pf.Clock
 import pf.Dashboard
-import pf.Engine exposing [Elem, Signal]
+import pf.Effect
 import pf.Forms
 import pf.Grants
 import pf.Notifications
+import pf.Program
+import pf.Signals as Engine exposing [Elem, Signal]
+import pf.SignalsUi as Ui
 import pf.SingleInstance
+import pf.Storage
 import pf.Tray
-import pf.Ui
 import TaskList exposing [Task]
 import TodoStyle
 
-main : Engine.Program(_)
+main : Program.Program(_)
 main = Engine.program_store(
 	{
 		zone_days: 366,
@@ -33,12 +37,12 @@ grants = Grants.use([
 	Grants.single_instance({ app_id: "Roc.Todos" }),
 ])
 
-Clock : { now : I64, zone : Engine.Zone }
+ClockSample : { now : I64, zone : App.Zone }
 
-default_clock : Clock
-default_clock = { now: 0, zone: Engine.utc }
+default_clock : ClockSample
+default_clock = { now: 0, zone: App.utc }
 
-clock_interval : Engine.Milliseconds
+clock_interval : Clock.Milliseconds
 clock_interval = 60_000
 
 NoteEditor : [Closed, Editing({ id : U64, title : Str, draft : Str })]
@@ -107,9 +111,9 @@ format_placement_display = |p| {
 	"${p.x.to_str()},${p.y.to_str()},${p.width.to_str()}x${p.height.to_str()},${mode}"
 }
 
-startup_from_boot : Engine.Boot -> Ui.WindowStartup
+startup_from_boot : App.Boot -> Ui.WindowStartup
 startup_from_boot = |boot|
-	match Engine.boot_storage(boot, "window-placement") {
+	match App.boot_storage(boot, "window-placement") {
 		Ok(raw) => match Ui.decode_window_placement(raw) {
 			Ok(p) => {
 				position: At({ x: p.x, y: p.y }),
@@ -122,7 +126,7 @@ startup_from_boot = |boot|
 	}
 
 store_with_boot = |boot| {
-	boot_url = match Engine.boot_url(boot) {
+	boot_url = match App.boot_url(boot) {
 		Ok(raw) => raw
 		Err(NoUrl) => ""
 	}
@@ -232,7 +236,7 @@ announce_message : Str, Ui.AnnouncementPoliteness, Ui.AnnouncementKind -> Engine
 announce_message = |text, politeness, kind|
 	cells.announce.update(|prev| { seq: prev.seq + 1, text, politeness, kind, activity: "todos" })
 
-view : Engine.Boot -> Elem(Engine.StoreRoot(_))
+view : App.Boot -> Elem(Engine.StoreRoot(_))
 view = |boot| {
 	design = TodoStyle.{}
 	draft = cells.draft.signal()
@@ -555,12 +559,12 @@ view = |boot| {
 			),
 			Engine.watch(
 				cells.saved_placement.signal(),
-				|encoded| if (encoded.is_empty()) [] else [Engine.command(Engine.storage_set(Local, { key: "window-placement", value: encoded }))],
+				|encoded| if (encoded.is_empty()) [] else [Effect.command(Storage.set(Local, { key: "window-placement", value: encoded }))],
 				Engine.ignore({}),
 			),
 			Engine.watch(
 				Engine.const({}),
-				|_| [Engine.interval(clock_interval)],
+				|_| [Clock.interval(clock_interval)],
 				Engine.react_by(
 					{ todos, clock, notified: cells.notified_ids.signal() }.Signal.map(|s| s),
 					|state, _, sample| match sample {
@@ -590,7 +594,7 @@ view = |boot| {
 			),
 			Engine.watch_latest(
 				outside,
-				|samples| samples.map(|_| Engine.environment({})),
+				|samples| samples.map(|_| App.environment({})),
 				Engine.react(
 					|_, outcome| match outcome {
 						Ok(facts) => [cells.clock.set({ now: facts.now_ms, zone: facts.zone })]
@@ -661,7 +665,7 @@ view = |boot| {
 			),
 			Engine.watch(
 				cells.quit_requested.signal(),
-				|quit| if (quit) [Engine.command(Tray.force_quit({}))] else [],
+				|quit| if (quit) [Effect.command(Tray.force_quit({}))] else [],
 				Engine.ignore({}),
 			),
 		],
@@ -912,34 +916,32 @@ todo_row = |item| {
 						},
 				),
 			),
-		]
-			.concat(
-				Advanced.Primitives.drag_source_attrs({
-					key: row_key,
-					channel: "todo-row",
-					axis: VerticalOnly,
-				}),
-			)
-			.concat(
-				Advanced.Primitives.drop_zone_attrs({
-					key: row_key,
-					accepts: ["todo-row"],
-					modes: BeforeAfter,
-					axis: VerticalSplit,
-					on_drop: Engine.handle_by(
-						all_todos,
-						|all, result| match result {
-							Ok(ev) => match (U64.from_str(ev.source_key), U64.from_str(ev.target_key)) {
+			Engine.attr_s("drag-source", row_key),
+			Engine.attr("drag-channel", "todo-row"),
+			Engine.attr("drag-axis", "y"),
+			Engine.attr_s("drop-zone", row_key),
+			Engine.attr("drop-accepts", "todo-row"),
+			Engine.attr("drop-modes", "before,after"),
+			Engine.attr("drop-axis", "y"),
+			Engine.on(
+				"drop",
+				Engine.handle_by(
+					all_todos,
+					|all, payload| match payload.split_on("\u(0000)") {
+						[source_key, target_key, _, place_s] => {
+							placement = if (place_s == "before") Before else if (place_s == "inside") Inside else After
+							match (U64.from_str(source_key), U64.from_str(target_key)) {
 								(Ok(src), Ok(dst)) =>
-									commit_tasks("Reorder task", reorder_in_list(all, src, dst, ev.placement))
+									commit_tasks("Reorder task", reorder_in_list(all, src, dst, placement))
 										.append(announce_message("Reordered task.", Polite, ActionCompleted))
 								_ => []
 							}
-							Err(_) => []
-						},
-					),
-				}),
+						}
+						_ => []
+					},
+				),
 			),
+		],
 		[row_panel],
 	)
 }
@@ -1086,4 +1088,4 @@ expect {
 	reorder_in_list([t1, t2], 2, 1, Before).map(|t| t.id) == [2, 1]
 		and move_task_step([t1, t2], 2, MoveUp).map(|t| t.id) == [2, 1]
 }
-expect Engine.mounts(main) > 0
+expect Program.mounts(main) > 0

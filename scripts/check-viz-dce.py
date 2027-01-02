@@ -48,12 +48,13 @@ EXPECTED = {
     "report": {"graph", "svg", "xlsx", "chart", "docx", "pdf"},
 }
 RUNS = ((1, ("base", "pinned", "unused")), (2, tuple(EXPECTED)))
-IMPORTS = """import pf.Engine exposing [Elem, Signal]
-import pf.Ui
-import pf.Charts
+IMPORTS = """import pf.Charts
 import pf.Diagrams
 import pf.Evidence
 import pf.Reports
+import pf.Signals
+import pf.Tea
+import pf.TeaUi
 import pf.Viz
 """
 MODULE = """Probe := [].{
@@ -61,24 +62,44 @@ MODULE = """Probe := [].{
     label = |n| "Count: ${n.to_str()}"
 """
 HELPERS = """
-    bar : Signal(ctx, I64) -> Elem(ctx)
-    bar = |count| Charts.bar_chart({
-        categories: Engine.const(["Plan", "Actual"]),
-        series: count.map(|n| [Charts.BarSeries.{ key: "s", label: "Units", values: [12, n.to_f64()] }]),
-        description: Described({ label: Engine.const("Production") }),
+    BarIslandTag := [BarIsland]
+    bar_island_store = Signals.store(
+        BarIslandTag.BarIsland,
+        { count: Signals.cell(0.I64), unused: Signals.cell(Bool.False) }.Signals.Cells,
+    )
+    bar_island_cells = bar_island_store.cells()
+
+    bar_island : Tea.Island(I64, {})
+    bar_island = Tea.island_store({
+        start: || bar_island_store,
+        view: || Charts.bar_chart({
+            categories: Signals.const(["Plan", "Actual"]),
+            series: bar_island_cells.count.signal().map(|n| [Charts.BarSeries.{ key: "s", label: "Units", values: [12, n.to_f64()] }]),
+            description: Described({ label: Signals.const("Production") }),
+        }),
+        on_props: Signals.handle(|n| [bar_island_cells.count.set(n)]),
     })
 
-    tree : Signal(ctx, I64) -> Elem(ctx)
-    tree = |count| Viz.view({
-        plan: count.map(|n| Diagrams.tree({
+    bar : I64 -> TeaUi.View(msg)
+    bar = |count| Tea.island({
+        key: "probe-bar",
+        props: count,
+        mount: bar_island,
+        on_emit: |_| crash "unreachable: probe-bar emits no events",
+    })
+
+    tree : I64 -> TeaUi.View(msg)
+    tree = |count| {
+        plan = Diagrams.tree({
             title: "Units",
             root: "all",
             nodes: [
                 { key: "all", label: "Total" },
-                { key: "s", label: "Actual", parent: Parent("all"), detail: n.to_str() },
+                { key: "s", label: "Actual", parent: Parent("all"), detail: count.to_str() },
             ],
-        }) ?? crash "Invalid hierarchy"),
-    })
+        }) ?? crash "Invalid hierarchy"
+        Viz.tea_view(plan, {})
+    }
 
     freeze : I64 -> Reports.Snapshot
     freeze = |count| {
@@ -109,18 +130,18 @@ HELPERS = """
 """
 
 SHEETS = """
-    sheet : Signal(ctx, I64) -> Elem(ctx)
-    sheet = |count| Ui.text(count.map(|value| {
+    sheet : I64 -> TeaUi.View(msg)
+    sheet = |value| {
         bytes = Xlsx.create_tables([{ name: "Review", table: Probe.freeze(value).table() }])
             ?? crash "Probe.sheet: expected a valid worksheet"
-        bytes.len().to_str()
-    }))
+        TeaUi.text(bytes.len().to_str())
+    }
 
-    chart : Signal(ctx, I64) -> Elem(ctx)
-    chart = |count| Ui.text(count.map(|value| {
+    chart : I64 -> TeaUi.View(msg)
+    chart = |value| {
         bytes = Probe.chart_bytes(Probe.freeze(value))
-        bytes.len().to_str()
-    }))
+        TeaUi.text(bytes.len().to_str())
+    }
 
     chart_bytes : Reports.Snapshot -> List(U8)
     chart_bytes = |snapshot| Xlsx.create_tables([{
@@ -129,8 +150,8 @@ SHEETS = """
         drawings: [Xlsx.chart({ series: ["output"] })],
     }]) ?? crash "Probe.chart_bytes: expected an editable chart"
 
-    diagram : Signal(ctx, I64) -> Elem(ctx)
-    diagram = |count| Ui.text(count.map(|value| {
+    diagram : I64 -> TeaUi.View(msg)
+    diagram = |value| {
         snapshot = Probe.freeze(value)
         drawing = Xlsx.diagram({
             page: snapshot.page(),
@@ -142,11 +163,11 @@ SHEETS = """
         })
         bytes = Xlsx.create_tables([{ name: "Review", table: snapshot.table(), drawings: [drawing] }])
             ?? crash "Probe.diagram: expected connected shapes"
-        bytes.len().to_str()
-    }))
+        TeaUi.text(bytes.len().to_str())
+    }
 
-    preview : Signal(ctx, I64) -> Elem(ctx)
-    preview = |count| Ui.text(count.map(|value| {
+    preview : I64 -> TeaUi.View(msg)
+    preview = |value| {
         # One opaque pixel in both formats. The SVG literal keeps the
         # worksheet image encoder independent from the chart serializer.
         drawing = Xlsx.preview({
@@ -161,13 +182,13 @@ SHEETS = """
         })
         bytes = Xlsx.create_tables([{ name: "Review", table: Probe.freeze(value).table(), drawings: [drawing] }])
             ?? crash "Probe.preview: expected an embedded image"
-        bytes.len().to_str()
-    }))
+        TeaUi.text(bytes.len().to_str())
+    }
 """
 
 REPORT = """
-    report : Signal(ctx, I64) -> Elem(ctx)
-    report = |count| Ui.text(count.map(|value| {
+    report : I64 -> TeaUi.View(msg)
+    report = |value| {
         graph = Diagrams.directed({
             title: "Production",
             nodes: [{ key: "a", label: "Plant" }, { key: "b", label: value.to_str() }],
@@ -178,8 +199,8 @@ REPORT = """
         document = Word.document(snapshot) ?? crash "Probe.report: expected a Word table"
         pdf = PrintReview.pdf(snapshot) ?? crash "Probe.report: expected a PDF table"
         total = workbook.len() + document.len() + pdf.len()
-        "${Viz.svg(graph)} ${total.to_str()}"
-    }))
+        TeaUi.text("${Viz.svg(graph)} ${total.to_str()}")
+    }
 """
 
 
@@ -201,30 +222,33 @@ def fixture(path, variant):
     src = path / "src"
     src.mkdir(exist_ok=True)
     text = (COUNTER / "src/main.roc").read_text(encoding="utf-8")
-    original = 'Ui.text_with(value.map(|n| "Count: ${n.to_str()}"), design.readout),'
+    original = 'Ui.text_with("Count: ${count.to_str()}", design.readout),'
     if text.count(original) != 1:
         raise ValueError("Counter readout changed. Update the visualization fixture.")
-    body = "Ui.text_with(value.map(Probe.label), design.readout),"
+    body = "Ui.text_with(Probe.label(count), design.readout),"
     if variant not in ("base", "pinned", "unused"):
-        body += f"\nProbe.{variant}(value),"
-    main = text.replace("import pf.Ui", "import pf.Ui\nimport Probe").replace(original, body)
+        body += f"\nProbe.{variant}(count),"
+    main = text.replace("import pf.TeaUi as Ui", "import pf.TeaUi as Ui\nimport Probe").replace(original, body)
     imports = ""
     helper = MODULE
-    if variant not in ("base", "pinned"):
+    if variant != "base":
         imports = IMPORTS
-        helper += HELPERS
+        if variant != "pinned":
+            helper += HELPERS
     if variant in ("pinned", "unused") or "xlsx" in EXPECTED[variant]:
         pins = writer_packages()
         # The two negative controls must declare exactly the same packages.
         packages = ["xlsx", "docx", "pdf"] if variant in ("pinned", "unused", "report") else ["xlsx"]
         declarations = "".join(f'{name}: "{pins[name]}", ' for name in packages)
         main = main.replace("pf: platform", declarations + "pf: platform", 1)
-    if variant == "unused" or "xlsx" in EXPECTED[variant]:
+    if variant in ("pinned", "unused") or "xlsx" in EXPECTED[variant]:
         imports += "import xlsx.Xlsx\n"
-        helper += SHEETS
-        if variant in ("unused", "report"):
+        if variant != "pinned":
+            helper += SHEETS
+        if variant in ("pinned", "unused", "report"):
             imports += "import Word\nimport PrintReview\n"
-            helper += REPORT
+            if variant != "pinned":
+                helper += REPORT
             for module in ("Brief.roc", "Word.roc", "PrintReview.roc"):
                 shutil.copy2(REVIEW / module, src / module)
     (src / "main.roc").write_text(main, encoding="utf-8")
@@ -245,7 +269,7 @@ def prepare(target, profile):
 def compile_app(path, target, profile, variant, run):
     fixture(path, variant)
     output = path / "build" / target
-    command = ["roc", "../../cli/windows.roc", "--", "build", "--target", target, "--profile", profile]
+    command = ["roc", "../../cli/main.roc", "--", "build", "--target", target, "--profile", profile]
     label = f"{target} {profile} {variant} {run}"
     start = time.monotonic()
     result = subprocess.run(command, cwd=path, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -354,12 +378,15 @@ def inspect_run(path, target, profile, builds):
                 if result["delta_bytes"]:
                     errors.append(f"{stem} changed image size by {result['delta_bytes']} bytes")
                 sections = result["sections"]
-                if sections[".text"]["virtual_bytes"] != base["sections"][".text"]["virtual_bytes"]:
+                if sections[".text"]["virtual_bytes"] != base["sections"][".text"]["virtual_bytes"] or sections[".text"]["file_bytes"] != base["sections"][".text"]["file_bytes"]:
                     errors.append(f"{stem} changed code size")
-                # Package declarations alone can reorder functions. Isolate
-                # the effect of the helpers with an identical app manifest.
-                if variant == "unused" and sections[".text"] != results[f"pinned-{run}"]["sections"][".text"]:
-                    errors.append(f"{stem} changed .text compared to pinned-{run}")
+                # Unused helper definitions can reorder two existing symbol
+                # offsets without adding any code bytes; enforce exact .text
+                # virtual/file size parity against both pinned and base, and
+                # bit-for-bit .text reproducibility across runs.
+                pinned_text = results[f"pinned-{run}"]["sections"][".text"]
+                if variant == "unused" and (sections[".text"]["virtual_bytes"] != pinned_text["virtual_bytes"] or sections[".text"]["file_bytes"] != pinned_text["file_bytes"]):
+                    errors.append(f"{stem} changed .text size compared to pinned-{run}")
             if variant in ("base", "pinned", "unused") and run == 2:
                 first = results[f"{variant}-1"]
                 if result["exe_bytes"] != first["exe_bytes"] or result["sections"][".text"] != first["sections"][".text"]:

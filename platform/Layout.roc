@@ -1,16 +1,12 @@
-import engine.Layout as SharedLayout
+import engine.Layout as Upstream
 
-## The Windows platform's Layout API forwards to the shared engine package.
+## Shared geometry types bridged from `roc-signals`.
+##
+## **When to use:** You inspect element measurements from `Signals.on_size` or
+## `TeaUi.on_size`.
+## **Where to start:** Read `width` and `height` from `Layout.Size`.
 Layout := [].{
 
-	## Rounded offsets from the scroller's start edges, clamped at zero.
-	Scroll : SharedLayout.Scroll
-
-	## The observed content box in rounded device-independent pixels (DIPs).
-	Size : SharedLayout.Size
-
-	## Intersection with the viewport (or the ahead observation's margins).
-	## The ratio is in thousandths, from zero through one thousand.
-	Seen : SharedLayout.Seen
-
+	## The observed content box in rounded pixels.
+	Size : Upstream.Size
 }

@@ -99,12 +99,27 @@ impl ReaperSignal for Wake {
     }
 }
 
+struct HandleTransitions;
+
+impl host_handles::TransitionObserver for HandleTransitions {
+    fn snapshot(&self, model: &str, instance: &str, args: String) {
+        crate::observe::emit_transition_snapshot(model, instance, args);
+    }
+
+    fn step(&self, model: &str, instance: &str, action: &str, args: String) {
+        crate::observe::emit_transition_step(model, instance, action, args);
+    }
+}
+
+static HANDLE_TRANSITIONS: HandleTransitions = HandleTransitions;
+
 struct Shell {
     heap: Arc<Heap>,
     memory: Arc<Reservation>,
 }
 
 static SHELL: LazyLock<Shell> = LazyLock::new(|| {
+    host_handles::set_transition_observer(&HANDLE_TRANSITIONS);
     let memory = Arc::new(Reservation::reserve());
     let heap = Arc::new(Heap::new(Arc::new(Wake)));
     BASE.store(memory.base, Ordering::Release);

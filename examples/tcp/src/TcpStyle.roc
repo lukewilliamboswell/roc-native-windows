@@ -1,4 +1,4 @@
-import pf.Ui
+import pf.SignalsUi as Ui
 
 ## "Wire": Fluent's neutral greys with the user's Windows accent, in light
 ## or dark mode as Windows is. The connection, the requests sent on it and
@@ -22,22 +22,22 @@ TcpStyle := {
 			},
 		}),
 	},
-	page : Ui.StackProps ?? { padding: 20, spacing: 14, align: Stretch },
+	page : Ui.StackProps ?? { padding: 16, spacing: 10, align: Stretch },
 	header : Ui.StackProps ?? { spacing: 4, align: Stretch },
 	title : Ui.TextProps ?? { style: Title },
 	subtitle : Ui.TextProps ?? { tone: SecondaryText },
-	cards : Ui.StackProps ?? { spacing: 12, align: Stretch },
-	card : Ui.PanelProps ?? { surface: Elevated, border: Subtle, width: Fill, padding: 16, radius: 8 },
-	card_body : Ui.StackProps ?? { spacing: 10, align: Stretch },
+	cards : Ui.StackProps ?? { spacing: 10, align: Stretch },
+	card : Ui.PanelProps ?? { surface: Elevated, border: Subtle, width: Fill, padding: 12, radius: 8 },
+	card_body : Ui.StackProps ?? { spacing: 8, align: Stretch },
 	card_header : Ui.StackProps ?? { spacing: 8, align: Center, justify: SpaceBetween },
 	card_title : Ui.TextProps ?? { style: Subtitle },
 	explanation : Ui.TextProps ?? { tone: SecondaryText },
 	endpoint : Ui.TextProps ?? { style: Monospace, tone: AccentText, width: Fill },
-	form : Ui.StackProps ?? { spacing: 12, stack_below: 480, align: Center },
+	form : Ui.StackProps ?? { spacing: 12, stack_below: 480, align: Start },
 	actions : Ui.StackProps ?? { spacing: 8, stack_below: 360, align: Center },
 	status : Ui.TextProps ?? { style: BodyStrong },
-	well : Ui.PanelProps ?? { surface: Inset, border: Subtle, width: Fill, padding: 10, radius: 6 },
-	output : Ui.ScrollViewProps ?? { height: Fixed(180), width: Fill },
+	well : Ui.PanelProps ?? { surface: Inset, border: Subtle, width: Fill, padding: 8, radius: 6 },
+	output : Ui.ScrollViewProps ?? { height: Fixed(116), width: Fill },
 	output_lines : Ui.StackProps ?? { spacing: 2 },
 	output_line : Ui.TextProps ?? { style: Monospace, overflow: EllipsizeEnd, width: Fill },
 }

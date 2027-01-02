@@ -1,14 +1,16 @@
 app [grants, main] { pf: platform "../../../../platform/main.roc" }
 
-import pf.Engine exposing [Elem]
+import pf.FluentDataGrid
 import pf.Grants
-import pf.Ui
+import pf.Program
+import pf.Signals as Engine exposing [Elem]
+import pf.SignalsUi as Ui
 
 ## Minimal UI Automation fixture mounting a pure-Roc virtualized four-column data grid
 ## with 100,000 logical rows so bounded tree exposure, `IItemContainerProvider`,
 ## `IVirtualizedItemProvider::Realize()`, and `IScrollProvider` can be verified
 ## with zero grants.
-main : Engine.Program(_)
+main : Program.Program(_)
 main = Engine.program_store({}, |_| store, |_| view())
 
 grants = Grants.none
@@ -45,7 +47,7 @@ store = Engine.store(
 	VirtualGridFixture,
 	{
 		rows: Engine.table(row_table(row_count)),
-		grid: Engine.cell(Ui.GridController.init({ target: "virtual-grid" })),
+		grid: Engine.cell(FluentDataGrid.GridController.init({ target: "virtual-grid" })),
 	}.Engine.Cells,
 )
 
@@ -74,7 +76,7 @@ row_value : U64 -> Str
 row_value = |index| ((index * 7 + 13) % 1000).to_str()
 
 ## O(1) off-screen UIA `FindItemByProperty` lookup matching `"Row <N>"` or `"VG-<N>"`.
-find_virtual_row : {}, Str, Str -> Try(Ui.FindRowMatch, [NotFound])
+find_virtual_row : {}, Str, Str -> Try(FluentDataGrid.FindRowMatch, [NotFound])
 find_virtual_row = |_, _, needle| {
 	parsed =
 		if needle.starts_with("Row ") {
@@ -100,7 +102,7 @@ view = || Ui.window(
 	Ui.vstack(
 		{ padding: Uniform(16), spacing: 8 },
 		[
-			Ui.data_grid({
+			FluentDataGrid.signals_view({
 				id: "virtual",
 				label: "Virtual grid",
 				controller: cells.grid,

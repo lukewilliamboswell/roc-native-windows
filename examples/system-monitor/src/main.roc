@@ -2,13 +2,16 @@ app [grants, main] { logic: "../logic/main.roc", pf: platform "../../../platform
 
 import logic.Monitor
 import pf.Charts
-import pf.Engine exposing [Elem, Signal]
+import pf.Clock
+import pf.FluentDataGrid
 import pf.Format
 import pf.Grants
+import pf.Program
+import pf.Signals as Engine exposing [Elem, Signal]
+import pf.SignalsUi as Ui
 import pf.Telemetry
-import pf.Ui
 
-main : Engine.Program(_)
+main : Program.Program(_)
 main = Engine.program_store({}, |_| store, |_| view())
 
 grants = Grants.use([Grants.telemetry])
@@ -41,7 +44,7 @@ store = Engine.store(
 		process_status: Engine.cell(""),
 		visibility: Engine.cell(Charts.Core.SeriesVisibility.all_visible),
 		controller: Engine.cell(
-			Ui.GridController.init({
+			FluentDataGrid.GridController.init({
 				target: "process-grid",
 				sort: [{ column: "cpu", direction: Desc }],
 			}),
@@ -51,7 +54,7 @@ store = Engine.store(
 
 cells = store.cells()
 
-interval_ms : Str -> Engine.Milliseconds
+interval_ms : Str -> Clock.Milliseconds
 interval_ms = |key| match key {
 	"fast" => 250
 	"normal" => 1_000
@@ -113,6 +116,7 @@ view = || {
 			title: Engine.const(Title("System Monitor")),
 			appearance: Engine.const({ scheme: FollowSystem, accent: SystemAccent, backdrop: Mica }),
 			startup: { size: Size({ width: 1120, height: 860 }) },
+			min_size: Engine.const(Constrained({ width: Dip(720), height: Dip(540) })),
 		},
 		Ui.vstack(
 			{ spacing: 12, padding: 16, align: Stretch },
@@ -122,50 +126,61 @@ view = || {
 				Ui.hstack(
 					{ spacing: 12, align: Center, stack_below: 680 },
 					[
-						Ui.text_with("System Monitor", { style: Title }),
-						Ui.badge(mode.map(|s| if (s == Live) "Live" else "Paused"), { tone: mode.map(|s| if (s == Live) Positive else Warning) }),
-						Ui.spacer(),
-						Ui.combo_box(
-							{
-								label: "Sampling interval",
-								selected: interval.map(|key| Selected(key)),
-								width: Fixed(128),
-								enabled: mode.map(|s| s == Live),
-								on_select: Engine.handle(
-									|choice| match choice {
-										Selected(key) => [cells.interval.set(key)]
-										NoSelection => []
-									},
-								),
-							},
-							Ui.options([
-								{ key: "fast", label: "250 ms" },
-								{ key: "normal", label: "1 s" },
-								{ key: "slow", label: "2 s" },
-							]),
+						Ui.hstack(
+							{ spacing: 12, align: Center },
+							[
+								Ui.text_with("System Monitor", { style: Title }),
+								Ui.badge(mode.map(|s| if (s == Live) "Live" else "Paused"), { tone: mode.map(|s| if (s == Live) Positive else Warning) }),
+							],
 						),
-						Ui.button(
-							"Sample once",
-							{
-								enabled: mode.map(|s| s != Live),
-								on_press: Engine.handle(
-									|_| [
-										cells.mode.update(
-											|s| match s {
-												Paused(n) => Paused(n + 1)
-												Live => Live
+						Ui.spacer(),
+						Ui.hstack(
+							{ spacing: 8, align: Center },
+							[
+								Ui.combo_box(
+									{
+										label: "Sampling interval",
+										label_visibility: AccessibleOnly,
+										selected: interval.map(|key| Selected(key)),
+										width: Fixed(128),
+										enabled: mode.map(|s| s == Live),
+										on_select: Engine.handle(
+											|choice| match choice {
+												Selected(key) => [cells.interval.set(key)]
+												NoSelection => []
 											},
 										),
-									],
+									},
+									Ui.options([
+										{ key: "fast", label: "250 ms" },
+										{ key: "normal", label: "1 s" },
+										{ key: "slow", label: "2 s" },
+									]),
 								),
-							},
-						),
-						Ui.button(
-							mode.map(|s| if (s == Live) "Pause" else "Resume"),
-							{
-								emphasis: Accent,
-								on_press: Engine.handle(|_| [cells.mode.update(|s| if (s == Live) Paused(0) else Live)]),
-							},
+								Ui.button(
+									"Sample once",
+									{
+										enabled: mode.map(|s| s != Live),
+										on_press: Engine.handle(
+											|_| [
+												cells.mode.update(
+													|s| match s {
+														Paused(n) => Paused(n + 1)
+														Live => Live
+													},
+												),
+											],
+										),
+									},
+								),
+								Ui.button(
+									mode.map(|s| if (s == Live) "Pause" else "Resume"),
+									{
+										emphasis: Accent,
+										on_press: Engine.handle(|_| [cells.mode.update(|s| if (s == Live) Paused(0) else Live)]),
+									},
+								),
+							],
 						),
 					],
 				),
@@ -223,7 +238,7 @@ series = |samples, { label, token, value }| {
 	token,
 	key: label,
 	label,
-	points: samples.map_with_index(|sample, index| { x: index.to_f64() + 1.0, y: value(sample) }),
+	points: samples.map_with_index(|sample, index| { x: index.to_f64(), y: value(sample) }),
 }
 
 performance : Signal(Engine.StoreRoot(_), History) -> Elem(Engine.StoreRoot(_))
@@ -243,7 +258,7 @@ performance = |history| {
 	Ui.scroll_view(
 		{},
 		Ui.vstack(
-			{ spacing: 12, align: Stretch },
+			{ spacing: 12, align: Stretch, padding: Edges({ top: 0, right: 12, bottom: 0, left: 0 }) },
 			[
 				Ui.grid(
 					{ columns: AutoFill({ min_width: 410 }) },
@@ -368,7 +383,7 @@ process_grid = || {
 		{ spacing: 10, align: Stretch },
 		[
 			Ui.hstack(
-				{ spacing: 12, align: Center },
+				{ spacing: 12, align: End },
 				[
 					Ui.flex(
 						1,
@@ -381,11 +396,16 @@ process_grid = || {
 							},
 						),
 					),
-					Ui.text({ count: cells.count.signal(), status: cells.process_status.signal() }.Signal.map(|info|
-						if (info.status.is_empty()) "${info.count.to_str()} processes sampled" else info.status)),
+					Ui.hstack(
+						{ padding: Edges({ top: 0, right: 0, bottom: 6, left: 0 }) },
+						[
+							Ui.text({ count: cells.count.signal(), status: cells.process_status.signal() }.Signal.map(|info|
+								if (info.status.is_empty()) "${info.count.to_str()} processes sampled" else info.status)),
+						],
+					),
 				],
 			),
-			Ui.data_grid({
+			FluentDataGrid.data_grid({
 				id: "processes",
 				label: "Running processes",
 				controller: cells.controller,

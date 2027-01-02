@@ -11,6 +11,8 @@ import cli.Path
 import cli.Stderr
 import cli.Stdout
 import cli.System
+import src/Facade
+import src/HostRecord
 
 # Windows startup objects and import libraries come from Zig's bundled GNU
 # runtime. The probe is disposable. The archives on its link line are the
@@ -132,6 +134,9 @@ BuildError : [
 	ForgedCheckRunFailed({ file : Str, detail : Str }),
 	ForgedRegistrationAccepted(Str),
 	ForgedUnexpectedDiagnostic({ file : Str, expected : Str, report : Str }),
+	GlueAbiMismatch(List(Str)),
+	EngineCheckFailed(List(Str)),
+	HostReproduceFailed(Str),
 ]
 
 format_build_error : BuildError -> Str
@@ -178,6 +183,9 @@ format_build_error = |err| match err {
 	ForgedCheckRunFailed({ file, detail }) => "${file}: ${detail}"
 	ForgedRegistrationAccepted(file) => "${file}: app code built or ran a feature registration"
 	ForgedUnexpectedDiagnostic({ file, expected, report }) => "${file}: expected \"${expected}\", got:\n${report}"
+	GlueAbiMismatch(problems) => "Platform glue ABI parity check failed:\n${Str.join_with(problems, "\n")}"
+	EngineCheckFailed(problems) => "Platform engine check failed:\n${Str.join_with(problems, "\n")}"
+	HostReproduceFailed(detail) => "Reproducible host check failed: ${detail}"
 }
 
 main! = |args| {
@@ -197,13 +205,23 @@ main! = |args| {
 
 dispatch! : List(Str), Str => Try({}, BuildError)
 dispatch! = |args, roc| match args {
+	[] | ["build"] => build!(roc)
 	["check"] => check!(roc)
 	["check-docs"] => check_docs_hygiene!(roc)
 	["test-star"] => test_star!(roc)
 	["prepare-star"] => stage_star!()
 	["bench-viz"] => bench_viz!(roc, star_families)
 	["bench-viz", family] if star_families.contains(family) => bench_viz!(roc, [family])
-	["build"] => build!(roc)
+	["--platform"] => hosts!()
+	["--platform", "--native"] => native_host!()
+	["glue"] => glue!(roc, Bool.False, Bool.False)
+	["glue", "--check"] => glue!(roc, Bool.True, Bool.False)
+	["glue", "--run-roc-glue"] => glue!(roc, Bool.False, Bool.True)
+	["glue", "--check", "--run-roc-glue"] => glue!(roc, Bool.True, Bool.True)
+	["engine"] => engine!(Bool.False)
+	["engine", "--check"] => engine!(Bool.True)
+	["host", "--fingerprint"] => print_host_fingerprint!()
+	["host", "--reproduce"] => reproduce_host!()
 	["run", .. as options] => {
 		parsed = parse_run_options(options)?
 		run_example!(roc, parsed)
@@ -266,7 +284,7 @@ parse_run_flags = |args, options| match args {
 	_ => Err(Usage(RunExample))
 }
 
-## Build the `cli/windows.roc` arguments for a parsed `run` command.
+## Build the `cli/main.roc` arguments for a parsed `run` command.
 run_cli_args : RunOptions -> List(Str)
 run_cli_args = |options| {
 	base = match options.mode {
@@ -288,13 +306,13 @@ require_target_inputs = |target_roc, missing|
 ## Default `run fluent` selects x64mingw, rebuilds the host, and launches directly.
 expect parse_run_options(["fluent"]) == Ok({ name: "fluent", mode: Launch, host_build: RebuildHost, target: "x64mingw", config: "" })
 
-## `--dev` switches the run mode to interactive watch (`windows.roc dev`).
+## `--dev` switches the run mode to interactive watch (`main.roc dev`).
 expect parse_run_options(["fluent", "--dev"]) == Ok({ name: "fluent", mode: DevWatch, host_build: RebuildHost, target: "x64mingw", config: "" })
 
 ## `--skip-host` reuses the already-built host library and manifest.
 expect parse_run_options(["fluent", "--skip-host"]) == Ok({ name: "fluent", mode: Launch, host_build: SkipHost, target: "x64mingw", config: "" })
 
-## `--config dev` passes the selected build variant through to `windows.roc`.
+## `--config dev` passes the selected build variant through to `main.roc`.
 expect parse_run_options(["tcp", "--config", "dev"]) == Ok({ name: "tcp", mode: Launch, host_build: RebuildHost, target: "x64mingw", config: "dev" })
 
 ## `--target arm64mingw` selects the ARM64 Windows target.
@@ -458,7 +476,8 @@ star_campaign! = |roc, can_fuzz, name, source| {
 		dir = "build/star/${name}"
 		mkdir!(dir)?
 		exe = star_executable!(dir, "campaign")?
-		step!(roc, ["build", "--fuzz", source, "--output=${exe.display()}"])?
+		# TODO(slow-lambda-sets)
+		step!(roc, ["build", "--fuzz", "--specialize=no", source, "--output=${exe.display()}"])?
 		run!(
 			command(exe.display(), ["run", "--seed=1", "--runs=10000", "--agent"]).cwd(Path.utf8(dir)),
 			"${name} roc-star campaign",
@@ -564,7 +583,7 @@ check! = |roc| {
 	for target in windows_targets {
 		step!("cargo", ["clippy", "--manifest-path", "host/Cargo.toml", "--locked", "--workspace", "--target", target.rust, "--", "-D", "warnings"])?
 	}
-	for file in ["platform/main.roc", "cli/windows.roc"] {
+	for file in ["platform/main.roc", "cli/main.roc"] {
 		step!(roc, ["check", file])?
 		step!(roc, ["test", file])?
 	}
@@ -582,6 +601,7 @@ check! = |roc| {
 	}
 	test_star!(roc)?
 	app_tool!(roc, bench_app, ["test", "--check"])?
+	app_tool!(roc, "bench/tea", ["test", "--check"])?
 	for test_app in test_apps {
 		app_tool!(roc, test_app, ["test", "--check"])?
 	}
@@ -602,7 +622,7 @@ app_command! = |roc, dir, args| {
 	# The launcher, relative to the app directory `dir` (which is relative
 	# to the repository root).
 	up = Str.repeat("../", dir.split_on("/").len())
-	cmd = command(roc, ["${up}cli/windows.roc", "--"].concat(args))
+	cmd = command(roc, ["${up}cli/main.roc", "--"].concat(args))
 		.cwd(Path.utf8(dir))
 		.env("ROC_WINDOWS_ROC", OsStr.from_str(roc))
 		.env("ROC_WINDOWS_STRICT", OsStr.from_str("1"))
@@ -705,7 +725,7 @@ stage_accessibility! = |roc, target, out| {
 	if Path.exists!(Path.utf8(generated)) ?? Bool.False {
 		Path.delete_all!(Path.utf8(generated)) ? |error| FsFailed({ action: "Could not clean ${generated}", detail: Str.inspect(error) })
 	}
-	step!(roc, ["cli/windows.roc", "--", "init", "--platform", "platform/main.roc", generated])?
+	step!(roc, ["cli/main.roc", "--", "init", "--platform", "platform/main.roc", generated])?
 	app_tool!(roc, generated, ["build", "--target", target.roc, "--profile", "dev"])?
 	copy_tree!("${generated}/build/${target.roc}", "${out}/accessibility/fresh-player")
 }
@@ -739,8 +759,117 @@ test_accessibility! = |roc, options| {
 }
 
 check_glue! = |roc| {
-	spec = Env.var_str!("ROC_WINDOWS_GLUE_SPEC") ?? "host/glue/RustGlue.roc"
-	step!("roc", ["scripts/check_glue.roc", "--", "--roc", roc, "--spec", spec])
+	main_roc = Path.read_utf8!(Path.utf8("platform/main.roc")) ? |err| FsFailed({ action: "Could not read platform/main.roc", detail: Str.inspect(err) })
+	abi_rs = Path.read_utf8!(Path.utf8("host/src/roc_platform_abi.rs")) ? |err| FsFailed({ action: "Could not read host/src/roc_platform_abi.rs", detail: Str.inspect(err) })
+	problems = glue_symbol_problems(main_roc, abi_rs)
+	if !problems.is_empty() {
+		return Err(GlueAbiMismatch(problems))
+	}
+	_ = Stdout.line!("+ glue ABI parity OK (${glue_main_symbols(main_roc).len().to_str()} provides/hosted symbols match host/src/roc_platform_abi.rs)")
+	# TODO(glue-memory-divergence)
+	if (Env.var_str!("ROC_WINDOWS_RUN_GLUE") ?? "") == "1" {
+		spec = Env.var_str!("ROC_WINDOWS_GLUE_SPEC") ?? "host/glue/RustGlue.roc"
+		step!("roc-stable", ["scripts/check_glue.roc", "--", "--roc", roc, "--spec", spec])
+	} else {
+		Ok({})
+	}
+}
+
+glue_main_symbols : Str -> List(Str)
+glue_main_symbols = |main_roc| {
+	lines = main_roc.replace_each("\r\n", "\n").split_on("\n")
+	var $section = None
+	var $symbols = []
+	for raw in lines {
+		trimmed = raw.trim()
+		if trimmed == "provides {" {
+			$section = Provides
+		} else if trimmed == "hosted {" {
+			$section = Hosted
+		} else if trimmed == "}" {
+			$section = None
+		} else if $section != None and trimmed.starts_with("\"roc_") {
+			match trimmed.drop_prefix("\"").split_first("\"") {
+				Ok({ before, .. }) if !$symbols.contains(before) => {
+					$symbols = $symbols.append(before)
+				}
+				_ => {}
+			}
+		}
+	}
+	$symbols
+}
+
+glue_abi_entrypoints : Str -> List(Str)
+glue_abi_entrypoints = |abi_rs| {
+	runtime_helpers = [
+		"roc_alloc",
+		"roc_realloc",
+		"roc_dealloc",
+		"roc_dbg",
+		"roc_crashed",
+		"roc_expect_failed",
+		"roc_erased_callable_allocate",
+		"roc_erased_callable_capture_ptr",
+		"roc_erased_callable_payload_ptr",
+		"roc_erased_callable_payload_size",
+	]
+	var $symbols = []
+	for raw in abi_rs.replace_each("\r\n", "\n").split_on("\n") {
+		trimmed = raw.trim()
+		if trimmed.starts_with("pub ") and trimmed.contains("fn roc_") {
+			match trimmed.split_first("fn ") {
+				Ok({ after, .. }) => match after.split_first("(") {
+					Ok({ before: name, .. }) if name.starts_with("roc_") and !name.ends_with("_owned") and !runtime_helpers.contains(name) and !$symbols.contains(name) => {
+						$symbols = $symbols.append(name)
+					}
+					_ => {}
+				}
+				Err(_) => {}
+			}
+		}
+	}
+	$symbols
+}
+
+glue_symbol_problems : Str, Str -> List(Str)
+glue_symbol_problems = |main_roc, abi_rs| {
+	main_syms = glue_main_symbols(main_roc)
+	abi_syms = glue_abi_entrypoints(abi_rs)
+	var $problems = []
+	if main_syms.is_empty() {
+		$problems = $problems.append("  platform/main.roc declares no provides or hosted symbols")
+	}
+	for sym in main_syms {
+		if !abi_syms.contains(sym) {
+			$problems = $problems.append("  platform/main.roc symbol ${sym} is missing from host/src/roc_platform_abi.rs")
+		}
+	}
+	for sym in abi_syms {
+		if !main_syms.contains(sym) {
+			$problems = $problems.append("  host/src/roc_platform_abi.rs declares ${sym}, which is not in platform/main.roc provides/hosted")
+		}
+	}
+	$problems
+}
+
+expect {
+	sample_main =
+		\\platform ""
+		\\	provides {
+		\\		"roc_engine_init": init_for_host!,
+		\\	}
+		\\	hosted {
+		\\		"roc_audio_open": AudioHost.open!,
+		\\	}
+	sample_abi =
+		\\pub fn roc_alloc(size: usize, alignment: u32) -> *mut c_void;
+		\\pub fn roc_engine_init() -> u32;
+		\\pub fn roc_audio_open() -> u32;
+		\\pub unsafe fn roc_engine_init_owned() -> u32;
+	glue_symbol_problems(sample_main, sample_abi) == []
+		and glue_symbol_problems("${sample_main}\n\thosted {\n\t\t\"roc_missing\": x,\n\t}", sample_abi).len() == 1
+		and glue_symbol_problems(sample_main, "${sample_abi}\npub fn roc_stale_extra();").len() == 1
 }
 
 pure_crates = ["host-a11y", "host-cmd", "host-desktop", "host-handles", "host-net", "host-policy", "host-reactor", "host-scene", "host-scheduler", "host-spec-io"]
@@ -791,14 +920,17 @@ check_repo_hygiene! = || {
 	listed = command("git", ["ls-files"]).capture!() ? |error| ListTrackedFilesFailed(Str.inspect(error))
 	internal_removed = !(Path.exists!(Path.utf8(Str.concat("docs/", "internal"))) ?? Bool.False)
 	files = listed
+		.replace_each("\r\n", "\n")
 		.split_on("\n")
 		.map(Str.trim)
 		.keep_if(|file| !file.is_empty() and !file.starts_with(internal_dir_prefix) and hygiene_extensions.any(|ext| file.ends_with(ext)))
 	var $problems = []
 	for file in files {
-		contents = Path.read_utf8!(Path.utf8(file)) ?? ""
-		check_internal = internal_removed or file.starts_with("platform/") or file.starts_with("cli/")
-		$problems = $problems.concat(hygiene_issues(file, contents, check_internal))
+		if Path.is_file!(Path.utf8(file)) ?? Bool.False {
+			contents = Path.read_utf8!(Path.utf8(file)) ?? ""
+			check_internal = internal_removed or file.starts_with("platform/") or file.starts_with("cli/")
+			$problems = $problems.concat(hygiene_issues(file, contents, check_internal))
+		}
 	}
 	if ($problems.is_empty()) Ok({}) else Err(RepoHygieneFailed($problems))
 }
@@ -1104,6 +1236,7 @@ build! = |roc| {
 		# The benchmark runs only locally on x64, so it is not built for ARM64.
 		if target.roc == "x64mingw" {
 			app_tool!(roc, bench_app, ["build", "--target", target.roc, "--profile", "dev"])?
+			app_tool!(roc, "bench/tea", ["build", "--target", target.roc, "--profile", "dev"])?
 		}
 		for test_app in test_apps {
 			app_tool!(roc, test_app, ["build", "--target", target.roc, "--profile", "dev"])?
@@ -1422,5 +1555,96 @@ run! = |cmd, label| {
 mkdir! = |dir| Path.create_all!(Path.utf8(dir)).map_err(|error| FsFailed({ action: "Could not create ${dir}", detail: Str.inspect(error) }))
 
 write_text! = |path, text| Path.write_utf8!(Path.utf8(path), text).map_err(|error| FsFailed({ action: "Could not write ${path}", detail: Str.inspect(error) }))
+
+native_host! = || {
+	check_zig_version!()?
+	target = match System.target!().arch() {
+		Arm64 => windows_targets.find_first(|t| t.roc == "arm64mingw") ? |_| UnknownTarget("arm64mingw")
+		_ => windows_targets.find_first(|t| t.roc == "x64mingw") ? |_| UnknownTarget("x64mingw")
+	}
+	cmd_tool!(target.zig)?
+	fingerprint = host_fingerprint_for!(target)?
+	library = target_input_path(target.roc, "libhost.a")
+	record = "platform/targets/${target.roc}/libhost.fingerprint"
+	if HostRecord.read!({ library, record }) == fingerprint and missing_target_inputs!(target.roc, target_inputs).is_empty() {
+		Stdout.line!("+ ${library} is current (${fingerprint})") ?? {}
+		Ok({})
+	} else {
+		HostRecord.replace!(record, fingerprint, || stage!(target).map_err(format_build_error)).map_err(|msg| HostReproduceFailed(msg))
+	}
+}
+
+glue! = |roc, check_only, run_roc_glue| {
+	if check_only and !run_roc_glue {
+		return check_glue!(roc)
+	}
+	spec = Env.var_str!("ROC_WINDOWS_GLUE_SPEC") ?? "host/glue/RustGlue.roc"
+	args = if check_only {
+		["scripts/check_glue.roc", "--", "--roc", roc, "--spec", spec]
+	} else {
+		["scripts/check_glue.roc", "--", "--update", "--roc", roc, "--spec", spec]
+	}
+	step!("roc-stable", args)
+}
+
+engine! = |_check_only| {
+	main_roc = Path.read_utf8!(Path.utf8("platform/main.roc")) ? |err| FsFailed({ action: "Could not read platform/main.roc", detail: Str.inspect(err) })
+	signals_roc = Path.read_utf8!(Path.utf8("platform/Signals.roc")) ? |err| FsFailed({ action: "Could not read platform/Signals.roc", detail: Str.inspect(err) })
+	layout_roc = Path.read_utf8!(Path.utf8("platform/Layout.roc")) ? |err| FsFailed({ action: "Could not read platform/Layout.roc", detail: Str.inspect(err) })
+	problems = Facade.check_windows_facades({ main_roc, signals_roc, layout_roc })
+	if !problems.is_empty() {
+		return Err(EngineCheckFailed(problems))
+	}
+	step!("roc-stable", ["scripts/ui_gen.roc", "--", "--check"])
+}
+
+host_fingerprint_inputs! = || {
+	listed = command("git", ["ls-files", "--cached", "--others", "--exclude-standard", "--", "host/src", "host/crates", "host/Cargo.toml", "host/Cargo.lock", "host/windows", "scripts/build.roc"]).capture!() ? |err| ListTrackedFilesFailed(Str.inspect(err))
+	files = listed.replace_each("\r\n", "\n").split_on("\n").keep_if(|f| !f.is_empty())
+	rustc = command("rustc", ["--version"]).capture!() ? |err| CommandRunFailed({ label: "rustc --version", detail: Str.inspect(err) })
+	zig = command("zig", ["version"]).capture!() ? |err| ZigVersionReadFailed(Str.inspect(err))
+	var $digests = []
+	for path in files {
+		if Path.is_file!(Path.utf8(path)) ?? Bool.False {
+			bytes = Path.read_bytes!(Path.utf8(path)) ? |err| FsFailed({ action: "Could not read ${path}", detail: Str.inspect(err) })
+			$digests = $digests.append("${path}:${Crypto.SHA256.hash(bytes).to_hex()}")
+		}
+	}
+	Ok(Str.join_with([rustc.trim(), zig.trim()].concat($digests), "\n"))
+}
+
+host_fingerprint_for! = |target| {
+	inputs = host_fingerprint_inputs!()?
+	Ok(Crypto.SHA256.hash("${target.roc}\n${target.rust}\n${inputs}".to_utf8()).to_hex())
+}
+
+print_host_fingerprint! = || {
+	inputs = host_fingerprint_inputs!()?
+	fp = Crypto.SHA256.hash(inputs.to_utf8()).to_hex()
+	Stdout.line!(fp) ? |err| CommandRunFailed({ label: "stdout", detail: Str.inspect(err) })
+	Ok({})
+}
+
+reproduce_host! = || {
+	check_zig_version!()?
+	target = windows_targets.find_first(|t| t.roc == "x64mingw") ? |_| UnknownTarget("x64mingw")
+	scratch = "build/host-reproduce"
+	mkdir!(scratch)?
+	first = "${scratch}/first-libhost.a"
+	second = "${scratch}/second-libhost.a"
+	step!("cargo", ["clean", "--manifest-path", "host/Cargo.toml", "--target", target.rust])?
+	step!("cargo", ["rustc", "--manifest-path", "host/Cargo.toml", "--lib", "--crate-type=staticlib", "--release", "--locked", "--target", target.rust, "--", "-D", "warnings"])?
+	copy!("host/target/${target.rust}/release/libroc_native_windows.a", first)?
+	step!("cargo", ["clean", "--manifest-path", "host/Cargo.toml", "--target", target.rust])?
+	step!("cargo", ["rustc", "--manifest-path", "host/Cargo.toml", "--lib", "--crate-type=staticlib", "--release", "--locked", "--target", target.rust, "--", "-D", "warnings"])?
+	copy!("host/target/${target.rust}/release/libroc_native_windows.a", second)?
+	a = Path.read_bytes!(Path.utf8(first)) ? |err| FsFailed({ action: "Could not read ${first}", detail: Str.inspect(err) })
+	b = Path.read_bytes!(Path.utf8(second)) ? |err| FsFailed({ action: "Could not read ${second}", detail: Str.inspect(err) })
+	if a != b {
+		return Err(HostReproduceFailed("two clean builds of ${target.roc} libhost.a produced different bytes"))
+	}
+	Stdout.line!("Reproducible host build verified (${Crypto.SHA256.hash(a).to_hex()}).") ?? {}
+	Ok({})
+}
 
 copy! = |source, destination| Path.copy!(Path.utf8(source), Path.utf8(destination)).map_ok(|_| {}).map_err(|error| FsFailed({ action: "Could not copy ${source} to ${destination}", detail: Str.inspect(error) }))

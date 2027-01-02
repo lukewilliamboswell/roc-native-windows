@@ -1310,7 +1310,7 @@ mod native {
                 0,
                 360,
                 280,
-                SWP_NOMOVE | SWP_NOZORDER,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
 
             place_startup(

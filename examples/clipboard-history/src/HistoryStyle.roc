@@ -1,4 +1,4 @@
-import pf.Ui
+import pf.SignalsUi as Ui
 
 ## Fluent 2 styling tokens for the Clipboard History example.
 HistoryStyle := {

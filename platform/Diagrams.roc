@@ -4,6 +4,8 @@ import DiagramStrategy
 import DiagramSchedule
 import DiagramGraph
 import DiagramState
+import Signals
+import Tea
 import Viz
 import Charts
 
@@ -23,6 +25,20 @@ Diagrams := [].{
 	## Invalid keys, relationships or constraints. A cycle includes its first
 	## key again at the end so the offending link is explicit.
 	Error : DiagramLayout.Error
+
+	## Signal-context display properties for [Diagrams.signals_view].
+	Props(ctx) : Viz.Props(ctx)
+
+	## TEA display properties for [Diagrams.tea_view].
+	TeaProps(msg) : Viz.TeaProps(msg)
+
+	## Render a diagram plan inside a Signals UI view.
+	signals_view : Props(ctx) -> Signals.Elem(ctx)
+	signals_view = Viz.signals_view
+
+	## Render a diagram plan inside a TEA `view`.
+	tea_view : Viz.Plan, TeaProps(msg) -> Tea.View(msg)
+	tea_view = Viz.tea_view
 
 	## Input to a driver, issue or organisation tree. Each node has one
 	## stable key and at most one primary parent. Set `detail` to a formatted
@@ -89,6 +105,7 @@ Diagrams := [].{
 					description,
 					rect: branch.rect,
 					token: if (branch.depth == 0) "@viz.1*0.28" else "@viz.1*0.11",
+					inset_left: 0.0,
 				},
 			)
 			$rows = $rows.append(Viz.Row.{ key: node.key, label: node.label, cells: [owner, relation, node.detail, state] })
@@ -342,11 +359,12 @@ Diagrams := [].{
 				label
 			}
 			description = Str.join_with([role, vertex.label, vertex.detail, vertex.owner].drop_if(Str.is_empty), ", ")
-			$marks = card_marks($marks, { key: vertex.key, label: display, description, detail: vertex.detail, rect: station.rect, token: if (selected) "@viz.2*0.35" else "@viz.1*0.15" })
-			if vertex.role != Step {
+			has_badge = vertex.role != Step
+			$marks = card_marks($marks, { key: vertex.key, label: display, description, detail: vertex.detail, rect: station.rect, token: if (selected) "@viz.2*0.35" else "@viz.1*0.15", inset_left: if (has_badge) 18.0 else 0.0 })
+			if has_badge {
 				r = station.rect
-				x = (r.x + 10.0).to_f32_wrap()
-				y = (r.y + 10.0).to_f32_wrap()
+				x = (r.x + 11.0).to_f32_wrap()
+				y = (r.y + 11.0).to_f32_wrap()
 				glyph = match vertex.role {
 					Decision => Polygon([{ x: x - 5.0, y }, { x, y: y - 5.0 }, { x: x + 5.0, y }, { x, y: y + 5.0 }])
 					Merge => Box(Viz.Rect.{ x: x - 4.0, y: y - 4.0, w: 8.0, h: 8.0 })
@@ -398,7 +416,7 @@ Diagrams := [].{
 				x = caption.at.x.to_f32_wrap()
 				y = caption.at.y.to_f32_wrap()
 				width = caption.text.to_utf8().len().to_f32() * 7.5 + 10.0
-				$marks = $marks.append(Viz.Mark.{ shape: Box({ x: x - width * 0.5, y: y - 9.0, w: width, h: 18.0 }), token: "@viz.paper", key: edge.key, label: description })
+				$marks = $marks.append(Viz.Mark.{ shape: Box({ x: x - width * 0.5, y: y - 9.0, w: width, h: 18.0 }), token: "@map.label.halo", key: edge.key, label: description })
 					.append(Viz.Mark.{ shape: Text({ x, y, text: caption.text, size: 11.0 }), token: "@viz.label" })
 			}
 			$rows = $rows.append(Viz.Row.{ key: edge.key, label: "${source} → ${target}", cells: [relation, "", detail] })
@@ -622,6 +640,7 @@ Diagrams := [].{
 			$x = $x + $width
 		}
 		var $rows = []
+		var $right_edge = $x - $width * 0.5 + 10.0
 		for msg in props.messages {
 			if msg.key.is_empty() {
 				return Err(EmptyKey)
@@ -658,15 +677,21 @@ Diagrams := [].{
 			}
 			path = path_mark(points, { token, dash: if (msg.style == Call) [] else [5.0, 3.0] })
 			caption_width = Viz.measure(msg.label, 12.0) + 8.0
+			(box_x, text_x, text_anchor) = if left == right {
+				(left + 6.0, left + 10.0, Left)
+			} else {
+				((left + right - caption_width) * 0.5, (left + right) * 0.5, Center)
+			}
+			$right_edge = $right_edge.max(box_x + caption_width + 10.0)
 			$marks = $marks.append({ ..path, key: msg.key, label: "${stamp} ${msg.source} → ${msg.target} ${msg.label}" })
 				.append(Viz.Mark.{ shape: Text({ x: 8.0, y: y - 4.0, anchor: Left, text: stamp, size: 11.0 }), token: "@viz.label" })
-				.append(Viz.Mark.{ shape: Box({ x: (left + right - caption_width) * 0.5, y: y - 21.0, w: caption_width, h: 18.0 }), token: "@viz.paper" })
-				.append(Viz.Mark.{ shape: Text({ x: (left + right) * 0.5, y: y - 12.0, text: msg.label }), token: "@viz.label" })
+				.append(Viz.Mark.{ shape: Box({ x: box_x, y: y - 21.0, w: caption_width, h: 18.0 }), token: "@map.label.halo" })
+				.append(Viz.Mark.{ shape: Text({ x: text_x, y: y - 12.0, anchor: text_anchor, text: msg.label }), token: "@viz.label" })
 			$marks = arrow($marks, { points, token })
 			$rows = $rows.append(Viz.Row.{ key: msg.key, label: msg.label, cells: [stamp, msg.source, msg.target, style] })
 		}
 		Ok(
-			Viz.Plan.{ title: props.title, width: $x - $width * 0.5 + 10.0, height, revision: props.revision, marks: $marks, description: "Ordered hand-offs. Replies use dashed arrows.", columns: ["When", "From", "To", "Message"], rows: $rows },
+			Viz.Plan.{ title: props.title, width: $right_edge, height, revision: props.revision, marks: $marks, description: "Ordered hand-offs. Replies use dashed arrows.", columns: ["When", "From", "To", "Message"], rows: $rows },
 		)
 	}
 
@@ -749,12 +774,12 @@ path_mark = |points, style| Viz.Mark.{
 	dash: style.dash,
 }
 
-CardStyle : { key : Str, label : Str, description : Str, detail : Str, rect : DiagramLayout.Rect, token : Str }
+CardStyle : { key : Str, label : Str, description : Str, detail : Str, rect : DiagramLayout.Rect, token : Str, inset_left : F64 }
 
 card_marks : List(Viz.Mark), CardStyle -> List(Viz.Mark)
 card_marks = |marks, card| {
 	rect = card.rect
-	x = (rect.x + 0.5 * rect.w).to_f32_wrap()
+	x = (rect.x + card.inset_left + 0.5 * (rect.w - card.inset_left)).to_f32_wrap()
 	y = (rect.y + 0.5 * rect.h).to_f32_wrap()
 	offset = if card.detail.is_empty() {
 		0.F32
@@ -856,15 +881,73 @@ expect {
 	}
 }
 
-## A self-call consumes exactly one row and leaves other lifelines in place.
+## A self-call consumes exactly one row, offsets its caption right of the lifeline and masks with an opaque halo.
 expect {
-	match Diagrams.sequence({ title: "Retry", participants: [{ key: "a", label: "A" }], messages: [{ key: "retry", source: "a", target: "a", label: "Retry" }] }) {
-		Ok(plan) => plan.rows.len() == 1 and plan.marks.any(
-			|mark| match mark.shape {
-				Line(points) => mark.key == "retry" and points.len() == 4
+	match Diagrams.sequence({ title: "Retry", participants: [{ key: "a", label: "A" }], messages: [{ key: "retry", source: "a", target: "a", label: "Recount six cartons" }] }) {
+		Ok(plan) => {
+			lifeline_x = plan.marks.find_first(
+				|m| match m.shape {
+					Line([top, _]) => top.y == 40.0
+					_ => Bool.False
+				},
+			).map_ok(
+				|m| match m.shape {
+					Line([top, _]) => top.x
+					_ => 0.0
+				},
+			) ?? 0.0
+			has_halo = plan.marks.any(
+				|m| match m.shape {
+					Box(b) => m.token == "@map.label.halo" and b.x > lifeline_x and b.x + b.w <= plan.width
+					_ => Bool.False
+				},
+			)
+			has_text = plan.marks.any(
+				|m| match m.shape {
+					Text(t) => t.text == "Recount six cartons" and t.anchor == Left and t.x > lifeline_x
+					_ => Bool.False
+				},
+			)
+			plan.rows.len() == 1 and has_halo and has_text and plan.marks.any(
+				|mark| match mark.shape {
+					Line(points) => mark.key == "retry" and points.len() == 4
+					_ => Bool.False
+				},
+			)
+		}
+		Err(_) => Bool.False
+	}
+}
+
+## A highlighted decision card offsets its label past the top-left diamond badge.
+expect {
+	match Diagrams.directed({
+		title: "Decision",
+		nodes: [{ key: "stock", label: "Stock check", detail: "08:18 · held", role: Decision, metrics: Measured({ width: 78.0, height: 38.0 }) }],
+		edges: [],
+		highlight: ["stock"],
+	}) {
+		Ok(plan) => {
+			box = plan.marks.find_first(
+				|m| match m.shape {
+					Box(_) => m.key == "stock"
+					_ => Bool.False
+				},
+			)
+			text = plan.marks.find_first(
+				|m| match m.shape {
+					Text(t) => t.text == "> Stock check"
+					_ => Bool.False
+				},
+			)
+			match (box, text) {
+				(Ok(b), Ok(t)) => match (b.shape, t.shape) {
+					(Box(r), Text(lbl)) => lbl.x > r.x + r.w * 0.5 and lbl.x - Viz.measure(lbl.text, lbl.size) * 0.5 > r.x + 16.0
+					_ => Bool.False
+				}
 				_ => Bool.False
-			},
-		)
+			}
+		}
 		Err(_) => Bool.False
 	}
 }

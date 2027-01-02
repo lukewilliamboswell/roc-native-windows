@@ -1,4 +1,4 @@
-import pf.Ui
+import pf.SignalsUi as Ui
 
 ## "Console": Fluent's neutral greys with the user's Windows accent, in
 ## light or dark mode as Windows is. Each use of `Cmd` sits on its own

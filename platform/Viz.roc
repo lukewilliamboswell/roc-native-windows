@@ -1,11 +1,15 @@
-import Engine exposing [Elem, HandlerOf, Signal]
-import Ui
 import Canvas
 import ChartCore
+import Effect
 import FluentTokens
-import SystemFacts
 import Geometry
+import Look
 import MarkIds
+import Primitive
+import Program
+import Signals exposing [Elem, HandlerOf, Signal]
+import SystemFacts
+import Tea
 
 ## Shared geometry, diagnostics and linked interaction for charts and diagrams.
 ##
@@ -17,16 +21,22 @@ Viz := [].{
 	## Position in the plan’s coordinate system, measured from the top left.
 	Point := { x : F32, y : F32 }.{
 		is_eq : _
+		encoder_for : _
+		parser_for : _
 	}
 
 	## The top-left corner and extent of a box in plan coordinates.
 	Rect := { x : F32, y : F32, w : F32, h : F32 }.{
 		is_eq : _
+		encoder_for : _
+		parser_for : _
 	}
 
 	## Anchor the label at `(x, y)`. The default centres text at size 12.
 	TextProps := { x : F32, y : F32, text : Str, anchor : Canvas.LabelAnchor ?? Center, size : F32 ?? 12.0 }.{
 		is_eq : _
+		encoder_for : _
+		parser_for : _
 	}
 
 	## Use the same geometry for drawing on screen and exporting to SVG.
@@ -46,16 +56,22 @@ Viz := [].{
 		dash : List(F32) ?? [],
 	}.{
 		is_eq : _
+		encoder_for : _
+		parser_for : _
 	}
 
 	## An accessible alternative to a plotted item. List cell text in the same order as the plan’s columns.
 	Row := { key : Str, label : Str, cells : List(Str) }.{
 		is_eq : _
+		encoder_for : _
+		parser_for : _
 	}
 
 	## Review these diagnostics before exporting. A key identifies the affected item when one is available.
 	Issue := { key : Str ?? "", code : Str, message : Str, severity : [Warning, Error] ?? Warning }.{
 		is_eq : _
+		encoder_for : _
+		parser_for : _
 	}
 
 	## Share a single revision of the geometry, labels and ordered data between the view, table and SVG export.
@@ -71,6 +87,8 @@ Viz := [].{
 		issues : List(Issue) ?? [],
 	}.{
 		is_eq : _
+		encoder_for : _
+		parser_for : _
 	}
 
 	## Select a whole entity, a part of it or a group defined by a query at a particular revision.
@@ -79,11 +97,33 @@ Viz := [].{
 	## Keep selection local to the view or supply a `Controlled` selection shared with another view.
 	Props(ctx) := {
 		plan : Signal(ctx, Plan),
-		height : Ui.SizeSpec ?? Fixed(360),
-		width : Ui.Width ?? Fill,
+		height : Look.SizeSpec ?? Fixed(360),
+		width : Look.Width ?? Fill,
 		selection : [Local, Controlled({ value : Signal(ctx, Pick), on_change : HandlerOf(ctx, Pick) })] ?? Local,
 		reference : Str ?? "",
 		test_id : Str ?? "",
+	}
+
+	## Options for [Viz.tea_view]. Keep selection local inside the island or
+	## supply a `Controlled` selection backed by TEA `model` and `msg`.
+	TeaProps(msg) := {
+		key : Str ?? "viz",
+		height : Look.SizeSpec ?? Fixed(360),
+		width : Look.Width ?? Fill,
+		selection : [Local, Controlled({ value : Pick, on_change : Pick -> msg })] ?? Local,
+		reference : Str ?? "",
+		test_id : Str ?? "",
+	}
+
+	## `Wire.Sendable` props payload accepted by [Viz.island].
+	IslandProps : {
+		plan : Plan,
+		height : Look.SizeSpec,
+		width : [Fixed(U32), Fill],
+		controlled : Bool,
+		selected : Pick,
+		reference : Str,
+		test_id : Str,
 	}
 
 	## Attach to all marks of a key or just one part. Supplying another key
@@ -326,12 +366,80 @@ Viz := [].{
 		{ ..plan, marks: $marks.concat($labels), issues: $issues }
 	}
 
+	## Alias for [Viz.view] matching the `*.signals_view` convention across visualization modules.
+	signals_view : Props(ctx) -> Elem(ctx)
+	signals_view = view
+
 	## Project a plan to a retained canvas. A controlled selection can be shared
 	## with a table or another view that uses the same business keys.
 	view : Props(ctx) -> Elem(ctx)
 	view = |props| match props.selection {
 		Controlled(c) => mount(props.plan, c.value, c.on_change, props.width, props.height, props.reference, props.test_id)
-		Local => Engine.state(Cleared, |selected| mount(props.plan.lift(), selected.signal(), selected.set_value(|_, v| v), props.width, props.height, props.reference, props.test_id))
+		Local => Signals.state(Cleared, |selected| mount(props.plan.lift(), selected.signal(), selected.set_value(|_, v| v), props.width, props.height, props.reference, props.test_id))
+	}
+
+	## Live Signals-inside-TEA island mounting a [Viz.Plan] canvas.
+	island : Tea.Island(IslandProps, Pick)
+	island = Tea.island_store({
+		start: || viz_island_store.sending([
+			viz_island_cells.emit.sent_by(
+				Signals.on_post(
+					|ev| [Effect.command(Tea.emit_to_tea(ev))],
+					Signals.ignore({}),
+				),
+			),
+		]),
+		view: || {
+			p_sig = viz_island_cells.props.signal()
+			Signals.when(
+				p_sig.map(|p| p.controlled),
+				|| mount_island(
+					p_sig,
+					p_sig.map(|p| p.selected),
+					Signals.handle_by(
+						p_sig.map(|p| p.controlled),
+						|is_ctrl, pick| if (is_ctrl) [viz_island_cells.emit.post(pick)] else [],
+					),
+				),
+				|| Signals.state(
+					Cleared,
+					|local| mount_island(
+						p_sig.lift(),
+						local.signal(),
+						local.set_value(|_, v| v),
+					),
+				),
+			)
+		},
+		on_props: Signals.handle(|p| [viz_island_cells.props.set(p)]),
+	})
+
+	## Render a pure [Viz.Plan] inside a TEA `view` using a live [Viz.island].
+	tea_view : Plan, TeaProps(msg) -> Tea.View(msg)
+	tea_view = |plan, props| {
+		w : [Fixed(U32), Fill]
+		w = match props.width {
+			Fixed(n) => Fixed(n)
+			Fill => Fill
+		}
+		(controlled, selected, on_emit) = match props.selection {
+			Local => (Bool.False, Cleared, |_| crash "unreachable: Viz.tea_view emitted while Local")
+			Controlled(c) => (Bool.True, c.value, c.on_change)
+		}
+		Tea.island({
+			key: props.key,
+			props: {
+				plan,
+				height: props.height,
+				width: w,
+				controlled,
+				selected,
+				reference: props.reference,
+				test_id: props.test_id,
+			},
+			mount: island,
+			on_emit,
+		})
 	}
 
 	## Deterministic vector export using the default light palette.
@@ -749,7 +857,7 @@ resolve_hit = |picks, layer_name, id| {
 	if (hit.layer == layer_name) Ok(hit.pick) else Err(UnknownMark)
 }
 
-mount : Signal(ctx, Viz.Plan), Signal(ctx, Viz.Pick), HandlerOf(ctx, Viz.Pick), Ui.Width, Ui.SizeSpec, Str, Str -> Elem(ctx)
+mount : Signal(ctx, Viz.Plan), Signal(ctx, Viz.Pick), HandlerOf(ctx, Viz.Pick), Look.Width, Look.SizeSpec, Str, Str -> Elem(ctx)
 mount = |plan, selected, change, width, height, reference, test_id| {
 	index = plan.map(index_plan)
 	selected_key = selected.map(Viz.key)
@@ -887,10 +995,10 @@ layer = |layer_name, entries, selected| {
 		"boxes" | "dots" | "polygons" => {
 			kind = match key {
 				"boxes" => Rects({ x, y: PerMark(y), w: PerMark(sizes), h: PerMark(glyphs.map(|gs| gs.map(|g| g.h))) })
-				"dots" => Symbols({ symbol: Engine.const(InlineGeometry(Geometry.unit_circle)), x, y, size: PerMark(sizes), size_space: World })
+				"dots" => Symbols({ symbol: Signals.const(InlineGeometry(Geometry.unit_circle)), x, y, size: PerMark(sizes), size_space: World })
 				_ => Shapes(entries.map(paths))
 			}
-			Canvas.Layer.{ key: layer_name, kind, ids, a11y, fill: PerMark(colors), stroke: Same(Engine.const(Token("@viz.title"))), stroke_width: PerMark(widths), pick: if (guide) NotPickable else PickFill }
+			Canvas.Layer.{ key: layer_name, kind, ids, a11y, fill: PerMark(colors), stroke: Same(Signals.const(Token("@viz.title"))), stroke_width: PerMark(widths), pick: if (guide) NotPickable else PickFill }
 		}
 		_ => Canvas.Layer.{
 			key,
@@ -996,4 +1104,101 @@ expect {
 	two = ChartCore.emit_svg(high, { output_scale: 2 })
 	ChartCore.emit_svg(light, {}) != ChartCore.emit_svg(dark, {}) and one != Viz.svg(plan)
 		and two.contains("width=\"480\" height=\"320\" viewBox=\"0 0 240 160\"") and two.contains("x=\"24\" y=\"10\"")
+}
+
+VizIslandTag := [VizTeaIsland]
+
+default_viz_island_props : Viz.IslandProps
+default_viz_island_props = {
+	plan: Viz.Plan.{ width: 240.0, height: 160.0, title: "", marks: [] },
+	height: Fixed(360),
+	width: Fill,
+	controlled: Bool.False,
+	selected: Cleared,
+	reference: "",
+	test_id: "",
+}
+
+viz_island_store = Signals.store(
+	VizIslandTag.VizTeaIsland,
+	{
+		props: Signals.cell(default_viz_island_props),
+		emit: Signals.outbox_cell({}),
+	}.Signals.Cells,
+)
+
+viz_island_cells : {
+	props : Signals.Cell(_, Viz.IslandProps),
+	emit : Signals.OutboxCell(_, Viz.Pick),
+}
+viz_island_cells = viz_island_store.cells()
+
+mount_island : Signal(ctx, Viz.IslandProps), Signal(ctx, Viz.Pick), HandlerOf(ctx, Viz.Pick) -> Elem(ctx)
+mount_island = |p_sig, selected, change| {
+	plan = p_sig.map(|p| p.plan)
+	index = plan.map(index_plan)
+	selected_key = selected.map(Viz.key)
+	current = { picks: index.map(|idx| idx.picks), selected }.Signals.Signal
+	activate = change.from_payload_by(
+		current,
+		|s, event| match event {
+			Ok(ev) if ev.kind == Click => resolve_hit(s.picks, ev.layer, ev.id) ?? s.selected
+			_ => s.selected
+		},
+	)
+	layers = paint_order.map(
+		|kind| {
+			entries = index.map(|idx| idx.entries.keep_if(|e| layer_key(e.mark) == kind))
+			layer(kind, entries, selected_key)
+		},
+	)
+	layout = p_sig.map(
+		|p| {
+			w : Primitive.Dim
+			w = match p.width {
+				Fixed(dip) => Px(dip.to_f32())
+				Fill => Pct(100.0)
+			}
+			match p.height {
+				Fixed(dip) => Primitive.Layout.{ w, h: Px(dip.to_f32()) }
+				Natural => Primitive.Layout.{ w, h: Px(320.0) }
+				Fill => Primitive.Layout.{ w, h: Pct(100.0), grow: 1.0 }
+			}
+		},
+	)
+	a11y = plan.map(
+		|p| Primitive.A11y.{
+			role: Role(GraphicsDocument),
+			name: p.title,
+			description: p.description,
+		},
+	)
+	Primitive.canvas(
+		{
+			world: plan.map(|p| Canvas.world_rect(0.0, 0.0, p.width.max(1.0), p.height.max(1.0))),
+			layout,
+			a11y,
+			input: { focusable: Signals.const(Bool.True) },
+			on_mark: Activate(activate),
+			extra_attrs: [
+				Signals.attr_presence("ref", p_sig.map(|p| if (p.reference.is_empty()) Absent else Present(p.reference))),
+				Signals.attr_presence("canvas-ref", p_sig.map(|p| if (p.reference.is_empty()) Absent else Present(p.reference))),
+				Signals.attr_presence("test-id", p_sig.map(|p| if (p.test_id.is_empty()) Absent else Present(p.test_id))),
+			],
+		},
+		layers.map(|l| Primitive.mount_layer(Primitive.layer_spec(l))),
+	)
+}
+
+## Viz.tea_view mounts a pure Viz.Plan inside a TEA program via Viz.island.
+expect {
+	plan = Viz.Plan.{ width: 200.0, height: 120.0, title: "KPI", marks: [{ key: "a", shape: Box({ x: 10.0, y: 10.0, w: 40.0, h: 60.0 }) }] }
+	init_pick : Viz.Pick
+	init_pick = Cleared
+	prog = Tea.program({
+		init: || (init_pick, Tea.none()),
+		update: |_, next| (next, Tea.none()),
+		view: |picked| Viz.tea_view(plan, { selection: Controlled({ value: picked, on_change: |p| p }) }),
+	})
+	Program.mounts(prog) > 0
 }

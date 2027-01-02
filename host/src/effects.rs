@@ -7,6 +7,7 @@ mod cmd;
 #[cfg(test)]
 mod crawl_bench;
 pub(crate) mod devices;
+mod file_watch;
 mod files;
 mod folder_write;
 mod folders;
@@ -20,6 +21,7 @@ mod label_widths;
 mod media_stream;
 mod pickers;
 mod pool;
+mod potato;
 pub(crate) mod preempt;
 mod reactor;
 pub(crate) mod scheduler;
@@ -59,10 +61,11 @@ use crate::wire::{Declarations, MAX_ENV_VALUE_BYTES, Reader, service_answer};
 use crate::work::{self, Span};
 use crate::{Event, Result};
 
-pub(crate) use files::SAVE_FILE_KIND;
+pub(crate) use files::{PICK_SAVE_TARGET_KIND, SAVE_FILE_KIND};
 pub(crate) use pickers::parse_filters;
 pub(crate) use waits::simulation_time;
 
+#[cfg(test)]
 const EFFECT_NODE: u32 = u32::MAX;
 const MAX_TIMEOUT: u32 = 600_000;
 /// An environment snapshot answer: declared facts encoded by `Declarations`.
@@ -111,7 +114,7 @@ fn lower_worker_thread_priority() {
 /// keeps its thread until it returns; this bounds those threads.
 const MAX_THREADS: usize = 128;
 const MAX_QUEUED: usize = 1024;
-type Completion = (u32, Arc<Stop>, Outcome);
+type Completion = (u64, Arc<Stop>, Outcome);
 /// A Save As copy that failed: its owner window and the error to show.
 type SaveFailure = (usize, String);
 type Job = Box<dyn FnOnce(&Stop, &dyn Fn(Vec<u8>)) -> Outcome + Send>;
@@ -179,6 +182,7 @@ type FolderList = fn(folders::ListRequest, &AtomicBool) -> Outcome;
 type FolderOpen = fn(folders::OpenRequest, &AtomicBool) -> Outcome;
 type FolderWrite = fn(folder_write::Request, &AtomicBool) -> Outcome;
 type CopyText = fn(HWND, &str) -> bool;
+type CopyHtml = fn(HWND, &str, &str) -> std::result::Result<(), u8>;
 type CopyImage = fn(HWND, u32, u32, &[u8], &[u8]) -> bool;
 type DroppedPaths = (Option<POINT>, Vec<PathBuf>);
 
@@ -202,6 +206,7 @@ struct FileOperations {
     run: fn(files::FileTask, &AtomicBool) -> Vec<u8>,
     list: FolderList,
     entries: FolderList,
+    subdirectories: FolderList,
     subdirectory: FolderOpen,
     open_file: FolderOpen,
     write: FolderWrite,
@@ -213,6 +218,7 @@ thread_local! {
     static FILES: Cell<Option<FileOperations>> = const { Cell::new(None) };
     static WORKER_RUN: Cell<Option<worker_coordinator::WorkerBodyFn>> = const { Cell::new(None) };
     static COPY_TEXT: Cell<Option<CopyText>> = const { Cell::new(None) };
+    static COPY_HTML: Cell<Option<CopyHtml>> = const { Cell::new(None) };
     static COPY_IMAGE: Cell<Option<CopyImage>> = const { Cell::new(None) };
 }
 
@@ -255,6 +261,17 @@ fn install_files() {
                 folders::ListError::Unavailable,
             )),
         },
+        subdirectories: |request, stop| match request.folder.list_subdirectories(
+            request.limit,
+            &request.after,
+            stop,
+        ) {
+            Ok((files, flags)) => Outcome::FolderSubdirectories { files, flags },
+            Err(_) => Outcome::Bytes(folders::list_error(
+                folders::SUBDIRS_ERROR,
+                folders::ListError::Unavailable,
+            )),
+        },
         subdirectory: |request, stop| match request
             .folder
             .open_subdirectory(&request.rel_path, stop)
@@ -294,6 +311,7 @@ extern "C" fn roc_windows_register_clipboard() -> u8 {
 
 fn install_clipboard() {
     COPY_TEXT.set(Some(|owner, text| clipboard::write(owner, text).is_some()));
+    COPY_HTML.set(Some(clipboard::write_html));
     COPY_IMAGE.set(Some(|owner, w, h, bgra, png| {
         clipboard::write_image(owner, w, h, bgra, png).is_some()
     }));
@@ -335,7 +353,7 @@ pub(crate) fn register_clipboard_for_tests() {
 
 pub(crate) struct SaveFileAskRequest {
     owner: HWND,
-    id: u32,
+    id: u64,
     suggested_name: String,
     filters: Vec<pickers::FileFilter>,
     default_extension: Option<String>,
@@ -357,13 +375,13 @@ pub(crate) enum ModalDialog {
     },
     OpenAsk {
         owner: HWND,
-        id: u32,
+        id: u64,
         multiple: bool,
         filters: Vec<pickers::FileFilter>,
     },
     FolderAsk {
         owner: HWND,
-        id: u32,
+        id: u64,
     },
     Save {
         owner: HWND,
@@ -373,13 +391,28 @@ pub(crate) enum ModalDialog {
         name: String,
     },
     SaveFileAsk(Box<SaveFileAskRequest>),
+    PickSaveTargetAsk {
+        owner: HWND,
+        id: u64,
+        suggested_name: String,
+        filters: Vec<pickers::FileFilter>,
+        default_extension: Option<String>,
+    },
+    SaveFileButton {
+        owner: HWND,
+        node: u32,
+        handler: u32,
+        suggested_name: String,
+        filters: Vec<pickers::FileFilter>,
+        default_extension: Option<String>,
+    },
     SaveError {
         owner: HWND,
         message: String,
     },
     Print {
         owner: HWND,
-        id: u32,
+        id: u64,
         job: crate::print::PreparedPrintJob,
     },
 }
@@ -419,7 +452,7 @@ enum SaveFileDialogOutcome {
 }
 
 pub(crate) struct SaveFileModalOutcome {
-    id: u32,
+    id: u64,
     outcome: SaveFileDialogOutcome,
 }
 
@@ -431,7 +464,7 @@ pub(crate) enum ModalOutcome {
         handles: FileHandles,
     },
     AskFiles {
-        id: u32,
+        id: u64,
         record: Vec<u8>,
         handles: FileHandles,
     },
@@ -441,7 +474,7 @@ pub(crate) enum ModalOutcome {
     },
     SaveFileAsk(SaveFileModalOutcome),
     Print {
-        id: u32,
+        id: u64,
         job: crate::print::PreparedPrintJob,
         outcome: crate::print::DialogOutcome,
     },
@@ -449,15 +482,17 @@ pub(crate) enum ModalOutcome {
 }
 
 impl ModalDialog {
-    pub(crate) fn ask_id(&self) -> Option<u32> {
+    pub(crate) fn ask_id(&self) -> Option<u64> {
         match self {
-            Self::OpenAsk { id, .. } | Self::FolderAsk { id, .. } | Self::Print { id, .. } => {
-                Some(*id)
-            }
+            Self::OpenAsk { id, .. }
+            | Self::FolderAsk { id, .. }
+            | Self::PickSaveTargetAsk { id, .. }
+            | Self::Print { id, .. } => Some(*id),
             Self::SaveFileAsk(req) => Some(req.id),
             Self::Open { .. }
             | Self::Folder { .. }
             | Self::Save { .. }
+            | Self::SaveFileButton { .. }
             | Self::SaveError { .. } => None,
         }
     }
@@ -467,7 +502,10 @@ impl ModalDialog {
         match self {
             Self::Open { .. } | Self::OpenAsk { .. } => "file picker",
             Self::Folder { .. } | Self::FolderAsk { .. } => "folder picker",
-            Self::Save { .. } | Self::SaveFileAsk(_) => "Save As dialog",
+            Self::Save { .. }
+            | Self::SaveFileAsk(_)
+            | Self::PickSaveTargetAsk { .. }
+            | Self::SaveFileButton { .. } => "Save As dialog",
             Self::SaveError { .. } => "save error message box",
             Self::Print { .. } => "print dialog",
         }
@@ -621,6 +659,84 @@ impl ModalDialog {
                     outcome,
                 }))
             }
+            Self::PickSaveTargetAsk {
+                owner,
+                id,
+                suggested_name,
+                filters,
+                default_extension,
+            } => {
+                let outcome = (operations.save_ask)(
+                    owner,
+                    &suggested_name,
+                    &filters,
+                    default_extension.as_deref(),
+                );
+                let (record, handles) = match outcome {
+                    Ok(Some(destination)) => {
+                        let entry = files::Entry::from_save_target(
+                            files::SaveTargetState::Destination(destination),
+                            false,
+                        );
+                        match files::pick_save_target_chosen_answer(entry) {
+                            Some((rec, h)) => (rec, h),
+                            None => (
+                                files::pick_save_target_err_answer(
+                                    files::PickSaveFileError::Unavailable,
+                                ),
+                                Vec::new(),
+                            ),
+                        }
+                    }
+                    Ok(None) => (files::pick_save_target_cancelled_answer(), Vec::new()),
+                    Err(_) => (
+                        files::pick_save_target_err_answer(files::PickSaveFileError::Unavailable),
+                        Vec::new(),
+                    ),
+                };
+                Ok(ModalOutcome::AskFiles {
+                    id,
+                    record,
+                    handles: FileHandles(handles),
+                })
+            }
+            Self::SaveFileButton {
+                owner,
+                node,
+                handler,
+                suggested_name,
+                filters,
+                default_extension,
+            } => {
+                let (record, handles) = match (operations.save_ask)(
+                    owner,
+                    &suggested_name,
+                    &filters,
+                    default_extension.as_deref(),
+                ) {
+                    Ok(Some(destination)) => {
+                        let entry = files::Entry::from_save_target(
+                            files::SaveTargetState::Destination(destination),
+                            true,
+                        );
+                        files::save_target_button_record(
+                            Some(entry),
+                            files::PickSaveFileError::Unavailable as u32,
+                        )
+                    }
+                    Ok(None) => files::save_target_button_record(None, 0),
+                    Err(_) => files::save_target_button_record(
+                        None,
+                        files::PickSaveFileError::Unavailable as u32,
+                    ),
+                };
+                Ok(ModalOutcome::Files {
+                    node,
+                    handler,
+                    record,
+                    handles: FileHandles(handles),
+                })
+            }
             Self::SaveError { .. } | Self::Print { .. } => unreachable!(),
         }
     }
@@ -747,6 +863,27 @@ fn resolve_spec_save_path(
     Ok(dest)
 }
 
+fn resolve_spec_pick_save_path(output_root: &Path, raw_path: &str) -> Option<(PathBuf, bool)> {
+    use std::path::Component;
+
+    if raw_path.is_empty() {
+        return None;
+    }
+    let candidate = Path::new(raw_path);
+    let (dest, create_parent) = if candidate.is_absolute() {
+        (candidate.to_path_buf(), false)
+    } else if candidate
+        .components()
+        .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
+    {
+        return None;
+    } else {
+        (output_root.join("saved").join(candidate), true)
+    };
+    let leaf = dest.file_name()?.to_str()?;
+    valid_file_name(leaf).then_some((dest, create_parent))
+}
+
 /// A folder listing (`error_tag` 41 or 52) answers its own timeout and
 /// refusal codes.
 fn folder_list_options(error_tag: u16) -> WorkOptions {
@@ -791,7 +928,7 @@ fn path_open_options(error: fn(u8) -> Vec<u8>) -> WorkOptions {
 }
 
 struct Queued {
-    id: u32,
+    id: u64,
     kind: u16,
     cancelled: Arc<Stop>,
     options: WorkOptions,
@@ -820,6 +957,10 @@ enum Outcome {
         flags: u8,
         kinds: Vec<u8>,
         entries: Vec<files::Entry>,
+    },
+    FolderSubdirectories {
+        flags: u8,
+        files: Vec<files::Entry>,
     },
     FolderOpen {
         tag: u16,
@@ -879,6 +1020,8 @@ pub(crate) struct SpecState {
     pub(crate) simulated: Simulated,
     pub(crate) clipboard_writes: usize,
     pub(crate) clipboard_text: String,
+    pub(crate) clipboard_html_writes: usize,
+    pub(crate) clipboard_html: String,
     pub(crate) clipboard_busy: bool,
     pub(crate) clipboard_image_writes: usize,
     pub(crate) clipboard_image_png: Vec<u8>,
@@ -906,6 +1049,8 @@ impl SpecState {
             simulated,
             clipboard_writes: 0,
             clipboard_text: String::new(),
+            clipboard_html_writes: 0,
+            clipboard_html: String::new(),
             clipboard_busy: false,
             clipboard_image_writes: 0,
             clipboard_image_png: Vec::new(),
@@ -936,7 +1081,7 @@ pub(crate) struct Effects {
     send: mpsc::Sender<Event>,
     complete: mpsc::Sender<Completion>,
     completed: mpsc::Receiver<Completion>,
-    flights: HashMap<u32, Flight>,
+    flights: HashMap<u64, Flight>,
     /// Jobs running on effect threads, cancelled or not.
     running: Arc<AtomicUsize>,
     /// Non-worker effect jobs holding an admission slot: started and neither
@@ -946,17 +1091,17 @@ pub(crate) struct Effects {
     /// a worker job actually runs).
     workers: Option<worker_coordinator::WorkerCoordinator>,
     /// Active `Worker.capacity` subscriptions (kind 23, rate-limited <= 4/sec).
-    capacity_subs: HashMap<u32, CapacitySub>,
+    capacity_subs: HashMap<u64, CapacitySub>,
     /// Current live window & OS media snapshot for Boot Section 6 and kind-16 subscriptions.
     media_snapshot: MediaSnapshot,
     /// Active `Engine.media_changes` subscriptions (kind 16, edge-triggered only).
-    media_subs: HashMap<u32, MediaSub>,
+    media_subs: HashMap<u64, MediaSub>,
     /// Active `Notifications.events` subscriptions (kind 211).
-    notification_subs: BTreeSet<u32>,
+    notification_subs: BTreeSet<u64>,
     /// Active `SingleInstance.activations` subscriptions (kind 224).
-    single_instance_subs: BTreeSet<u32>,
+    single_instance_subs: BTreeSet<u64>,
     /// Active `Clipboard.watch_changes` subscriptions (kind 262).
-    clipboard_watch_subs: BTreeSet<u32>,
+    clipboard_watch_subs: BTreeSet<u64>,
     /// Message-only pump HWND used for `AddClipboardFormatListener` / `OpenClipboard`.
     clipboard_hwnd: HWND,
     /// Whether `AddClipboardFormatListener` is currently registered on `clipboard_hwnd`.
@@ -967,8 +1112,9 @@ pub(crate) struct Effects {
     streams: streams::Streams,
     audio: audio::Pump,
     device_watches: devices::Watches,
+    file_watches: file_watch::Watches,
     telemetry: telemetry::Pump,
-    timers: HashMap<u32, Timer>,
+    timers: HashMap<u64, Timer>,
     session: HashMap<String, String>,
     env: HashMap<String, String>,
     local: Option<storage::Store>,
@@ -982,14 +1128,14 @@ pub(crate) struct Effects {
     queued: VecDeque<Queued>,
     /// Currently open modal picker ask `(id, cancelled)`, so opcode 14 can
     /// suppress its delivery and discard any minted handles when it returns.
-    active_modal_ask: Option<(u32, bool)>,
+    active_modal_ask: Option<(u64, bool)>,
     spec: Option<SpecState>,
     /// The request `start` is serving, `(id, kind)`, so `spawn` knows the
     /// kind and `answer` can tell a synchronous answer for the observatory.
-    request: Option<(u32, u16)>,
+    request: Option<(u64, u16)>,
     /// Effect kinds by id, kept only while the observatory records, for
     /// the lifecycle rows written after `start` returns.
-    kinds: HashMap<u32, u16>,
+    kinds: HashMap<u64, u16>,
     /// The threads jobs run on, reused from one job to the next.
     pool: pool::Pool,
 }
@@ -1024,6 +1170,7 @@ impl Effects {
             streams: streams::Streams::default(),
             audio: audio::Pump::default(),
             device_watches: devices::Watches::default(),
+            file_watches: file_watch::Watches::default(),
             telemetry: telemetry::Pump::default(),
             timers: HashMap::new(),
             session: HashMap::new(),
@@ -1227,7 +1374,7 @@ impl Effects {
         self.spec()?.simulated.cancelled(number)
     }
 
-    pub(crate) fn send_simulated(&self, (id, payload): (u32, Vec<u8>)) {
+    pub(crate) fn send_simulated(&self, (id, payload): (u64, Vec<u8>)) {
         if observe::admits(Detail::Standard) {
             let kind = self.kinds.get(&id).copied().unwrap_or(0);
             note(id, kind, EffectEvent::Completed, payload.len() as u64, "ok");
@@ -1286,6 +1433,7 @@ impl Effects {
         if self.device_watches.busy() {
             self.device_watches.poll(&mut answers);
         }
+        self.file_watches.poll(&mut answers);
         if !self.telemetry.is_empty() || !self.audio.is_empty() {
             let simulated = self.spec.as_ref().map(|spec| spec.simulated.mono);
             let clock = simulated.unwrap_or_else(|| self.started.elapsed().as_millis() as u64);
@@ -1401,6 +1549,19 @@ impl Effects {
                             ),
                         );
                     }
+                    Outcome::FolderSubdirectories { flags, files } => {
+                        self.file_answer(
+                            id,
+                            278,
+                            folders::answer_body(files.len(), flags),
+                            files,
+                            &[],
+                            folders::list_error(
+                                folders::SUBDIRS_ERROR,
+                                folders::ListError::Unavailable,
+                            ),
+                        );
+                    }
                     Outcome::FolderOpen {
                         tag,
                         error_tag,
@@ -1430,7 +1591,7 @@ impl Effects {
                         let mut body = Vec::new();
                         if let Some(token) = reservation.mint(entry, &mut body) {
                             let record = service_answer(true, tag, 1, &body);
-                            let _ = self.send_files(EFFECT_NODE, id, record, vec![token]);
+                            let _ = self.send_answer(id, record, vec![token]);
                         } else {
                             self.answer(
                                 id,
@@ -1490,7 +1651,7 @@ impl Effects {
     /// its snapshot; a handle of another kind has already moved to the page
     /// and has no record. Refused as a resource limit when the page is out of
     /// file handles, and the moved handles are retired.
-    fn work_answer(&self, id: u32, answered: Vec<workers::Answered>, output: &[u8]) {
+    fn work_answer(&self, id: u64, answered: Vec<workers::Answered>, output: &[u8]) {
         let mut body = (answered.len() as u32).to_le_bytes().to_vec();
         // Retires every handle so far if the answer cannot be delivered.
         let mut tokens = FileHandles(Vec::with_capacity(answered.len()));
@@ -1515,13 +1676,13 @@ impl Effects {
         if tokens.is_empty() {
             self.answer(id, record);
         } else {
-            let _ = self.send_files(EFFECT_NODE, id, record, tokens);
+            let _ = self.send_answer(id, record, tokens);
         }
     }
 
     fn file_answer(
         &self,
-        id: u32,
+        id: u64,
         tag: u16,
         mut body: Vec<u8>,
         entries: Vec<files::Entry>,
@@ -1537,35 +1698,60 @@ impl Effects {
         if handles.is_empty() {
             self.answer(id, record);
         } else {
-            let _ = self.send_files(EFFECT_NODE, id, record, handles);
+            let _ = self.send_answer(id, record, handles);
         }
     }
 
-    fn answer(&self, id: u32, payload: Vec<u8>) {
+    fn answer(&self, id: u64, payload: Vec<u8>) {
         // `start` answered without a job: the request is complete.
-        if observe::admits(Detail::Standard)
-            && let Some((request, kind)) = self.request
-            && request == id
-        {
-            note(id, kind, EffectEvent::Completed, payload.len() as u64, "ok");
+        if observe::admits(Detail::Standard) {
+            if let Some((request, kind)) = self.request
+                && request == id
+            {
+                note(id, kind, EffectEvent::Completed, payload.len() as u64, "ok");
+            }
+            record_answer_transitions(id, &payload);
         }
-        let _ = self.send.send(Event::Turn {
-            node: EFFECT_NODE,
-            handler: id,
-            payload,
+        let _ = self.send.send(Event::Answer {
+            id,
+            record: payload,
+            handles: FileHandles::new(Vec::new()),
         });
+    }
+
+    pub(super) fn send_answer(&self, id: u64, record: Vec<u8>, handles: Vec<u64>) -> Result<()> {
+        if observe::admits(Detail::Standard) {
+            if let Some((request, kind)) = self.request
+                && request == id
+            {
+                note(id, kind, EffectEvent::Completed, record.len() as u64, "ok");
+            }
+            record_answer_transitions(id, &record);
+        }
+        if self
+            .send
+            .send(Event::Answer {
+                id,
+                record,
+                handles: FileHandles::new(handles),
+            })
+            .is_err()
+        {
+            return Err("window closed while delivering service answer".into());
+        }
+        Ok(())
     }
 
     fn spawn(
         &mut self,
-        id: u32,
+        id: u64,
         options: WorkOptions,
         run: impl FnOnce(&Stop, &dyn Fn(Vec<u8>)) -> Outcome + Send + 'static,
     ) {
         self.enqueue(id, options, Box::new(run));
     }
 
-    fn enqueue(&mut self, id: u32, mut options: WorkOptions, run: Job) {
+    fn enqueue(&mut self, id: u64, mut options: WorkOptions, run: Job) {
         // From here the job, not `answer`, reports how the request ends.
         let kind = match self.request.take() {
             Some((request, kind)) if request == id => kind,
@@ -1630,13 +1816,13 @@ impl Effects {
     /// The kind of effect `id`, while the observatory records and `id`
     /// was requested during the session. The UI thread uses it for the
     /// `delivered` row of an answer turn.
-    pub(crate) fn kind_of(&self, id: u32) -> Option<u16> {
+    pub(crate) fn kind_of(&self, id: u64) -> Option<u16> {
         self.kinds.get(&id).copied()
     }
 
     fn start_queued(&mut self) {
         struct EffectGuard {
-            id: u32,
+            id: u64,
             kind: u16,
             token: Arc<Stop>,
             admitted: Arc<AtomicUsize>,
@@ -1720,7 +1906,7 @@ impl Effects {
                         note(id, kind, EffectEvent::Started, 0, "");
                         // Hand the started row to the writer before it begins.
                         observe::flush_thread();
-                        let timed = work::span_with(Span::EffectJob, u64::from(id));
+                        let timed = work::span_with(Span::EffectJob, id);
                         let outcome = run(&guard.token, &|payload| {
                             if !guard.token.load(Ordering::Acquire) {
                                 note(
@@ -1782,7 +1968,7 @@ impl Effects {
         self.note_queue();
     }
 
-    pub(crate) fn cancel(&mut self, id: u32) {
+    pub(crate) fn cancel(&mut self, id: u64) {
         if let Some((active_id, cancelled)) = &mut self.active_modal_ask
             && *active_id == id
         {
@@ -1795,6 +1981,7 @@ impl Effects {
             false
         };
         let device_watch = self.device_watches.cancel(id);
+        let file_watch = self.file_watches.cancel(id);
         let sampled = self.audio.cancel(id) | self.telemetry.cancel(id);
         let timer = self.timers.remove(&id);
         let cap_sub = self.capacity_subs.remove(&id).is_some();
@@ -1814,6 +2001,7 @@ impl Effects {
         if observe::admits(Detail::Standard)
             && (simulated
                 || device_watch
+                || file_watch
                 || sampled
                 || timer.is_some()
                 || cap_sub
@@ -1852,7 +2040,7 @@ impl Effects {
     /// Start effect `id` of `kind` (opcode 32 in `apply`).
     pub(crate) fn start(
         &mut self,
-        id: u32,
+        id: u64,
         kind: u16,
         progress_ms: u32,
         handles: &[u64],
@@ -1866,6 +2054,29 @@ impl Effects {
                 reader.rest().len() as u64,
                 "",
             );
+            let instance = id.to_string();
+            observe::emit_transition_snapshot(
+                "effect_records",
+                &instance,
+                format!("1 {id} {kind}"),
+            );
+            observe::emit_transition_step(
+                "effect_records",
+                &instance,
+                "effect",
+                format!("{id} {kind} 0"),
+            );
+            observe::emit_transition_snapshot(
+                "service_requests",
+                &instance,
+                format!("1 1 {id} {kind} 0 0 0 0"),
+            );
+            observe::emit_transition_step(
+                "service_requests",
+                &instance,
+                "effect",
+                instance.clone(),
+            );
             self.remember_kind(id, kind);
         }
         self.request = Some((id, kind));
@@ -1877,7 +2088,7 @@ impl Effects {
     /// Keep `kind` for the lifecycle rows written after `start`, dropping
     /// finished effects' kinds once the table grows.
     #[cold]
-    fn remember_kind(&mut self, id: u32, kind: u16) {
+    fn remember_kind(&mut self, id: u64, kind: u16) {
         /// Effects in flight stay; the newest finished ones stay too, for
         /// the delivery of their answers.
         const KEEP: usize = 1024;
@@ -1890,7 +2101,7 @@ impl Effects {
                 &self.workers,
             );
             self.kinds.retain(|&known, _| {
-                id.wrapping_sub(known) < KEEP as u32
+                id.wrapping_sub(known) < KEEP as u64
                     || flights.contains_key(&known)
                     || timers.contains_key(&known)
                     || self.audio.has(known)
@@ -1907,7 +2118,7 @@ impl Effects {
     /// updates go to a delivery queue that keeps `stream`.
     fn start_worker(
         &mut self,
-        id: u32,
+        id: u64,
         handles: &[u64],
         reader: &mut Reader<'_>,
         stream: Option<streams::Keep>,
@@ -1953,7 +2164,7 @@ impl Effects {
 
     fn start_kind(
         &mut self,
-        id: u32,
+        id: u64,
         kind: u16,
         progress_ms: u32,
         handles: &[u64],
@@ -2089,11 +2300,11 @@ impl Effects {
                 let keep = streams::keep_of(reader.u8()?)?;
                 self.start_worker(id, handles, reader, Some(keep))?;
             }
-            40 | 47 => {
-                let error_tag = if kind == 40 {
-                    folders::FILES_ERROR
-                } else {
-                    folders::CHILDREN_ERROR
+            40 | 47 | 70 => {
+                let error_tag = match kind {
+                    40 => folders::FILES_ERROR,
+                    47 => folders::CHILDREN_ERROR,
+                    _ => folders::SUBDIRS_ERROR,
                 };
                 let request = folders::list_request(handles, reader)?;
                 let Some(operations) = FILES.get() else {
@@ -2104,10 +2315,10 @@ impl Effects {
                     return Ok(());
                 };
                 if let Some(request) = request {
-                    let list = if kind == 40 {
-                        operations.list
-                    } else {
-                        operations.entries
+                    let list = match kind {
+                        40 => operations.list,
+                        47 => operations.entries,
+                        _ => operations.subdirectories,
                     };
                     self.spawn(id, folder_list_options(error_tag), move |stop, _| {
                         list(request, stop)
@@ -2116,6 +2327,40 @@ impl Effects {
                     self.answer(
                         id,
                         folders::list_error(error_tag, folders::ListError::Unavailable),
+                    );
+                }
+            }
+            71 => {
+                let request = folders::walk_request(handles, reader)?;
+                if FILES.get().is_none() {
+                    self.answer(
+                        id,
+                        folders::list_error(folders::WALK_ERROR, folders::ListError::NotGranted),
+                    );
+                    return Ok(());
+                }
+                if let Some(request) = request {
+                    self.spawn(
+                        id,
+                        folder_list_options(folders::WALK_ERROR),
+                        move |stop, _| match request.folder.walk(
+                            request.max_entries,
+                            request.max_depth,
+                            stop,
+                        ) {
+                            Ok((entries, flags)) => {
+                                Outcome::Bytes(folders::walk_answer(&entries, flags))
+                            }
+                            Err(_) => Outcome::Bytes(folders::list_error(
+                                folders::WALK_ERROR,
+                                folders::ListError::Unavailable,
+                            )),
+                        },
+                    );
+                } else {
+                    self.answer(
+                        id,
+                        folders::list_error(folders::WALK_ERROR, folders::ListError::Unavailable),
                     );
                 }
             }
@@ -2772,6 +3017,26 @@ impl Effects {
                     }
                 }
             }
+            file_watch::KIND_WATCH_PATHS => {
+                let request = file_watch::parse_request(handles, reader)?;
+                if FILES.get().is_none() {
+                    self.answer(id, file_watch::encode_error(file_watch::ERR_NOT_GRANTED));
+                    return Ok(());
+                }
+                if let Err(code) = self
+                    .file_watches
+                    .subscribe(id, request, self.spec.is_some())
+                {
+                    self.answer(id, file_watch::encode_error(code));
+                    return Ok(());
+                }
+                if self.request == Some((id, file_watch::KIND_WATCH_PATHS)) {
+                    self.request = None;
+                }
+            }
+            files::WRITE_SAVE_TARGET_KIND => {
+                self.start_write_save_target(id, handles, reader)?;
+            }
             _ => return Err(format!("unsupported effect kind {kind}")),
         }
         Ok(())
@@ -2799,7 +3064,7 @@ impl Effects {
         }
     }
 
-    fn environment(&mut self, id: u32) {
+    fn environment(&mut self, id: u64) {
         let declarations = self.declarations.clone();
         let sampled = |session, keys: &[String]| {
             keys.iter()
@@ -2859,7 +3124,7 @@ impl Effects {
     /// run reaches the app as that service's `TimedOut` or `Refused`.
     fn system_request(
         &mut self,
-        id: u32,
+        id: u64,
         failure: fn(u8) -> Vec<u8>,
         work: impl FnOnce() -> Vec<u8> + Send + 'static,
     ) {
@@ -2882,14 +3147,114 @@ impl Effects {
         }
     }
 
-    pub(crate) fn canvas_export_png_err(&mut self, id: u32, code: u8) {
+    pub(crate) fn copy_html_from_button(
+        &mut self,
+        owner: HWND,
+        html: &str,
+        text: &str,
+    ) -> &'static str {
+        match self.perform_write_html(owner, html, text) {
+            Ok(()) => "copied",
+            Err(clipboard::HTML_ERR_NOT_GRANTED) => "not-granted",
+            Err(clipboard::HTML_ERR_NOT_ALLOWED) => "not-allowed",
+            Err(clipboard::HTML_ERR_TOO_LARGE) => "too-large",
+            Err(clipboard::HTML_ERR_REFUSED) => "invalid",
+            Err(_) => "unavailable",
+        }
+    }
+
+    pub(crate) fn write_clipboard_html(
+        &mut self,
+        id: u64,
+        owner: HWND,
+        has_user_gesture: bool,
+        handles: &[u64],
+        reader: &mut Reader<'_>,
+    ) -> Result<()> {
+        if !handles.is_empty() {
+            return Err("clipboard write_html takes no handles".into());
+        }
+        let raw = reader.raw(reader.rest().len())?;
+        let (html, text) = clipboard::decode_write_html_request(raw)?;
+        let html = html.to_owned();
+        let text = text.to_owned();
+        if COPY_HTML.get().is_none() {
+            self.answer(
+                id,
+                clipboard::encode_write_html_err(clipboard::HTML_ERR_NOT_GRANTED),
+            );
+            return Ok(());
+        }
+        if !has_user_gesture {
+            self.answer(
+                id,
+                clipboard::encode_write_html_err(clipboard::HTML_ERR_NOT_ALLOWED),
+            );
+            return Ok(());
+        }
+        match self.perform_write_html(owner, &html, &text) {
+            Ok(()) => self.answer(id, clipboard::encode_write_html_ok()),
+            Err(code) => self.answer(id, clipboard::encode_write_html_err(code)),
+        }
+        Ok(())
+    }
+
+    fn perform_write_html(
+        &mut self,
+        owner: HWND,
+        html: &str,
+        text: &str,
+    ) -> std::result::Result<(), u8> {
+        let Some(copy_html) = COPY_HTML.get() else {
+            return Err(clipboard::HTML_ERR_NOT_GRANTED);
+        };
+        clipboard::validate_write_html(html, text)?;
+        if let Some(spec) = &mut self.spec {
+            if std::mem::take(&mut spec.clipboard_busy) {
+                return Err(clipboard::HTML_ERR_UNAVAILABLE);
+            }
+            spec.clipboard_writes += 1;
+            spec.clipboard_text.clear();
+            spec.clipboard_text.push_str(text);
+            spec.clipboard_html_writes += 1;
+            spec.clipboard_html.clear();
+            spec.clipboard_html.push_str(html);
+            spec.clipboard_has_text = true;
+            spec.clipboard_image_pixels = None;
+            spec.clipboard_seq = spec.clipboard_seq.wrapping_add(1).max(1);
+            spec.clipboard_owner_app = Some("self.exe".into());
+            let summary = clipboard::ClipboardSummary {
+                sequence: spec.clipboard_seq,
+                formats: vec![
+                    clipboard::ClipboardFormat::Html,
+                    clipboard::ClipboardFormat::PlainText,
+                ],
+                owner_app: spec.clipboard_owner_app.clone(),
+            };
+            self.deliver_clipboard_summary(&summary);
+            return Ok(());
+        }
+        copy_html(owner, html, text)
+    }
+
+    pub(crate) fn simulate_file_watch(&mut self, raw_path: &str, kind: u8) -> Result<()> {
+        let mut answers = Vec::new();
+        self.file_watches
+            .simulate_event(raw_path, kind, &mut answers)?;
+        for (id, payload) in answers {
+            self.answer(id, payload);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn canvas_export_png_err(&mut self, id: u64, code: u8) {
         self.answer(
             id,
             service_answer(true, CANVAS_EXPORT_PNG_ERR_TAG, 0, &[code]),
         );
     }
 
-    pub(crate) fn spawn_canvas_export_png(&mut self, id: u32, frame: host_scene::RenderedFrame) {
+    pub(crate) fn spawn_canvas_export_png(&mut self, id: u64, frame: host_scene::RenderedFrame) {
         self.spawn(
             id,
             WorkOptions {
@@ -2919,11 +3284,11 @@ impl Effects {
         );
     }
 
-    pub(crate) fn canvas_copy_image_ok(&mut self, id: u32) {
+    pub(crate) fn canvas_copy_image_ok(&mut self, id: u64) {
         self.answer(id, service_answer(false, CANVAS_COPY_IMAGE_OK_TAG, 0, &[]));
     }
 
-    pub(crate) fn canvas_copy_image_err(&mut self, id: u32, code: u8) {
+    pub(crate) fn canvas_copy_image_err(&mut self, id: u64, code: u8) {
         self.answer(
             id,
             service_answer(true, CANVAS_COPY_IMAGE_ERR_TAG, 0, &[code]),
@@ -3064,7 +3429,7 @@ impl Effects {
             return;
         }
         let packet = clipboard::encode_summary(summary);
-        let subs: Vec<u32> = self.clipboard_watch_subs.iter().copied().collect();
+        let subs: Vec<u64> = self.clipboard_watch_subs.iter().copied().collect();
         for sub_id in subs {
             self.answer(sub_id, packet.clone());
         }
@@ -3175,7 +3540,7 @@ impl Effects {
                     self.answer(id, record);
                     Ok(())
                 } else {
-                    self.send_files(EFFECT_NODE, id, record, handles)
+                    self.send_answer(id, record, handles)
                 }
             }
             ModalOutcome::Save { owner, job } => self.spawn_save_job(owner, job),
@@ -3258,7 +3623,7 @@ impl Effects {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_print(
         &mut self,
-        id: u32,
+        id: u64,
         kind: u16,
         owner: HWND,
         handles: &[u64],
@@ -3366,7 +3731,7 @@ impl Effects {
             events.extend(spec.notifications.drain_events());
         }
         let mut foreground = false;
-        let subs: Vec<u32> = self.notification_subs.iter().copied().collect();
+        let subs: Vec<u64> = self.notification_subs.iter().copied().collect();
         for ev in events {
             if matches!(
                 ev,
@@ -3394,7 +3759,7 @@ impl Effects {
         file_paths: &[String],
         extra_refused: u64,
     ) -> Result<()> {
-        let subs: Vec<u32> = self.single_instance_subs.iter().copied().collect();
+        let subs: Vec<u64> = self.single_instance_subs.iter().copied().collect();
         if subs.is_empty() {
             return Ok(());
         }
@@ -3406,7 +3771,7 @@ impl Effects {
             if raw_handles.is_empty() {
                 self.answer(sub_id, record);
             } else {
-                self.send_files(EFFECT_NODE, sub_id, record, raw_handles)?;
+                self.send_answer(sub_id, record, raw_handles)?;
             }
         }
         Ok(())
@@ -3417,7 +3782,7 @@ impl Effects {
     /// `Grants.files` is not registered.
     pub(crate) fn prepare_picker(
         &mut self,
-        id: u32,
+        id: u64,
         kind: u16,
         owner: HWND,
         handles: &[u64],
@@ -3487,7 +3852,7 @@ impl Effects {
     /// `(cancel-save-file)` response without opening a native COM dialog.
     pub(crate) fn prepare_save_file(
         &mut self,
-        id: u32,
+        id: u64,
         owner: HWND,
         has_user_gesture: bool,
         handles: &[u64],
@@ -3656,6 +4021,298 @@ impl Effects {
         ))))
     }
 
+    pub(crate) fn prepare_pick_save_target(
+        &mut self,
+        id: u64,
+        owner: HWND,
+        has_user_gesture: bool,
+        handles: &[u64],
+        reader: &mut Reader<'_>,
+    ) -> Result<Option<ModalDialog>> {
+        if !handles.is_empty() {
+            return Err("pick_save_file request takes no handles".into());
+        }
+        let suggested_name = reader.string()?.to_owned();
+        let filter_count = reader.u32()? as usize;
+        let mut filters = Vec::new();
+        for _ in 0..filter_count {
+            let label = pickers::sanitize_label(reader.string()?);
+            let ext_count = reader.u32()? as usize;
+            let mut extensions = Vec::new();
+            for _ in 0..ext_count {
+                if let Some(ext) = pickers::sanitize_extension(reader.string()?) {
+                    extensions.push(ext);
+                }
+            }
+            if !label.is_empty() && !extensions.is_empty() {
+                filters.push(pickers::FileFilter { label, extensions });
+            }
+        }
+        let default_extension = match reader.u8()? {
+            0 => None,
+            1 => pickers::sanitize_extension(reader.string()?),
+            other => {
+                return Err(format!(
+                    "invalid pick_save_file default_extension tag {other}"
+                ));
+            }
+        };
+        if FILES.get().is_none() {
+            self.answer(
+                id,
+                files::pick_save_target_err_answer(files::PickSaveFileError::NotGranted),
+            );
+            return Ok(None);
+        }
+        if !has_user_gesture {
+            self.answer(
+                id,
+                files::pick_save_target_err_answer(files::PickSaveFileError::NotAllowed),
+            );
+            return Ok(None);
+        }
+        if !suggested_name.is_empty() && !valid_file_name(&suggested_name) {
+            self.answer(
+                id,
+                files::pick_save_target_err_answer(files::PickSaveFileError::InvalidName),
+            );
+            return Ok(None);
+        }
+        if let Some(spec) = self.spec.as_mut() {
+            let Some(outcome) = spec.save_file_queue.pop_front() else {
+                self.answer(
+                    id,
+                    files::pick_save_target_err_answer(files::PickSaveFileError::Unavailable),
+                );
+                return Ok(None);
+            };
+            match outcome {
+                StubSaveFileOutcome::Cancel => {
+                    self.answer(id, files::pick_save_target_cancelled_answer());
+                }
+                StubSaveFileOutcome::SaveAt(raw_path) => {
+                    let Some((dest, create_parent)) =
+                        resolve_spec_pick_save_path(&spec.options.output, &raw_path)
+                    else {
+                        self.answer(
+                            id,
+                            files::pick_save_target_err_answer(
+                                files::PickSaveFileError::InvalidName,
+                            ),
+                        );
+                        return Ok(None);
+                    };
+                    let entry = files::Entry::from_save_target(
+                        files::SaveTargetState::Path {
+                            path: dest,
+                            create_parent,
+                        },
+                        false,
+                    );
+                    match files::pick_save_target_chosen_answer(entry) {
+                        Some((record, handles)) => {
+                            let _ = self.send_answer(id, record, handles);
+                        }
+                        None => {
+                            self.answer(
+                                id,
+                                files::pick_save_target_err_answer(
+                                    files::PickSaveFileError::Unavailable,
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            return Ok(None);
+        }
+        Ok(Some(ModalDialog::PickSaveTargetAsk {
+            owner,
+            id,
+            suggested_name,
+            filters,
+            default_extension,
+        }))
+    }
+
+    pub(crate) fn prepare_save_file_button(
+        &mut self,
+        owner: HWND,
+        node: u32,
+        handler: u32,
+        suggested_name: String,
+        filters: Vec<pickers::FileFilter>,
+        default_extension: Option<String>,
+    ) -> Result<Option<ModalDialog>> {
+        if FILES.get().is_none() {
+            let (record, handles) =
+                files::save_target_button_record(None, files::PickSaveFileError::NotGranted as u32);
+            self.send_files(node, handler, record, handles)?;
+            return Ok(None);
+        }
+        if !suggested_name.is_empty() && !valid_file_name(&suggested_name) {
+            let (record, handles) = files::save_target_button_record(
+                None,
+                files::PickSaveFileError::InvalidName as u32,
+            );
+            self.send_files(node, handler, record, handles)?;
+            return Ok(None);
+        }
+        if let Some(spec) = self.spec.as_mut() {
+            let Some(outcome) = spec.save_file_queue.pop_front() else {
+                let (record, handles) = files::save_target_button_record(
+                    None,
+                    files::PickSaveFileError::Unavailable as u32,
+                );
+                self.send_files(node, handler, record, handles)?;
+                return Ok(None);
+            };
+            let (record, handles) = match outcome {
+                StubSaveFileOutcome::Cancel => files::save_target_button_record(None, 0),
+                StubSaveFileOutcome::SaveAt(raw_path) => {
+                    if let Some((dest, create_parent)) =
+                        resolve_spec_pick_save_path(&spec.options.output, &raw_path)
+                    {
+                        let entry = files::Entry::from_save_target(
+                            files::SaveTargetState::Path {
+                                path: dest,
+                                create_parent,
+                            },
+                            true,
+                        );
+                        files::save_target_button_record(
+                            Some(entry),
+                            files::PickSaveFileError::Unavailable as u32,
+                        )
+                    } else {
+                        files::save_target_button_record(
+                            None,
+                            files::PickSaveFileError::InvalidName as u32,
+                        )
+                    }
+                }
+            };
+            self.send_files(node, handler, record, handles)?;
+            return Ok(None);
+        }
+        Ok(Some(ModalDialog::SaveFileButton {
+            owner,
+            node,
+            handler,
+            suggested_name,
+            filters,
+            default_extension,
+        }))
+    }
+
+    fn start_write_save_target(
+        &mut self,
+        id: u64,
+        handles: &[u64],
+        reader: &mut Reader<'_>,
+    ) -> Result<()> {
+        enum RawPayload<'a> {
+            Bytes(&'a [u8]),
+            File { token: u64, start: u64, len: u64 },
+        }
+        let target_token = match reader.u8()? {
+            0 => {
+                if handles.len() != 1 {
+                    return Err(
+                        "write_save_target Bytes payload requires one SaveTarget handle".into(),
+                    );
+                }
+                RawPayload::Bytes({
+                    let len = reader.u32()? as usize;
+                    reader.raw(len)?
+                })
+            }
+            1 => {
+                if handles.len() != 1 {
+                    return Err(
+                        "write_save_target Text payload requires one SaveTarget handle".into(),
+                    );
+                }
+                RawPayload::Bytes(reader.string()?.as_bytes())
+            }
+            2 => {
+                if handles.len() != 2 {
+                    return Err(
+                        "write_save_target FileSlice requires SaveTarget and File handles".into(),
+                    );
+                }
+                let start = reader.u64()?;
+                let len = reader.u64()?;
+                RawPayload::File {
+                    token: handles[1],
+                    start,
+                    len,
+                }
+            }
+            other => return Err(format!("invalid write_save_target payload tag {other}")),
+        };
+        if FILES.get().is_none() {
+            self.answer(
+                id,
+                files::write_save_target_err_answer(files::SaveFileError::NotGranted),
+            );
+            return Ok(());
+        }
+        let Ok(target_entry) = files::resolve(handles[0]) else {
+            self.answer(
+                id,
+                files::write_save_target_err_answer(files::SaveFileError::Unavailable),
+            );
+            return Ok(());
+        };
+        let payload = match target_token {
+            RawPayload::Bytes(bytes) => {
+                if bytes.len() > files::MAX_SAVE_INLINE_BYTES {
+                    self.answer(
+                        id,
+                        files::write_save_target_err_answer(files::SaveFileError::TooLarge),
+                    );
+                    return Ok(());
+                }
+                files::SavePayload::Bytes(bytes.to_vec())
+            }
+            RawPayload::File { token, start, len } => {
+                let Ok(entry) = files::resolve(token) else {
+                    self.answer(
+                        id,
+                        files::write_save_target_err_answer(files::SaveFileError::Unavailable),
+                    );
+                    return Ok(());
+                };
+                if !start.checked_add(len).is_some_and(|end| end <= entry.size) {
+                    self.answer(
+                        id,
+                        files::write_save_target_err_answer(files::SaveFileError::Unavailable),
+                    );
+                    return Ok(());
+                }
+                files::SavePayload::File { entry, start, len }
+            }
+        };
+        let Some(state) = target_entry.take_save_target() else {
+            self.answer(
+                id,
+                files::write_save_target_err_answer(files::SaveFileError::Unavailable),
+            );
+            return Ok(());
+        };
+        let work_options = WorkOptions {
+            timeout: 0,
+            timed_out: Vec::new(),
+            finish_on_cancel: false,
+            unavailable: files::write_save_target_err_answer(files::SaveFileError::Refused),
+        };
+        self.spawn(id, work_options, move |stop, _| {
+            Outcome::Bytes(files::run_save_target_write(payload, state, stop))
+        });
+        Ok(())
+    }
+
     pub(crate) fn deliver_folder(
         &mut self,
         node: u32,
@@ -3799,7 +4456,7 @@ impl Effects {
     #[cfg(test)]
     fn submit_test_worker(
         &mut self,
-        id: u32,
+        id: u64,
         request: workers::JobRequest,
         maker: worker_coordinator::BodyMaker,
     ) -> bool {
@@ -3815,7 +4472,7 @@ impl Effects {
     #[cfg(test)]
     fn spawn_blocking_effect_for_test(
         &mut self,
-        id: u32,
+        id: u64,
         work: impl FnOnce() -> Outcome + Send + 'static,
     ) {
         self.spawn(
@@ -3832,7 +4489,7 @@ impl Effects {
 }
 
 #[cfg(test)]
-pub(crate) fn test_ask_files_outcome(id: u32, path: PathBuf) -> (ModalOutcome, Vec<u64>) {
+pub(crate) fn test_ask_files_outcome(id: u64, path: PathBuf) -> (ModalOutcome, Vec<u64>) {
     let (body, handles) = files::selection(vec![path]).expect("mint test file handle");
     let tokens = handles.clone();
     let record = service_answer(true, 75, handles.len(), &body);
@@ -3973,7 +4630,7 @@ pub(crate) fn resolve_file_slice(token: u64, start: u64, len: u64) -> Result<Fil
 /// Record one lifecycle event of effect `id`, if the observatory records
 /// effects. On a worker thread the turn is the job's id.
 #[inline]
-fn note(id: u32, kind: u16, event: EffectEvent, bytes: u64, outcome: &'static str) {
+fn note(id: u64, kind: u16, event: EffectEvent, bytes: u64, outcome: &'static str) {
     if observe::admits(Detail::Standard) {
         observe::emit(observe::Record::Effect(observe::Effect {
             effect_id: id,
@@ -3984,6 +4641,54 @@ fn note(id: u32, kind: u16, event: EffectEvent, bytes: u64, outcome: &'static st
             outcome,
             turn: observe::current_turn(),
         }));
+        let action = match event {
+            EffectEvent::Requested => return,
+            EffectEvent::Waiting | EffectEvent::Queued => "wait",
+            EffectEvent::Started => "startWork",
+            EffectEvent::Progress => "progress",
+            EffectEvent::Completed => "complete",
+            EffectEvent::TimedOut => "timedOut",
+            EffectEvent::Cancelled => "cancelEffect",
+            EffectEvent::Delivered => "resultDelivered",
+        };
+        let code = match outcome {
+            "" | "ok" => 0,
+            "error" => 1,
+            "failed" => 2,
+            "cancelled" => 3,
+            "timed-out" => 4,
+            _ => 5,
+        };
+        let instance = id.to_string();
+        observe::emit_transition_step(
+            "effect_records",
+            &instance,
+            action,
+            format!("{id} {kind} {code}"),
+        );
+        if event == EffectEvent::Cancelled {
+            observe::emit_transition_step(
+                "service_requests",
+                &instance,
+                "cancelEffect",
+                instance.clone(),
+            );
+        }
+    }
+}
+
+fn record_answer_transitions(id: u64, record: &[u8]) {
+    if record.len() >= 8 && record[0] == 32 {
+        let ends = record[1];
+        let tag = u16::from_le_bytes([record[2], record[3]]);
+        let handles = u32::from_le_bytes([record[4], record[5], record[6], record[7]]);
+        let instance = id.to_string();
+        observe::emit_transition_step(
+            "service_requests",
+            &instance,
+            "answer",
+            format!("{id} {tag} {ends} {handles} {id}"),
+        );
     }
 }
 
@@ -3998,6 +4703,7 @@ impl Outcome {
             Outcome::Audio(_)
             | Outcome::Folder { .. }
             | Outcome::FolderEntries { .. }
+            | Outcome::FolderSubdirectories { .. }
             | Outcome::FolderOpen { .. }
             | Outcome::Entry { .. }
             | Outcome::FolderWrite { .. } => 0,
@@ -4111,17 +4817,14 @@ mod tests {
         effects: &mut Effects,
         receive: &mpsc::Receiver<Event>,
         wanted: usize,
-    ) -> std::collections::BTreeMap<u32, Vec<u8>> {
+    ) -> std::collections::BTreeMap<u64, Vec<u8>> {
         let mut answers = std::collections::BTreeMap::new();
         let deadline = Instant::now() + Duration::from_secs(5);
         while answers.len() < wanted && Instant::now() < deadline {
             effects.poll();
             for event in receive.try_iter() {
-                if let Event::Turn {
-                    handler, payload, ..
-                } = event
-                {
-                    answers.insert(handler, payload);
+                if let Event::Answer { id, record, .. } = event {
+                    answers.insert(id, record);
                 }
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -4145,11 +4848,11 @@ mod tests {
 
         // Ids no other test uses, since every thread records while the
         // session runs.
-        const CLOCK: u32 = 7_000_001;
-        const REGIONAL: u32 = 7_000_002;
-        const TIMER: u32 = 7_000_003;
-        const INTERVAL: u32 = 7_000_004;
-        const WORKER: u32 = 7_000_005;
+        const CLOCK: u64 = 7_000_001;
+        const REGIONAL: u64 = 7_000_002;
+        const TIMER: u64 = 7_000_003;
+        const INTERVAL: u64 = 7_000_004;
+        const WORKER: u64 = 7_000_005;
         let (send, receive) = mpsc::channel();
         let mut effects = Effects::new(send, Declarations::default()).unwrap();
         let none = &mut Reader::new(&[]);
@@ -4216,7 +4919,7 @@ mod tests {
 
         let db = Db::open(&path, sqlite::OPEN_READWRITE).unwrap();
         let rows = |sql: &str, columns| db.query_rows(sql, columns).unwrap();
-        let events = |id: u32| {
+        let events = |id: u64| {
             rows(
                 &format!(
                     "SELECT e.event, e.kind, t.name, e.outcome, e.turn_id, e.bytes                      FROM effects AS e JOIN threads AS t ON t.id = e.thread_id                      WHERE e.effect_id = {id} ORDER BY e.ts_ns, e.id"
@@ -4225,7 +4928,7 @@ mod tests {
             )
         };
         let field = |row: &Vec<Option<String>>, at: usize| row[at].clone().unwrap_or_default();
-        let names = |id: u32| {
+        let names = |id: u64| {
             events(id)
                 .iter()
                 .map(|row| field(row, 0))
@@ -4411,18 +5114,15 @@ mod tests {
         // copy_from_button reports "not-granted", and image copy returns Err(253).
         let mut ungranted_req = Reader::new(b"\x01\0\0\0a\x00");
         effects.start(41, 19, 0, &[], &mut ungranted_req).unwrap();
-        let Event::Turn {
-            node,
-            handler,
-            payload,
+        let Event::Answer {
+            id,
+            record: payload,
+            ..
         } = receive.try_recv().unwrap()
         else {
             panic!("expected NotGranted clipboard answer");
         };
-        assert_eq!(
-            (node, handler, payload),
-            (EFFECT_NODE, 41, service_answer(true, 24, 0, &[253]))
-        );
+        assert_eq!((id, payload), (41, service_answer(true, 24, 0, &[253])));
         assert_eq!(
             effects.copy_from_button(std::ptr::null_mut(), "a"),
             "not-granted"
@@ -4453,18 +5153,15 @@ mod tests {
         let mut request = Reader::new(b"\x01\0\0\0a\x00\x55");
         effects.start(42, 19, 0, &[], &mut request).unwrap();
         assert_eq!(request.u8().unwrap(), 0x55);
-        let Event::Turn {
-            node,
-            handler,
-            payload,
+        let Event::Answer {
+            id,
+            record: payload,
+            ..
         } = receive.try_recv().unwrap()
         else {
             panic!("expected a clipboard denial");
         };
-        assert_eq!(
-            (node, handler, payload),
-            (EFFECT_NODE, 42, service_answer(true, 24, 0, &[1]))
-        );
+        assert_eq!((id, payload), (42, service_answer(true, 24, 0, &[1])));
         assert_eq!(effects.pending(), 0);
         assert_eq!(effects.spec().unwrap().clipboard_writes, 0);
         assert_eq!(
@@ -4490,7 +5187,7 @@ mod tests {
         fn wait_event(
             effects: &mut Effects,
             receive: &mpsc::Receiver<Event>,
-        ) -> (u32, Vec<u8>, Vec<u64>) {
+        ) -> (u64, Vec<u8>, Vec<u64>) {
             let deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < deadline {
                 effects.poll();
@@ -4498,13 +5195,18 @@ mod tests {
                     return match event {
                         Event::Turn {
                             handler, payload, ..
-                        } => (handler, payload, Vec::new()),
+                        } => (u64::from(handler), payload, Vec::new()),
                         Event::Files {
                             handler,
                             record,
                             handles,
                             ..
-                        } => (handler, record, handles.take()),
+                        } => (u64::from(handler), record, handles.take()),
+                        Event::Answer {
+                            id,
+                            record,
+                            handles,
+                        } => (id, record, handles.take()),
                     };
                 }
                 std::thread::sleep(Duration::from_millis(2));
@@ -4737,19 +5439,19 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let Event::Turn {
-            node: 0xffff_ffff,
-            handler: 10,
-            payload: files_answer,
+        let Event::Answer {
+            id: 10,
+            record: files_answer,
+            ..
         } = receive.try_recv().unwrap()
         else {
             panic!("expected pick_files NotGranted answer");
         };
         assert_eq!(files_answer, service_answer(true, 77, 0, &[253]));
-        let Event::Turn {
-            node: 0xffff_ffff,
-            handler: 11,
-            payload: folder_answer,
+        let Event::Answer {
+            id: 11,
+            record: folder_answer,
+            ..
         } = receive.try_recv().unwrap()
         else {
             panic!("expected pick_folder NotGranted answer");
@@ -4802,18 +5504,18 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let Event::Turn {
-            handler: 14,
-            payload: spec_files,
+        let Event::Answer {
+            id: 14,
+            record: spec_files,
             ..
         } = receive.try_recv().unwrap()
         else {
             panic!("expected spec pick_files unavailable answer");
         };
         assert_eq!(spec_files, service_answer(true, 77, 0, &[]));
-        let Event::Turn {
-            handler: 15,
-            payload: spec_folder,
+        let Event::Answer {
+            id: 15,
+            record: spec_folder,
             ..
         } = receive.try_recv().unwrap()
         else {
@@ -4887,9 +5589,9 @@ mod tests {
                 .is_none()
         );
         assert!(reader.done());
-        let Event::Turn {
-            handler: 20,
-            payload,
+        let Event::Answer {
+            id: 20,
+            record: payload,
             ..
         } = receive.try_recv().unwrap()
         else {
@@ -4909,9 +5611,9 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let Event::Turn {
-            handler: 21,
-            payload,
+        let Event::Answer {
+            id: 21,
+            record: payload,
             ..
         } = receive.try_recv().unwrap()
         else {
@@ -4931,9 +5633,9 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let Event::Turn {
-            handler: 22,
-            payload,
+        let Event::Answer {
+            id: 22,
+            record: payload,
             ..
         } = receive.try_recv().unwrap()
         else {
@@ -4988,9 +5690,9 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let Event::Turn {
-            handler: 24,
-            payload,
+        let Event::Answer {
+            id: 24,
+            record: payload,
             ..
         } = receive.try_recv().unwrap()
         else {
@@ -5014,9 +5716,9 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let Event::Turn {
-            handler: 25,
-            payload,
+        let Event::Answer {
+            id: 25,
+            record: payload,
             ..
         } = receive.try_recv().unwrap()
         else {
@@ -5043,9 +5745,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         effects.poll();
-        let Event::Turn {
-            handler: 26,
-            payload,
+        let Event::Answer {
+            id: 26,
+            record: payload,
             ..
         } = receive.try_recv().unwrap()
         else {
@@ -5070,9 +5772,9 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let Event::Turn {
-            handler: 27,
-            payload,
+        let Event::Answer {
+            id: 27,
+            record: payload,
             ..
         } = receive.try_recv().unwrap()
         else {
@@ -5108,9 +5810,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         effects.poll();
-        let Event::Turn {
-            handler: 28,
-            payload,
+        let Event::Answer {
+            id: 28,
+            record: payload,
             ..
         } = receive.try_recv().unwrap()
         else {
@@ -5135,18 +5837,18 @@ mod tests {
 
         // Saturate the 1-slot worker pool so subsequent jobs queue.
         effects.spawn(1, work_options(), stalled(&gate, 1));
-        for id in 2..=(MAX_QUEUED as u32 + 1) {
+        for id in 2..=(MAX_QUEUED as u64 + 1) {
             effects.spawn(id, work_options(), |_, _| Outcome::Bytes(vec![2]));
         }
         assert_eq!(effects.queued.len(), MAX_QUEUED);
 
         // Cancelling queued jobs must immediately free their queue slots.
-        for id in 2..=(MAX_QUEUED as u32 + 1) {
+        for id in 2..=(MAX_QUEUED as u64 + 1) {
             effects.cancel(id);
         }
         assert!(effects.queued.is_empty());
 
-        let next_id = MAX_QUEUED as u32 + 2;
+        let next_id = MAX_QUEUED as u64 + 2;
         effects.spawn(next_id, work_options(), |_, _| Outcome::Bytes(vec![99]));
         assert_eq!(effects.queued.len(), 1);
         assert!(receive.try_recv().is_err());
@@ -5174,7 +5876,7 @@ mod tests {
         let mut effects = Effects::new(send, Declarations::default()).unwrap();
         let entered = Arc::new(AtomicUsize::new(0));
 
-        const LAST: u32 = 12;
+        const LAST: u64 = 12;
         for id in 1..=LAST {
             if id > 1 {
                 effects.cancel(id - 1);
@@ -5192,7 +5894,7 @@ mod tests {
                     finish_on_cancel: false,
                     memory_expect_mib: 1,
                     memory_limit_mib: 0,
-                    arrival_seq: u64::from(id),
+                    arrival_seq: id,
                     stream: None,
                 },
                 worker_coordinator::BodyMaker::Closure(Arc::new(move |req, slot| {
@@ -5244,7 +5946,7 @@ mod tests {
     #[test]
     fn many_worker_jobs_reuse_a_bounded_set_of_threads() {
         const LIMIT: usize = 4;
-        const JOBS: u32 = 200;
+        const JOBS: u64 = 200;
         let (send, receive) = mpsc::channel();
         let mut effects = Effects::new(send, Declarations::default()).unwrap();
         effects.spec = Some(SpecState::new(spec_options(LIMIT)));
@@ -5347,7 +6049,7 @@ offset 100 60",
         effects.spec = Some(SpecState::new(spec_options(1)));
         let gate: Gate = Arc::default();
         effects.spawn(1, work_options(), stalled(&gate, 1));
-        for id in 2..=(1 + MAX_QUEUED as u32) {
+        for id in 2..=(1 + MAX_QUEUED as u64) {
             effects.spawn(id, work_options(), stalled(&gate, 1));
         }
         assert_eq!(effects.queued.len(), MAX_QUEUED);
@@ -5370,15 +6072,13 @@ offset 100 60",
             .unwrap();
         let mut refused = None;
         for event in receive.try_iter() {
-            if let Event::Turn {
-                handler, payload, ..
-            } = event
-                && handler == read
+            if let Event::Answer { id, record, .. } = event
+                && id == read
             {
-                refused = Some(payload);
+                refused = Some(record);
             }
         }
-        for id in 1..=(1 + MAX_QUEUED as u32) {
+        for id in 1..=(1 + MAX_QUEUED as u64) {
             effects.cancel(id);
         }
         open(&gate);
@@ -5432,7 +6132,7 @@ offset 100 60",
                 assert_eq!(handles.len(), 1);
                 handles[0]
             }
-            Event::Turn { .. } => panic!("expected Event::Files"),
+            Event::Turn { .. } | Event::Answer { .. } => panic!("expected Event::Files"),
         };
         assert!(files::resolve(token).is_ok());
 
@@ -6028,16 +6728,15 @@ offset 100 60",
                 &mut Reader::new(&[]),
             )
             .unwrap();
-        let Event::Files {
-            node,
-            handler,
+        let Event::Answer {
+            id,
             record,
             handles,
         } = receive.try_recv().unwrap()
         else {
-            panic!("expected Event::Files for clipboard read_image");
+            panic!("expected Event::Answer for clipboard read_image");
         };
-        assert_eq!((node, handler), (EFFECT_NODE, 14));
+        assert_eq!(id, 14);
         assert_eq!(handles.len(), 1);
         let mut rec = Reader::new(&record);
         assert_eq!(rec.u8().unwrap(), 32); // service_answer opcode

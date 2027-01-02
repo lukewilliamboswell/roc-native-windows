@@ -1,7 +1,10 @@
-import Engine exposing [Attr, Elem, HandlerOf, Signal]
+import Effect
 import FluentTokens
 import Primitive
+import Program
+import Signals exposing [Attr, Elem, HandlerOf, Signal]
 import SystemFacts
+import UiAttrs
 
 ## Pure-Roc Fluent 2 layout containers, scroll view, split pane, media views,
 ## file drop target, and typography composed from `Primitive` `prim-*` elements
@@ -164,9 +167,9 @@ FluentLayout := [].{
 		orientation : SplitOrientation ?? Horizontal,
 		min_first : U32 ?? 140,
 		min_second : U32 ?? 180,
-		collapsed : Signal(ctx, SplitCollapse) ?? Engine.const(Expanded),
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
-		label : Signal(ctx, Str) ?? Engine.const("Splitter"),
+		collapsed : Signal(ctx, SplitCollapse) ?? Signals.const(Expanded),
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
+		label : Signal(ctx, Str) ?? Signals.const("Splitter"),
 		height : SizeSpec ?? Fill,
 	}
 
@@ -208,16 +211,12 @@ FluentLayout := [].{
 		size_scale_pct : U16 ?? 100,
 	}.{
 		is_eq : _
+		encoder_for : _
+		parser_for : _
 	}
 
 	format_size_scale_pct : U16 -> Str
-	format_size_scale_pct = |pct| {
-		clamped = pct.max(50).min(200)
-		whole = clamped // 100
-		rem = clamped % 100
-		rem_str = if (rem < 10) "0${rem.to_str()}" else rem.to_str()
-		"${whole.to_str()}.${rem_str}"
-	}
+	format_size_scale_pct = UiAttrs.format_size_scale_pct
 
 	## Typography for a label. The role supplies size and the Windows fallback.
 	TextFont : [SystemFont, PackagedFont(PackagedFontProps)]
@@ -279,7 +278,7 @@ FluentLayout := [].{
 	## Accessible label and optional details for an informative graphic.
 	GraphicDescriptionProps(ctx) := {
 		label : Signal(ctx, Str),
-		details : Signal(ctx, [NoDetails, Details(Str)]) ?? Engine.const(NoDetails),
+		details : Signal(ctx, [NoDetails, Details(Str)]) ?? Signals.const(NoDetails),
 	}
 
 	## Describe an informative graphic or omit a decorative graphic from accessibility views.
@@ -303,7 +302,7 @@ FluentLayout := [].{
 		width : U32,
 		height : U32,
 		fit : ImageFit ?? Stretch,
-		present : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		present : Signal(ctx, Bool) ?? Signals.const(Bool.True),
 		extra_attrs : List(Attr(ctx)) ?? [],
 		attachments : List(Elem(ctx)) ?? [],
 	}
@@ -323,9 +322,9 @@ FluentLayout := [].{
 		shader : Str,
 		width : MediaWidth,
 		height : U32,
-		texture : Signal(ctx, Str) ?? Engine.const(""),
-		second_texture : Signal(ctx, Str) ?? Engine.const(""),
-		parameters : Signal(ctx, List(ShaderParameter)) ?? Engine.const([]),
+		texture : Signal(ctx, Str) ?? Signals.const(""),
+		second_texture : Signal(ctx, Str) ?? Signals.const(""),
+		parameters : Signal(ctx, List(ShaderParameter)) ?? Signals.const([]),
 		sampling : [Nearest, Linear] ?? Linear,
 		extra_attrs : List(Attr(ctx)) ?? [],
 		attachments : List(Elem(ctx)) ?? [],
@@ -334,7 +333,7 @@ FluentLayout := [].{
 	## Props for `FluentLayout.hosted_file_drop_target`, matching `Ui.FileDropTargetProps`.
 	FileDropTargetProps(ctx) := {
 		label : Signal(ctx, Str),
-		on_files : Engine.FilesHandler(ctx),
+		on_files : Signals.FilesHandler(ctx),
 		style : DropTargetStyle ?? DropZone,
 		label_visibility : LabelVisibility ?? Visible,
 		radius : U32 ?? 8,
@@ -344,7 +343,7 @@ FluentLayout := [].{
 
 	## Splitter strip thickness in DIPs (hit target and hover plate).
 	splitter_strip_dip : F64
-	splitter_strip_dip = 16.0
+	splitter_strip_dip = UiAttrs.splitter_strip_dip
 
 	## Splitter keyboard and accessibility step in DIPs (`KeyboardIncrement`).
 	splitter_step_dip : F64
@@ -356,22 +355,22 @@ FluentLayout := [].{
 
 	## Scroll bar width including its arrow buttons (`ScrollBarSize`).
 	scroll_bar_dip : U32
-	scroll_bar_dip = 12
+	scroll_bar_dip = UiAttrs.scroll_bar_dip
 
 	## Visible thumb thickness in DIPs while collapsed (2) and expanded (6).
 	scroll_thumb_rest_dip : U32
-	scroll_thumb_rest_dip = 2
+	scroll_thumb_rest_dip = UiAttrs.scroll_thumb_rest_dip
 
 	scroll_thumb_expanded_dip : U32
-	scroll_thumb_expanded_dip = 6
+	scroll_thumb_expanded_dip = UiAttrs.scroll_thumb_expanded_dip
 
 	## Minimum thumb length (`ScrollBarVerticalThumbMinHeight`).
 	scroll_thumb_min_dip : U32
-	scroll_thumb_min_dip = 30
+	scroll_thumb_min_dip = UiAttrs.scroll_thumb_min_dip
 
 	## One scroll line for arrow buttons and arrow keys (`ScrollViewerLineDelta`).
 	scroll_line_dip : U32
-	scroll_line_dip = 16
+	scroll_line_dip = UiAttrs.scroll_line_dip
 
 	# --- Containers ---
 
@@ -403,16 +402,16 @@ FluentLayout := [].{
 
 	## A zero-hole transparent flexible spacer that absorbs leftover space along a stack's main axis.
 	hosted_spacer : () -> Elem(ctx)
-	hosted_spacer = || Primitive.static_box({ layout: Primitive.Layout.{ grow: 1.0 } }, [])
+	hosted_spacer = || Primitive.static_box({ layout: UiAttrs.spacer_layout }, [])
 
 	## An empty zero-hole placeholder element with no layout footprint, suited to
-	## the false branch of `Engine.when`.
+	## the false branch of `Signals.when`.
 	empty : () -> Elem(ctx)
 	empty = || FluentLayout.hosted_empty()
 
 	## A zero-hole empty placeholder element with no layout footprint.
 	hosted_empty : () -> Elem(ctx)
-	hosted_empty = || Engine.text("")
+	hosted_empty = || Signals.text("")
 
 	## Give a child a weighted share of leftover space along its parent stack's main axis.
 	flex : U32, Elem(ctx) -> Elem(ctx)
@@ -421,7 +420,7 @@ FluentLayout := [].{
 	## Give a child a weighted share of leftover space with zero-hole static layout attributes.
 	hosted_flex : U32, Elem(ctx) -> Elem(ctx)
 	hosted_flex = |weight, child| Primitive.static_box(
-		{ layout: Primitive.Layout.{ dir: Column, align: Stretch, fill_w: Bool.True, grow: weight.max(1).to_f32(), min_w: Px(0.0), min_h: Px(0.0) } },
+		{ layout: UiAttrs.flex_layout(weight) },
 		[child],
 	)
 
@@ -445,7 +444,7 @@ FluentLayout := [].{
 	hosted_grid = |props, children| Primitive.static_box(
 		{
 			layout: FluentLayout.grid_layout(props),
-			extra_attrs: [Engine.attr("spec-kind", "grid")],
+			extra_attrs: UiAttrs.grid_extra_attrs([], Signals.attr),
 		},
 		children,
 	)
@@ -455,7 +454,7 @@ FluentLayout := [].{
 	panel : PanelProps, Elem(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
 	panel = |props, content, tokens| Primitive.box(
 		{
-			layout: Engine.const(FluentLayout.panel_layout(props)),
+			layout: Signals.const(FluentLayout.panel_layout(props)),
 			paint: tokens.map(|t| FluentLayout.panel_paint(props.surface, props.border, props.radius, t)),
 			extra_attrs: panel_extra_attrs(props.surface),
 		},
@@ -481,8 +480,8 @@ FluentLayout := [].{
 	scroll_view = |props, content, tokens| Primitive.scroll(
 		{
 			axis: FluentLayout.scroll_axis(props.axis),
-			layout: Engine.const(FluentLayout.scroll_view_layout(props)),
-			extra_attrs: scroll_view_static_attrs({}).concat(scroll_bar_attrs(tokens.map(FluentLayout.scroll_bar_tokens))),
+			layout: Signals.const(FluentLayout.scroll_view_layout(props)),
+			extra_attrs: UiAttrs.scroll_view_extra_attrs([], Signals.attr).concat(scroll_bar_attrs(tokens.map(FluentLayout.scroll_bar_tokens))),
 		},
 		[content],
 	)
@@ -494,7 +493,7 @@ FluentLayout := [].{
 		{
 			axis: FluentLayout.scroll_axis(props.axis),
 			layout: FluentLayout.scroll_view_layout(props),
-			extra_attrs: scroll_view_static_attrs({}),
+			extra_attrs: UiAttrs.scroll_view_extra_attrs([], Signals.attr),
 		},
 		[content],
 	)
@@ -558,16 +557,19 @@ FluentLayout := [].{
 		)
 		Primitive.static_box(
 			{
-				layout: split_container_layout(orientation, props.height),
+				layout: UiAttrs.split_pane_layout(orientation, props.height),
 				paint: Primitive.Paint.{ clip: Bool.True },
-				extra_attrs: [
-					Engine.attr("spec-kind", "split-pane"),
-					Engine.attr("split-orientation", if (orientation == Horizontal) "horizontal" else "vertical"),
-					Engine.attr("split-initial-primary", props.initial_primary.to_str()),
-					Engine.attr("split-min-primary", props.min_primary.to_str()),
-					Engine.attr("split-min-secondary", props.min_secondary.to_str()),
-					Engine.attr("split-height", size_spec_word(props.height)),
-				],
+				extra_attrs: UiAttrs.split_pane_extra_attrs(
+					[],
+					Signals.attr,
+					{
+						orientation,
+						initial_primary: props.initial_primary,
+						min_primary: props.min_primary,
+						min_secondary: props.min_secondary,
+						height: props.height,
+					},
+				),
 			},
 			[
 				pane(layouts.first, primary),
@@ -581,15 +583,15 @@ FluentLayout := [].{
 	## Single-surface raster image (`prim-image` with `spec-kind="image"`).
 	hosted_image : HostedImageProps(ctx) -> Elem(ctx)
 	hosted_image = |props| {
-		fit = image_fit_prim(props.fit)
-		layout = Primitive.Layout.{ w: Px(props.width.to_f32()), h: Px(props.height.to_f32()), shrink: 0.0 }
+		fit = UiAttrs.image_fit_prim(props.fit)
+		layout = UiAttrs.image_layout(props.width, props.height)
 		a11y = graphic_static_a11y(props.description)
 		extra_attrs = [
-			Engine.attr("spec-kind", "image"),
-			Engine.attr("width", props.width.to_str()),
-			Engine.attr("height", props.height.to_str()),
-			Engine.attr("fit", image_fit_word(props.fit)),
-			Engine.attr_s("graphic-present", props.present.map(bool_word)),
+			Signals.attr("spec-kind", "image"),
+			Signals.attr("width", props.width.to_str()),
+			Signals.attr("height", props.height.to_str()),
+			Signals.attr("fit", UiAttrs.image_fit_word(props.fit)),
+			Signals.attr_s("graphic-present", props.present.map(UiAttrs.bool_word)),
 		]
 			.concat(graphic_attrs(props.description))
 			.concat(props.extra_attrs)
@@ -599,16 +601,16 @@ FluentLayout := [].{
 	## Single-surface packaged asset image (`prim-image` with `spec-kind="asset-image"`).
 	hosted_asset_image : Signal(ctx, Str), HostedAssetImageProps(ctx) -> Elem(ctx)
 	hosted_asset_image = |path, props| Primitive.static_image({
-		fit: image_fit_prim(props.fit),
-		layout: Primitive.Layout.{ w: Px(props.width.to_f32()), h: Px(props.height.to_f32()), shrink: 0.0 },
+		fit: UiAttrs.image_fit_prim(props.fit),
+		layout: UiAttrs.image_layout(props.width, props.height),
 		a11y: graphic_static_a11y(props.description),
 		extra_attrs: [
-			Engine.attr("spec-kind", "asset-image"),
-			Engine.attr_s("asset", path),
-			Engine.attr_s("graphic-present", path.map(|name| bool_word(!name.is_empty()))),
-			Engine.attr("width", props.width.to_str()),
-			Engine.attr("height", props.height.to_str()),
-			Engine.attr("fit", image_fit_word(props.fit)),
+			Signals.attr("spec-kind", "asset-image"),
+			Signals.attr_s("asset", path),
+			Signals.attr_s("graphic-present", path.map(|name| UiAttrs.bool_word(!name.is_empty()))),
+			Signals.attr("width", props.width.to_str()),
+			Signals.attr("height", props.height.to_str()),
+			Signals.attr("fit", UiAttrs.image_fit_word(props.fit)),
 		]
 			.concat(graphic_attrs(props.description))
 			.concat(props.extra_attrs),
@@ -626,20 +628,20 @@ FluentLayout := [].{
 		}
 		a11y = graphic_static_a11y(props.description)
 		extra_attrs = [
-			Engine.attr("spec-kind", "shader-view"),
-			Engine.attr("shader", props.shader),
-			Engine.attr(
+			Signals.attr("spec-kind", "shader-view"),
+			Signals.attr("shader", props.shader),
+			Signals.attr(
 				"width",
 				match props.width {
 					Fixed(dip) => dip.to_str()
 					Fill => "fill"
 				},
 			),
-			Engine.attr("height", props.height.to_str()),
-			Engine.attr_s("texture", props.texture),
-			Engine.attr_s("second-texture", props.second_texture),
-			Engine.attr_s("parameters", props.parameters.map(FluentLayout.encode_shader_parameters)),
-			Engine.attr("sampling", if (props.sampling == Nearest) "nearest" else "linear"),
+			Signals.attr("height", props.height.to_str()),
+			Signals.attr_s("texture", props.texture),
+			Signals.attr_s("second-texture", props.second_texture),
+			Signals.attr_s("parameters", props.parameters.map(UiAttrs.encode_shader_parameters)),
+			Signals.attr("sampling", if (props.sampling == Nearest) "nearest" else "linear"),
 		]
 			.concat(graphic_attrs(props.description))
 			.concat(props.extra_attrs)
@@ -651,26 +653,6 @@ FluentLayout := [].{
 	## inset when `Borderless`.
 	hosted_file_drop_target : FileDropTargetProps(ctx), Elem(ctx) -> Elem(ctx)
 	hosted_file_drop_target = |props, content| {
-		layout = match props.style {
-			DropZone => Primitive.Layout.{ dir: Column, gap: 6.0, pad: Primitive.edges_all(12.0), align: Stretch, w: Pct(100.0), min_w: Px(0.0), min_h: Px(0.0) }
-			Borderless => Primitive.Layout.{ dir: Column, align: Stretch, w: Pct(100.0), min_w: Px(0.0), min_h: Px(0.0) }
-		}
-		paint = match props.style {
-			DropZone => Primitive.Paint.{
-				fill_token: "@layer.default",
-				border_token: "@stroke.control.default",
-				border_width: Uniform(1.0),
-				radius: props.radius.to_f32(),
-				hover_fill: "@card.secondary",
-				hover_border: "@accent.default",
-				focus_border: "@stroke.focus.outer",
-			}
-			Borderless => Primitive.Paint.{
-				radius: props.radius.to_f32(),
-				hover_border: "@accent.default",
-				focus_border: "@stroke.focus.outer",
-			}
-		}
 		children = match props.label_visibility {
 			Visible => [
 				Primitive.static_text(
@@ -685,16 +667,16 @@ FluentLayout := [].{
 		}
 		Primitive.static_box(
 			{
-				layout,
-				paint,
-				a11y: Primitive.A11y.{ role: Role(Region) },
+				layout: UiAttrs.file_drop_target_layout(props.style),
+				paint: UiAttrs.file_drop_target_paint(props.style, props.radius),
+				a11y: UiAttrs.file_drop_target_a11y,
 				extra_attrs: [
-					Engine.attr("spec-kind", "file-drop-target"),
-					Engine.attr_s("label", props.label),
-					Engine.attr_s("a11y-name", props.label),
-					Engine.attr("drop-style", if (props.style == Borderless) "borderless" else "drop-zone"),
-					Engine.attr("label-visibility", if (props.label_visibility == AccessibleOnly) "accessible-only" else "visible"),
-					Engine.on_files(Drop, props.on_files),
+					Signals.attr("spec-kind", "file-drop-target"),
+					Signals.attr_s("label", props.label),
+					Signals.attr_s("a11y-name", props.label),
+					Signals.attr("drop-style", if (props.style == Borderless) "borderless" else "drop-zone"),
+					Signals.attr("label-visibility", if (props.label_visibility == AccessibleOnly) "accessible-only" else "visible"),
+					Signals.on_files(Drop, props.on_files),
 				],
 			},
 			children,
@@ -713,7 +695,7 @@ FluentLayout := [].{
 	text_with = |value, props, tokens| Primitive.text(
 		value,
 		{
-			layout: Engine.const(text_layout(props)),
+			layout: Signals.const(UiAttrs.text_layout(props.width)),
 			style: tokens.map(|t| FluentLayout.text_paint(props, t)),
 		},
 	)
@@ -725,9 +707,9 @@ FluentLayout := [].{
 	status_text = |message, props, tokens| Primitive.text(
 		message,
 		{
-			layout: Engine.const(text_layout(props.text)),
+			layout: Signals.const(UiAttrs.text_layout(props.text.width)),
 			style: tokens.map(|t| FluentLayout.text_paint(props.text, t)),
-			a11y: Engine.const(FluentLayout.status_a11y(props.announcement)),
+			a11y: Signals.const(UiAttrs.status_a11y(props.announcement)),
 		},
 	)
 
@@ -742,11 +724,11 @@ FluentLayout := [].{
 	hosted_text_with = |value, props| Primitive.static_text(
 		value,
 		{
-			layout: text_layout(props),
+			layout: UiAttrs.text_layout(props.width),
 			style: FluentLayout.static_text_paint(props),
-			extra_attrs: [Engine.attr("spec-kind", "text")]
-				.concat(text_width_attrs(props))
-				.concat(text_font_attrs(props.font)),
+			extra_attrs: [Signals.attr("spec-kind", "text")]
+				|> UiAttrs.add_if(Signals.attr, props.width == Fill, "fill", "true")
+				|> append_text_font_attrs(props.font),
 		},
 	)
 
@@ -756,22 +738,22 @@ FluentLayout := [].{
 	hosted_status_text = |message, props| Primitive.static_text(
 		message,
 		{
-			layout: text_layout(props.text),
+			layout: UiAttrs.text_layout(props.text.width),
 			style: FluentLayout.static_text_paint(props.text),
-			a11y: FluentLayout.status_a11y(props.announcement),
+			a11y: UiAttrs.status_a11y(props.announcement),
 			extra_attrs: [
-				Engine.attr("spec-kind", "status-text"),
-				Engine.attr("announcement", FluentLayout.announcement_word(props.announcement)),
+				Signals.attr("spec-kind", "status-text"),
+				Signals.attr("announcement", UiAttrs.announcement_word(props.announcement)),
 			]
-				.concat(text_width_attrs(props.text))
-				.concat(text_font_attrs(props.text.font)),
+				|> UiAttrs.add_if(Signals.attr, props.text.width == Fill, "fill", "true")
+				|> append_text_font_attrs(props.text.font),
 		},
 	)
 
 	## Reactive `a11y-announce` attribute that stays absent when `event.text` is empty
 	## and encodes `<seq>|<politeness>|<kind>|<activity_id>|<display_text>` otherwise.
 	announce_attr : Signal(ctx, AnnouncementEvent) -> Attr(ctx)
-	announce_attr = |event| Engine.attr_presence(
+	announce_attr = |event| Signals.attr_presence(
 		"a11y-announce",
 		event.map(
 			|ev| {
@@ -788,7 +770,7 @@ FluentLayout := [].{
 		{
 			layout: Primitive.Layout.{ pos: Absolute, w: Px(0.0), h: Px(0.0), shrink: 0.0 },
 			extra_attrs: [
-				Engine.attr("spec-kind", "announce"),
+				Signals.attr("spec-kind", "announce"),
 				FluentLayout.announce_attr(event),
 			],
 		},
@@ -798,8 +780,8 @@ FluentLayout := [].{
 	## Track a reactive [AnnouncementInput] with a strictly monotonic `seq` (`>= 1`)
 	## synchronously in the same turn and pass the resulting [AnnouncementEvent]
 	## signal to `body`.
-	with_tracked_announcement : Signal(ctx, AnnouncementInput), (Signal(Engine.In(ctx, AnnouncementTracker), AnnouncementEvent) -> Elem(Engine.In(ctx, AnnouncementTracker))) -> Elem(ctx)
-	with_tracked_announcement = |input, body| Engine.resource(
+	with_tracked_announcement : Signal(ctx, AnnouncementInput), (Signal(Signals.In(ctx, AnnouncementTracker), AnnouncementEvent) -> Elem(Signals.In(ctx, AnnouncementTracker))) -> Elem(ctx)
+	with_tracked_announcement = |input, body| Signals.resource(
 		input,
 		{
 			init: FluentLayout.initial_announcement_tracker,
@@ -830,76 +812,48 @@ FluentLayout := [].{
 
 	## Expand padding to `prim-*` layout edges.
 	padding_dips : Padding -> Primitive.Edges
-	padding_dips = |padding| {
-		{ top, right, bottom, left } = FluentLayout.padding_edges(padding)
-		Primitive.Edges.{ top: top.to_f32(), right: right.to_f32(), bottom: bottom.to_f32(), left: left.to_f32() }
-	}
+	padding_dips = |padding| UiAttrs.edges_from_u32(FluentLayout.padding_edges(padding))
 
 	## Map stack props onto a `prim-box` flex layout in the given direction.
 	stack_layout : Primitive.Direction, StackProps -> Primitive.Layout
-	stack_layout = |dir, props| Primitive.Layout.{
+	stack_layout = |dir, props| UiAttrs.stack_layout(
 		dir,
-		gap: props.spacing.to_f32(),
-		pad: FluentLayout.padding_dips(props.padding),
-		align: props.align,
-		fill_w: Bool.True,
-		justify: match props.justify {
-			Start => Start
-			Center => Center
-			End => End
-			SpaceBetween => Between
+		{
+			spacing: props.spacing,
+			pad: FluentLayout.padding_dips(props.padding),
+			stack_below: props.stack_below,
+			align: props.align,
+			justify: props.justify,
 		},
-		stack_below: if (dir == Row) props.stack_below.to_f32() else 0.0,
-	}
+	)
 
 	## Map wrap props onto a `prim-box` wrapping row layout with independent horizontal and vertical gaps.
 	wrap_layout : WrapProps -> Primitive.Layout
-	wrap_layout = |props| Primitive.Layout.{
-		dir: Row,
-		col_gap: props.spacing_x.to_f32(),
-		row_gap: props.spacing_y.to_f32(),
+	wrap_layout = |props| UiAttrs.wrap_layout({
+		spacing_x: props.spacing_x,
+		spacing_y: props.spacing_y,
 		pad: FluentLayout.padding_dips(props.padding),
-		align: Start,
-		fill_w: Bool.True,
-		wrap: Bool.True,
-	}
+	})
 
 	## Map grid props onto a `prim-box` CSS Grid layout with equal-height rows.
 	grid_layout : GridProps -> Primitive.Layout
-	grid_layout = |props| Primitive.Layout.{
-		grid_tracks: match props.columns {
-			FixedColumns(count) => [RepeatFixed(count.max(1).min(128).to_u16_wrap(), SimpleMinMax(MinPx(0.0), MaxFr(1.0)))]
-			AutoFill({ min_width }) => [RepeatAutoFill(SimpleMinMax(MinPx(min_width.max(1).to_f32()), MaxFr(1.0)))]
-		},
-		col_gap: props.column_gap.to_f32(),
-		row_gap: props.row_gap.to_f32(),
+	grid_layout = |props| UiAttrs.grid_layout({
+		columns: props.columns,
+		column_gap: props.column_gap,
+		row_gap: props.row_gap,
 		pad: FluentLayout.padding_dips(props.padding),
-		align: Stretch,
-		fill_w: Bool.True,
-	}
+	})
 
 	## Map panel sizing and padding onto a `prim-box` column layout.
 	panel_layout : PanelProps -> Primitive.Layout
-	panel_layout = |props| {
-		base = Primitive.Layout.{
-			dir: Column,
-			align: Stretch,
-			pad: FluentLayout.padding_dips(props.padding),
-			min_w: optional_px(props.min_width),
-			max_w: optional_px(props.max_width),
-			min_h: optional_px(props.min_height),
-		}
-		with_width = match props.width {
-			Natural => base
-			Fixed(dip) => { ..base, w: Px(dip.to_f32()), shrink: 0.0 }
-			Fill => { ..base, w: Pct(100.0) }
-		}
-		match props.height {
-			Natural => with_width
-			Fixed(dip) => { ..with_width, h: Px(dip.to_f32()) }
-			Fill => { ..with_width, grow: 1.0, min_h: Px(props.min_height.to_f32()) }
-		}
-	}
+	panel_layout = |props| UiAttrs.panel_layout({
+		pad: FluentLayout.padding_dips(props.padding),
+		width: props.width,
+		min_width: props.min_width,
+		max_width: props.max_width,
+		height: props.height,
+		min_height: props.min_height,
+	})
 
 	## Resolve a panel's fill, border and radius from [FluentTokens.Tokens].
 	## Light/Dark use `layer_default` (Inset), `card` (Elevated), 13 % `accent_fill`
@@ -929,81 +883,31 @@ FluentLayout := [].{
 
 	## Resolve a hosted panel's paint using host-resolved `@token` fills and strokes.
 	static_panel_paint : PanelSurface, PanelBorder, U32 -> Primitive.Paint
-	static_panel_paint = |surface, border, radius| {
-		fill_token = match surface {
-			Transparent => ""
-			Inset => "@layer.default"
-			Elevated | ShaderSurface(_) => "@card.default"
-			AccentTint => "@badge.accent.fill"
-		}
-		(border_token, border_width) = match border {
-			NoBorder => ("", 0.0)
-			Subtle => ("@stroke.card.default", 1.0)
-			Outline => ("@stroke.surface", 1.0)
-		}
-		Primitive.Paint.{
-			fill_token,
-			border_token,
-			border_width: Uniform(border_width),
-			radius: radius.to_f32(),
-		}
-	}
+	static_panel_paint = UiAttrs.panel_paint
 
 	## Encode shader scalar parameters as newline-separated `name=value` lines.
 	encode_shader_parameters : List(ShaderParameter) -> Str
-	encode_shader_parameters = |parameters| Str.join_with(
-		parameters.map(
-			|parameter|
-				if parameter.name.contains("=") or parameter.name.contains("\n") or parameter.name.contains("\r") {
-					"invalid shader parameter"
-				} else {
-					"${parameter.name}=${parameter.value.to_str()}"
-				},
-		),
-		"\n",
-	)
+	encode_shader_parameters = UiAttrs.encode_shader_parameters
 
 	## Encode a shader panel backdrop as `shader\n<asset>[\n<params>]`.
 	encode_shader_backdrop : ShaderBackdropProps -> Str
-	encode_shader_backdrop = |props|
-		if props.parameters.is_empty() {
-			"shader\n${props.shader}"
-		} else {
-			"shader\n${props.shader}\n${FluentLayout.encode_shader_parameters(props.parameters)}"
-		}
+	encode_shader_backdrop = |props| UiAttrs.encode_shader_backdrop({ shader: props.shader, parameters: props.parameters })
 
 	## Map scroll view sizing and padding onto its `prim-scroll` viewport. The
 	## minimum size defaults to zero so a filling viewport can shrink below its
 	## content and scroll.
 	scroll_view_layout : ScrollViewProps -> Primitive.Layout
-	scroll_view_layout = |props| {
-		base = Primitive.Layout.{
-			dir: Column,
-			align: Stretch,
-			pad: FluentLayout.padding_dips(props.padding),
-			min_w: Px(0.0),
-			min_h: Px(props.min_height.to_f32()),
-			max_h: optional_px(props.max_height),
-		}
-		with_height = match props.height {
-			Natural => base
-			Fixed(dip) => { ..base, h: Px(dip.to_f32()) }
-			Fill => { ..base, grow: 1.0 }
-		}
-		match props.width {
-			Natural => with_height
-			Fixed(dip) => { ..with_height, w: Px(dip.to_f32()) }
-			Fill => { ..with_height, w: Pct(100.0) }
-		}
-	}
+	scroll_view_layout = |props| UiAttrs.scroll_view_layout({
+		height: props.height,
+		width: props.width,
+		pad: FluentLayout.padding_dips(props.padding),
+		min_height: props.min_height,
+		max_height: props.max_height,
+	})
 
 	## Map a scroll view axis onto the `prim-scroll` axis.
 	scroll_axis : ScrollAxis -> Primitive.ScrollAxis
-	scroll_axis = |axis| match axis {
-		Vertical => Y
-		Horizontal => X
-		Both => Both
-	}
+	scroll_axis = UiAttrs.scroll_axis
 
 	## Resolve overlay scroll bar colors from [FluentTokens.Tokens] (`tokens.scroll_view`).
 	scroll_bar_tokens : FluentTokens.Tokens -> ScrollBarTokens
@@ -1066,10 +970,7 @@ FluentLayout := [].{
 
 	## Build an initial split value. Ratios are clamped to `0..=1`.
 	split_value : SplitInitial -> SplitValue
-	split_value = |initial| match initial {
-		Ratio(ratio) => { ratio: unit_clamp(ratio), offset: 0.0, extent: Unmeasured }
-		Primary(dip) => { ratio: 0.0, offset: dip.to_f64(), extent: Unmeasured }
-	}
+	split_value = UiAttrs.split_value
 
 	## Record the container's reported content box as the split's main-axis extent.
 	measure_split_extent : SplitValue, { width : U32, height : U32 }, SplitOrientation -> SplitValue
@@ -1109,26 +1010,7 @@ FluentLayout := [].{
 	## anchored positions (`ratio` 0 or 1) can be clamped exactly; pane minimum
 	## sizes in the layout keep the splitter inside the container meanwhile.
 	clamp_split_value : SplitValue, U32, U32 -> SplitValue
-	clamp_split_value = |value, min_first, min_second| {
-		low = min_first.to_f64()
-		ratio = unit_clamp(value.ratio)
-		normalized = { ..value, ratio }
-		match FluentLayout.split_first_length(normalized) {
-			Length(length) => {
-				high = match FluentLayout.split_max_length(normalized, min_first, min_second) {
-					Bounded(max) => max
-					Unbounded => length.max(low)
-				}
-				{ ..normalized, ratio: 0.0, offset: length.max(low).min(high) }
-			}
-			Unknown =>
-				if ratio == 1.0 {
-					{ ..normalized, offset: normalized.offset.min(-min_second.to_f64()) }
-				} else {
-					normalized
-				}
-		}
-	}
+	clamp_split_value = UiAttrs.clamp_split_value
 
 	## Apply a key press to a focused splitter: Left/Right (`Horizontal`) or
 	## Up/Down (`Vertical`) move by 8 DIP, Shift or Ctrl add no larger step,
@@ -1180,34 +1062,7 @@ FluentLayout := [].{
 	## first-pane basis `offset / (1 - ratio)` (a negative one second-pane basis
 	## `-offset / ratio`). Pane minimum sizes clamp the splitter in layout.
 	split_pane_layouts : SplitValue, SplitCollapse, SplitOrientation, U32, U32 -> { first : Primitive.Layout, second : Primitive.Layout }
-	split_pane_layouts = |value, collapse, orientation, min_first, min_second| {
-		slot = |basis, grow, minimum| {
-			base = Primitive.Layout.{ dir: Column, align: Stretch, grow: grow.to_f32_wrap(), shrink: 1.0 }
-			match orientation {
-				Horizontal => { ..base, w: Px(basis.to_f32_wrap()), min_w: Px(minimum.to_f32_wrap()) }
-				Vertical => { ..base, h: Px(basis.to_f32_wrap()), min_h: Px(minimum.to_f32_wrap()) }
-			}
-		}
-		filling = slot(0.0, 1.0, 0.0)
-		match collapse {
-			FirstCollapsed => { first: filling, second: filling }
-			SecondCollapsed => { first: filling, second: filling }
-			Expanded => {
-				ratio = unit_clamp(value.ratio)
-				offset = value.offset
-				(first_basis, second_basis) =
-					if offset >= 0.0 {
-						(if (ratio < 1.0) offset / (1.0 - ratio) else offset, 0.0)
-					} else {
-						(0.0, if (ratio > 0.0) -offset / ratio else -offset)
-					}
-				{
-					first: slot(first_basis, ratio, min_first.to_f64()),
-					second: slot(second_basis, 1.0 - ratio, min_second.to_f64()),
-				}
-			}
-		}
-	}
+	split_pane_layouts = UiAttrs.split_pane_child_layout
 
 	## Resolve a Fluent 2 type ramp entry. Families follow the optical size:
 	## `Small` (caption), `Text` (body sizes), and `Display` (subtitle and up),
@@ -1295,27 +1150,11 @@ FluentLayout := [].{
 
 	## Map a label's typography role to the host's `text-style` shortcut word.
 	text_style_word : TextStyle -> Str
-	text_style_word = |style| match style {
-		Body => "body"
-		BodyStrong => "body-strong"
-		Caption => "caption"
-		Heading => "heading"
-		Subtitle => "subtitle"
-		Title => "title"
-		Display => "display"
-		Monospace => "monospace"
-	}
+	text_style_word = UiAttrs.text_style_word
 
 	## Map a label's semantic foreground tone to the host's `text-tone` shortcut word.
 	text_tone_word : TextTone -> Str
-	text_tone_word = |tone| match tone {
-		PrimaryText => "primary"
-		SecondaryText => "secondary"
-		AccentText => "accent"
-		PositiveText => "success"
-		WarningText => "warning"
-		CriticalText => "critical"
-	}
+	text_tone_word = UiAttrs.text_tone_word
 
 	## Resolve a hosted label's static `Primitive.TextPaint` using host-resolved
 	## `text-style` and `text-tone` attributes (0 signal holes).
@@ -1332,8 +1171,8 @@ FluentLayout := [].{
 				}
 		}
 		Primitive.TextPaint.{
-			text_style: FluentLayout.text_style_word(props.style),
-			text_tone: FluentLayout.text_tone_word(props.tone),
+			text_style: UiAttrs.text_style_word(props.style),
+			text_tone: UiAttrs.text_tone_word(props.tone),
 			font_weight: weight,
 			align: props.align,
 			wrap: match props.overflow {
@@ -1347,22 +1186,11 @@ FluentLayout := [].{
 
 	## Map a status-text [Announcement] politeness to its spec attribute word.
 	announcement_word : Announcement -> Str
-	announcement_word = |announcement| match announcement {
-		Quiet => "quiet"
-		Polite => "polite"
-		Assertive => "assertive"
-	}
+	announcement_word = UiAttrs.announcement_word
 
 	## Accessibility of a status label: `Role::Status` with quiet, polite, or assertive live-region politeness.
 	status_a11y : Announcement -> Primitive.A11y
-	status_a11y = |announcement| Primitive.A11y.{
-		role: Role(Status),
-		live: match announcement {
-			Quiet => Off
-			Polite => Polite
-			Assertive => Assertive
-		},
-	}
+	status_a11y = UiAttrs.status_a11y
 
 	## Encode an [AnnouncementEvent] into the `a11y-announce` wire format:
 	## `"<seq>|<politeness>|<kind>|<activity_id>|<display_text>"`, or `""` when
@@ -1463,11 +1291,8 @@ sanitize_announce_text = |raw|
 		.replace_each("\n", " ")
 		.trim()
 
-no_announcement_asks : FluentLayout.AnnouncementInput -> List(Engine.Ask({}, []))
+no_announcement_asks : FluentLayout.AnnouncementInput -> List(Effect.Ask({}, []))
 no_announcement_asks = |_| []
-
-unit_clamp : F64 -> F64
-unit_clamp = |value| if (value >= 0.0) value.min(1.0) else 0.0
 
 truncate_dip : F64 -> F64
 truncate_dip = |dip|
@@ -1477,38 +1302,13 @@ truncate_dip = |dip|
 		(dip.ceiling_to_i64_try() ?? 0).to_f64()
 	}
 
-optional_px : U32 -> Primitive.Dim
-optional_px = |dip| if (dip == 0) Auto else Px(dip.to_f32())
-
-bool_word : Bool -> Str
-bool_word = |value| if (value) "true" else "false"
-
-size_spec_word : FluentLayout.SizeSpec -> Str
-size_spec_word = |spec| match spec {
-	Natural => "natural"
-	Fixed(dip) => dip.to_str()
-	Fill => "fill"
-}
-
 panel_extra_attrs : FluentLayout.PanelSurface -> List(Attr(ctx))
 panel_extra_attrs = |surface| match surface {
 	ShaderSurface(shader) => [
-		Engine.attr("spec-kind", "panel"),
-		Engine.attr("backdrop", FluentLayout.encode_shader_backdrop(shader)),
+		Signals.attr("spec-kind", "panel"),
+		Signals.attr("backdrop", FluentLayout.encode_shader_backdrop(shader)),
 	]
-	_ => [Engine.attr("spec-kind", "panel")]
-}
-
-image_fit_prim : FluentLayout.ImageFit -> Primitive.ImageFit
-image_fit_prim = |fit| match fit {
-	Stretch => Fill
-	Contain => Contain
-}
-
-image_fit_word : FluentLayout.ImageFit -> Str
-image_fit_word = |fit| match fit {
-	Stretch => "stretch"
-	Contain => "contain"
+	_ => [Signals.attr("spec-kind", "panel")]
 }
 
 graphic_static_a11y : FluentLayout.GraphicDescription(ctx) -> Primitive.A11y
@@ -1519,7 +1319,7 @@ graphic_static_a11y = |description| match description {
 
 graphic_attrs : FluentLayout.GraphicDescription(ctx) -> List(Attr(ctx))
 graphic_attrs = |description| match description {
-	Decorative => [Engine.attr("graphic-kind", "decorative")]
+	Decorative => [Signals.attr("graphic-kind", "decorative")]
 	Described(props) => {
 		details_text = props.details.map(
 			|current| match current {
@@ -1528,11 +1328,11 @@ graphic_attrs = |description| match description {
 			},
 		)
 		[
-			Engine.attr("graphic-kind", "described"),
-			Engine.attr_s("label", props.label),
-			Engine.attr_s("a11y-name", props.label),
-			Engine.attr_s("graphic-details", details_text),
-			Engine.attr_presence("a11y-description", details_text.map(|text| if (text.is_empty()) Absent else Present(text))),
+			Signals.attr("graphic-kind", "described"),
+			Signals.attr_s("label", props.label),
+			Signals.attr_s("a11y-name", props.label),
+			Signals.attr_s("graphic-details", details_text),
+			Signals.attr_presence("a11y-description", details_text.map(UiAttrs.optional_str)),
 		]
 	}
 }
@@ -1542,98 +1342,38 @@ static_image_with_attachments = |fit, layout, a11y, extra_attrs, attachments|
 	if attachments.is_empty() {
 		Primitive.static_image({ fit, layout, a11y, extra_attrs })
 	} else {
-		fit_attrs = if (fit == Contain) [] else [Engine.attr("image-fit", Primitive.encode_image_fit(fit))]
+		fit_attrs = if (fit == Contain) [] else [Signals.attr("image-fit", Primitive.encode_image_fit(fit))]
 		attrs = fit_attrs
 			.concat(Primitive.static_layout_attrs(layout))
 			.concat(Primitive.static_a11y_attrs(a11y))
 			.concat(extra_attrs)
-		Engine.element("prim-image", attrs, attachments)
+		Signals.element("prim-image", attrs, attachments)
 	}
 
-text_layout : FluentLayout.TextProps -> Primitive.Layout
-text_layout = |props| match props.width {
-	Natural => Primitive.Layout.{}
-	Fill => Primitive.Layout.{ w: Pct(100.0) }
+append_text_font_attrs : List(Attr(ctx)), FluentLayout.TextFont -> List(Attr(ctx))
+append_text_font_attrs = |attrs, font| match font {
+	SystemFont => attrs
+	PackagedFont(p) => UiAttrs.text_font_attrs(
+		attrs,
+		Signals.attr,
+		PackagedFont({ asset: p.asset, family: p.family, face: p.face, size_scale_pct: p.size_scale_pct }),
+	)
 }
-
-text_width_attrs : FluentLayout.TextProps -> List(Attr(ctx))
-text_width_attrs = |props|
-	if props.width == Fill {
-		[Engine.attr("fill", "true")]
-	} else {
-		[]
-	}
-
-text_font_attrs : FluentLayout.TextFont -> List(Attr(ctx))
-text_font_attrs = |font| match font {
-	SystemFont => []
-	PackagedFont(packaged) => {
-		var $attrs = [
-			Engine.attr("font-asset", packaged.asset),
-			Engine.attr("font-family", packaged.family),
-			Engine.attr(
-				"font-face",
-				match packaged.face {
-					Regular => "regular"
-					Bold => "bold"
-					Italic => "italic"
-					BoldItalic => "bold-italic"
-				},
-			),
-		]
-		if packaged.size_scale_pct != 100 {
-			$attrs = $attrs.append(Engine.attr("font-size-scale", FluentLayout.format_size_scale_pct(packaged.size_scale_pct)))
-		}
-		$attrs
-	}
-}
-
-scroll_view_static_attrs : {} -> List(Attr(ctx))
-scroll_view_static_attrs = |{}| [
-	Engine.attr("spec-kind", "scroll-view"),
-	Engine.attr("sv-bar", FluentLayout.scroll_bar_dip.to_str()),
-	Engine.attr("sv-margin", "1"),
-	Engine.attr("sv-thumb-rest", FluentLayout.scroll_thumb_rest_dip.to_str()),
-	Engine.attr("sv-thumb-expanded", FluentLayout.scroll_thumb_expanded_dip.to_str()),
-	Engine.attr("sv-thumb-min", FluentLayout.scroll_thumb_min_dip.to_str()),
-	Engine.attr("sv-line", FluentLayout.scroll_line_dip.to_str()),
-	Engine.attr("sv-expand-delay", "400"),
-	Engine.attr("sv-contract-delay", "500"),
-	Engine.attr("sv-expand-ms", FluentTokens.control_fast_ms.to_str()),
-	Engine.attr("sv-fade-ms", FluentTokens.control_faster_ms.to_str()),
-	Engine.attr("sv-hide-delay", "2000"),
-]
 
 scroll_bar_attrs : Signal(ctx, FluentLayout.ScrollBarTokens) -> List(Attr(ctx))
 scroll_bar_attrs = |bar| [
-	Engine.attr_s("sv-thumb", bar.map(|b| FluentTokens.format_rgba(b.thumb))),
-	Engine.attr_s("sv-thumb-hover", bar.map(|b| FluentTokens.format_rgba(b.thumb_hover))),
-	Engine.attr_s("sv-thumb-pressed", bar.map(|b| FluentTokens.format_rgba(b.thumb_pressed))),
-	Engine.attr_s("sv-thumb-disabled", bar.map(|b| FluentTokens.format_rgba(b.thumb_disabled))),
-	Engine.attr_s("sv-track", bar.map(|b| FluentTokens.format_rgba(b.track))),
-	Engine.attr_s("sv-arrow", bar.map(|b| FluentTokens.format_rgba(b.arrow))),
-	Engine.attr_s("sv-arrow-hover", bar.map(|b| FluentTokens.format_rgba(b.arrow_hover))),
-	Engine.attr_s("sv-arrow-pressed", bar.map(|b| FluentTokens.format_rgba(b.arrow_pressed))),
-	Engine.attr_s("sv-arrow-disabled", bar.map(|b| FluentTokens.format_rgba(b.arrow_disabled))),
-	Engine.attr_s("sv-hc", bar.map(|b| bool_word(b.high_contrast))),
-	Engine.attr_s("sv-reduced-motion", bar.map(|b| bool_word(b.reduced_motion))),
+	Signals.attr_s("sv-thumb", bar.map(|b| FluentTokens.format_rgba(b.thumb))),
+	Signals.attr_s("sv-thumb-hover", bar.map(|b| FluentTokens.format_rgba(b.thumb_hover))),
+	Signals.attr_s("sv-thumb-pressed", bar.map(|b| FluentTokens.format_rgba(b.thumb_pressed))),
+	Signals.attr_s("sv-thumb-disabled", bar.map(|b| FluentTokens.format_rgba(b.thumb_disabled))),
+	Signals.attr_s("sv-track", bar.map(|b| FluentTokens.format_rgba(b.track))),
+	Signals.attr_s("sv-arrow", bar.map(|b| FluentTokens.format_rgba(b.arrow))),
+	Signals.attr_s("sv-arrow-hover", bar.map(|b| FluentTokens.format_rgba(b.arrow_hover))),
+	Signals.attr_s("sv-arrow-pressed", bar.map(|b| FluentTokens.format_rgba(b.arrow_pressed))),
+	Signals.attr_s("sv-arrow-disabled", bar.map(|b| FluentTokens.format_rgba(b.arrow_disabled))),
+	Signals.attr_s("sv-hc", bar.map(|b| UiAttrs.bool_word(b.high_contrast))),
+	Signals.attr_s("sv-reduced-motion", bar.map(|b| UiAttrs.bool_word(b.reduced_motion))),
 ]
-
-split_container_layout : FluentLayout.SplitOrientation, FluentLayout.SizeSpec -> Primitive.Layout
-split_container_layout = |orientation, height| {
-	base = Primitive.Layout.{
-		dir: if (orientation == Horizontal) Row else Column,
-		align: Stretch,
-		fill_w: Bool.True,
-		min_w: Px(0.0),
-		min_h: Px(0.0),
-	}
-	match height {
-		Natural => base
-		Fixed(dip) => { ..base, h: Px(dip.to_f32()) }
-		Fill => { ..base, grow: 1.0 }
-	}
-}
 
 empty_slot : {} -> Elem(ctx)
 empty_slot = |{}| Primitive.static_box({ layout: Primitive.Layout.{ w: Px(0.0), h: Px(0.0) } }, [])
@@ -1641,13 +1381,13 @@ empty_slot = |{}| Primitive.static_box({ layout: Primitive.Layout.{ w: Px(0.0), 
 split_pane_view : FluentLayout.SplitPaneProps(ctx), Elem(ctx), Elem(ctx), Elem(ctx) -> Elem(ctx)
 split_pane_view = |props, first, second, strip| {
 	orientation = props.orientation
-	layouts = { value: props.value, collapsed: props.collapsed }.Engine.Signal.map(
+	layouts = { value: props.value, collapsed: props.collapsed }.Signals.Signal.map(
 		|{ value, collapsed }| FluentLayout.split_pane_layouts(value, collapsed, orientation, props.min_first, props.min_second),
 	)
 	pane = |layout, content| Primitive.box(
 		{
 			layout,
-			paint: Engine.const(Primitive.Paint.{ clip: Bool.True }),
+			paint: Signals.const(Primitive.Paint.{ clip: Bool.True }),
 		},
 		[content],
 	)
@@ -1660,18 +1400,18 @@ split_pane_view = |props, first, second, strip| {
 	)
 	Primitive.box(
 		{
-			layout: Engine.const(split_container_layout(orientation, props.height)),
-			paint: Engine.const(Primitive.Paint.{ clip: Bool.True }),
+			layout: Signals.const(UiAttrs.split_pane_layout(orientation, props.height)),
+			paint: Signals.const(Primitive.Paint.{ clip: Bool.True }),
 			extra_attrs: [
-				Engine.attr("spec-kind", "split-pane"),
-				Engine.attr("split-orientation", if (orientation == Horizontal) "horizontal" else "vertical"),
-				Engine.on_size(on_size),
+				Signals.attr("spec-kind", "split-pane"),
+				Signals.attr("split-orientation", if (orientation == Horizontal) "horizontal" else "vertical"),
+				Signals.on_size(on_size),
 			],
 		},
 		[
-			Engine.when(show_first, || pane(layouts.map(|l| l.first), first), || empty_slot({})),
-			Engine.when(show_strip, || strip, || empty_slot({})),
-			Engine.when(show_second, || pane(layouts.map(|l| l.second), second), || empty_slot({})),
+			Signals.when(show_first, || pane(layouts.map(|l| l.first), first), || empty_slot({})),
+			Signals.when(show_strip, || strip, || empty_slot({})),
+			Signals.when(show_second, || pane(layouts.map(|l| l.second), second), || empty_slot({})),
 		],
 	)
 }
@@ -1723,7 +1463,7 @@ pointer_axis = |orientation, ptr| match orientation {
 }
 
 splitter_view : SplitterArgs(ctx) -> Elem(ctx)
-splitter_view = |args| Engine.state(
+splitter_view = |args| Signals.state(
 	{ hovered: Bool.False, focused: Bool.False, drag: Idle },
 	|local| {
 		value_l = args.value.lift()
@@ -1738,7 +1478,7 @@ splitter_view = |args| Engine.state(
 		on_hover = local.set_value(|s, hovered| { ..s, hovered })
 		on_focus = local.set_value(|s, focused| { ..s, focused })
 		on_down = local.set_value_by(
-			{ value: value_l, enabled: enabled_l }.Engine.Signal,
+			{ value: value_l, enabled: enabled_l }.Signals.Signal,
 			|s, { value, enabled }, ev| match ev {
 				Ok(ptr) if enabled and ptr.button == 0 => { ..s, drag: Pressed({ origin: pointer_axis(orientation, ptr), start: value }) }
 				_ => s
@@ -1753,7 +1493,7 @@ splitter_view = |args| Engine.state(
 			)
 				.also(
 					on_change_l.from_payload_by(
-						{ value: value_l, local: local.signal() }.Engine.Signal,
+						{ value: value_l, local: local.signal() }.Signals.Signal,
 						|{ value: current, local: s }, ev| match (drag_start(s.drag), ev) {
 							(Active(start), Ok(ptr)) => FluentLayout.split_drag_value(start.start, start.origin, pointer_axis(orientation, ptr), min_first, min_second)
 							_ => current
@@ -1763,7 +1503,7 @@ splitter_view = |args| Engine.state(
 		on_up = local.set_value(|s, _| { ..s, drag: Idle })
 		on_key =
 			on_change_l.from_payload_by(
-				{ value: value_l, local: local.signal(), enabled: enabled_l }.Engine.Signal,
+				{ value: value_l, local: local.signal(), enabled: enabled_l }.Signals.Signal,
 				|{ value: current, local: s, enabled }, ev| match (drag_start(s.drag), ev) {
 					(Active(start), Ok(key_ev)) if key_ev.key == "Escape" => start.start
 					(NoDrag, Ok(key_ev)) if enabled => FluentLayout.step_split_key(current, key_ev, orientation, min_first, min_second) ?? current
@@ -1779,14 +1519,14 @@ splitter_view = |args| Engine.state(
 					),
 				)
 		on_a11y = on_change_l.from_payload_by(
-			{ value: value_l, enabled: enabled_l }.Engine.Signal,
+			{ value: value_l, enabled: enabled_l }.Signals.Signal,
 			|{ value: current, enabled }, ev| match ev {
 				Ok(action) if enabled => FluentLayout.apply_split_a11y_action(current, action, min_first, min_second) ?? current
 				_ => current
 			},
 		)
 
-		visual = { local: local.signal(), enabled: enabled_l, tokens: tokens_l }.Engine.Signal
+		visual = { local: local.signal(), enabled: enabled_l, tokens: tokens_l }.Signals.Signal
 		strip = FluentLayout.splitter_strip_dip.to_f32_wrap()
 		strip_layout = match orientation {
 			Horizontal => Primitive.Layout.{ dir: Column, align: Stretch, w: Px(strip), min_w: Px(strip), shrink: 0.0 }
@@ -1834,7 +1574,7 @@ splitter_view = |args| Engine.state(
 				},
 			},
 		)
-		a11y = { value: value_l, label: label_l, enabled: enabled_l }.Engine.Signal.map(
+		a11y = { value: value_l, label: label_l, enabled: enabled_l }.Signals.Signal.map(
 			|{ value, label, enabled }| Primitive.A11y.{
 				role: Role(Splitter),
 				name: label,
@@ -1854,14 +1594,14 @@ splitter_view = |args| Engine.state(
 		)
 		Primitive.box(
 			{
-				layout: Engine.const(strip_layout),
+				layout: Signals.const(strip_layout),
 				paint: strip_paint,
-				extra_attrs: [Engine.attr("spec-kind", "splitter")],
+				extra_attrs: [Signals.attr("spec-kind", "splitter")],
 			},
 			[
 				Primitive.box(
 					{
-						layout: Engine.const(
+						layout: Signals.const(
 							Primitive.Layout.{
 								dir: Column,
 								align: Center,
@@ -1872,11 +1612,11 @@ splitter_view = |args| Engine.state(
 						),
 						paint: inner_ring_paint,
 					},
-					[Primitive.box({ layout: Engine.const(grip_layout), paint: grip_paint }, [])],
+					[Primitive.box({ layout: Signals.const(grip_layout), paint: grip_paint }, [])],
 				),
 				Primitive.box(
 					{
-						layout: Engine.const(FluentLayout.fill_layer_layout),
+						layout: Signals.const(FluentLayout.fill_layer_layout),
 						paint: overlay_paint,
 						a11y,
 						input: {
@@ -1899,7 +1639,7 @@ splitter_view = |args| Engine.state(
 )
 
 hosted_splitter_view : HostedSplitterArgs(ctx) -> Elem(ctx)
-hosted_splitter_view = |args| Engine.state(
+hosted_splitter_view = |args| Signals.state(
 	{ hovered: Bool.False, focused: Bool.False, drag: Idle },
 	|local| {
 		value_l = args.value.lift()
@@ -1913,7 +1653,7 @@ hosted_splitter_view = |args| Engine.state(
 		on_hover = local.set_value(|s, hovered| { ..s, hovered })
 		on_focus = local.set_value(|s, focused| { ..s, focused })
 		on_down = local.set_value_by(
-			{ value: value_l, enabled: enabled_l }.Engine.Signal,
+			{ value: value_l, enabled: enabled_l }.Signals.Signal,
 			|s, { value, enabled }, ev| match ev {
 				Ok(ptr) if enabled and ptr.button == 0 => { ..s, drag: Pressed({ origin: pointer_axis(orientation, ptr), start: value }) }
 				_ => s
@@ -1928,7 +1668,7 @@ hosted_splitter_view = |args| Engine.state(
 			)
 				.also(
 					on_change_l.from_payload_by(
-						{ value: value_l, local: local.signal() }.Engine.Signal,
+						{ value: value_l, local: local.signal() }.Signals.Signal,
 						|{ value: current, local: s }, ev| match (drag_start(s.drag), ev) {
 							(Active(start), Ok(ptr)) => FluentLayout.split_drag_value(start.start, start.origin, pointer_axis(orientation, ptr), min_first, min_second)
 							_ => current
@@ -1938,7 +1678,7 @@ hosted_splitter_view = |args| Engine.state(
 		on_up = local.set_value(|s, _| { ..s, drag: Idle })
 		on_key =
 			on_change_l.from_payload_by(
-				{ value: value_l, local: local.signal(), enabled: enabled_l }.Engine.Signal,
+				{ value: value_l, local: local.signal(), enabled: enabled_l }.Signals.Signal,
 				|{ value: current, local: s, enabled }, ev| match (drag_start(s.drag), ev) {
 					(Active(start), Ok(key_ev)) if key_ev.key == "Escape" => start.start
 					(NoDrag, Ok(key_ev)) if enabled => FluentLayout.step_split_key(current, key_ev, orientation, min_first, min_second) ?? current
@@ -1954,7 +1694,7 @@ hosted_splitter_view = |args| Engine.state(
 					),
 				)
 		on_a11y = on_change_l.from_payload_by(
-			{ value: value_l, enabled: enabled_l }.Engine.Signal,
+			{ value: value_l, enabled: enabled_l }.Signals.Signal,
 			|{ value: current, enabled }, ev| match ev {
 				Ok(action) if enabled => FluentLayout.apply_split_a11y_action(current, action, min_first, min_second) ?? current
 				_ => current
@@ -1966,7 +1706,7 @@ hosted_splitter_view = |args| Engine.state(
 			Horizontal => Primitive.Layout.{ dir: Column, align: Stretch, w: Px(strip), min_w: Px(strip), shrink: 0.0 }
 			Vertical => Primitive.Layout.{ dir: Column, align: Stretch, h: Px(strip), min_h: Px(strip), shrink: 0.0 }
 		}
-		strip_fill = { local: local.signal(), enabled: enabled_l }.Engine.Signal.map(
+		strip_fill = { local: local.signal(), enabled: enabled_l }.Signals.Signal.map(
 			|{ local: s, enabled }| match FluentLayout.splitter_visual_state(enabled, s.hovered, drag_phase(s.drag)) {
 				Rest | Disabled => Absent
 				Hover | Pressed => Present("@control.alt.tertiary")
@@ -2001,8 +1741,8 @@ hosted_splitter_view = |args| Engine.state(
 					transitions: [{ prop: "fill", duration_ms: FluentTokens.brush_transition_ms, ease: EaseOut }],
 				},
 				extra_attrs: [
-					Engine.attr("spec-kind", "splitter"),
-					Engine.attr_presence("fill", strip_fill),
+					Signals.attr("spec-kind", "splitter"),
+					Signals.attr_presence("fill", strip_fill),
 				],
 			},
 			[
@@ -2016,8 +1756,8 @@ hosted_splitter_view = |args| Engine.state(
 							layout_margin: Primitive.edges_all(2.0),
 						},
 						extra_attrs: [
-							Engine.attr_presence("border-color", focused.map(|f| if (f) Present("@stroke.focus.inner") else Absent)),
-							Engine.attr_presence("border-width", focused.map(|f| if (f) Present("1") else Absent)),
+							Signals.attr_presence("border-color", focused.map(|f| if (f) Present("@stroke.focus.inner") else Absent)),
+							Signals.attr_presence("border-width", focused.map(|f| if (f) Present("1") else Absent)),
 						],
 					},
 					[
@@ -2026,7 +1766,7 @@ hosted_splitter_view = |args| Engine.state(
 								layout: grip_layout,
 								paint: Primitive.Paint.{ fill_token: "@stroke.control.strong", radius: 2.0 },
 								extra_attrs: [
-									Engine.attr_presence(
+									Signals.attr_presence(
 										"opacity",
 										enabled_l.map(|en| if (en) Absent else Present(FluentLayout.splitter_disabled_grip_opacity.to_str())),
 									),
@@ -2056,14 +1796,14 @@ hosted_splitter_view = |args| Engine.state(
 							on_a11y_action: Handle(on_a11y),
 						},
 						extra_attrs: [
-							Engine.attr_presence("border-color", focused.map(|f| if (f) Present("@stroke.focus.outer") else Absent)),
-							Engine.attr_presence("border-width", focused.map(|f| if (f) Present("2") else Absent)),
-							Engine.attr_presence("cursor", enabled_l.map(|en| if (en) Present(resize_cursor) else Absent)),
-							Engine.attr_s("a11y-name", label_l),
-							Engine.attr_presence("a11y-disabled", enabled_l.map(|en| if (en) Absent else Present("true"))),
-							Engine.attr_presence("a11y-value-now", a11y_value_now),
-							Engine.attr_presence("a11y-value-max", a11y_value_max),
-							Engine.attr_presence("a11y-actions", enabled_l.map(|en| if (en) Present("focus,set-value,increment,decrement") else Absent)),
+							Signals.attr_presence("border-color", focused.map(|f| if (f) Present("@stroke.focus.outer") else Absent)),
+							Signals.attr_presence("border-width", focused.map(|f| if (f) Present("2") else Absent)),
+							Signals.attr_presence("cursor", enabled_l.map(|en| if (en) Present(resize_cursor) else Absent)),
+							Signals.attr_s("a11y-name", label_l),
+							Signals.attr_presence("a11y-disabled", enabled_l.map(|en| if (en) Absent else Present("true"))),
+							Signals.attr_presence("a11y-value-now", a11y_value_now),
+							Signals.attr_presence("a11y-value-max", a11y_value_max),
+							Signals.attr_presence("a11y-actions", enabled_l.map(|en| if (en) Present("focus,set-value,increment,decrement") else Absent)),
 						],
 					},
 					[],
@@ -2341,20 +2081,20 @@ expect {
 
 ## A full window composed from panel, stacks, wrap, split pane, scroll view and labels mounts as one `prim-box` scene, as do the hosted variants.
 expect {
-	bytes = Engine.mounts(
-		Engine.program(
-			|| Engine.state(
+	bytes = Program.mounts(
+		Signals.program(
+			|| Signals.state(
 				FluentLayout.split_value(Ratio(0.3)),
 				|local| {
-					tokens = Engine.const(FluentTokens.default_light)
+					tokens = Signals.const(FluentTokens.default_light)
 					on_change = local.set_value(|_, value| value)
 					sidebar = FluentLayout.scroll_view(
 						{ padding: 8 },
 						FluentLayout.vstack(
 							{ spacing: 4, align: Stretch },
 							[
-								FluentLayout.text_with(Engine.const("Folders"), { style: Caption, tone: SecondaryText }, tokens),
-								FluentLayout.text_with(Engine.const("Inbox"), { overflow: EllipsizeEnd, width: Fill }, tokens),
+								FluentLayout.text_with(Signals.const("Folders"), { style: Caption, tone: SecondaryText }, tokens),
+								FluentLayout.text_with(Signals.const("Inbox"), { overflow: EllipsizeEnd, width: Fill }, tokens),
 							],
 						),
 						tokens,
@@ -2364,8 +2104,8 @@ expect {
 						FluentLayout.wrap(
 							{ spacing_x: 8, spacing_y: 4 },
 							[
-								FluentLayout.text(Engine.const("Alpha"), tokens),
-								FluentLayout.flex(2, FluentLayout.text_with(Engine.const("42"), { style: Monospace, tone: AccentText }, tokens)),
+								FluentLayout.text(Signals.const("Alpha"), tokens),
+								FluentLayout.flex(2, FluentLayout.text_with(Signals.const("42"), { style: Monospace, tone: AccentText }, tokens)),
 							],
 						),
 						tokens,
@@ -2378,25 +2118,25 @@ expect {
 								FluentLayout.hstack(
 									{ stack_below: 480, justify: SpaceBetween, align: Center },
 									[
-										FluentLayout.text_with(Engine.const("Mail"), { style: Title }, tokens),
+										FluentLayout.text_with(Signals.const("Mail"), { style: Title }, tokens),
 										FluentLayout.spacer(),
-										FluentLayout.text_with(Engine.const("3 unread"), { tone: PositiveText }, tokens),
+										FluentLayout.text_with(Signals.const("3 unread"), { tone: PositiveText }, tokens),
 									],
 								),
 								FluentLayout.split_pane(
-									{ value: local.signal(), on_change, min_first: 160, label: Engine.const("Resize folders") },
+									{ value: local.signal(), on_change, min_first: 160, label: Signals.const("Resize folders") },
 									sidebar,
 									detail,
 									tokens,
 								),
 								FluentLayout.split_pane(
-									{ value: local.signal(), on_change, orientation: Vertical, collapsed: Engine.const(SecondCollapsed) },
-									FluentLayout.text(Engine.const("Top"), tokens),
-									FluentLayout.text(Engine.const("Bottom"), tokens),
+									{ value: local.signal(), on_change, orientation: Vertical, collapsed: Signals.const(SecondCollapsed) },
+									FluentLayout.text(Signals.const("Top"), tokens),
+									FluentLayout.text(Signals.const("Bottom"), tokens),
 									tokens,
 								),
-								FluentLayout.status_text(Engine.const("Synced"), { text: { tone: SecondaryText } }, tokens),
-								FluentLayout.status_text(Engine.const("Idle"), { announcement: Quiet }, tokens),
+								FluentLayout.status_text(Signals.const("Synced"), { text: { tone: SecondaryText } }, tokens),
+								FluentLayout.status_text(Signals.const("Idle"), { announcement: Quiet }, tokens),
 							],
 						),
 						tokens,
@@ -2405,9 +2145,9 @@ expect {
 			),
 		),
 	)
-	hosted_bytes = Engine.mounts(
-		Engine.program(
-			|| Engine.state(
+	hosted_bytes = Program.mounts(
+		Signals.program(
+			|| Signals.state(
 				FluentLayout.split_value(Primary(240)),
 				|local| {
 					on_change = local.set_value(|_, value| value)
@@ -2415,12 +2155,12 @@ expect {
 						{ surface: AccentTint, border: Subtle, width: Fill },
 						FluentLayout.hosted_split_pane(
 							{ value: local.signal(), on_change },
-							FluentLayout.hosted_scroll_view({ axis: Both }, FluentLayout.hosted_text(Engine.const("Left"))),
+							FluentLayout.hosted_scroll_view({ axis: Both }, FluentLayout.hosted_text(Signals.const("Left"))),
 							FluentLayout.vstack(
 								{},
 								[
-									FluentLayout.hosted_text_with(Engine.const("Right"), { style: Heading }),
-									FluentLayout.hosted_status_text(Engine.const("Saved"), {}),
+									FluentLayout.hosted_text_with(Signals.const("Right"), { style: Heading }),
+									FluentLayout.hosted_status_text(Signals.const("Saved"), {}),
 								],
 							),
 						),
@@ -2442,26 +2182,26 @@ expect {
 	wrap = FluentLayout.wrap_layout({ spacing_x: 14, spacing_y: 6, padding: 4 })
 	proportional = FluentLayout.text_paint({}, light)
 	tabular = FluentLayout.text_paint({ style: BodyStrong, numerals: Tabular }, light)
-	bytes = Engine.mounts(
-		Engine.program(
+	bytes = Program.mounts(
+		Signals.program(
 			|| FluentLayout.hosted_uncontrolled_split_pane(
 				{ orientation: Horizontal, initial_primary: 240, min_primary: 120, min_secondary: 160, height: Fixed(400) },
 				FluentLayout.grid(
 					{ columns: FixedColumns(2), column_gap: 8, row_gap: 12, padding: 8 },
 					[
-						FluentLayout.hosted_text_with(Engine.const("123.45"), { numerals: Tabular }),
-						FluentLayout.hosted_text(Engine.const("Cell 2")),
+						FluentLayout.hosted_text_with(Signals.const("123.45"), { numerals: Tabular }),
+						FluentLayout.hosted_text(Signals.const("Cell 2")),
 					],
 				),
 				FluentLayout.hosted_uncontrolled_split_pane(
 					{ orientation: Vertical, height: Natural },
 					FluentLayout.wrap(
 						{ spacing_x: 12, spacing_y: 4 },
-						[FluentLayout.hosted_text(Engine.const("A")), FluentLayout.hosted_text(Engine.const("B"))],
+						[FluentLayout.hosted_text(Signals.const("A")), FluentLayout.hosted_text(Signals.const("B"))],
 					),
 					FluentLayout.grid(
 						{ columns: AutoFill({ min_width: 120 }) },
-						[FluentLayout.hosted_text(Engine.const("Card"))],
+						[FluentLayout.hosted_text(Signals.const("Card"))],
 					),
 				),
 			),
@@ -2479,58 +2219,58 @@ expect {
 }
 
 ## Hosted labels emit a single flat `prim-text` element with host-resolved `text-style`
-## and `text-tone`, zero wrapper boxes, zero `Engine.state`, and zero attr signal holes.
+## and `text-tone`, zero wrapper boxes, zero `Signals.state`, and zero attr signal holes.
 expect {
-	mount_bytes = |build| Engine.mounts(Engine.program(build))
-	actual_body = mount_bytes(|| FluentLayout.hosted_text(Engine.const("Hello")))
+	mount_bytes = |build| Program.mounts(Signals.program(build))
+	actual_body = mount_bytes(|| FluentLayout.hosted_text(Signals.const("Hello")))
 	expected_body = mount_bytes(
-		|| Engine.element(
+		|| Signals.element(
 			"prim-text",
 			[
-				Engine.attr("text-style", "body"),
-				Engine.attr("text-tone", "primary"),
-				Engine.attr("spec-kind", "text"),
+				Signals.attr("text-style", "body"),
+				Signals.attr("text-tone", "primary"),
+				Signals.attr("spec-kind", "text"),
 			],
-			[Engine.text_s(Engine.const("Hello"))],
+			[Signals.text_s(Signals.const("Hello"))],
 		),
 	)
 	actual_styled = mount_bytes(
 		|| FluentLayout.hosted_text_with(
-			Engine.const("Total"),
+			Signals.const("Total"),
 			{ style: Heading, tone: AccentText, overflow: EllipsizeEnd, align: End, numerals: Tabular, width: Fill },
 		),
 	)
 	expected_styled = mount_bytes(
-		|| Engine.element(
+		|| Signals.element(
 			"prim-text",
 			[
-				Engine.attr("layout-w", "100%"),
-				Engine.attr("text-style", "heading"),
-				Engine.attr("text-tone", "accent"),
-				Engine.attr("text-align", "end"),
-				Engine.attr("text-wrap", "ellipsis"),
-				Engine.attr("text-tabular", "true"),
-				Engine.attr("spec-kind", "text"),
-				Engine.attr("fill", "true"),
+				Signals.attr("layout-w", "100%"),
+				Signals.attr("text-style", "heading"),
+				Signals.attr("text-tone", "accent"),
+				Signals.attr("text-align", "end"),
+				Signals.attr("text-wrap", "ellipsis"),
+				Signals.attr("text-tabular", "true"),
+				Signals.attr("spec-kind", "text"),
+				Signals.attr("fill", "true"),
 			],
-			[Engine.text_s(Engine.const("Total"))],
+			[Signals.text_s(Signals.const("Total"))],
 		),
 	)
 	actual_status = mount_bytes(
-		|| FluentLayout.hosted_status_text(Engine.const("Saved"), { announcement: Polite, text: { style: Caption, tone: PositiveText } }),
+		|| FluentLayout.hosted_status_text(Signals.const("Saved"), { announcement: Polite, text: { style: Caption, tone: PositiveText } }),
 	)
 	expected_status = mount_bytes(
-		|| Engine.element(
+		|| Signals.element(
 			"prim-text",
 			[
-				Engine.attr("text-style", "caption"),
-				Engine.attr("text-tone", "success"),
-				Engine.attr("a11y-role", "status"),
-				Engine.attr("a11y-live", "polite"),
-				Engine.attr("spec-kind", "status-text"),
-				Engine.attr("announcement", "polite"),
+				Signals.attr("text-style", "caption"),
+				Signals.attr("text-tone", "success"),
+				Signals.attr("a11y-role", "status"),
+				Signals.attr("a11y-live", "polite"),
+				Signals.attr("spec-kind", "status-text"),
+				Signals.attr("announcement", "polite"),
 			],
-			[Engine.text_s(Engine.const("Saved"))],
+			[Signals.text_s(Signals.const("Saved"))],
 		),
 	)
 	packaged = FluentLayout.static_text_paint({ style: Title, font: PackagedFont({ asset: "fonts/Inter-Bold.ttf", family: "Inter", face: BoldItalic }) })
@@ -2547,7 +2287,7 @@ expect {
 ## Hosted panel, scroll view, uncontrolled split pane, containers, media views, and
 ## file drop targets use `@token` static primitives with zero theme-carrier children.
 expect {
-	mount_bytes = |build| Engine.mounts(Engine.program(build))
+	mount_bytes = |build| Program.mounts(Signals.program(build))
 	inset_paint = FluentLayout.static_panel_paint(Inset, Subtle, 6)
 	elevated_paint = FluentLayout.static_panel_paint(Elevated, Outline, 8)
 	accent_paint = FluentLayout.static_panel_paint(AccentTint, NoBorder, 4)
@@ -2560,38 +2300,38 @@ expect {
 		),
 	)
 	expected_panel = mount_bytes(
-		|| Engine.element(
+		|| Signals.element(
 			"prim-box",
 			[
-				Engine.attr("layout-pad", "12,12,12,12"),
-				Engine.attr("fill", "@card.default"),
-				Engine.attr("border-color", "@stroke.card.default"),
-				Engine.attr("border-width", "1"),
-				Engine.attr("radius", "8"),
-				Engine.attr("spec-kind", "panel"),
-				Engine.attr("backdrop", "shader\nhero.cso"),
+				Signals.attr("layout-pad", "12,12,12,12"),
+				Signals.attr("fill", "@card.default"),
+				Signals.attr("border-color", "@stroke.card.default"),
+				Signals.attr("border-width", "1"),
+				Signals.attr("radius", "8"),
+				Signals.attr("spec-kind", "panel"),
+				Signals.attr("backdrop", "shader\nhero.cso"),
 			],
-			[Engine.element("prim-box", [Engine.attr("layout-grow", "1")], [])],
+			[Signals.element("prim-box", [Signals.attr("layout-grow", "1")], [])],
 		),
 	)
 	actual_spacer = mount_bytes(|| FluentLayout.hosted_spacer())
-	expected_spacer = mount_bytes(|| Engine.element("prim-box", [Engine.attr("layout-grow", "1")], []))
+	expected_spacer = mount_bytes(|| Signals.element("prim-box", [Signals.attr("layout-grow", "1")], []))
 	actual_flex = mount_bytes(|| FluentLayout.hosted_flex(3, FluentLayout.hosted_spacer()))
 	expected_flex = mount_bytes(
-		|| Engine.element(
+		|| Signals.element(
 			"prim-box",
 			[
-				Engine.attr("layout-fill-w", "true"),
-				Engine.attr("layout-grow", "3"),
-				Engine.attr("layout-min-w", "0"),
-				Engine.attr("layout-min-h", "0"),
+				Signals.attr("layout-fill-w", "true"),
+				Signals.attr("layout-grow", "3"),
+				Signals.attr("layout-min-w", "0"),
+				Signals.attr("layout-min-h", "0"),
 			],
-			[Engine.element("prim-box", [Engine.attr("layout-grow", "1")], [])],
+			[Signals.element("prim-box", [Signals.attr("layout-grow", "1")], [])],
 		),
 	)
-	single_surface_bytes = Engine.mounts(
-		Engine.program(
-			|| Engine.state(
+	single_surface_bytes = Program.mounts(
+		Signals.program(
+			|| Signals.state(
 				0.U32,
 				|local| {
 					on_files = local.set_value(|n, _| n + 1)
@@ -2602,8 +2342,8 @@ expect {
 								{ spacing: 8, justify: SpaceBetween, align: Center, stack_below: 480 },
 								[
 									FluentLayout.hosted_asset_image(
-										Engine.const("logo.png"),
-										{ width: 64, height: 64, fit: Contain, description: Described({ label: Engine.const("Logo") }) },
+										Signals.const("logo.png"),
+										{ width: 64, height: 64, fit: Contain, description: Described({ label: Signals.const("Logo") }) },
 									),
 									FluentLayout.hosted_spacer(),
 									FluentLayout.hosted_flex(
@@ -2612,7 +2352,7 @@ expect {
 											width: 120,
 											height: 80,
 											fit: Stretch,
-											present: Engine.const(Bool.True),
+											present: Signals.const(Bool.True),
 											description: Decorative,
 										}),
 									),
@@ -2622,19 +2362,19 @@ expect {
 								shader: "glow.cso",
 								width: Fill,
 								height: 160,
-								parameters: Engine.const([{ name: "strength", value: 1.5 }]),
+								parameters: Signals.const([{ name: "strength", value: 1.5 }]),
 								sampling: Nearest,
-								description: Described({ label: Engine.const("Shader preview"), details: Engine.const(Details("Live preview")) }),
+								description: Described({ label: Signals.const("Shader preview"), details: Signals.const(Details("Live preview")) }),
 							}),
 							FluentLayout.hosted_file_drop_target(
-								{ label: Engine.const("Drop files"), on_files, style: DropZone, label_visibility: Visible, radius: 8 },
-								FluentLayout.hosted_text(Engine.const("Release here")),
+								{ label: Signals.const("Drop files"), on_files, style: DropZone, label_visibility: Visible, radius: 8 },
+								FluentLayout.hosted_text(Signals.const("Release here")),
 							),
 							FluentLayout.hosted_file_drop_target(
-								{ label: Engine.const("Canvas drop"), on_files, style: Borderless, label_visibility: AccessibleOnly, radius: 0 },
-								FluentLayout.hosted_wrap({ spacing_x: 4, spacing_y: 4 }, [FluentLayout.hosted_text(Engine.const("A"))]),
+								{ label: Signals.const("Canvas drop"), on_files, style: Borderless, label_visibility: AccessibleOnly, radius: 0 },
+								FluentLayout.hosted_wrap({ spacing_x: 4, spacing_y: 4 }, [FluentLayout.hosted_text(Signals.const("A"))]),
 							),
-							FluentLayout.hosted_grid({ columns: FixedColumns(2) }, [FluentLayout.hosted_scroll_view({}, FluentLayout.hosted_text(Engine.const("Scroll")))]),
+							FluentLayout.hosted_grid({ columns: FixedColumns(2) }, [FluentLayout.hosted_scroll_view({}, FluentLayout.hosted_text(Signals.const("Scroll")))]),
 						],
 					)
 				},
@@ -2655,23 +2395,23 @@ expect {
 ## Status labels support `Assertive` live-region politeness (`a11y-live="assertive"` and
 ## `announcement="assertive"`) alongside `Polite` and `Quiet`.
 expect {
-	mount_bytes = |build| Engine.mounts(Engine.program(build))
+	mount_bytes = |build| Program.mounts(Signals.program(build))
 	assertive = FluentLayout.status_a11y(Assertive)
 	actual_assertive = mount_bytes(
-		|| FluentLayout.hosted_status_text(Engine.const("Connection lost"), { announcement: Assertive, text: { tone: CriticalText } }),
+		|| FluentLayout.hosted_status_text(Signals.const("Connection lost"), { announcement: Assertive, text: { tone: CriticalText } }),
 	)
 	expected_assertive = mount_bytes(
-		|| Engine.element(
+		|| Signals.element(
 			"prim-text",
 			[
-				Engine.attr("text-style", "body"),
-				Engine.attr("text-tone", "critical"),
-				Engine.attr("a11y-role", "status"),
-				Engine.attr("a11y-live", "assertive"),
-				Engine.attr("spec-kind", "status-text"),
-				Engine.attr("announcement", "assertive"),
+				Signals.attr("text-style", "body"),
+				Signals.attr("text-tone", "critical"),
+				Signals.attr("a11y-role", "status"),
+				Signals.attr("a11y-live", "assertive"),
+				Signals.attr("spec-kind", "status-text"),
+				Signals.attr("announcement", "assertive"),
 			],
-			[Engine.text_s(Engine.const("Connection lost"))],
+			[Signals.text_s(Signals.const("Connection lost"))],
 		),
 	)
 	assertive.role == Role(Status)
@@ -2710,14 +2450,14 @@ expect {
 	t_clear = FluentLayout.step_announcement_tracker(t2, FluentLayout.AnnouncementInput.{ text: "", politeness: Assertive, kind: ActionAborted, activity: "roc.validation.name" })
 	t3 = FluentLayout.step_announcement_tracker(t_clear, FluentLayout.AnnouncementInput.{ text: "Second error", politeness: Assertive, kind: ActionAborted, activity: "roc.validation.name" })
 
-	announce_bytes = Engine.mounts(
-		Engine.program(
+	announce_bytes = Program.mounts(
+		Signals.program(
 			|| FluentLayout.hosted_vstack(
 				{},
 				[
-					FluentLayout.hosted_announce(Engine.const(default_ev)),
-					FluentLayout.hosted_announce(Engine.const(blank_ev)),
-					FluentLayout.hosted_announce_tracked(Engine.const(FluentLayout.AnnouncementInput.{ text: "Loaded", kind: ActionCompleted, activity: "roc.worker" })),
+					FluentLayout.hosted_announce(Signals.const(default_ev)),
+					FluentLayout.hosted_announce(Signals.const(blank_ev)),
+					FluentLayout.hosted_announce_tracked(Signals.const(FluentLayout.AnnouncementInput.{ text: "Loaded", kind: ActionCompleted, activity: "roc.worker" })),
 				],
 			),
 		),

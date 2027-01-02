@@ -1,5 +1,5 @@
 ## Shared internal command icon, vector glyph, and button emphasis definitions
-## used by both `Ui` and `Files` to avoid circular imports.
+## used by UI controls and `Files` to avoid circular imports.
 IconInternal := [].{
 
 	## A Windows 11 Segoe Fluent Icons glyph (with automatic Segoe MDL2 Assets

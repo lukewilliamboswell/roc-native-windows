@@ -3,12 +3,13 @@ app [grants, main] { pf: platform "../../../platform/main.roc" }
 import Build
 import VariantsStyle
 import pf.Dashboard
-import pf.Engine exposing [Elem]
 import pf.Format
 import pf.Grants
-import pf.Ui
+import pf.Program
+import pf.Signals as Engine exposing [Elem, Signal]
+import pf.SignalsUi as Ui
 
-main : Engine.Program(_)
+main : Program.Program(_)
 main = Engine.program_store(
 	{ media: Dashboard.breakpoint_queries },
 	|boot| store.with_initial(cells.breakpoint, Dashboard.initial_breakpoint(boot)),
@@ -100,7 +101,7 @@ view = |initial_bp| {
 	Ui.window(
 		{
 			appearance: density_key.map(|d| { ..design.appearance, density: density_for(d) }),
-			title: Engine.const(Ui.WindowTitle.Title("Variants: ${config.label}")),
+			title: Engine.const(Title("Variants: ${config.label}")),
 			startup: { size: Size({ width: 780, height: 620 }) },
 		},
 		Ui.scroll_view(
@@ -150,7 +151,7 @@ view = |initial_bp| {
 									[
 										Ui.text_with(Engine.const("Locale Formatting & Responsive Density"), design.section),
 										Ui.text_with(
-											{ bp: breakpoint, d: density_key }.Engine.Signal.map(
+											{ bp: breakpoint, d: density_key }.Signal.map(
 												|s| "Breakpoint: ${breakpoint_label(s.bp)} · Density: ${density_label(s.d)}",
 											),
 											design.caption,
@@ -172,10 +173,10 @@ view = |initial_bp| {
 												),
 											},
 											Ui.options([
-												Ui.Choice.{ key: "en-US", label: "English (US)" },
-												Ui.Choice.{ key: "en-GB", label: "English (UK)" },
-												Ui.Choice.{ key: "de-DE", label: "Deutsch (DE)" },
-												Ui.Choice.{ key: "ja-JP", label: "Japanese (JP)" },
+												{ key: "en-US", label: "English (US)" },
+												{ key: "en-GB", label: "English (UK)" },
+												{ key: "de-DE", label: "Deutsch (DE)" },
+												{ key: "ja-JP", label: "Japanese (JP)" },
 											]),
 										),
 										Ui.radio_group(
@@ -185,9 +186,9 @@ view = |initial_bp| {
 												on_select: Engine.handle(|k| [cells.density_key.set(k)]),
 											},
 											Ui.radios([
-												Ui.Choice.{ key: "compact", label: "Compact" },
-												Ui.Choice.{ key: "standard", label: "Standard" },
-												Ui.Choice.{ key: "comfortable", label: "Comfortable" },
+												{ key: "compact", label: "Compact" },
+												{ key: "standard", label: "Standard" },
+												{ key: "comfortable", label: "Comfortable" },
 											]),
 										),
 									],

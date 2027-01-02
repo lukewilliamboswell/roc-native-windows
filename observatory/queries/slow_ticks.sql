@@ -1,28 +1,26 @@
+-- Ported from roc-native-windows (Copyright © 2026 Luke Boswell, UPL 1.0).
+
 -- slow_ticks.sql: which UI-thread ticks were slowest, where did their time
 -- go, and which Roc turn ran longest in each?
 --
 --   sqlite3 -readonly -header -column cap.db < observatory/queries/slow_ticks.sql
 --
--- A tick's phase columns are inclusive span times, and spans nest:
--- `apply` usually holds the sync it triggers, `sync` holds layout,
--- arrange and any paint it forces, and `arrange` holds its own layout.
--- This query splits them into exclusive phases:
---
---   turn        Roc turns
---   apply       reading commands, less the sync inside it
---   sync        native sync, less its arrange, layout and paint
---   layout      measuring and placing
---   arrange     moving windows, less the layout inside it
---   paint       WM_PAINT handling
---   host other  the rest of the tick: message dispatch, timers, effects
---
--- A sync outside any apply (a resize, an opportunity flush) makes the
--- split approximate; each phase is clamped at 0. dominant_phase is the
--- largest. The slowest turn is named as kind node/handler, the ids the
--- app's view gave its event handler.
+-- On macOS, apply_ns already excludes sync_ns, and layout is inside sync.
+-- Layout and arrangement are included in sync. Paint spans the whole
+-- display tick, which may contain turns. The slowest turn names the
+-- node and handler IDs the app assigned to the event. A poll's AppKit
+-- and system time excludes the union of host tick intervals belonging
+-- to that pass's loop. An outer tick is suspended during an inner pass.
 
 WITH
-wanted (family) AS (SELECT 'ticks' UNION ALL SELECT 'turns' UNION ALL SELECT 'syncs'),
+wanted (family) AS (VALUES ('ticks'), ('turns')),
+paint_recorded (ok) AS (
+    SELECT COALESCE(
+        (SELECT status IN ('complete', 'partial') FROM measurement_status WHERE family = 'paint'),
+        COALESCE((SELECT value FROM metadata WHERE key = 'platform'), '') <> 'macos'
+            AND EXISTS (SELECT 1 FROM measurement_status WHERE family = 'ticks' AND status IN ('complete', 'partial'))
+    )
+),
 evidence AS (
     SELECT
         CASE
@@ -30,39 +28,62 @@ evidence AS (
             WHEN SUM(m.status = 'partial') > 0 THEN 'partial: ' || SUM(m.omitted_events) || ' omitted'
             ELSE 'complete'
         END AS evidence_status,
-        group_concat(w.family || '=' || COALESCE(m.status || CASE WHEN m.reason <> '' THEN ' (' || m.reason || ')' ELSE '' END, 'no status row'), '; ') AS evidence_reason
+        group_concat(w.family || '=' || COALESCE(m.status || CASE WHEN m.reason <> '' THEN ' (' || m.reason || ')' ELSE '' END, 'no status row'), '; ')
+            || CASE WHEN NOT (SELECT ok FROM paint_recorded) THEN '; paint timings were not recorded' ELSE '' END
+            || CASE WHEN NOT EXISTS (
+                SELECT 1 FROM measurement_status
+                WHERE family = 'alloc_totals' AND status IN ('complete', 'partial')
+            ) THEN '; allocation totals were not recorded' ELSE '' END
+            || CASE WHEN (SELECT value FROM metadata WHERE key = 'pressure') = 'wait'
+             THEN '; lossless recording: timings include producer waits' ELSE '' END AS evidence_reason
     FROM wanted AS w
     LEFT JOIN measurement_status AS m ON m.family = w.family
 ),
 slow AS (
-    SELECT * FROM ticks ORDER BY end_ns - start_ns DESC, id LIMIT 20
+    SELECT *, MAX(end_ns - start_ns - suspended_ns, 0) AS active_ns
+    FROM ticks ORDER BY active_ns DESC, id LIMIT 20
 ),
-sync_paint AS (
-    SELECT tick_id, SUM(paint_ns) AS paint_ns FROM syncs WHERE tick_id IN (SELECT id FROM slow) GROUP BY tick_id
+host_intervals AS (
+    SELECT p.id, t.id AS tick_id, MAX(t.start_ns, p.start_ns) AS start_ns, MIN(t.end_ns, p.end_ns) AS end_ns
+    FROM slow AS p
+    JOIN ticks AS t ON t.thread_id = p.thread_id AND t.kind <> 'poll'
+                   AND t.run_loop_id = p.run_loop_id
+                   AND t.start_ns < p.end_ns AND t.end_ns > p.start_ns
+    WHERE p.kind = 'poll'
+),
+host_coverage AS (
+    SELECT id, SUM(MAX(end_ns - MAX(start_ns, COALESCE(previous_end, start_ns)), 0)) AS host_ns
+    FROM (
+        SELECT *, MAX(end_ns) OVER (
+            PARTITION BY id ORDER BY start_ns, tick_id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+        ) AS previous_end
+        FROM host_intervals
+    )
+    GROUP BY id
 ),
 split AS (
     SELECT
-        t.id,
-        t.end_ns - t.start_ns AS dur,
-        t.turn_ns AS turn,
-        MAX(t.apply_ns - t.sync_ns, 0) AS apply,
-        MAX(t.sync_ns - MAX(t.arrange_ns, t.layout_ns) - MIN(COALESCE(p.paint_ns, 0), t.paint_ns), 0) AS sync,
-        t.layout_ns AS layout,
-        MAX(t.arrange_ns - t.layout_ns, 0) AS arrange,
-        t.paint_ns AS paint,
-        MAX(t.apply_ns, t.sync_ns) AS apply_and_sync,
-        t.paint_ns - MIN(COALESCE(p.paint_ns, 0), t.paint_ns) AS paint_outside_sync
-    FROM slow AS t
-    LEFT JOIN sync_paint AS p ON p.tick_id = t.id
+        id,
+        active_ns AS dur,
+        suspended_ns,
+        turn_ns AS turn,
+        apply_ns AS apply,
+        MAX(sync_ns - layout_ns, 0) AS sync,
+        layout_ns AS layout,
+        CASE WHEN kind <> 'poll' AND suspended_ns = 0 THEN MAX(active_ns - turn_ns - apply_ns - sync_ns, 0) END AS host_other,
+        CASE WHEN kind = 'poll' THEN COALESCE(host_ns, 0) END AS host_ticks,
+        CASE WHEN kind = 'poll' THEN end_ns - start_ns - COALESCE(host_ns, 0) END AS appkit_system
+    FROM slow LEFT JOIN host_coverage USING (id)
 ),
 phases (id, phase, ns) AS (
-    SELECT id, 'turn', turn FROM split
-    UNION ALL SELECT id, 'apply', apply FROM split
-    UNION ALL SELECT id, 'sync', sync FROM split
-    UNION ALL SELECT id, 'layout', layout FROM split
-    UNION ALL SELECT id, 'arrange', arrange FROM split
-    UNION ALL SELECT id, 'paint', paint FROM split
-    UNION ALL SELECT id, 'host other', MAX(dur - turn - apply_and_sync - paint_outside_sync, 0) FROM split
+    SELECT id, 'turn', turn FROM split WHERE suspended_ns = 0
+    UNION ALL SELECT id, 'apply', apply FROM split WHERE suspended_ns = 0
+    UNION ALL SELECT id, 'sync', sync FROM split WHERE suspended_ns = 0
+    UNION ALL SELECT id, 'layout', layout FROM split WHERE suspended_ns = 0
+    UNION ALL SELECT id, 'host active', dur FROM split WHERE suspended_ns > 0
+    UNION ALL SELECT id, 'host other', host_other FROM split WHERE host_other IS NOT NULL
+    UNION ALL SELECT id, 'host ticks', host_ticks FROM split WHERE host_ticks IS NOT NULL
+    UNION ALL SELECT id, 'AppKit and system', appkit_system FROM split WHERE appkit_system IS NOT NULL
 ),
 dominant AS (
     SELECT id, phase, ns FROM (
@@ -84,18 +105,26 @@ report AS (
         t.kind,
         ROUND(t.start_ns / 1000000.0, 2) AS start_ms,
         ROUND(s.dur / 1000000.0, 2) AS duration_ms,
+        ROUND(s.suspended_ns / 1000000.0, 2) AS suspended_ms,
         d.phase AS dominant_phase,
         ROUND(d.ns / 1000000.0, 2) AS dominant_ms,
         ROUND(s.turn / 1000000.0, 2) AS turn_ms,
         ROUND(s.apply / 1000000.0, 2) AS apply_ms,
         ROUND(s.sync / 1000000.0, 2) AS sync_ms,
         ROUND(s.layout / 1000000.0, 2) AS layout_ms,
-        ROUND(s.arrange / 1000000.0, 2) AS arrange_ms,
-        ROUND(s.paint / 1000000.0, 2) AS paint_ms,
-        ROUND((SELECT ns FROM phases AS p WHERE p.id = t.id AND p.phase = 'host other') / 1000000.0, 2) AS host_other_ms,
+        CASE WHEN EXISTS (
+            SELECT 1 FROM measurement_status WHERE family = 'syncs' AND status IN ('complete', 'partial')
+        ) THEN ROUND(t.arrange_ns / 1000000.0, 2) END AS arrange_ms,
+        CASE WHEN t.paint_ns > 0 AND (SELECT ok FROM paint_recorded) THEN ROUND(t.paint_ns / 1000000.0, 2) END AS paint_ms,
+        ROUND(s.host_other / 1000000.0, 2) AS host_other_ms,
+        ROUND(s.host_ticks / 1000000.0, 2) AS host_ticks_ms,
+        ROUND(s.appkit_system / 1000000.0, 2) AS appkit_system_ms,
         t.turns,
         t.command_bytes,
-        t.alloc_bytes,
+        CASE WHEN EXISTS (
+            SELECT 1 FROM measurement_status
+            WHERE family = 'alloc_totals' AND status IN ('complete', 'partial')
+        ) THEN t.alloc_bytes END AS alloc_bytes,
         CASE WHEN st.tick_id IS NULL THEN NULL ELSE st.kind || ' ' || st.node || '/' || st.handler END AS slowest_turn,
         ROUND(st.dur / 1000000.0, 2) AS slowest_turn_ms
     FROM slow AS t

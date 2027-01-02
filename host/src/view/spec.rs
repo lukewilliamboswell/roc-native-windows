@@ -58,7 +58,10 @@ pub(crate) fn spec_scene_click_target(tree: &Tree, key: Key) -> Option<Key> {
         return None;
     }
     let node = tree.node(key);
-    if node.listens("click") || node.attr("host-copy").is_some() {
+    if node.listens("click")
+        || node.attr("host-copy").is_some()
+        || node.attr("host-copy-html").is_some()
+    {
         return Some(key);
     }
     for &child in &node.children {
@@ -329,6 +332,7 @@ impl Surface {
                             | "button"
                             | "file-button"
                             | "folder-button"
+                            | "save-file-button"
                             | "text"
                             | "status-text"
                             | "file-drop-target"
@@ -339,7 +343,14 @@ impl Surface {
             }
             if matches!(
                 node.attr("spec-kind"),
-                Some("text-field" | "text-area" | "search-box" | "date-picker" | "time-picker")
+                Some(
+                    "text-field"
+                        | "text-area"
+                        | "code-area"
+                        | "search-box"
+                        | "date-picker"
+                        | "time-picker"
+                )
             ) && let Some(edit_key) = spec_scene_text_edit(tree, key)
                 && let Some(edit_name) = tree
                     .node(edit_key)
@@ -520,7 +531,14 @@ impl Surface {
         let node = tree.node(key);
         if matches!(
             node.attr("spec-kind"),
-            Some("search-box" | "text-field" | "text-area" | "date-picker" | "time-picker")
+            Some(
+                "search-box"
+                    | "text-field"
+                    | "text-area"
+                    | "code-area"
+                    | "date-picker"
+                    | "time-picker"
+            )
         ) && let Some(edit_key) = spec_scene_text_edit(tree, key)
         {
             return Ok(self.read_scene_text_edit(tree, key, edit_key));
@@ -555,7 +573,14 @@ impl Surface {
         }
         if matches!(
             node.attr("spec-kind"),
-            Some("text-field" | "text-area" | "search-box" | "date-picker" | "time-picker")
+            Some(
+                "text-field"
+                    | "text-area"
+                    | "code-area"
+                    | "search-box"
+                    | "date-picker"
+                    | "time-picker"
+            )
         ) && let Some(edit_key) = spec_scene_text_edit(tree, key)
         {
             let edit = tree.node(edit_key);

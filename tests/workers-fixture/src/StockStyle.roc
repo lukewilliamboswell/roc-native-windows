@@ -1,4 +1,4 @@
-import pf.Ui
+import pf.SignalsUi as Ui
 
 ## "Ledger": slate surfaces with an amber accent that follow the Windows
 ## light or dark mode. Compact stock-count views share this appearance.

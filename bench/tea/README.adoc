@@ -1,0 +1,36 @@
+= The TEA stress bench
+
+One TEA app with a scenario for each part of the TEA runtime and island bridge
+whose cost can grow. Boot storage picks the scenario (`tea-bench-scenario`) and
+its size (`tea-bench-size`). A spec runs each scenario at three sizes, and the
+counts it records must grow no faster than the size.
+
+[source,shell]
+----
+roc scripts/bench.roc --
+----
+
+To check one scenario directly against the Windows CLI:
+
+[source,shell]
+----
+roc ../../cli/main.roc -- test --skip-expects --observe keyed
+----
+
+To see every count of its steps, compare the three recordings:
+
+[source,shell]
+----
+roc ../../cli/main.roc -- observe build/specs/keyed@24/observatory.db growth build/specs/keyed@96/observatory.db build/specs/keyed@320/observatory.db
+----
+
+== Scenarios
+
+[cols="1,3",options="header"]
+|===
+| Scenario | What grows
+| `keyed` | `Tea.keyed` rows inside a `TeaUi.scroll_view` (`Change one`, `Rotate one`, `Reverse`, `Filter`, `Append one`)
+| `lazy` | mounted views inside a `Tea.lazy` subtree beside a live counter (`Increment` skips the thunk in constant work, `Change heavy` rebuilds it)
+| `depth` | nested `TeaUi.vstack` containers with a leaf text view and labels along the path (`Change leaf`, `Change all`)
+| `island` | rows inside a virtualized `Signals.ordered_view_where` island embedded with `Tea.island`, `Tea.island_store`, `Tea.lazy`, and an O(changed) delta protocol (`Toggle first`, `Move in sight`, row selection via `Tea.emit_to_tea`)
+|===

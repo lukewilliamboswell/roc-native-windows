@@ -296,7 +296,7 @@ impl Ui {
 fn single_wakes(
     ui: &mut Ui,
     shared: &Arc<Shared>,
-    id: u32,
+    id: u64,
     key: &str,
     put: &mut impl FnMut(&str, String),
 ) {
@@ -363,7 +363,7 @@ fn crawl_benchmark() {
         lateness_us: Vec::new(),
         finished: 0,
     };
-    let mut next_id = 1u32;
+    let mut next_id = 1u64;
     let mut out = Vec::<(String, String)>::new();
     let mut put = |k: &str, v: String| out.push((k.to_owned(), v));
     put("n", n.to_string());
@@ -505,7 +505,7 @@ fn crawl_benchmark() {
     // Cancel all: a second batch, waiting far into the future.
     let memory_before_cancel = private_bytes();
     let far = Instant::now() + Duration::from_secs(3600);
-    let batch: Vec<u32> = (0..n)
+    let batch: Vec<u64> = (0..n)
         .filter_map(|_| {
             let id = next_id;
             next_id += 1;

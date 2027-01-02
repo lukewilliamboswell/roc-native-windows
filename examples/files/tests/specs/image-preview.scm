@@ -1,5 +1,5 @@
 (test "preview selected PNG and JPEG and keep the original fingerprint"
-  (setup (window-size 700 475))
+  (setup (window-size 700 660))
   (steps
     (expect-visible (image "A document in a folder"))
     (drop-files (file-drop-target "Drop files here") "tests/fixtures/inspection.png" "tests/fixtures/hello.txt" "tests/fixtures/inspection.jpg" "tests/fixtures/unreadable.png")

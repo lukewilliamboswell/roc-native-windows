@@ -14,12 +14,27 @@ use crate::{
 pub(crate) const KIND_WATCH_CHANGES: u16 = 262;
 pub(crate) const KIND_READ_TEXT: u16 = 263;
 pub(crate) const KIND_READ_IMAGE: u16 = 264;
+/// Service request kind for rich HTML + plain-text clipboard writes (`docs/allocations.adoc`).
+pub(crate) const KIND_WRITE_HTML: u16 = 67;
 
 /// Service answer tags for opt-in clipboard watching and reading (`docs/allocations.adoc`).
 pub(crate) const TAG_CHANGE_SUMMARY: u16 = 268;
 pub(crate) const TAG_READ_TEXT_ANSWER: u16 = 269;
 pub(crate) const TAG_READ_IMAGE_ANSWER: u16 = 270;
 pub(crate) const TAG_READ_ERROR: u16 = 271;
+/// Service answer tags for `Clipboard.write_html` (`docs/allocations.adoc`).
+pub(crate) const TAG_WRITE_HTML_OK: u16 = 272;
+pub(crate) const TAG_WRITE_HTML_ERR: u16 = 273;
+
+/// Error code bytes carried by [`TAG_WRITE_HTML_ERR`].
+pub(crate) const HTML_ERR_NOT_GRANTED: u8 = 1;
+pub(crate) const HTML_ERR_NOT_ALLOWED: u8 = 2;
+pub(crate) const HTML_ERR_UNAVAILABLE: u8 = 3;
+pub(crate) const HTML_ERR_TOO_LARGE: u8 = 4;
+pub(crate) const HTML_ERR_REFUSED: u8 = 5;
+
+/// Maximum combined UTF-8 payload accepted by `Clipboard.write_html` / `Ui.copy_html_button` (8 MiB).
+pub(crate) const MAX_WRITE_HTML_BYTES: usize = 8 * 1024 * 1024;
 
 /// Error code bytes carried by [`TAG_READ_ERROR`].
 pub(crate) const ERR_NOT_GRANTED: u8 = 1;
@@ -176,6 +191,45 @@ pub(crate) fn encode_text_answer(text: &str) -> Vec<u8> {
 /// Encode a `Clipboard` watch/read error (`ends = true`, tag `271`).
 pub(crate) fn encode_error(code: u8) -> Vec<u8> {
     service_answer(true, TAG_READ_ERROR, 0, &[code])
+}
+
+/// Encode a `Clipboard.write_html` success answer (`ends = true`, tag `272`).
+pub(crate) fn encode_write_html_ok() -> Vec<u8> {
+    service_answer(true, TAG_WRITE_HTML_OK, 0, &[])
+}
+
+/// Encode a `Clipboard.write_html` error answer (`ends = true`, tag `273`).
+pub(crate) fn encode_write_html_err(code: u8) -> Vec<u8> {
+    service_answer(true, TAG_WRITE_HTML_ERR, 0, &[code])
+}
+
+/// Decode `{ html : Str, text : Str }` for `Clipboard.write_html`.
+pub(crate) fn decode_write_html_request(payload: &[u8]) -> Result<(&str, &str)> {
+    let mut reader = Reader::new(payload);
+    let html = reader.string()?;
+    let text = reader.string()?;
+    if !reader.done() {
+        return Err("unexpected trailing bytes in clipboard write_html request".into());
+    }
+    Ok((html, text))
+}
+
+/// Validate combined UTF-8 payload cap and interior NUL freedom before writing.
+pub(crate) fn validate_write_html(html: &str, text: &str) -> std::result::Result<(), u8> {
+    if html.len().saturating_add(text.len()) > MAX_WRITE_HTML_BYTES {
+        return Err(HTML_ERR_TOO_LARGE);
+    }
+    if html.contains('\0') || text.contains('\0') {
+        return Err(HTML_ERR_REFUSED);
+    }
+    Ok(())
+}
+
+fn encode_utf8_nul(html: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(html.len() + 1);
+    bytes.extend_from_slice(html.as_bytes());
+    bytes.push(0);
+    bytes
 }
 
 fn push_str(out: &mut Vec<u8>, value: &str) {
@@ -660,6 +714,105 @@ pub(crate) fn write(window: windows_sys::Win32::Foundation::HWND, text: &str) ->
     }
 }
 
+/// Write both Win32 `"HTML Format"` (UTF-8, NUL-terminated) and `CF_UNICODETEXT`
+/// (UTF-16 CRLF, NUL-terminated) in a single `OpenClipboard` transaction,
+/// retrying briefly if another application holds the clipboard lock.
+#[cfg(windows)]
+pub(crate) fn write_html(
+    window: windows_sys::Win32::Foundation::HWND,
+    html: &str,
+    text: &str,
+) -> std::result::Result<(), u8> {
+    use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL};
+    use windows_sys::Win32::System::DataExchange::{
+        EmptyClipboard, RegisterClipboardFormatW, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+    };
+    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+    use windows_sys::core::w;
+
+    unsafe fn alloc_global_bytes(bytes: &[u8]) -> Option<HGLOBAL> {
+        // SAFETY: Allocates movable global memory, copies `bytes`, unlocks before returning.
+        unsafe {
+            let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+            if memory.is_null() {
+                return None;
+            }
+            let ptr = GlobalLock(memory).cast::<u8>();
+            if ptr.is_null() {
+                GlobalFree(memory);
+                return None;
+            }
+            ptr.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+            GlobalUnlock(memory);
+            Some(memory)
+        }
+    }
+
+    unsafe fn alloc_global_u16(units: &[u16]) -> Option<HGLOBAL> {
+        let size = units.len().checked_mul(std::mem::size_of::<u16>())?;
+        // SAFETY: Allocates movable global memory, copies `units`, unlocks before returning.
+        unsafe {
+            let memory = GlobalAlloc(GMEM_MOVEABLE, size);
+            if memory.is_null() {
+                return None;
+            }
+            let ptr = GlobalLock(memory).cast::<u16>();
+            if ptr.is_null() {
+                GlobalFree(memory);
+                return None;
+            }
+            ptr.copy_from_nonoverlapping(units.as_ptr(), units.len());
+            GlobalUnlock(memory);
+            Some(memory)
+        }
+    }
+
+    validate_write_html(html, text)?;
+    let html_bytes = encode_utf8_nul(html);
+    let text_units = utf16(text).ok_or(HTML_ERR_REFUSED)?;
+
+    // SAFETY: Called on the owner window's UI thread. Both HGLOBAL blocks are
+    // freed unless Windows takes ownership via a successful `SetClipboardData`.
+    unsafe {
+        let cf_html = RegisterClipboardFormatW(w!("HTML Format"));
+        if cf_html == 0 {
+            return Err(HTML_ERR_UNAVAILABLE);
+        }
+        let Some(html_mem) = alloc_global_bytes(&html_bytes) else {
+            return Err(HTML_ERR_UNAVAILABLE);
+        };
+        let Some(text_mem) = alloc_global_u16(&text_units) else {
+            GlobalFree(html_mem);
+            return Err(HTML_ERR_UNAVAILABLE);
+        };
+        let Some(_guard) = read::open_clipboard_with_retry(window) else {
+            GlobalFree(html_mem);
+            GlobalFree(text_mem);
+            return Err(HTML_ERR_UNAVAILABLE);
+        };
+        if EmptyClipboard() == 0 {
+            GlobalFree(html_mem);
+            GlobalFree(text_mem);
+            return Err(HTML_ERR_UNAVAILABLE);
+        }
+        let html_ok = !SetClipboardData(cf_html, html_mem).is_null();
+        if !html_ok {
+            GlobalFree(html_mem);
+            GlobalFree(text_mem);
+            return Err(HTML_ERR_UNAVAILABLE);
+        }
+        let text_ok = !SetClipboardData(u32::from(CF_UNICODETEXT), text_mem).is_null();
+        if !text_ok {
+            GlobalFree(text_mem);
+            return Err(HTML_ERR_UNAVAILABLE);
+        }
+        Ok(())
+    }
+}
+
 /// Build a bottom-up `BITMAPV5HEADER` (`CF_DIBV5`, `BI_BITFIELDS`, `LCS_sRGB`)
 /// buffer from top-down straight BGRA8 pixels.
 pub(crate) fn build_dibv5(width: u32, height: u32, straight_bgra: &[u8]) -> Option<Vec<u8>> {
@@ -1063,5 +1216,47 @@ mod tests {
         // Rejects mismatched buffer lengths and zero dimensions.
         assert!(build_dibv5(0, 2, &[]).is_none());
         assert!(build_dibv5(2, 2, &row0).is_none());
+    }
+
+    #[test]
+    fn write_html_validates_payload_limits_nul_bytes_and_wire_framing() {
+        let mut req = Vec::new();
+        push_str(&mut req, "<b>Hi</b>");
+        push_str(&mut req, "Hi");
+        let (html, text) = decode_write_html_request(&req).unwrap();
+        assert_eq!((html, text), ("<b>Hi</b>", "Hi"));
+        assert!(validate_write_html(html, text).is_ok());
+        assert!(decode_write_html_request(&[0, 0]).is_err());
+
+        // Exact 8 MiB combined UTF-8 succeeds; one extra byte returns TooLarge.
+        let half = MAX_WRITE_HTML_BYTES / 2;
+        let max_html = "a".repeat(half);
+        let max_text = "b".repeat(MAX_WRITE_HTML_BYTES - half);
+        assert!(validate_write_html(&max_html, &max_text).is_ok());
+
+        let over_text = "b".repeat(MAX_WRITE_HTML_BYTES - half + 1);
+        assert_eq!(
+            validate_write_html(&max_html, &over_text),
+            Err(HTML_ERR_TOO_LARGE)
+        );
+
+        // Interior NUL in either field refuses cleanly.
+        assert_eq!(
+            validate_write_html("<b>\0</b>", "ok"),
+            Err(HTML_ERR_REFUSED)
+        );
+        assert_eq!(
+            validate_write_html("<b>ok</b>", "a\0b"),
+            Err(HTML_ERR_REFUSED)
+        );
+        assert_eq!(encode_utf8_nul("abc"), b"abc\0");
+        assert_eq!(
+            encode_write_html_ok(),
+            service_answer(true, TAG_WRITE_HTML_OK, 0, &[])
+        );
+        assert_eq!(
+            encode_write_html_err(HTML_ERR_TOO_LARGE),
+            service_answer(true, TAG_WRITE_HTML_ERR, 0, &[HTML_ERR_TOO_LARGE])
+        );
     }
 }

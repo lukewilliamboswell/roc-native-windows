@@ -3,9 +3,98 @@
 use crate::media_query::{MediaSnapshot, ParsedMediaQuery};
 use crate::{Result, regional::Snapshot};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NODES_REMOVED_TOTAL: AtomicU64 = AtomicU64::new(0);
+static NODES_KEPT_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn nodes_removed_total() -> u64 {
+    NODES_REMOVED_TOTAL.load(Ordering::Relaxed)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn nodes_kept_total() -> u64 {
+    NODES_KEPT_TOTAL.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct RemovedCounter {
+    removed: AtomicU64,
+    kept: AtomicU64,
+}
+
+#[cfg(not(test))]
+struct RemovedCounter;
+
+/// Drop-counted guard attached to `Node`s when removed from `Tree`.
+/// Any copy still alive past clean shutdown keeps `kept > 0`.
+struct RemovedToken(Option<Arc<RemovedCounter>>);
+
+impl RemovedToken {
+    fn new(counter: Option<&Arc<RemovedCounter>>) -> Self {
+        match counter {
+            #[cfg(test)]
+            Some(c) => {
+                c.removed.fetch_add(1, Ordering::Relaxed);
+                c.kept.fetch_add(1, Ordering::Relaxed);
+                Self(Some(Arc::clone(c)))
+            }
+            _ => {
+                NODES_REMOVED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                NODES_KEPT_TOTAL.fetch_add(1, Ordering::Relaxed);
+                Self(None)
+            }
+        }
+    }
+}
+
+impl Clone for RemovedToken {
+    fn clone(&self) -> Self {
+        match &self.0 {
+            #[cfg(test)]
+            Some(c) => {
+                c.kept.fetch_add(1, Ordering::Relaxed);
+                Self(Some(Arc::clone(c)))
+            }
+            _ => {
+                NODES_KEPT_TOTAL.fetch_add(1, Ordering::Relaxed);
+                Self(None)
+            }
+        }
+    }
+}
+
+impl Drop for RemovedToken {
+    fn drop(&mut self) {
+        match &self.0 {
+            #[cfg(test)]
+            Some(c) => {
+                c.kept.fetch_sub(1, Ordering::Relaxed);
+            }
+            _ => {
+                NODES_KEPT_TOTAL.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Listener removed by Protocol 28 `UNLISTEN` (opcode `38`) so the host
+/// can clear per-listener UI state and drop stale queued events.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RemovedListener {
+    pub(crate) key: Key,
+    pub(crate) id: Option<u32>,
+    pub(crate) route: Option<u32>,
+    pub(crate) name: String,
+    pub(crate) listener: Listener,
+}
 
 #[cfg(windows)]
-pub(crate) const VERSION: u32 = 26;
+pub(crate) const VERSION: u32 = 28;
 #[cfg(windows)]
 pub(crate) const EFFECT_NODE: u32 = u32::MAX;
 const MAX_DEPTH: usize = 256;
@@ -769,6 +858,8 @@ pub(crate) struct Node {
     /// The newest revision of any change at or below this node: a value
     /// change, a created node or a changed child list.
     subtree_revision: u64,
+    /// Guard set when the engine removes this node from `Tree`.
+    removed_token: Option<RemovedToken>,
 }
 
 impl Node {
@@ -786,6 +877,7 @@ impl Node {
             refs: Vec::new(),
             revision: 0,
             subtree_revision: 0,
+            removed_token: None,
         }
     }
 
@@ -980,6 +1072,9 @@ pub(crate) struct Tree {
     /// Active document-level key registrations (`Engine.on_document_key`), in
     /// mount order so reverse iteration finds the most recently mounted match.
     document_keys: Vec<(Key, String)>,
+    /// Listeners detached via `UNLISTEN` (opcode `38`) since the last drain.
+    removed_listeners: Vec<RemovedListener>,
+    removed_counter: Option<Arc<RemovedCounter>>,
 }
 
 impl Tree {
@@ -999,7 +1094,39 @@ impl Tree {
             tagged: BTreeMap::new(),
             listening: BTreeMap::new(),
             document_keys: Vec::new(),
+            removed_listeners: Vec::new(),
+            // Isolate unit-test trees from the process-wide `NODES_*_TOTAL`
+            // atomics so parallel tests never race with `observe::tests`.
+            removed_counter: {
+                #[cfg(test)]
+                {
+                    Some(Arc::new(RemovedCounter::default()))
+                }
+                #[cfg(not(test))]
+                {
+                    None
+                }
+            },
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_global_removed_counter() -> Self {
+        let mut tree = Self::new();
+        tree.removed_counter = None;
+        tree
+    }
+
+    #[cfg(test)]
+    fn with_removed_counter(removed_counter: Arc<RemovedCounter>) -> Self {
+        let mut tree = Self::new();
+        tree.removed_counter = Some(removed_counter);
+        tree
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn take_removed_listeners(&mut self) -> Vec<RemovedListener> {
+        std::mem::take(&mut self.removed_listeners)
     }
 
     #[cfg(windows)]
@@ -1051,8 +1178,12 @@ impl Tree {
         self.node(node.parent?).children.prev_before(node.slot)
     }
 
+    /// Resolve a Protocol 28 reference target id (`opcode 18`): either an
+    /// explicit template ref-hole binding (`self.refs`) or a direct element
+    /// wire id (`self.ids`, emitted by `roc-signals` for direct `CreateElement`
+    /// refs and by `TeaRuntime`).
     pub(crate) fn reference(&self, id: u32) -> Option<Key> {
-        self.refs.get(&id).copied()
+        self.refs.get(&id).or_else(|| self.ids.get(&id)).copied()
     }
 
     /// Bumped by every command that changed something.
@@ -1279,6 +1410,30 @@ impl Tree {
         self.document_keys.retain(|(existing, _)| *existing != key);
     }
 
+    /// Detach a single listener by `name` from `key` (`UNLISTEN`, opcode 38).
+    fn unlisten(&mut self, key: Key, name: &str) -> Option<Listener> {
+        let listener = self.node_mut(key).listeners.remove(name)?;
+        if let Some(keys) = self.listening.get_mut(name) {
+            keys.remove(&key);
+        }
+        if !self.document_keys.is_empty() {
+            self.document_keys
+                .retain(|(existing, event)| !(*existing == key && event == name));
+        }
+        let id = self.node(key).id;
+        let route =
+            std::iter::successors(Some(key), |&k| self.nodes.get(&k).and_then(|n| n.parent))
+                .find_map(|k| self.nodes.get(&k).and_then(|n| n.id));
+        self.removed_listeners.push(RemovedListener {
+            key,
+            id,
+            route,
+            name: name.to_owned(),
+            listener,
+        });
+        Some(listener)
+    }
+
     /// Fail unless `parent` may take a child: it is not `key` or inside
     /// it, and it is not nested too deeply.
     fn admit(&self, parent: Key, key: Option<Key>) -> Result<()> {
@@ -1355,7 +1510,8 @@ impl Tree {
     fn forget_subtree(&mut self, key: Key, record: bool) {
         let mut pending = vec![key];
         while let Some(key) = pending.pop() {
-            let node = self.nodes.remove(&key).expect("forgotten nodes are live");
+            let mut node = self.nodes.remove(&key).expect("forgotten nodes are live");
+            node.removed_token = Some(RemovedToken::new(self.removed_counter.as_ref()));
             if let Some(id) = node.id {
                 self.ids.remove(&id);
             }
@@ -1646,6 +1802,13 @@ impl Tree {
                 let id = reader.u32()?;
                 if let Some(&key) = self.ids.get(&id) {
                     self.release_document_keys(key);
+                }
+            }
+            38 => {
+                let key = self.get(reader.u32()?)?;
+                let name = reader.str()?;
+                if self.unlisten(key, &name).is_some() {
+                    self.touch(key);
                 }
             }
             _ => return Ok(false),
@@ -2046,6 +2209,7 @@ mod tests {
         assert_eq!(tree.caption(second), "second");
         assert_eq!(tree.node(second).attr("enabled"), Some("true"));
         assert_eq!(tree.reference(121), Some(second));
+        assert_eq!(tree.reference(20), Some(first));
         assert_eq!(
             tree.event(second, "click"),
             Some((
@@ -2381,5 +2545,89 @@ mod tests {
         Commands::new().remove(1).apply(&mut tree).unwrap();
         tree.check_invariants().unwrap();
         assert!(!tree.has_document_keys());
+    }
+
+    #[test]
+    fn unlisten_removes_listener_and_document_key_without_removing_node() {
+        use crate::wire_builder::Commands;
+        let mut tree = Tree::new();
+        Commands::new()
+            .element(1, 0, 0, "prim-box")
+            .element(2, 1, 0, "prim-box")
+            .listen(2, 10, "click")
+            .listen(2, 11, "hover-change")
+            .listen_with(2, 12, "keydown", KEY_LISTENER_KIND, DOCUMENT_KEY_POLICY)
+            .apply(&mut tree)
+            .unwrap();
+        let key2 = tree.key(2).unwrap();
+        assert!(tree.node(key2).listens("click"));
+        assert!(tree.node(key2).listens("hover-change"));
+        assert!(tree.node(key2).listens("keydown"));
+        assert!(tree.has_document_keys());
+
+        // Protocol 28 UNLISTEN (opcode 38): 38u8 || node:u32 || type:str
+        let mut cmd = vec![38u8];
+        ints(&mut cmd, &[2]);
+        put_str(&mut cmd, "click");
+        cmd.push(38u8);
+        ints(&mut cmd, &[2]);
+        put_str(&mut cmd, "keydown");
+        apply(&mut tree, &cmd);
+        tree.check_invariants().unwrap();
+
+        // Node remains live; unlisted listeners and document key registration are gone.
+        assert_eq!(tree.key(2), Some(key2));
+        assert!(!tree.node(key2).listens("click"));
+        assert!(!tree.node(key2).listens("keydown"));
+        assert!(tree.node(key2).listens("hover-change"));
+        assert!(!tree.has_document_keys());
+
+        let removed = tree.take_removed_listeners();
+        assert_eq!(removed.len(), 2);
+        assert_eq!(removed[0].name, "click");
+        assert_eq!(removed[0].listener.handler, 10);
+        assert_eq!(removed[0].id, Some(2));
+        assert_eq!(removed[1].name, "keydown");
+        assert_eq!(removed[1].listener.handler, 12);
+
+        // Unlistening a missing listener on a live node is a benign no-op.
+        let mut missing_listener = vec![38u8];
+        ints(&mut missing_listener, &[2]);
+        put_str(&mut missing_listener, "nonexistent");
+        apply(&mut tree, &missing_listener);
+        assert!(tree.take_removed_listeners().is_empty());
+
+        // Unknown node id in UNLISTEN fails cleanly without altering removed_listeners.
+        let mut bad = Vec::new();
+        ints(&mut bad, &[999]);
+        put_str(&mut bad, "click");
+        let mut bad_reader = Reader::new(&bad);
+        assert!(tree.command(38, &mut bad_reader).is_err());
+        assert!(tree.take_removed_listeners().is_empty());
+    }
+
+    #[test]
+    fn removed_nodes_counts_drop_to_zero_when_freed() {
+        use crate::wire_builder::Commands;
+        let counter = Arc::new(RemovedCounter::default());
+        let mut tree = Tree::with_removed_counter(Arc::clone(&counter));
+        Commands::new()
+            .element(1, 0, 0, "prim-box")
+            .element(2, 1, 0, "prim-box")
+            .element(3, 2, 0, "prim-box")
+            .apply(&mut tree)
+            .unwrap();
+        Commands::new().remove(2).apply(&mut tree).unwrap();
+        assert_eq!(counter.removed.load(Ordering::Relaxed), 2);
+        assert_eq!(counter.kept.load(Ordering::Relaxed), 0);
+
+        // Retaining a RemovedToken keeps `kept == 1` until dropped.
+        let held = RemovedToken::new(Some(&counter));
+        let clone = held.clone();
+        assert_eq!(counter.kept.load(Ordering::Relaxed), 2);
+        drop(held);
+        assert_eq!(counter.kept.load(Ordering::Relaxed), 1);
+        drop(clone);
+        assert_eq!(counter.kept.load(Ordering::Relaxed), 0);
     }
 }

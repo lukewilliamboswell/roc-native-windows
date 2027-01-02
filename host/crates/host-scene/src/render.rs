@@ -6,7 +6,10 @@
 
 use std::sync::Arc;
 
-use kurbo::{Affine, BezPath, Circle, Point, Rect, RoundedRect, RoundedRectRadii, Shape, Stroke};
+use kurbo::{
+    Affine, BezPath, Cap, Circle, Join, PathEl, Point, Rect, RoundedRect, RoundedRectRadii, Shape,
+    Stroke,
+};
 use parley::{Layout, PositionedLayoutItem};
 use peniko::{Fill, Gradient, ImageSampler};
 use vello_cpu::{
@@ -15,19 +18,20 @@ use vello_cpu::{
 
 use crate::attrs::TextProps;
 use crate::canvas::{
-    CanvasTransform, LayerKind, LayerPaint, LayerSpace, LayerTarget, MarkSpace, ScaleBarAnchor,
-    ScaleBarProps, ScaleBarUnits, paint_layer,
+    CanvasTransform, Column, LayerKind, LayerPaint, LayerPick, LayerSpace, LayerTarget, MarkSpace,
+    ScaleBarAnchor, ScaleBarProps, ScaleBarUnits, paint_layer, unpack_color,
 };
 use crate::layer_cache::{CachePlan, LayerCacheDecision, LayerCacheStats, LayerCaches};
 use crate::scene::{
     DragState, SCROLLBAR_GUTTER_DIP, SCROLLBAR_THUMB_HOVER_DIP, SCROLLBAR_THUMB_REST_DIP, Scene,
     SceneImage, SceneNode, ScrollbarAxis, build_parley_text_layout,
 };
-use crate::transition::TransitionProp;
+use crate::text_edit::{text_edit_gutter_rows, text_edit_gutter_width};
+use crate::transition::{Easing, TransitionProp};
 use crate::types::{
     ColorBrush, DragAxis, DragGhost, DropPlacement, EdgeWidths, ElevationAnchor, ElevationBorder,
-    ElevationMapping, FillRule, ImageFit, NodeId, NodeKind, ScrollbarMode, ShadowLayer, ShapeKind,
-    StrokeScaling, TextAlign, TextWrap,
+    ElevationMapping, FillRule, ImageFit, NodeId, NodeKind, ScrollAxis, ScrollbarMode, ShadowLayer,
+    ShapeKind, StrokeScaling, TextAlign, TextWrap,
 };
 use crate::viewport::SelectionGesture;
 
@@ -760,6 +764,7 @@ fn paint_subtree(
             ctx.pop_layer();
             ctx.set_transform(node_transform);
             ctx.push_clip_layer(&rounded_rect_path(rect, radius));
+            paint_gutter_chrome_extension(ctx, scene, node_id, node_transform);
         }
         paint_scrollbars(ctx, scene, node_id, node_transform);
     }
@@ -838,6 +843,109 @@ fn paint_sticky_edge_cues(
             );
         }
         ctx.fill_rect(&r);
+    }
+}
+
+fn extend_node_into_gutter(
+    ctx: &mut RenderContext,
+    node: &SceneNode,
+    gutter_x0: f64,
+    gutter_x1: f64,
+    clip_y0: f64,
+    clip_y1: f64,
+) {
+    let ny0 = node.abs_rect.y0.max(clip_y0);
+    let ny1 = node.abs_rect.y1.min(clip_y1);
+    if ny1 <= ny0 || node.abs_rect.x1 < gutter_x0 - 1.0 {
+        return;
+    }
+    let strip = Rect::new(gutter_x0, ny0, gutter_x1, ny1);
+    if let Some(fill) = fill_paint(node, strip) {
+        ctx.set_paint(fill);
+        ctx.fill_rect(&strip);
+    }
+    if let Some(border_color) = node.effective_border_color() {
+        let bw = node.paint_props.border_width;
+        if bw.top > 0.0 && node.abs_rect.y0 >= clip_y0 - 0.5 && node.abs_rect.y0 < clip_y1 {
+            ctx.set_paint(border_color);
+            ctx.fill_rect(&Rect::new(
+                gutter_x0,
+                node.abs_rect.y0,
+                gutter_x1,
+                (node.abs_rect.y0 + f64::from(bw.top)).min(clip_y1),
+            ));
+        }
+        if bw.bottom > 0.0 && node.abs_rect.y1 <= clip_y1 + 0.5 && node.abs_rect.y1 > clip_y0 {
+            ctx.set_paint(border_color);
+            ctx.fill_rect(&Rect::new(
+                gutter_x0,
+                (node.abs_rect.y1 - f64::from(bw.bottom)).max(clip_y0),
+                gutter_x1,
+                node.abs_rect.y1,
+            ));
+        }
+    }
+}
+
+/// Extend sticky header/footer backgrounds and horizontal borders across the
+/// reserved right scrollbar gutter so headers never show a bare 12px notch.
+/// When the scrollport does not overflow vertically, also extend visible body
+/// rows across the unused vertical gutter.
+fn paint_gutter_chrome_extension(
+    ctx: &mut RenderContext,
+    scene: &Scene,
+    scroll_id: NodeId,
+    transform: Affine,
+) {
+    let Some(scroll) = scene.nodes.get(&scroll_id) else {
+        return;
+    };
+    if !matches!(scroll.scroll_props.axis, ScrollAxis::Y | ScrollAxis::Both) {
+        return;
+    }
+    let r = scroll.content_rect();
+    let gutter_x0 = (r.x1 - SCROLLBAR_GUTTER_DIP).max(r.x0);
+    if r.x1 <= gutter_x0 || r.height() <= 0.0 {
+        return;
+    }
+    let has_v = Scene::scrollbar_geom(scroll, ScrollbarAxis::Vertical).is_some();
+    let has_h = Scene::scrollbar_geom(scroll, ScrollbarAxis::Horizontal).is_some();
+    let (top_chrome_h, bottom_chrome_h) = scroll.virtual_scroll.as_deref().map_or(
+        (scroll.sticky_top_chrome_h, scroll.sticky_bottom_chrome_h),
+        |vs| (vs.top_chrome_h, vs.bottom_chrome_h),
+    );
+    let corner = if has_h { SCROLLBAR_GUTTER_DIP } else { 0.0 };
+    let body_y0 = r.y0 + top_chrome_h;
+    let body_y1 = (r.y1 - corner - bottom_chrome_h).max(body_y0);
+
+    ctx.set_transform(transform);
+    for &cid in &scroll.children {
+        let Some(child) = scene.nodes.get(&cid) else {
+            continue;
+        };
+        if child.layout_props.sticky.top || child.layout_props.sticky.bottom {
+            extend_node_into_gutter(ctx, child, gutter_x0, r.x1, r.y0, r.y1 - corner);
+        } else if !has_v {
+            extend_node_into_gutter(ctx, child, gutter_x0, r.x1, body_y0, body_y1);
+            // Also extend rows nested inside a single list body wrapper box.
+            if child.kind == NodeKind::Box && child.effective_fill().is_none() {
+                for &gcid in &child.children {
+                    if let Some(grandchild) = scene.nodes.get(&gcid) {
+                        extend_node_into_gutter(ctx, grandchild, gutter_x0, r.x1, body_y0, body_y1);
+                    }
+                }
+            }
+        }
+    }
+    if has_v && has_h {
+        let chrome = scene.chrome_colors();
+        ctx.set_paint(chrome.scroll_track);
+        ctx.fill_rect(&Rect::new(
+            gutter_x0,
+            (r.y1 - SCROLLBAR_GUTTER_DIP).max(r.y0),
+            r.x1,
+            r.y1,
+        ));
     }
 }
 
@@ -1506,7 +1614,9 @@ fn paint_canvas_layers(
         );
     }
     // The focused mark's 2-DIP outline: outer colour outside, inner inside.
-    let ring = scene
+    // Stroke / open polyline marks draw a widened dual-color halo along their
+    // actual path rather than a hollow AABB around diagonal/curved geometry.
+    let focused_mark = scene
         .has_window_focus()
         .then(|| scene.focused_mark())
         .flatten()
@@ -1515,18 +1625,77 @@ fn paint_canvas_layers(
                 .nodes
                 .get(&layer)
                 .is_some_and(|l| l.parent == Some(canvas_id))
-        })
-        .and_then(|(layer, id)| scene.mark_dip_bounds(layer, id));
-    if let (Some(bounds), Some(canvas)) = (ring, scene.nodes.get(&canvas_id)) {
+        });
+    if let (Some((layer_id, mark_id)), Some(canvas)) = (focused_mark, scene.nodes.get(&canvas_id)) {
         let (outer, inner) = canvas.canvas_props.focus_ring;
-        let local = to_layout.map_or(bounds, |inv| inv.transform_rect_bbox(bounds));
+        let path_focus = scene.nodes.get(&layer_id).and_then(|layer_node| {
+            let props = layer_node.layer_props.as_deref()?;
+            let resolved = layer_node.layer_resolved.as_ref()?;
+            let i = resolved.index_of(mark_id)?;
+            let raw_path = resolved.mark_path(i)?;
+            let is_open_shape = resolved.kind == Some(LayerKind::Shapes)
+                && !raw_path
+                    .elements()
+                    .iter()
+                    .any(|el| matches!(el, PathEl::ClosePath));
+            let is_stroke_mark = resolved.kind == Some(LayerKind::Lines)
+                || props.pick == LayerPick::Stroke
+                || is_open_shape;
+            if !is_stroke_mark {
+                return None;
+            }
+            let space = MarkSpace::new(props.space, &canvas_transform, content);
+            let layout_path = space.to_layout * raw_path;
+            let raw_w = resolved.mark_stroke_width(i);
+            let base_w = if props.stroke_scaling == StrokeScaling::World {
+                raw_w / space.units_per_dip.max(1e-6)
+            } else {
+                raw_w
+            }
+            .clamp(1.0, 24.0);
+            let mark_stroke = match &resolved.stroke {
+                Column::Unset => None,
+                Column::Same(c) => (*c != 0).then(|| unpack_color(*c)),
+                Column::PerMark(cs) => cs.get(i).copied().filter(|&c| c != 0).map(unpack_color),
+            }
+            .or_else(|| props.hover_stroke.map(unpack_color));
+            Some((layout_path, base_w, mark_stroke))
+        });
+
         ctx.set_transform(transform);
-        ctx.set_stroke(Stroke::new(2.0));
-        ctx.set_paint(outer);
-        ctx.stroke_rect(&local.inflate(3.0, 3.0));
-        ctx.set_stroke(Stroke::new(1.0));
-        ctx.set_paint(inner);
-        ctx.stroke_rect(&local.inflate(1.5, 1.5));
+        if let Some((layout_path, base_w, mark_stroke)) = path_focus {
+            ctx.set_stroke(
+                Stroke::new(base_w + 6.0)
+                    .with_caps(Cap::Round)
+                    .with_join(Join::Round),
+            );
+            ctx.set_paint(outer);
+            ctx.stroke_path(&layout_path);
+            ctx.set_stroke(
+                Stroke::new(base_w + 3.0)
+                    .with_caps(Cap::Round)
+                    .with_join(Join::Round),
+            );
+            ctx.set_paint(inner);
+            ctx.stroke_path(&layout_path);
+            if let Some(stroke_color) = mark_stroke {
+                ctx.set_stroke(
+                    Stroke::new(base_w)
+                        .with_caps(Cap::Round)
+                        .with_join(Join::Round),
+                );
+                ctx.set_paint(stroke_color);
+                ctx.stroke_path(&layout_path);
+            }
+        } else if let Some(bounds) = scene.mark_dip_bounds(layer_id, mark_id) {
+            let local = to_layout.map_or(bounds, |inv| inv.transform_rect_bbox(bounds));
+            ctx.set_stroke(Stroke::new(2.0));
+            ctx.set_paint(outer);
+            ctx.stroke_rect(&local.inflate(3.0, 3.0));
+            ctx.set_stroke(Stroke::new(1.0));
+            ctx.set_paint(inner);
+            ctx.stroke_rect(&local.inflate(1.5, 1.5));
+        }
     }
     ctx.pop_layer();
 }
@@ -1747,8 +1916,14 @@ fn paint_node_self(
         // Layers are painted by their canvas, inside its clip.
         NodeKind::Layer => {}
         NodeKind::Box | NodeKind::Scroll | NodeKind::Canvas => {
+            let now_ms = scene.now_ms();
+            let reduced_motion = scene.reduced_motion();
             if let Some(node) = scene.nodes.get(&node_id) {
-                paint_box_chrome(ctx, node, transform);
+                if node.paint_props.progress_sweep {
+                    paint_progress_sweep(ctx, node, transform, now_ms, reduced_motion);
+                } else {
+                    paint_box_chrome(ctx, node, transform);
+                }
             }
         }
         NodeKind::Shape => {
@@ -1760,19 +1935,28 @@ fn paint_node_self(
             if let Some(node) = scene.nodes.get(&node_id) {
                 paint_box_chrome(ctx, node, transform);
                 let rect = node.abs_rect;
-                let origin = Point::new(
-                    rect.x0 + f64::from(node.layout_props.pad.left),
-                    rect.y0 + f64::from(node.layout_props.pad.top),
-                );
                 if let Some(layout) = node.cached_text_layout.as_ref() {
+                    let inner_w = (rect.width()
+                        - f64::from(node.layout_props.pad.left + node.layout_props.pad.right))
+                    .max(0.0);
+                    let align_dx =
+                        if matches!(node.text_props.wrap, TextWrap::Ellipsis | TextWrap::Nowrap) {
+                            let layout_w = f64::from(layout.full_width().max(layout.width()));
+                            match node.text_props.align {
+                                TextAlign::Start => 0.0,
+                                TextAlign::Center => ((inner_w - layout_w) * 0.5).max(0.0),
+                                TextAlign::End => (inner_w - layout_w).max(0.0),
+                            }
+                        } else {
+                            0.0
+                        };
+                    let origin = Point::new(
+                        rect.x0 + f64::from(node.layout_props.pad.left) + align_dx,
+                        rect.y0 + f64::from(node.layout_props.pad.top),
+                    );
                     let clip_rect = match node.text_props.wrap {
                         TextWrap::Ellipsis => Some(rect),
                         TextWrap::Wrap => {
-                            let inner_w = (rect.width()
-                                - f64::from(
-                                    node.layout_props.pad.left + node.layout_props.pad.right,
-                                ))
-                            .max(0.0);
                             let inner_h = (rect.height()
                                 - f64::from(
                                     node.layout_props.pad.top + node.layout_props.pad.bottom,
@@ -1841,6 +2025,96 @@ fn paint_node_self(
 
 fn paint_box_chrome(ctx: &mut RenderContext, node: &SceneNode, transform: Affine) {
     paint_box_background(ctx, node, transform);
+    paint_box_border(ctx, node, transform);
+}
+
+const PROGRESS_SWEEP_PERIOD_MS: u64 = 2000;
+
+/// Compute the clipped horizontal pill rectangles for an indeterminate Fluent 2
+/// progress sweep inside `rect` at `elapsed_ms` after sweep start.
+///
+/// Under `reduced_motion`, returns a single calm centered pill spanning
+/// `0.25..0.75` of the track width.
+#[must_use]
+fn progress_sweep_pills(rect: Rect, elapsed_ms: u64, reduced_motion: bool) -> [Option<Rect>; 2] {
+    let w = rect.width();
+    let h = rect.height();
+    if w <= 0.0 || h <= 0.0 {
+        return [None, None];
+    }
+    let clip_pill = |x0: f64, pw: f64| -> Option<Rect> {
+        let cx0 = (rect.x0 + x0).max(rect.x0);
+        let cx1 = (rect.x0 + x0 + pw).min(rect.x1);
+        (cx1 > cx0).then_some(Rect::new(cx0, rect.y0, cx1, rect.y1))
+    };
+    if reduced_motion {
+        return [clip_pill(0.25 * w, 0.50 * w), None];
+    }
+    let period = PROGRESS_SWEEP_PERIOD_MS as f64;
+    let p = ((elapsed_ms % PROGRESS_SWEEP_PERIOD_MS) as f64) / period;
+
+    // Phase-shift by +0.12 so a pill is already visibly emerging at mount
+    // (`elapsed_ms == 0`), and overlap the wrapped short pulse across the
+    // cycle boundary so at least one pill is always visible in `[0, w]`.
+    let t = (p + 0.12).rem_euclid(1.0);
+
+    // Long pulse: t in [0.0, 0.80), width tapering smoothly in 0.28..=0.44 * w.
+    let long = (t < 0.80)
+        .then(|| {
+            let u = (t / 0.80).clamp(0.0, 1.0);
+            let eased = f64::from(Easing::EaseInOut.sample(u as f32));
+            let pw = w * (0.28 + 0.16 * (std::f64::consts::PI * u).sin());
+            let x0 = (-0.28 + 1.28 * eased) * w;
+            clip_pill(x0, pw)
+        })
+        .flatten();
+
+    // Short pulse: starts at t = 0.46, lasts 0.66 (wrapping through 0.12 of
+    // the next cycle), constant width 0.22 * w.
+    let t_short = (t - 0.46).rem_euclid(1.0);
+    let short = (t_short < 0.66)
+        .then(|| {
+            let u = (t_short / 0.66).clamp(0.0, 1.0);
+            let eased = f64::from(Easing::EaseInOut.sample(u as f32));
+            let pw = 0.22 * w;
+            let x0 = (-0.22 + 1.22 * eased) * w;
+            clip_pill(x0, pw)
+        })
+        .flatten();
+
+    [long, short]
+}
+
+fn paint_progress_sweep(
+    ctx: &mut RenderContext,
+    node: &SceneNode,
+    transform: Affine,
+    now_ms: u64,
+    reduced_motion: bool,
+) {
+    let rect = node.abs_rect;
+    for layer in &node.paint_props.shadows {
+        paint_shadow(ctx, rect, node.effective_radius(), *layer, transform);
+    }
+    let Some(fill) = fill_paint(node, rect) else {
+        return;
+    };
+    let elapsed_ms = now_ms.saturating_sub(node.progress_sweep_start_ms.unwrap_or(0));
+    let base_r = (rect.height() * 0.5) as f32;
+    ctx.set_transform(transform);
+    ctx.set_paint(fill);
+    for pill in progress_sweep_pills(rect, elapsed_ms, reduced_motion)
+        .into_iter()
+        .flatten()
+    {
+        let pill_r = base_r.min((pill.width() * 0.5) as f32);
+        if pill_r <= 0.0 {
+            ctx.fill_rect(&pill);
+        } else {
+            let path = rounded_rect_path(pill, pill_r);
+            ctx.fill_path(&path);
+        }
+    }
     paint_box_border(ctx, node, transform);
 }
 
@@ -2157,14 +2431,24 @@ fn paint_text_edit(
     let clip_path = rounded_rect_path(rect, radius);
     ctx.push_clip_layer(&clip_path);
 
-    let origin = Point::new(rect.x0 + f64::from(pad.left), rect.y0 + f64::from(pad.top));
-    let inner_w = (rect.width() - f64::from(pad.left + pad.right)).max(1.0);
-
-    let is_empty = scene
+    let (is_empty, gutter_w) = scene
         .nodes
         .get(&node_id)
         .and_then(|n| n.text_edit.as_ref())
-        .is_none_or(|e| e.displayed_text().is_empty());
+        .map_or_else(
+            || (true, text_edit_gutter_width(&props, props.value.as_str())),
+            |e| {
+                let text = e.displayed_text();
+                (text.is_empty(), text_edit_gutter_width(&props, text))
+            },
+        );
+
+    let origin = Point::new(
+        rect.x0 + f64::from(gutter_w) + f64::from(pad.left),
+        rect.y0 + f64::from(pad.top),
+    );
+    let inner_w = (rect.width() - f64::from(pad.left + gutter_w + pad.right)).max(1.0);
+    let mut placeholder_baseline: Option<f32> = None;
 
     if is_empty && !props.placeholder.is_empty() {
         let placeholder_props = TextProps {
@@ -2186,6 +2470,7 @@ fn paint_text_edit(
             None,
             1.0,
         );
+        placeholder_baseline = layout.lines().next().map(|l| l.metrics().baseline);
         let align_offset = match props.align {
             TextAlign::Start => 0.0,
             TextAlign::Center => ((inner_w - f64::from(layout.width())) * 0.5).max(0.0),
@@ -2195,6 +2480,7 @@ fn paint_text_edit(
         draw_text_layout(ctx, resources, &layout, transform, placeholder_origin, true);
     }
 
+    let mut gutter_rows: Vec<(usize, f32)> = Vec::new();
     if let Some(node) = scene.nodes.get_mut(&node_id)
         && let Some(edit) = node.text_edit.as_mut()
     {
@@ -2212,8 +2498,28 @@ fn paint_text_edit(
 
         // Text glyphs
         if !edit.displayed_text().is_empty() {
-            let layout = edit.layout(&mut scene.font_cx, &mut scene.layout_cx);
-            draw_text_layout(ctx, resources, layout, transform, origin, true);
+            if props.spans.is_empty()
+                || edit.is_composing()
+                || edit.input_mode() == crate::types::InputMode::Password
+            {
+                let text = edit.displayed_text().to_owned();
+                let layout = edit.layout(&mut scene.font_cx, &mut scene.layout_cx);
+                if gutter_w > 0.0 {
+                    gutter_rows = text_edit_gutter_rows(layout, &text, props.font_size);
+                }
+                draw_text_layout(ctx, resources, layout, transform, origin, true);
+            } else {
+                let text = edit.displayed_text().to_owned();
+                let layout = edit.build_highlighted_layout(
+                    &props.spans,
+                    &mut scene.font_cx,
+                    &mut scene.layout_cx,
+                );
+                if gutter_w > 0.0 {
+                    gutter_rows = text_edit_gutter_rows(&layout, &text, props.font_size);
+                }
+                draw_text_layout(ctx, resources, &layout, transform, origin, true);
+            }
         }
 
         // IME preedit underline
@@ -2250,6 +2556,66 @@ fn paint_text_edit(
                 ctx.set_paint(props.caret_color);
                 ctx.fill_rect(&fallback);
             }
+        }
+    }
+
+    if gutter_w > 0.0 {
+        let divider_x = rect.x0 + f64::from(gutter_w);
+        ctx.set_transform(transform);
+        ctx.set_paint(props.line_number_color.multiply_alpha(0.28));
+        ctx.fill_rect(&Rect::new(divider_x - 1.0, rect.y0, divider_x, rect.y1));
+
+        let num_font_size = (props.font_size * 0.9).max(10.0);
+        let num_props = TextProps {
+            font_family: props.font_family.clone(),
+            font_size: num_font_size,
+            font_weight: 400,
+            color: props.line_number_color,
+            align: TextAlign::End,
+            wrap: TextWrap::Nowrap,
+            tabular: true,
+            ..TextProps::default()
+        };
+        let gutter_text_w = (f64::from(gutter_w) - 8.0).max(1.0);
+        let rows_to_draw: Vec<(usize, Option<f32>)> = if is_empty {
+            vec![(1, placeholder_baseline)]
+        } else {
+            gutter_rows
+                .into_iter()
+                .map(|(num, baseline)| (num, Some(baseline)))
+                .collect()
+        };
+
+        for (line_num, target_baseline) in rows_to_draw {
+            let label = line_num.to_string();
+            let num_layout = build_parley_text_layout(
+                &mut scene.font_cx,
+                &mut scene.layout_cx,
+                &label,
+                &num_props,
+                props.line_number_color,
+                None,
+                1.0,
+            );
+            let num_x = rect.x0 + (gutter_text_w - f64::from(num_layout.width())).max(0.0);
+            let num_y = match target_baseline {
+                Some(code_baseline) => {
+                    let num_baseline = num_layout
+                        .lines()
+                        .next()
+                        .map_or(code_baseline, |l| l.metrics().baseline);
+                    origin.y + f64::from(code_baseline - num_baseline)
+                }
+                None => origin.y,
+            };
+            draw_text_layout(
+                ctx,
+                resources,
+                &num_layout,
+                transform,
+                Point::new(num_x, num_y),
+                true,
+            );
         }
     }
 
@@ -2555,6 +2921,512 @@ mod tests {
             pixel_at(&stroke_only.pixels, 100, 50, 50),
             [0, 0, 255, 255],
             "overlying world layer k+1 stays visible under hover-stroke-only"
+        );
+    }
+
+    #[test]
+    fn text_edit_spans_render_distinct_colors_and_clamp_utf8_safely() {
+        let mut scene = Scene::new();
+        let font_path = r"C:\Windows\Fonts\consola.ttf";
+        if let Ok(bytes) = std::fs::read(font_path) {
+            scene.register_font_arc(Arc::new(bytes));
+        } else {
+            // Skip pixel check cleanly on hosts without Windows Consolas font.
+            return;
+        }
+        let edit = NodeId(1);
+        scene.create_node(edit, NodeKind::TextEdit);
+        scene.set_attr(edit, "layout-w", "220");
+        scene.set_attr(edit, "layout-h", "48");
+        scene.set_attr(edit, "layout-pad", "4,4");
+        scene.set_attr(edit, "fill", "#000000FF");
+        scene.set_attr(edit, "font-family", "Consolas, monospace");
+        scene.set_attr(edit, "font-size", "20");
+        scene.set_attr(edit, "color", "#FFFFFFFF");
+        scene.set_attr(edit, "edit-multiline", "true");
+        scene.set_attr(edit, "edit-value", "███ ███ é");
+        // Include valid red/green spans plus a mid-UTF-8-codepoint and out-of-bounds span.
+        let text = "███ ███ é";
+        let red_len = "███".len();
+        let green_start = red_len + 1;
+        let green_len = "███".len();
+        let bad_mid_utf8 = 1; // inside first 3-byte '█'
+        let spans_attr = format!(
+            "0,{red_len},#FF0000;{green_start},{green_len},#00FF00;{bad_mid_utf8},2,#0000FF;999,10,#FFFF00"
+        );
+        scene.set_attr(edit, "edit-spans", &spans_attr);
+        // Overwrite with clean non-overlapping spans for exact color check after verifying no panic.
+        scene.set_root(Some(edit));
+        scene.layout(220.0, 48.0, 1.0);
+        let mut renderer = SceneRenderer::new(220, 48);
+        let _ = renderer.render_rgba(&mut scene, 220, 48);
+
+        let clean_spans = format!("0,{red_len},#FF0000;{green_start},{green_len},#00FF00");
+        scene.set_attr(edit, "edit-spans", &clean_spans);
+        let frame = renderer.render_rgba(&mut scene, 220, 48);
+
+        let mut saw_red = false;
+        let mut saw_green = false;
+        for px in frame.pixels.as_chunks::<4>().0 {
+            if px[0] > 180 && px[1] < 60 && px[2] < 60 {
+                saw_red = true;
+            }
+            if px[1] > 180 && px[0] < 60 && px[2] < 60 {
+                saw_green = true;
+            }
+        }
+        assert!(
+            saw_red && saw_green,
+            "expected both red and green highlighted glyph pixels for `{text}` (saw_red={saw_red}, saw_green={saw_green})"
+        );
+    }
+
+    #[test]
+    fn line_numbers_soft_wrap_and_trailing_newline_rows() {
+        let mut scene = Scene::new();
+        let font_path = r"C:\Windows\Fonts\consola.ttf";
+        if let Ok(bytes) = std::fs::read(font_path) {
+            scene.register_font_arc(Arc::new(bytes));
+        } else {
+            return;
+        }
+        let edit = NodeId(1);
+        scene.create_node(edit, NodeKind::TextEdit);
+        scene.set_attr(edit, "layout-w", "140");
+        scene.set_attr(edit, "layout-h", "120");
+        scene.set_attr(edit, "layout-pad", "4,4,4,4");
+        scene.set_attr(edit, "font-family", "Consolas, monospace");
+        scene.set_attr(edit, "font-size", "14");
+        scene.set_attr(edit, "edit-multiline", "true");
+        scene.set_attr(edit, "line-numbers", "true");
+        let text = "alpha beta gamma delta\nsecond\n";
+        scene.set_attr(edit, "edit-value", text);
+        scene.set_root(Some(edit));
+        scene.layout(140.0, 120.0, 1.0);
+
+        let node = scene.nodes.get_mut(&edit).unwrap();
+        let layout = node
+            .text_edit
+            .as_mut()
+            .unwrap()
+            .layout(&mut scene.font_cx, &mut scene.layout_cx);
+        let visual_lines = layout.lines().count();
+        assert!(
+            visual_lines >= 3,
+            "expected first line to soft-wrap so visual_lines >= 3, got {visual_lines}"
+        );
+        let rows = text_edit_gutter_rows(layout, text, 14.0);
+        let numbers: Vec<usize> = rows.iter().map(|&(n, _)| n).collect();
+        assert_eq!(numbers, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn line_numbers_render_muted_gutter_and_divider_pixels() {
+        let mut scene = Scene::new();
+        let font_path = r"C:\Windows\Fonts\consola.ttf";
+        if let Ok(bytes) = std::fs::read(font_path) {
+            scene.register_font_arc(Arc::new(bytes));
+        } else {
+            return;
+        }
+        let edit = NodeId(1);
+        scene.create_node(edit, NodeKind::TextEdit);
+        scene.set_attr(edit, "layout-w", "220");
+        scene.set_attr(edit, "layout-h", "64");
+        scene.set_attr(edit, "layout-pad", "4,4,4,4");
+        scene.set_attr(edit, "fill", "#000000FF");
+        scene.set_attr(edit, "font-family", "Consolas, monospace");
+        scene.set_attr(edit, "font-size", "16");
+        scene.set_attr(edit, "color", "#FFFFFFFF");
+        scene.set_attr(edit, "edit-multiline", "true");
+        scene.set_attr(edit, "edit-value", "code\nline2");
+        scene.set_attr(edit, "line-numbers", "true");
+        scene.set_attr(edit, "line-number-color", "#00C8FFFF");
+        scene.set_root(Some(edit));
+        scene.layout(220.0, 64.0, 1.0);
+
+        let gutter_w =
+            text_edit_gutter_width(&scene.node(edit).unwrap().text_edit_props, "code\nline2")
+                as u32;
+        assert!(gutter_w > 0);
+
+        let mut renderer = SceneRenderer::new(220, 64);
+        let frame = renderer.render_rgba(&mut scene, 220, 64);
+
+        let mut saw_gutter_glyph = false;
+        let mut saw_divider = false;
+        let divider_x = gutter_w - 1;
+        for y in 0..frame.height {
+            let d_idx = ((y * frame.width + divider_x) * 4) as usize;
+            let [dr, dg, db, _] = [
+                frame.pixels[d_idx],
+                frame.pixels[d_idx + 1],
+                frame.pixels[d_idx + 2],
+                frame.pixels[d_idx + 3],
+            ];
+            if db > 30 && dg > 20 && dr < 20 {
+                saw_divider = true;
+            }
+            for x in 0..divider_x {
+                let idx = ((y * frame.width + x) * 4) as usize;
+                let [r, g, b] = [
+                    frame.pixels[idx],
+                    frame.pixels[idx + 1],
+                    frame.pixels[idx + 2],
+                ];
+                if b > 100 && g > 80 && r < 40 {
+                    saw_gutter_glyph = true;
+                }
+            }
+        }
+        assert!(
+            saw_gutter_glyph && saw_divider,
+            "expected muted gutter glyph and divider pixels (saw_gutter_glyph={saw_gutter_glyph}, saw_divider={saw_divider}, gutter_w={gutter_w})"
+        );
+    }
+
+    fn sweep_lit_span(frame: &RenderedFrame, row_y: u32) -> Option<(u32, u32)> {
+        let mut first = None;
+        let mut last = None;
+        for x in 0..frame.width {
+            let idx = ((row_y * frame.width + x) * 4) as usize;
+            let [r, _, b, a] = [
+                frame.pixels[idx],
+                frame.pixels[idx + 1],
+                frame.pixels[idx + 2],
+                frame.pixels[idx + 3],
+            ];
+            if a > 20 && b > r.saturating_add(40) {
+                first.get_or_insert(x);
+                last = Some(x);
+            }
+        }
+        first.zip(last)
+    }
+
+    fn lit_columns(frame: &RenderedFrame, row_y: u32) -> Vec<u32> {
+        (0..frame.width)
+            .filter(|&x| {
+                let idx = ((row_y * frame.width + x) * 4) as usize;
+                let [r, _, b, a] = [
+                    frame.pixels[idx],
+                    frame.pixels[idx + 1],
+                    frame.pixels[idx + 2],
+                    frame.pixels[idx + 3],
+                ];
+                a > 20 && b > r.saturating_add(40)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn progress_sweep_attr_drives_animation_lifecycle_and_reduced_motion() {
+        let mut scene = Scene::new();
+        let root = NodeId(1);
+        let bar = NodeId(2);
+        scene.create_node(root, NodeKind::Box);
+        scene.set_root(Some(root));
+        scene.set_attr(root, "layout-w", "240");
+        scene.set_attr(root, "layout-h", "16");
+
+        scene.create_node(bar, NodeKind::Box);
+        scene.set_children(root, &[bar]);
+        scene.set_attr(bar, "layout-w", "200");
+        scene.set_attr(bar, "layout-h", "4");
+        scene.set_attr(bar, "fill", "#0078D4FF");
+        scene.set_attr(bar, "progress-sweep", "indeterminate");
+        scene.layout(240.0, 16.0, 1.0);
+
+        assert!(scene.node(bar).unwrap().paint_props.progress_sweep);
+        assert!(scene.has_active_transitions());
+
+        // Reduced motion disables the active animation loop and marks damage.
+        scene.clear_damage();
+        scene.set_reduced_motion(true);
+        assert!(!scene.has_active_transitions());
+        assert!(scene.damage().is_dirty());
+        assert!(!scene.step_transitions(500));
+
+        // Re-enabling motion resumes the loop; clearing the attribute stops it.
+        scene.set_reduced_motion(false);
+        assert!(scene.has_active_transitions());
+        scene.set_attr(bar, "progress-sweep", "false");
+        assert!(!scene.node(bar).unwrap().paint_props.progress_sweep);
+        assert!(scene.node(bar).unwrap().progress_sweep_start_ms.is_none());
+        assert!(!scene.has_active_transitions());
+
+        // Setting `"true"` activates it again; removing the node stops it cleanly.
+        scene.set_attr(bar, "progress-sweep", "true");
+        assert!(scene.has_active_transitions());
+        scene.remove_node(bar);
+        assert!(!scene.has_active_transitions());
+    }
+
+    #[test]
+    fn progress_sweep_advances_pixels_and_marks_damage() {
+        let mut scene = Scene::new();
+        scene.set_now_ms(100);
+        let root = NodeId(1);
+        let bar = NodeId(2);
+        scene.create_node(root, NodeKind::Box);
+        scene.set_root(Some(root));
+        scene.set_attr(root, "layout-w", "240");
+        scene.set_attr(root, "layout-h", "20");
+
+        scene.create_node(bar, NodeKind::Box);
+        scene.set_children(root, &[bar]);
+        scene.set_attr(bar, "layout-w", "200");
+        scene.set_attr(bar, "layout-h", "4");
+        scene.set_attr(bar, "radius", "2");
+        scene.set_attr(bar, "fill", "#0078D4FF");
+        scene.set_attr(bar, "progress-sweep", "indeterminate");
+        scene.layout(240.0, 20.0, 1.0);
+
+        let mut renderer = SceneRenderer::new(240, 20);
+        let f0 = renderer.render_rgba(&mut scene, 240, 20);
+
+        scene.clear_damage();
+        assert!(scene.step_transitions(600)); // elapsed = 500ms
+        assert!(scene.damage().is_dirty());
+        let f500 = renderer.render_rgba(&mut scene, 240, 20);
+
+        scene.clear_damage();
+        assert!(scene.step_transitions(1200)); // elapsed = 1100ms
+        assert!(scene.damage().is_dirty());
+        let f1100 = renderer.render_rgba(&mut scene, 240, 20);
+
+        let c0 = lit_columns(&f0, 2);
+        let c500 = lit_columns(&f500, 2);
+        let c1100 = lit_columns(&f1100, 2);
+
+        assert!(
+            !c0.is_empty(),
+            "indeterminate progress sweep must be visibly painted at mount (elapsed_ms = 0)"
+        );
+        assert_ne!(c0, c500, "0ms and 500ms must render different sweep frames");
+        assert_ne!(
+            c500, c1100,
+            "500ms and 1100ms must render different sweep frames"
+        );
+        assert!(
+            !c500.is_empty() && !c1100.is_empty(),
+            "expected visible accent pixels at 500ms and 1100ms"
+        );
+        assert!(
+            c1100.iter().copied().max().unwrap() > c500.iter().copied().max().unwrap(),
+            "sweep should advance rightward across the track"
+        );
+
+        // Reduced motion renders a calm single centered pill (0.25..0.75 of 200px).
+        scene.set_reduced_motion(true);
+        let f_rm = renderer.render_rgba(&mut scene, 240, 20);
+        let (x0, x1) =
+            sweep_lit_span(&f_rm, 2).expect("centered pill visible under reduced motion");
+        assert!((48..=52).contains(&x0), "expected left edge ~50, got {x0}");
+        assert!(
+            (147..=151).contains(&x1),
+            "expected right edge ~150, got {x1}"
+        );
+    }
+
+    #[test]
+    fn progress_sweep_scales_cleanly_at_narrow_and_wide_widths() {
+        for track_w in [200u16, 1200u16] {
+            let pad = 20u16;
+            let total_w = track_w + pad * 2;
+            let mut scene = Scene::new();
+            let root = NodeId(1);
+            let track = NodeId(2);
+            let bar = NodeId(3);
+            scene.create_node(root, NodeKind::Box);
+            scene.set_root(Some(root));
+            scene.set_attr(root, "layout-dir", "row");
+            scene.set_attr(root, "layout-pad", &format!("4,{pad},4,{pad}"));
+            scene.set_attr(root, "layout-w", &total_w.to_string());
+            scene.set_attr(root, "layout-h", "12");
+
+            scene.create_node(track, NodeKind::Box);
+            scene.set_children(root, &[track]);
+            scene.set_attr(track, "layout-w", &track_w.to_string());
+            scene.set_attr(track, "layout-h", "4");
+            scene.set_attr(track, "radius", "2");
+            scene.set_attr(track, "clip", "true");
+
+            scene.create_node(bar, NodeKind::Box);
+            scene.set_children(track, &[bar]);
+            scene.set_attr(bar, "layout-w", "100%");
+            scene.set_attr(bar, "layout-h", "100%");
+            scene.set_attr(bar, "fill", "#0078D4FF");
+            scene.set_attr(bar, "progress-sweep", "indeterminate");
+            scene.layout(f32::from(total_w), 12.0, 1.0);
+
+            let mut renderer = SceneRenderer::new(total_w, 12);
+            for t in [350u64, 500, 900, 1100, 1600] {
+                assert!(scene.step_transitions(t));
+                let frame = renderer.render_rgba(&mut scene, total_w, 12);
+                let cols = lit_columns(&frame, 6);
+                assert!(
+                    !cols.is_empty(),
+                    "expected visible sweep at width={track_w} t={t}ms"
+                );
+                let min_x = u32::from(pad);
+                let max_x = u32::from(pad + track_w);
+                assert!(
+                    cols.iter().all(|&x| x >= min_x && x < max_x),
+                    "sweep painted outside track [{min_x}, {max_x}) at width={track_w} t={t}ms"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn progress_sweep_pills_never_blank_across_full_cycle() {
+        let track = Rect::new(0.0, 0.0, 200.0, 4.0);
+        for t in (0..PROGRESS_SWEEP_PERIOD_MS).step_by(10) {
+            let pills = progress_sweep_pills(track, t, false);
+            let max_pill_w = pills
+                .into_iter()
+                .flatten()
+                .map(|r| r.width())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                max_pill_w >= 2.0,
+                "expected visible sweep pill at elapsed_ms={t}, got {pills:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ellipsis_and_nowrap_text_respect_center_and_end_alignment() {
+        let font_path = r"C:\Windows\Fonts\segoeui.ttf";
+        let Ok(font_bytes) = std::fs::read(font_path) else {
+            return;
+        };
+        let font_arc = Arc::new(font_bytes);
+
+        let glyph_x_bounds = |wrap: &str, align: &str| -> (u32, u32) {
+            let mut scene = Scene::new();
+            scene.register_font_arc(Arc::clone(&font_arc));
+            let root = NodeId(1);
+            let t = NodeId(2);
+            scene.create_node(root, NodeKind::Box);
+            scene.set_attr(root, "layout-dir", "column");
+            scene.set_attr(root, "layout-w", "200");
+            scene.set_attr(root, "layout-h", "30");
+            scene.create_node(t, NodeKind::Text);
+            scene.set_attr(t, "layout-w", "100%");
+            scene.set_attr(t, "layout-h", "30");
+            scene.set_attr(t, "layout-pad", "4,8,4,8");
+            scene.set_attr(t, "font-size", "14");
+            scene.set_attr(t, "color", "#000000FF");
+            scene.set_attr(t, "text-wrap", wrap);
+            scene.set_attr(t, "text-align", align);
+            scene.set_text(t, "Zero");
+            scene.set_children(root, &[t]);
+            scene.set_root(Some(root));
+            scene.layout(200.0, 30.0, 1.0);
+            let mut renderer = SceneRenderer::new(200, 30);
+            let frame = renderer.render_rgba(&mut scene, 200, 30);
+            let mut min_x = u32::MAX;
+            let mut max_x = 0u32;
+            for y in 0..frame.height {
+                for x in 0..frame.width {
+                    let a = frame.pixels[((y * frame.width + x) * 4 + 3) as usize];
+                    if a > 30 {
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x);
+                    }
+                }
+            }
+            assert!(min_x < max_x, "expected rendered glyphs for {wrap}/{align}");
+            (min_x, max_x)
+        };
+
+        for wrap in ["ellipsis", "nowrap"] {
+            let (start_l, start_r) = glyph_x_bounds(wrap, "start");
+            let (center_l, center_r) = glyph_x_bounds(wrap, "center");
+            let (end_l, end_r) = glyph_x_bounds(wrap, "end");
+            assert!(
+                center_l > start_l + 40 && center_r < end_r - 40,
+                "{wrap}: center ({center_l}..{center_r}) should sit between start ({start_l}..{start_r}) and end ({end_l}..{end_r})"
+            );
+            assert!(
+                (180..=194).contains(&end_r),
+                "{wrap}: end alignment should flush near right padding (192), got {end_l}..{end_r}"
+            );
+        }
+    }
+
+    #[test]
+    fn canvas_focus_ring_strokes_polyline_path_instead_of_aabb() {
+        let mut scene = Scene::new();
+        let canvas = NodeId(1);
+        let layer = NodeId(2);
+        scene.create_node(canvas, NodeKind::Canvas);
+        for (k, v) in [
+            ("layout-w", "200"),
+            ("layout-h", "200"),
+            ("canvas-world", "0,0,200,200"),
+            ("canvas-fit", "fill"),
+            ("focusable", "true"),
+            ("canvas-focus-ring", "#0000FFFF;#00FF00FF"),
+        ] {
+            scene.set_attr(canvas, k, v);
+        }
+        scene.create_node(layer, NodeKind::Layer);
+        for (k, v) in [
+            ("layer-key", "series"),
+            ("layer-kind", "lines"),
+            ("layer-x", "20,180"),
+            ("layer-y", "20,180"),
+            ("layer-runs", "2"),
+            ("layer-ids", "1"),
+            ("layer-stroke", "#FF0000FF"),
+            ("layer-stroke-width", "2"),
+            ("layer-pick", "stroke"),
+        ] {
+            scene.set_attr(layer, k, v);
+        }
+        scene.set_children(canvas, &[layer]);
+        scene.set_root(Some(canvas));
+        scene.layout(200.0, 200.0, 1.0);
+        scene.set_focus(Some(canvas));
+        assert!(scene.focus_mark(layer, 1));
+
+        let frame = scene.render_rgba(200, 200);
+        let px = |x: usize, y: usize| {
+            let i = (y * 200 + x) * 4;
+            [
+                frame.pixels[i],
+                frame.pixels[i + 1],
+                frame.pixels[i + 2],
+                frame.pixels[i + 3],
+            ]
+        };
+        // Along the diagonal (100, 100), the red stroke is visible, flanked by
+        // the green inner halo at distance ~1.4 DIP (101, 99) and blue outer
+        // halo at distance ~2.8 DIP (102, 98).
+        assert!(px(100, 100)[0] > 200, "stroke center should stay visible");
+        assert!(
+            px(101, 99)[1] > 150,
+            "inner focus halo should hug the diagonal polyline: {:?}",
+            px(101, 99)
+        );
+        assert!(
+            px(102, 98)[2] > 150,
+            "outer focus halo should surround the inner halo: {:?}",
+            px(102, 98)
+        );
+        // Empty AABB corner (180, 20) and top edge (100, 17) must remain unpainted (no hollow AABB box).
+        assert_eq!(
+            px(100, 17)[3],
+            0,
+            "AABB top edge must not be stroked for an open polyline"
+        );
+        assert_eq!(
+            px(180, 20)[3],
+            0,
+            "empty AABB corner must remain transparent"
         );
     }
 }

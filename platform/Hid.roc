@@ -2,7 +2,7 @@ import engine.EngineHost
 import engine.WireCodec
 import DeviceHost
 import DeviceWire
-import Engine
+import Effect
 import HandleWire
 import ServiceWire
 
@@ -113,6 +113,6 @@ Hid := [].{
 	}
 
 	## Subscribe to arrival and removal of granted collection paths.
-	watch_devices : {} -> Engine.Ask(Change, WatchError)
+	watch_devices : {} -> Effect.Ask(Change, WatchError)
 	watch_devices = |_| DeviceWire.watch(321)
 }

@@ -60,7 +60,7 @@ static NEXT_ARRIVAL_SEQ: AtomicU64 = AtomicU64::new(1);
 /// reused while a slot it owned may still be live.
 static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(1);
 /// Numbers requests that carry handles, for the owner of their slots.
-static NEXT_REQUEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+static NEXT_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn page_only(owner: Owner) -> bool {
     owner == Owner::Page
@@ -400,11 +400,11 @@ impl JobRun {
     /// The state of an attempt outside any request: unit tests that call
     /// the job effects directly.
     pub(crate) fn new() -> Self {
-        Self::for_request(u32::MAX)
+        Self::for_request(u64::MAX)
     }
 
     /// The state of one attempt of the request with effect id `effect_id`.
-    pub(crate) fn for_request(effect_id: u32) -> Self {
+    pub(crate) fn for_request(effect_id: u64) -> Self {
         let owner = Owner::Attempt(AttemptKey {
             request: RequestKey(effect_id),
             generation: NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed),
@@ -581,6 +581,7 @@ struct RequestBody {
 
 impl JobBody for RequestBody {
     fn execute(&mut self) {
+        super::potato::delay_worker();
         // Borrow `&self.request` from `RunPart` on the heap (Rule R1: zero owned
         // request data on the fiber stack!).
         let call_result = call_request_on_fiber(&self.request);
@@ -3260,7 +3261,7 @@ pub(super) mod handoff {
             .expect("a well-formed request")
             .expect("the handle can be carried");
         request.admit();
-        let mut run = JobRun::for_request(u32::MAX);
+        let mut run = JobRun::for_request(u64::MAX);
         let token = run.take_carried(&request.files).expect("carried")[0];
         (request, run, token)
     }

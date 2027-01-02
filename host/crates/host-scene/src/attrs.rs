@@ -34,6 +34,9 @@ pub const MAX_VIRTUAL_OVERSCAN: u32 = 64;
 /// Default `virtual-overscan` row count.
 pub const DEFAULT_VIRTUAL_OVERSCAN: u32 = 6;
 
+/// Maximum number of syntax-highlighting spans accepted in `edit-spans`.
+pub const MAX_TEXT_SPANS: usize = 65_536;
+
 /// Default font family matching Windows 11 Fluent 2 (Spike A optical-size finding).
 pub const DEFAULT_FONT_FAMILY: &str = "Segoe UI Variable Text";
 
@@ -351,6 +354,8 @@ pub struct PaintProps {
     pub opacity: f32,
     pub scale: f32,
     pub clip: bool,
+    /// Host-side looping Fluent 2 indeterminate progress sweep (`progress-sweep`).
+    pub progress_sweep: bool,
     pub cursor: CursorKind,
     /// Fluent 2 gradient border painted instead of `border_color`
     /// (`paint-elevation-border`).
@@ -397,6 +402,7 @@ impl Default for PaintProps {
             opacity: 1.0,
             scale: 1.0,
             clip: false,
+            progress_sweep: false,
             cursor: CursorKind::Default,
             elevation_border: None,
             shadows: Vec::new(),
@@ -600,6 +606,17 @@ impl DropProps {
     }
 }
 
+/// Byte-range foreground color span for syntax highlighting in `prim-text-edit` (`edit-spans`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextSpan {
+    /// UTF-8 byte offset from the start of the text.
+    pub start: usize,
+    /// UTF-8 byte length of the span.
+    pub len: usize,
+    /// Foreground brush color for glyphs inside `start..start+len`.
+    pub color: Color,
+}
+
 /// Text-edit primitive properties (`prim-text-edit`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextEditProps {
@@ -623,6 +640,12 @@ pub struct TextEditProps {
     pub max_length: Option<u32>,
     /// Optional controlled Unicode scalar selection (`selection-range="<anchor>,<focus>"`).
     pub selection_range: Option<(usize, usize)>,
+    /// Optional per-range syntax-highlighting color spans (`edit-spans="start,len,#RRGGBB;..."`).
+    pub spans: Vec<TextSpan>,
+    /// Whether to render a built-in logical line-number gutter (`line-numbers="true|false"`).
+    pub line_numbers: bool,
+    /// Foreground color for logical line numbers and divider (`line-number-color`).
+    pub line_number_color: Color,
 }
 
 impl Default for TextEditProps {
@@ -644,8 +667,51 @@ impl Default for TextEditProps {
             tabular: false,
             max_length: None,
             selection_range: None,
+            spans: Vec::new(),
+            line_numbers: false,
+            line_number_color: Color::from_rgba8(160, 160, 160, 200),
         }
     }
+}
+
+/// Parse `edit-spans` (`"start,len,#RRGGBB;..."` or `#RRGGBBAA`).
+///
+/// Malformed entries and zero-length spans are skipped safely without panicking.
+/// Input is capped at [`MAX_TEXT_SPANS`].
+#[must_use]
+pub fn parse_text_spans(value: &str) -> Vec<TextSpan> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    for entry in trimmed.split(';') {
+        if spans.len() >= MAX_TEXT_SPANS {
+            break;
+        }
+        let item = entry.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let mut parts = item.split(',');
+        let (Some(start_s), Some(len_s), Some(color_s), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let (Ok(start), Ok(len), Some(color)) = (
+            start_s.trim().parse::<usize>(),
+            len_s.trim().parse::<usize>(),
+            parse_color(color_s),
+        ) else {
+            continue;
+        };
+        if len == 0 {
+            continue;
+        }
+        spans.push(TextSpan { start, len, color });
+    }
+    spans
 }
 
 /// Input routing properties (`focusable`, `capture-pointer`, `pick`, `wheel-policy`).

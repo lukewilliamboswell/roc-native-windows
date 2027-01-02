@@ -1,4 +1,4 @@
-import pf.Ui
+import pf.SignalsUi as Ui
 
 ## Plain system styling, kept compact so large scenarios stay cheap to lay out.
 BenchStyle := {

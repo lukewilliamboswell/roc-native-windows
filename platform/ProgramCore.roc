@@ -1,7 +1,10 @@
 import engine.Engine as Shared
 import engine.EngineHost
 import Boot
+import Clock
+import Effect
 import Environment
+import Program
 import ServiceWire
 import WorkerRuntime
 
@@ -9,124 +12,130 @@ import WorkerRuntime
 ## handing them to the pure engine. It stores no mounted application data.
 ProgramCore := [].{
 
-	## The shared program builder plus the platform declarations and worker registrations.
-	Program(st) :: {
-		make_shared : List(EngineHost.HostHandle) -> Shared.Program(st),
-		snapshot_declarations : List(U8),
-		workers : List(WorkerRuntime.Registration),
-		worker_names : List(Str),
-		worker_budget_mib : U32,
-		url_schemes : List(Str),
-		accept_launch_files : Bool,
-	}.{
-
-		## Register the worker tasks the program's requests may use.
-		with_workers : Program(st), List(WorkerRuntime.Registration) -> Program(st)
-		with_workers = |held, registrations| {
-			combined = held.workers.concat(registrations)
-			catalogue = match WorkerRuntime.catalogue(combined) {
-				Ok(task_names) => task_names
-				Err(err) => crash WorkerRuntime.format_catalogue_error(err)
-			}
-			{ ..held, workers: combined, worker_names: catalogue }
-		}
-
-		## Set the pool-wide worker memory budget (`Auto` derives from free
-		## physical memory; `Mib(n)` sets an explicit budget in MiB).
-		## `ROC_HOST_WORKER_BUDGET_MIB` overrides this declaration, and an OS
-		## low-memory notification still shrinks whichever applies.
-		## `Mib(0)` and values above 1,048,576 (1 TiB) are contract errors.
-		with_worker_budget : Program(st), [Auto, Mib(U32)] -> Program(st)
-		with_worker_budget = |held, budget| {
-			mib = match validate_worker_budget(budget) {
-				Ok(value) => value
-				Err(err) => crash format_worker_budget_error(err)
-			}
-			{ ..held, worker_budget_mib: mib }
-		}
-	}
-
 	## An app can omit boot facts while still supplying a view.
-	program : (() -> Shared.Elem(Shared.Root)) -> Program({})
+	program : (() -> Shared.Elem(Shared.Root)) -> Program.Program(EngineHost.App({}))
 	program = |view| ProgramCore.program_boot({}, |_| view())
 
 	## Initialize directly from the sample taken at mount.
-	program_boot : Boot.ProgramProps, (Boot.Facts -> Shared.Elem(Shared.Root)) -> Program({})
-	program_boot = |props, view| wrap(props, |handles| EngineHost.program_raw({ max_inflight: props.max_inflight }, |bytes| view(boot_facts(props, bytes, handles))))
+	program_boot : Boot.ProgramProps, (Boot.Facts -> Shared.Elem(Shared.Root)) -> Program.Program(EngineHost.App({}))
+	program_boot = |props, view| to_program(
+		wrap_raw(
+			props,
+			|handles| EngineHost.program_raw({ max_inflight: props.max_inflight }, |bytes| view(boot_facts(props, bytes, handles))),
+		),
+	)
 
 	## Store and view receive the same checked boot sample.
-	program_store : Boot.ProgramProps, (Boot.Facts -> Shared.Store(st, h)), (Boot.Facts -> Shared.Elem(Shared.StoreRoot(st))) -> Program(st)
-	program_store = |props, start, view| wrap(
-		props,
-		|handles| EngineHost.program_raw_store(
-			{ max_inflight: props.max_inflight },
-			|bytes| {
-				facts = boot_facts(props, bytes, handles)
-				{ start: start(facts), view: view(facts) }
-			},
+	program_store : Boot.ProgramProps, (Boot.Facts -> Shared.Store(st, h)), (Boot.Facts -> Shared.Elem(Shared.StoreRoot(st))) -> Program.Program(EngineHost.App(st))
+	program_store = |props, start, view| to_program(
+		wrap_raw(
+			props,
+			|handles| EngineHost.program_raw_store(
+				{ max_inflight: props.max_inflight },
+				|bytes| {
+					facts = boot_facts(props, bytes, handles)
+					{ start: start(facts), view: view(facts) }
+				},
+			),
 		),
 	)
 
 	## Validate boot input without making live facts available to the first frame.
-	program_startup : Boot.ProgramProps, Shared.Entries(route), (route -> Shared.Elem(Shared.Root)) -> Program({})
-	program_startup = |props, entries, view| wrap(
-		props,
-		|handles| EngineHost.program_startup(
-			{ max_inflight: props.max_inflight },
-			entries,
-			{
-				check: |bytes| {
-					_ = boot_facts(props, bytes, handles)
-					{}
+	program_startup : Boot.ProgramProps, Shared.Entries(route), (route -> Shared.Elem(Shared.Root)) -> Program.Program(EngineHost.App({}))
+	program_startup = |props, entries, view| to_program(
+		wrap_raw(
+			props,
+			|handles| EngineHost.program_startup(
+				{ max_inflight: props.max_inflight },
+				entries,
+				{
+					check: |bytes| {
+						_ = boot_facts(props, bytes, handles)
+						{}
+					},
+					view,
 				},
-				view,
-			},
+			),
 		),
 	)
 
 	## The fixed route constructs both the initial store and the view.
-	program_startup_store : Boot.ProgramProps, Shared.Entries(route), (route -> Shared.Store(st, h)), (route -> Shared.Elem(Shared.StoreRoot(st))) -> Program(st)
-	program_startup_store = |props, entries, start, view| wrap(
-		props,
-		|handles| EngineHost.program_startup_store(
-			{ max_inflight: props.max_inflight },
-			entries,
-			{
-				check: |bytes| {
-					_ = boot_facts(props, bytes, handles)
-					{}
+	program_startup_store : Boot.ProgramProps, Shared.Entries(route), (route -> Shared.Store(st, h)), (route -> Shared.Elem(Shared.StoreRoot(st))) -> Program.Program(EngineHost.App(st))
+	program_startup_store = |props, entries, start, view| to_program(
+		wrap_raw(
+			props,
+			|handles| EngineHost.program_startup_store(
+				{ max_inflight: props.max_inflight },
+				entries,
+				{
+					check: |bytes| {
+						_ = boot_facts(props, bytes, handles)
+						{}
+					},
+					start,
+					view,
 				},
-				start,
-				view,
-			},
+			),
 		),
 	)
-
-	## Bind the engine driver with platform declarations and service checks.
-	driver : Program(st) -> EngineHost.Driver(st)
-	driver = |held| driver_with_handles(held, [])
-
-	## Mount the program with boot bytes and host-staged cold-launch file handles.
-	init_with_handles : Program(st), List(U8), List(Box(U64)) -> (EngineHost.App(st), List(U8), List(U8))
-	init_with_handles = |held, boot, raw_handles| {
-		handles = raw_handles.map(EngineHost.handle_from_box)
-		((driver_with_handles(held, handles)).init)(boot)
-	}
-
-	## The worker catalogue a worker thread uses without mounting a window.
-	workers : Program(st) -> List(WorkerRuntime.Registration)
-	workers = |Program.({ workers: catalogue, .. })| catalogue
-
-	## Exercise the default mounting path at compile time.
-	mounts : Program(st) -> U64
-	mounts = |held| {
-		(_, commands, _) = (ProgramCore.driver(held).init)([])
-		commands.len()
-	}
 }
 
-driver_with_handles : ProgramCore.Program(st), List(EngineHost.HostHandle) -> EngineHost.Driver(st)
-driver_with_handles = |ProgramCore.Program.({ make_shared, snapshot_declarations, worker_names, worker_budget_mib, url_schemes, accept_launch_files, .. }), launch_handles| {
+RawProgram(st) : {
+	make_shared : List(EngineHost.HostHandle) -> Shared.Program(st),
+	snapshot_declarations : List(U8),
+	url_schemes : List(Str),
+	accept_launch_files : Bool,
+}
+
+to_program : RawProgram(st) -> Program.Program(EngineHost.App(st))
+to_program = |raw| Program.with_driver_builder(
+	program_drivers(raw, [], 0),
+	|worker_names, worker_budget_mib| program_drivers(raw, worker_names, worker_budget_mib),
+)
+
+program_drivers : RawProgram(st), List(Str), U32 -> (Program.Driver(EngineHost.App(st)), Program.HostDriver(EngineHost.App(st)))
+program_drivers = |raw, worker_names, worker_budget_mib| {
+	plain = |handles| engine_driver(raw, handles, worker_names, worker_budget_mib)
+	default_plain = plain([])
+	driver : Program.Driver(EngineHost.App(st))
+	driver = {
+		version: default_plain.version,
+		keys: default_plain.keys,
+		init: |boot, raw_handles| {
+			handles = raw_handles.map(EngineHost.handle_from_box)
+			(plain(handles).init)(boot)
+		},
+		event: EngineHost.deliver_event,
+		handles: EngineHost.deliver_handles,
+		collect: default_plain.collect,
+		settle: EngineHost.settle_answers,
+	}
+	host : Program.HostDriver(EngineHost.App(st))
+	host = {
+		init: |boot, raw_handles| {
+			handles = raw_handles.map(EngineHost.handle_from_box)
+			(state, cmds, work) = (plain(handles).init)(boot)
+			{ cmds, state: Box.box(state), work }
+		},
+		event: |boxed, buf, wbuf, node, handler, payload| {
+			(next, cmds, work) = EngineHost.deliver_event(Box.unbox(boxed), buf, wbuf, node, handler, payload)
+			{ cmds, state: Box.box(next), work }
+		},
+		handles: |boxed, buf, wbuf, node, handler, record, blobs| {
+			(next, cmds, work) = EngineHost.deliver_handles(Box.unbox(boxed), buf, wbuf, node, handler, record, blobs)
+			{ cmds, state: Box.box(next), work }
+		},
+		collect: |boxed, id, record, handles| Box.box((default_plain.collect)(Box.unbox(boxed), id, record, handles)),
+		settle: |boxed, buf, wbuf| {
+			(next, cmds, work) = EngineHost.settle_answers(Box.unbox(boxed), buf, wbuf)
+			{ cmds, state: Box.box(next), work }
+		},
+	}
+	(driver, host)
+}
+
+engine_driver : RawProgram(st), List(EngineHost.HostHandle), List(Str), U32 -> EngineHost.Driver(st)
+engine_driver = |{ make_shared, snapshot_declarations, url_schemes, accept_launch_files }, launch_handles, worker_names, worker_budget_mib| {
 	shared = make_shared(launch_handles)
 	with_budget = EngineHost.with_declaration(
 		shared,
@@ -137,15 +146,12 @@ driver_with_handles = |ProgramCore.Program.({ make_shared, snapshot_declarations
 		with_budget,
 		{ section: 16, bytes: launch_decl_bytes, entries: [] },
 	)
-	# EngineHost.with_service_check requires Try({}, Str) at the engine boundary.
 	checked = EngineHost.with_service_check(
 		with_launch,
 		|kind, bytes| WorkerRuntime.check(worker_names, kind, bytes).map_err(WorkerRuntime.format_check_error),
 	)
 	plain = EngineHost.driver(checked)
 	do_init = plain.init
-	do_event = plain.event
-	do_handles = plain.handles
 	{
 		..plain,
 		init: |boot| {
@@ -154,28 +160,13 @@ driver_with_handles = |ProgramCore.Program.({ make_shared, snapshot_declarations
 			}
 			do_init(boot)
 		},
-		event: |state, cmds, work, node, handler, record| do_event(
-			state,
-			cmds,
-			work,
-			node,
-			handler,
-			if (node == 0xffffffff) Environment.prepare_result(snapshot_declarations, record) else record,
-		),
-		handles: |state, cmds, work, node, handler, record, handles| do_handles(
-			state,
-			cmds,
-			work,
-			node,
-			handler,
-			if (node == 0xffffffff) Environment.prepare_result(snapshot_declarations, record) else record,
-			handles,
-		),
+		answer: |state, cmds, work, id, record, handles| EngineHost.deliver_answer(state, cmds, work, id, Environment.prepare_result(snapshot_declarations, record), handles),
+		collect: |state, id, record, handles| EngineHost.collect_answer(state, id, Environment.prepare_result(snapshot_declarations, record), handles),
 	}
 }
 
-wrap : Boot.ProgramProps, (List(EngineHost.HostHandle) -> Shared.Program(st)) -> ProgramCore.Program(st)
-wrap = |props, make_raw| {
+wrap_raw : Boot.ProgramProps, (List(EngineHost.HostHandle) -> Shared.Program(st)) -> RawProgram(st)
+wrap_raw = |props, make_raw| {
 	if props.zone_days > 7305 {
 		crash "contract: ProgramProps.zone_days must be at most 7305"
 	}
@@ -204,23 +195,17 @@ wrap = |props, make_raw| {
 	]
 	make_shared = |handles| {
 		declared = declarations.fold(make_raw(handles), EngineHost.with_declaration)
-		# EngineHost.with_service_check requires Try({}, Str) at the engine boundary.
 		EngineHost.with_service_check(
 			declared,
 			|kind, bytes| check_media_service(media, kind, bytes).map_err(format_media_check_error),
 		)
 	}
-	ProgramCore.Program.(
-		{
-			make_shared,
-			snapshot_declarations: Environment.snapshot_declarations(props),
-			workers: [],
-			worker_names: [],
-			worker_budget_mib: 0,
-			url_schemes,
-			accept_launch_files,
-		},
-	)
+	{
+		make_shared,
+		snapshot_declarations: Environment.snapshot_declarations(props),
+		url_schemes,
+		accept_launch_files,
+	}
 }
 
 MediaCheckError : [InvalidPayload(Environment.MediaQueryError), UndeclaredQuery(Str)]
@@ -242,22 +227,6 @@ format_media_check_error = |err| match err {
 	UndeclaredQuery(query) => "media query ${Str.inspect(query)} is not declared"
 }
 
-WorkerBudgetError : [ZeroMib, ExceedsLimit(U32)]
-
-format_worker_budget_error : WorkerBudgetError -> Str
-format_worker_budget_error = |err| match err {
-	ZeroMib => "contract: with_worker_budget Mib(0) would be read as Auto; write Auto instead"
-	ExceedsLimit(n) => "contract: with_worker_budget Mib(${n.to_str()}) exceeds 1048576 MiB (1 TiB)"
-}
-
-validate_worker_budget : [Auto, Mib(U32)] -> Try(U32, WorkerBudgetError)
-validate_worker_budget = |budget| match budget {
-	Auto => Ok(0)
-	Mib(0) => Err(ZeroMib)
-	Mib(n) if n > 1048576 => Err(ExceedsLimit(n))
-	Mib(n) => Ok(n)
-}
-
 names : List(Str) -> List(U8)
 names = |declared| declared.fold(ServiceWire.put_u32([], declared.len().to_u32_wrap()), ServiceWire.put_str)
 
@@ -273,23 +242,10 @@ boot_facts = |props, bytes, launch_handles| {
 	}
 }
 
-## Worker budget validation rejects Mib(0) and values above 1 TiB.
-expect {
-	[
-		validate_worker_budget(Auto) == Ok(0),
-		validate_worker_budget(Mib(1)) == Ok(1),
-		validate_worker_budget(Mib(512)) == Ok(512),
-		validate_worker_budget(Mib(1048576)) == Ok(1048576),
-		validate_worker_budget(Mib(0)).is_err(),
-		validate_worker_budget(Mib(1048577)).is_err(),
-	]
-		== [True, True, True, True, True, True]
-}
-
 ## Declarations carry section 15 (4-byte LE MiB) for both default Auto and explicit budget.
 expect {
-	default_keys = ((ProgramCore.driver(ProgramCore.program(|| Shared.text("")))).keys)()
-	budgeted_keys = ((ProgramCore.driver(ProgramCore.program(|| Shared.text("")).with_worker_budget(Mib(512)))).keys)()
+	default_keys = (Program.driver(ProgramCore.program(|| Shared.text(""))).keys)()
+	budgeted_keys = (Program.driver(ProgramCore.program(|| Shared.text("")).with_worker_budget(Mib(512))).keys)()
 	tags = |bytes| {
 		var $at = 0.U64
 		var $out = []
@@ -324,6 +280,80 @@ expect {
 	env_1_to_12 = env_with_16.drop_last(13)
 	section_16 = env_with_16.take_last(13)
 	boot_bytes = put_section(put_section(env_1_to_12, 13, root_body), 14, [0]).concat(section_16)
-	(_, cmds, _) = ProgramCore.init_with_handles(env_program, boot_bytes, [])
+	(_, cmds, _) = (Program.driver(env_program).init)(boot_bytes, [])
 	!cmds.is_empty()
+}
+
+## Through the driver a non-final interval tick updates the view and keeps the request live.
+expect {
+	props : Boot.ProgramProps
+	props = {}
+	view = || Shared.state(
+		"waiting",
+		|status| Shared.element(
+			"main",
+			[],
+			[
+				Shared.text_s(status.signal()),
+				Shared.watch_latest(
+					Shared.const({}),
+					|_| [Clock.interval(47)],
+					status.on_result(
+						|_, _, outcome| match outcome {
+							Ok(ms) => "tick ${ms.to_str()}"
+							Err(_) => "clock error"
+						},
+					),
+				),
+			],
+		),
+	)
+	driver = engine_driver(wrap_raw(props, |_handles| EngineHost.program_raw({ max_inflight: props.max_inflight }, |_| view())), [], [], 0)
+	(initial, issued, _) = (driver.init)([])
+	tick = |ms| ServiceWire.put_i64([32, 0, 5, 0, 0, 0, 0, 0, 8, 0, 0, 0], ms)
+	(first, update_one, _) = (driver.answer)(initial, [], [], 1, tick(100), [])
+	(last, update_two, _) = (driver.answer)(first, [], [], 1, tick(147), [])
+	issued.take_last(27) == [32, 1, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 47, 0, 0, 0]
+		and update_one.take_last(8) == "tick 100".to_utf8()
+		and update_two.take_last(8) == "tick 147".to_utf8()
+		and (driver.live)(last) == [1]
+}
+
+## An environment answer reads the same whether it has a turn of its own or
+## shares one. Each path has to add the declarations first.
+expect {
+	props : Boot.ProgramProps
+	props = { media: ["(color)"], storage_keys: ["theme"], session_keys: ["draft"] }
+	view = |_| Shared.state(
+		"waiting",
+		|status| Shared.element(
+			"main",
+			[],
+			[
+				Shared.text_s(status.signal()),
+				Shared.watch_latest(
+					Shared.const({}),
+					|_| [Environment.snapshot({})],
+					status.on_result(
+						|_, _, result| match result {
+							Ok(fresh) => fresh.storage.fold("", |text, (key, value)| "${text}${key}=${value}")
+							Err(_) => "refused"
+						},
+					),
+				),
+			],
+		),
+	)
+	facts : Boot.Facts
+	facts = { url: "/", now_ms: 1, seed: 2, media: [("(color)", True)], storage: [("theme", "dark")], session: [] }
+	body = Boot.write_environment(facts)
+	answer = ServiceWire.put_u32([32, 1, 31, 0, 0, 0, 0, 0], body.len().to_u32_wrap()).concat(body)
+	driver = engine_driver(wrap_raw(props, |handles| EngineHost.program_raw({ max_inflight: props.max_inflight }, |bytes| view(boot_facts(props, bytes, handles)))), [], [], 0)
+	mounted = || {
+		(state, _, _) = (driver.init)([])
+		state
+	}
+	(_, alone, _) = (driver.answer)(mounted(), [], [], 1, answer, [])
+	(_, shared, _) = EngineHost.settle_answers((driver.collect)(mounted(), 1, answer, []), [], [])
+	[alone, shared].map(|batch| batch.take_last(10)) == List.repeat("theme=dark".to_utf8(), 2)
 }

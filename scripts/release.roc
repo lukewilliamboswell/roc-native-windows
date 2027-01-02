@@ -12,6 +12,7 @@ import cli.Path
 import cli.Stderr
 import cli.Stdout
 import cli.System
+import src/Release
 import weaver.Cli
 import weaver.Opt
 import weaver.Param
@@ -98,7 +99,7 @@ ReleaseError : [
 
 format_release_error : ReleaseError -> Str
 format_release_error = |err| match err {
-	Usage => "Usage: blueprint run release -- [--packagers DIR] VERSION PLATFORM_BUNDLE BASE_URL OUTPUT_DIR\n       blueprint run release -- --local [--packagers DIR] VERSION PLATFORM_BUNDLE OUTPUT_DIR\n       blueprint run release -- packager VERSION OUTPUT_DIR"
+	Usage => "Usage: blueprint run release -- [--packagers DIR] VERSION PLATFORM_BUNDLE BASE_URL OUTPUT_DIR\n       blueprint run release -- --local [--packagers DIR] VERSION PLATFORM_BUNDLE OUTPUT_DIR\n       blueprint run release -- packager VERSION OUTPUT_DIR\n       blueprint run release -- bump VERSION [LATEST URL]\n       blueprint run release -- versions"
 	PackagersNotAllowedForPackagerRelease => "A packager release builds its own binaries. Leave out --packagers."
 	InvalidReleaseVersion => "Use a release version such as 0.1.0 or 0.1.0-rc.1"
 	InvalidBaseUrl => "Use an HTTPS base URL or an HTTP loopback URL for testing"
@@ -116,7 +117,7 @@ format_release_error = |err| match err {
 	StdoutFailed(detail) => detail
 	ReadFileFailed({ what, detail }) => "Could not read ${what}: ${detail}"
 	CargoManifestMissingVersion => "packaging/Cargo.toml has no version"
-	StampAssetsFailed => "Could not stamp the release assets into windows.roc"
+	StampAssetsFailed => "Could not stamp the release assets into cli/Bundle.roc or cli/Msi.roc"
 	ListAssetsFailed(detail) => "Could not list staged release assets: ${detail}"
 	ExpectedSingleCliBundle => "Expected one content-addressed CLI archive from roc bundle"
 	RenameCliBundleFailed(detail) => "Could not name the CLI bundle: ${detail}"
@@ -132,6 +133,13 @@ format_release_error = |err| match err {
 
 main! = |raw_args| {
 	args = if (raw_args.first() == Ok(OsStr.from_str("--"))) raw_args.drop_first(1) else raw_args
+	sub = args.map(OsStr.display)
+	match sub {
+		["bump", version] => return bump_cmd!(version, "", "")
+		["bump", version, latest, url] => return bump_cmd!(version, latest, url)
+		["versions"] => return versions_cmd!()
+		_ => {}
+	}
 	options = match Cli.parse_or_display_message(release_parser, args, OsStr.to_raw) {
 		Ok(parsed) => parsed
 		Err(Help(message)) | Err(Version(message)) => return Stdout.line!(message)
@@ -260,7 +268,6 @@ assemble! = |staging, version, base, archive, archive_name, out, packagers, loca
 	packager_entries = if (packagers.is_empty()) built_packagers!(work, assets, base)? else pinned_packagers!(assets, base, version, packagers, local)?
 	copy!("LICENSE", "${assets}/LICENSE-${version}.txt")?
 	copy!("THIRD_PARTY_LICENSES.md", "${assets}/THIRD_PARTY_LICENSES-${version}.md")?
-	source = Path.read_utf8!(Path.utf8("cli/windows.roc")) ? |error| ReadFileFailed({ what: "cli/windows.roc", detail: Str.inspect(error) })
 	platform_url = "${base}/${platform_name}"
 	target = System.target!()
 	python = match target.os() {
@@ -268,35 +275,49 @@ assemble! = |staging, version, base, archive, archive_name, out, packagers, loca
 		_ => "python3"
 	}
 	step!(cmd(python, ["scripts/release-examples.py", "--platform-url", platform_url, "--output", "${assets}/roc-windows-examples-${version}.zip"]), "stage the release examples")?
-	player = stage_scaffold!("media-player", { version, assets, base })?
-	counter = stage_scaffold!("counter", { version, assets, base })?
-	packager_source = "release_packagers = [${Str.join_with(packager_entries, ", ")}]"
-	version_source = "release_version = \"${version}\""
-	lines = source.split_on("\n").map(
-		|line| match line {
-			"release_version = \"development\"" => version_source
-			"release_platform = \"\"" => "release_platform = \"${platform_url}\""
-			"release_packagers = []" => packager_source
-			"release_scaffold = []" => "release_scaffold = ${player.entries}"
-			"release_scaffold_url = \"\"" => "release_scaffold_url = \"${player.url}\""
-			"release_scaffold_sha256 = \"\"" => "release_scaffold_sha256 = \"${player.digest}\""
-			"simple_scaffold = []" => "simple_scaffold = ${counter.entries}"
-			"simple_scaffold_url = \"\"" => "simple_scaffold_url = \"${counter.url}\""
-			"simple_scaffold_sha256 = \"\"" => "simple_scaffold_sha256 = \"${counter.digest}\""
-			other => other
-		},
-	)
-	text = Str.join_with(lines, "\n")
-	if !text.contains(version_source) or !text.contains(platform_url) or !text.contains(packager_source) or ![player, counter].all(|template| text.contains(template.entries) and text.contains(template.url) and text.contains(template.digest)) {
+	cli_dir = "${work}/cli"
+	mkdir!(cli_dir)?
+	cli_entries = Path.list!(Path.utf8("cli")) ? |error| ReadFileFailed({ what: "cli/", detail: Str.inspect(error) })
+	for file in cli_entries {
+		name = Path.filename(file).map_ok(Path.display) ? |_| StampAssetsFailed
+		if name.ends_with(".roc") and name != "test.roc" and name != "development.roc" {
+			copy!("cli/${name}", "${cli_dir}/${name}")?
+		}
+	}
+	copy!("LICENSE", "${cli_dir}/LICENSE")?
+	copy!("THIRD_PARTY_LICENSES.md", "${cli_dir}/THIRD_PARTY_LICENSES.md")?
+	var $scaffold_tracked = []
+	for { example, .. } in Release.templates {
+		manifest_path = "${example}/scaffold.txt"
+		manifest_text = Path.read_utf8!(Path.utf8(manifest_path)) ? |error| ReadFileFailed({ what: manifest_path, detail: Str.inspect(error) })
+		for raw_line in manifest_text.replace_each("\r\n", "\n").split_on("\n") {
+			rel = raw_line.trim()
+			if !rel.is_empty() and !rel.starts_with("#") {
+				$scaffold_tracked = $scaffold_tracked.append("${example}/${rel}")
+			}
+		}
+	}
+	for file in Release.scaffold($scaffold_tracked) {
+		dest = "${cli_dir}/${Release.staged(file)}"
+		parent_dir = Path.parent(Path.utf8(dest)) ? |_| StampAssetsFailed
+		mkdir!(parent_dir.display())?
+		copy!(file.source, dest)?
+	}
+	roc = Env.var_str!("ROC_WINDOWS_ROC") ?? "roc"
+	roc_version = (cmd(roc, ["version"]).capture!() ? |_| StampAssetsFailed).trim().drop_prefix("Roc compiler version ")
+	bundle_source = Release.release_bundle({ version, platform_url, roc_version }, $scaffold_tracked)
+	write!("${cli_dir}/Bundle.roc", bundle_source)?
+	msi_source = Path.read_utf8!(Path.utf8("cli/Msi.roc")) ? |error| ReadFileFailed({ what: "cli/Msi.roc", detail: Str.inspect(error) })
+	packager_source = "\trelease_packagers = [${Str.join_with(packager_entries, ", ")}]"
+	patched_msi = msi_source.replace_each("\trelease_packagers = []", packager_source)
+	if !patched_msi.contains(packager_source) {
 		return Err(StampAssetsFailed)
 	}
-	entry = "${work}/main.roc"
-	write!(entry, text)?
-	roc = Env.var_str!("ROC_WINDOWS_ROC") ?? "roc"
-	step!(cmd(roc, ["fmt", entry]), "format the release CLI")?
-	# Test the stamped manifests against the same path rules and byte limit as init.
+	write!("${cli_dir}/Msi.roc", patched_msi)?
+	entry = "${cli_dir}/main.roc"
+	# Test the stamped manifests and bundle CLI against platform/path rules.
 	step!(cmd(roc, ["test", entry]), "check the release CLI and both scaffold manifests")?
-	step!(cmd(roc, ["bundle", "--output-dir", assets, "main.roc"]).cwd(staging), "bundle the installable release tool")?
+	step!(cmd(roc, ["bundle", "--output-dir", assets, "main.roc"]).cwd(Path.utf8(cli_dir)), "bundle the installable release tool")?
 	entries = Path.list!(Path.utf8(assets)) ? |error| ListAssetsFailed(Str.inspect(error))
 	bundles = entries.keep_oks(|path| Path.filename(path).map_ok(Path.display)).keep_if(bundle_name)
 	hashed_name = match bundles {
@@ -386,23 +407,51 @@ packager_release_base : Str, Str, Str -> Try(Str, BaseUrlError)
 packager_release_base = |base, version, packager_version|
 	if (base.ends_with("/${version}")) Ok("${base.drop_suffix(version)}msi-${packager_version}") else Err(BaseUrlMissingVersion({ version, packager_version }))
 
-# Only the paths, boundaries and digest go into the installed CLI. A release
-# downloads the selected project's bytes in manifest order in one request.
-stage_scaffold! : Str, { version : Str, assets : Str, base : Str } => Try({ entries : Str, url : Str, digest : Str }, _)
-stage_scaffold! = |example, { version, assets, base }| {
-	root = "examples/${example}"
-	name = "${example}-${version}.bin"
-	manifest = Path.read_utf8!(Path.utf8("${root}/scaffold.txt")) ? |error| ReadFileFailed({ what: "${example} scaffold manifest", detail: Str.inspect(error) })
-	var $entries = []
-	var $payload = []
-	for path in manifest.split_on("\n").map(Str.trim).drop_if(Str.is_empty) {
-		bytes = Path.read_bytes!(Path.utf8("${root}/${path}")) ? |error| ReadFileFailed({ what: "scaffold file ${path}", detail: Str.inspect(error) })
-		$entries = $entries.append("{ path: ${Str.inspect(path)}, length: ${bytes.len().to_str()} }")
-		$payload = $payload.concat(bytes)
+bump_cmd! : Str, Str, Str => Try({}, _)
+bump_cmd! = |version, latest, url| {
+	plan = Release.bump_plan(version, latest)
+	match plan {
+		Err(NotAfter) if version == Release.dry_run => {
+			Stdout.line!("dry-run ${version}: skipped bump comparison against ${latest}") ?? {}
+			Ok({})
+		}
+		Err(NotAfter) => {
+			Stderr.line!("release: ${version} must come after ${latest}") ?? {}
+			Err(Exit(1))
+		}
+		Ok(FirstRelease) => {
+			Stdout.line!("first release ${version}: no prior release to bump from") ?? {}
+			Ok({})
+		}
+		Ok(NewBoundary) => {
+			Stdout.line!("${version} crosses a breaking boundary from ${latest}: roc bump skipped") ?? {}
+			Ok({})
+		}
+		Ok(Compare) => {
+			if url.is_empty() {
+				Stderr.line!("release: missing prior release URL for ${latest}") ?? {}
+				return Err(Exit(1))
+			}
+			roc = Env.var_str!("ROC_WINDOWS_ROC") ?? "roc"
+			args = if (version == Release.dry_run) ["bump", "--old", url, "platform/main.roc"] else ["bump", "--old", url, "--expect", version, "platform/main.roc"]
+			out = Cmd.new(OsStr.from_str(roc)).args(args.map(OsStr.from_str)).inherit_stdio().run!()?
+			if out.status == Exited(0) or version == Release.dry_run {
+				Ok({})
+			} else {
+				Err(Exit(1))
+			}
+		}
 	}
-	if ($entries.is_empty()) return Err(EmptyScaffoldManifest)
-	Path.write_bytes!(Path.utf8("${assets}/${name}"), $payload) ? |error| FsFailed({ action: "Could not write ${name}", detail: Str.inspect(error) })
-	Ok({ entries: "[${Str.join_with($entries, ", ")}]", url: "${base}/${name}", digest: Crypto.SHA256.hash($payload).to_hex() })
+}
+
+versions_cmd! : () => Try({}, _)
+versions_cmd! = || {
+	roc = Env.var_str!("ROC_WINDOWS_ROC") ?? "roc"
+	for (label, prog, args) in [("roc", roc, ["version"]), ("rustc", "rustc", ["--version"]), ("zig", "zig", ["version"])] {
+		val = Cmd.new(OsStr.from_str(prog)).args(args.map(OsStr.from_str)).capture!() ?? "unknown"
+		Stdout.line!("${label}: ${val.trim()}") ?? {}
+	}
+	Ok({})
 }
 
 build_packager! = |target, work| {

@@ -1,11 +1,18 @@
 app [grants, main] { pf: platform "../../../../platform/main.roc" }
 
-import pf.Engine
 import pf.Grants
-import pf.Ui
+import pf.Tea
+import pf.TeaUi as Ui
 
-main = Engine.program(|| Engine.state({}, |_| Ui.window({}, progress)))
+main : Tea.Program({}, {})
+main = Tea.program({
+	init: || ({}, Tea.none()),
+	update: |m, _| (m, Tea.none()),
+	view: |_| Ui.window({}, progress),
+})
 
+grants : Grants.Config
 grants = Grants.none
 
-progress = Ui.progress_bar(Engine.const(Determinate({ completed: 1, total: 4 })), { label: "Transfer progress" })
+progress : Ui.View({})
+progress = Ui.progress_bar(Determinate({ completed: 1, total: 4 }), { label: "Transfer progress" })

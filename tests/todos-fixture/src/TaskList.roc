@@ -1,6 +1,6 @@
-import pf.Engine
+import pf.App
 import pf.Forms
-import pf.Ui
+import pf.SignalsUi as Ui
 import time.Calendar
 import time.FixedOffset
 import time.LocalDateTime
@@ -42,7 +42,7 @@ TaskList := [].{
 			(Date(date), Time(time)) => "Due ${date.to_iso()} at ${time.to_iso()}"
 		}
 
-	project_date : Engine.Zone, I64 -> Ui.DateSelection
+	project_date : App.Zone, I64 -> Ui.DateSelection
 	project_date = |zone, now| match local_date(zone, now) {
 		Ok(day) => Date(day)
 		Err(_) => NoDate
@@ -146,7 +146,7 @@ TaskList := [].{
 		}
 }
 
-local_date : Engine.Zone, I64 -> Try(Ui.CivilDate, [Unprojectable])
+local_date : App.Zone, I64 -> Try(Ui.CivilDate, [Unprojectable])
 local_date = |zone, now| {
 	minutes = zone.offset_at(now) ? |_| Unprojectable
 	micros = (now.to_i128() * 1000).to_i64_try() ? |_| Unprojectable

@@ -77,6 +77,7 @@ impl Pool {
                 let _alive = Alive(&shared);
                 start();
                 task();
+                crate::observe::flush_thread();
                 serve(&shared);
             });
         if let Err(error) = spawned {
@@ -114,6 +115,7 @@ fn serve(shared: &Shared) {
         if let Some(task) = state.tasks.pop_front() {
             drop(state);
             task();
+            crate::observe::flush_thread();
             state = shared.lock();
             continue;
         }

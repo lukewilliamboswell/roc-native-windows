@@ -7,7 +7,7 @@
     (ctrl-wheel (test-id "series-chart") 500 500 2)
     (await-work)
     (expect-visible (text "Chart: Zoom 1.49x, pan -177, 0"))
-    (expect-visible (text "Samples 1978 to 10022"))
+    (expect-visible (text "Samples 1874 to 9918"))
     (await-work)
     (ctrl-wheel (test-id "series-chart") 500 500 -2)
     (await-work)

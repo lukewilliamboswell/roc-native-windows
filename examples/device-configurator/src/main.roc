@@ -2,14 +2,15 @@ app [grants, main] { logic: "../logic/main.roc", pf: platform "../../../platform
 
 import Link
 import logic.Protocol
-import pf.Engine exposing [Elem, Signal]
 import pf.Grants
 import pf.Hid
+import pf.Program
 import pf.Serial
-import pf.Ui
+import pf.Signals as Engine exposing [Elem, Signal]
+import pf.SignalsUi as Ui
 import pf.Worker
 
-main : Engine.Program(_)
+main : Program.Program(_)
 main = Engine.program_store({}, |_| store, |_| view()).with_workers([Link.discover.registration(), Link.perform.registration()])
 
 ## Use a single vendor-defined HID collection. Keep the filter narrow when
@@ -310,27 +311,53 @@ sidebar = || {
 				Ui.text_with("Disconnect to switch devices.", { style: Caption, tone: SecondaryText }),
 				Ui.flex(
 					1,
-					Ui.list_view(
-						{
-							label: "Available devices",
-							visible_rows: 12,
-							label_visibility: AccessibleOnly,
-							columns: [{ key: "kind", heading: "Bus", width: Fixed(82) }, { key: "name", heading: "Device", width: Fill }, { key: "id", heading: "VID:PID", width: Fixed(98) }],
-							selected,
-							enabled: offline,
-							height: Fill,
-							on_select: Engine.handle_by(
-								devices,
-								|endpoints, selection| match selection {
-									Selected(key) => match endpoints.find_first(|item| item.key == key) {
-										Ok(device) => [cells.choice.set(Chosen(device.target)), cells.status.set(device.name), cells.problem.set("")]
-										Err(_) => []
-									}
-									NoSelection => [cells.choice.set(Choose)]
+					Engine.element(
+						"prim-box",
+						[
+							Engine.attr("layout-dir", "stack"),
+							Engine.attr("layout-align", "stretch"),
+							Engine.attr("layout-w", "100%"),
+							Engine.attr("layout-h", "100%"),
+						],
+						[
+							Ui.list_view(
+								{
+									label: "Available devices",
+									visible_rows: 12,
+									label_visibility: AccessibleOnly,
+									columns: [{ key: "kind", heading: "Bus", width: Fixed(82) }, { key: "name", heading: "Device", width: Fill }, { key: "id", heading: "VID:PID", width: Fixed(98), font: Monospace }],
+									selected,
+									enabled: offline,
+									height: Fill,
+									on_select: Engine.handle_by(
+										devices,
+										|endpoints, selection| match selection {
+											Selected(key) => match endpoints.find_first(|item| item.key == key) {
+												Ok(device) => [cells.choice.set(Chosen(device.target)), cells.status.set(device.name), cells.problem.set("")]
+												Err(_) => []
+											}
+											NoSelection => [cells.choice.set(Choose)]
+										},
+									),
 								},
+								rows,
 							),
-						},
-						rows,
+							Engine.when(
+								devices.map(List.is_empty),
+								|| Engine.element(
+									"prim-box",
+									[
+										Engine.attr("layout-pos", "absolute"),
+										Engine.attr("layout-inset", "36,12,12,12"),
+										Engine.attr("layout-align", "center"),
+										Engine.attr("layout-justify", "center"),
+										Engine.attr("pick", "none"),
+									],
+									[Ui.text_with("No serial or HID devices detected", { style: Caption, tone: SecondaryText, align: Center })],
+								),
+								|| Ui.empty(),
+							),
+						],
 					),
 				),
 				Ui.text_with("Open a saved HID collection", { style: BodyStrong }),
@@ -603,11 +630,11 @@ console = || {
 							label: "Traffic",
 							label_visibility: AccessibleOnly,
 							columns: [
-								{ key: "seq", heading: "#", width: Fixed(54) },
+								{ key: "seq", heading: "#", width: Fixed(54), numerals: Tabular },
 								{ key: "side", heading: "I/O", width: Fixed(60) },
-								{ key: "count", heading: "Bytes", width: Fixed(68) },
-								{ key: "hex", heading: "Hex", width: Fill },
-								{ key: "ascii", heading: "ASCII", width: Fill },
+								{ key: "count", heading: "Bytes", width: Fixed(68), numerals: Tabular },
+								{ key: "hex", heading: "Hex", width: Fill, font: Monospace },
+								{ key: "ascii", heading: "ASCII", width: Fill, font: Monospace },
 							],
 							selected,
 							height: Fill,

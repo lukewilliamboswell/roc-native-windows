@@ -1,5 +1,4 @@
-import engine.EngineHost
-import Engine
+import Effect
 import ServiceWire
 
 ## Windows 11 toast notifications, action buttons, and Action Center management.
@@ -99,8 +98,8 @@ Notifications := [].{
 	## `Err(NotGranted)` without the grant or `Err(InvalidContent(..))` if a
 	## field exceeds WinRT bounds (such as more than 5 actions or an expiration
 	## outside `1..=2,592,000` seconds).
-	send : ToastProps -> Engine.Ask({}, SendError)
-	send = |props| EngineHost.service_ask(
+	send : ToastProps -> Effect.Ask({}, SendError)
+	send = |props| Effect.ask(
 		{
 			kind: send_kind,
 			payload: encode_toast(props),
@@ -113,8 +112,8 @@ Notifications := [].{
 
 	## Remove a single toast identified by `tag` and `group` from Action Center.
 	## Requires `Grants.notifications`.
-	dismiss : { tag : Str, group : Str } -> Engine.Ask({}, DismissError)
-	dismiss = |{ tag, group }| EngineHost.service_ask(
+	dismiss : { tag : Str, group : Str } -> Effect.Ask({}, DismissError)
+	dismiss = |{ tag, group }| Effect.ask(
 		{
 			kind: dismiss_kind,
 			payload: ServiceWire.put_str(ServiceWire.put_str([], tag), group),
@@ -126,8 +125,8 @@ Notifications := [].{
 	)
 
 	## Remove every toast in `group` from Action Center. Requires `Grants.notifications`.
-	dismiss_group : Str -> Engine.Ask({}, DismissError)
-	dismiss_group = |group| EngineHost.service_ask(
+	dismiss_group : Str -> Effect.Ask({}, DismissError)
+	dismiss_group = |group| Effect.ask(
 		{
 			kind: dismiss_kind,
 			payload: ServiceWire.put_str(ServiceWire.put_str([], ""), group),
@@ -140,8 +139,8 @@ Notifications := [].{
 
 	## Remove all toasts belonging to this app from Action Center. Requires
 	## `Grants.notifications`.
-	clear_all : {} -> Engine.Ask({}, [NotGranted, Unavailable, Refused])
-	clear_all = |_| EngineHost.service_ask(
+	clear_all : {} -> Effect.Ask({}, [NotGranted, Unavailable, Refused])
+	clear_all = |_| Effect.ask(
 		{
 			kind: clear_all_kind,
 			payload: [],
@@ -154,8 +153,8 @@ Notifications := [].{
 
 	## Check whether Windows currently allows notifications for this app's AUMID.
 	## Requires `Grants.notifications`.
-	status : {} -> Engine.Ask(Status, [NotGranted, Refused])
-	status = |_| EngineHost.service_ask(
+	status : {} -> Effect.Ask(Status, [NotGranted, Refused])
+	status = |_| Effect.ask(
 		{
 			kind: status_kind,
 			payload: [],
@@ -169,8 +168,8 @@ Notifications := [].{
 	## Subscribe to toast activation and dismissal events while the app is running.
 	## Requires `Grants.notifications`. Keep this in a long-lived `Engine.watch`
 	## site; disposing the site cancels the subscription.
-	events : {} -> Engine.Ask(Event, [NotGranted, Refused])
-	events = |_| EngineHost.service_ask(
+	events : {} -> Effect.Ask(Event, [NotGranted, Refused])
+	events = |_| Effect.ask(
 		{
 			kind: events_kind,
 			payload: [],
@@ -212,7 +211,7 @@ dismissed_tag = 243
 status_tag : U16
 status_tag = 244
 
-one_shot_policy : EngineHost.ServicePolicy
+one_shot_policy : Effect.Policy
 one_shot_policy = { dispose: Cancel, supersede: Cancel, keep_current: Allow, delivery: OneShot, exclusive: 0 }
 
 encode_toast : Notifications.ToastProps -> List(U8)
@@ -285,7 +284,7 @@ decode_invalid_field = |code| match code {
 	_ => Err(UnknownCode)
 }
 
-read_send : EngineHost.ServiceOutcome -> Try({}, Notifications.SendError)
+read_send : Effect.Outcome -> Try({}, Notifications.SendError)
 read_send = |outcome| match outcome {
 	Answered({ tag, payload: [], handles: [] }) if tag == ok_tag => Ok({})
 	Answered({ tag, payload: [1], handles: [] }) if tag == err_tag => Err(NotGranted)
@@ -305,7 +304,7 @@ read_send = |outcome| match outcome {
 	_ => crash "contract: notification send received an unrelated result"
 }
 
-read_dismiss : EngineHost.ServiceOutcome -> Try({}, Notifications.DismissError)
+read_dismiss : Effect.Outcome -> Try({}, Notifications.DismissError)
 read_dismiss = |outcome| match outcome {
 	Answered({ tag, payload: [], handles: [] }) if tag == ok_tag => Ok({})
 	Answered({ tag, payload: [1], handles: [] }) if tag == err_tag => Err(NotGranted)
@@ -317,7 +316,7 @@ read_dismiss = |outcome| match outcome {
 	_ => crash "contract: notification dismiss received an unrelated result"
 }
 
-read_clear_all : EngineHost.ServiceOutcome -> Try({}, [NotGranted, Unavailable, Refused])
+read_clear_all : Effect.Outcome -> Try({}, [NotGranted, Unavailable, Refused])
 read_clear_all = |outcome| match outcome {
 	Answered({ tag, payload: [], handles: [] }) if tag == ok_tag => Ok({})
 	Answered({ tag, payload: [1], handles: [] }) if tag == err_tag => Err(NotGranted)
@@ -327,7 +326,7 @@ read_clear_all = |outcome| match outcome {
 	_ => crash "contract: notification clear_all received an unrelated result"
 }
 
-read_status : EngineHost.ServiceOutcome -> Try(Notifications.Status, [NotGranted, Refused])
+read_status : Effect.Outcome -> Try(Notifications.Status, [NotGranted, Refused])
 read_status = |outcome| match outcome {
 	Answered({ tag, payload: [0], handles: [] }) if tag == status_tag => Ok(Enabled)
 	Answered({ tag, payload: [1], handles: [] }) if tag == status_tag => Ok(DisabledForApp)
@@ -378,7 +377,7 @@ decode_dismissed = |bytes| {
 	Ok(Dismissed({ tag, group, reason }))
 }
 
-read_event : EngineHost.ServiceOutcome -> Try(Notifications.Event, [NotGranted, Refused])
+read_event : Effect.Outcome -> Try(Notifications.Event, [NotGranted, Refused])
 read_event = |outcome| match outcome {
 	Answered({ tag, payload, handles: [] }) if tag == activated_tag =>
 		Ok(decode_activated(payload) ?? crash "contract: malformed notification activation payload")

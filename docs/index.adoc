@@ -42,13 +42,16 @@ give the platform URL for your app.
 [cols="1,5",options="header"]
 |===
 | Module | Use it to
-| `Engine` | Define the app, store state in cells and tables, and react to changes. For HTTP requests, list the allowed origins in `Grants.http`.
+| `Tea` | Build Elm Architecture apps (`model`/`update`/`view`, `Cmd`, `Sub`), memoize subtrees (`Tea.lazy`, `Tea.memo`, `Tea.lazy_versioned`), and embed Signals islands (`Tea.island`). See xref:apps.adoc#choose-frontend[Choose between Tea and Signals].
+| `TeaUi` | Build Fluent 2 windows, menus, dialogs, inputs, and collections as immutable `Tea.View(msg)` trees.
+| `Versioned` | Pair large TEA model state with an unforgeable `(id, rev)` token (`take`/`commit`) for `O(1)` memoization with `Tea.lazy_versioned` while keeping `rc == 1`.
+| `Signals` | Define fine-grained reactive apps (`Signals.program_store`), store state in cells and `Table`/`OrderedTable` collections, and react to changes. For HTTP requests, list allowed origins in `Grants.http`.
+| `SignalsUi` | Lay out reactive Fluent 2 windows, menus, dialogs, inputs, and collections. Use `Grants.image_codecs` to decode images, `Grants.direct3d` for shaders, and `Grants.taskbar` for taskbar progress.
 | `Grants` | Export `grants = Grants.none` for an app that needs no grants. Use `Grants.use` to request specific capabilities.
-| `Ui` | Lay out windows, menus, dialogs, inputs and collections. Use `Grants.image_codecs` to decode images, `Grants.direct3d` for shaders and `Grants.taskbar` for taskbar progress.
 | `Dashboard` | Adapt navigation, toolbars and panels to the window width.
 | `Forms` | Group and validate fields, track edits and build multi-step forms.
 | `Format` | Format numbers, dates and durations for a locale, or encode tables as CSV and TSV.
-| `SystemFacts` | Respond to changes in display scale, contrast or motion preferences through `Ui.window`.
+| `SystemFacts` | Respond to changes in display scale, contrast or motion preferences through `window`.
 | `Advanced` | Build controls with primitives, theme tokens, overlays and layout measurements, or define a codec with `Advanced.Wire`.
 |===
 

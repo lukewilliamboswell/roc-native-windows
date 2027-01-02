@@ -36,11 +36,29 @@ const MAX_BUFFER_MIB: u32 = 1024;
 pub(crate) const DEFAULT_ALLOC_SAMPLE: u32 = 64;
 const MAX_ALLOC_SAMPLE: u64 = 1 << 20;
 
+/// Buffer backpressure policy recorded in capture `metadata.pressure`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Pressure {
+    #[default]
+    Drop,
+    Wait,
+}
+
+impl Pressure {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Pressure::Drop => "drop",
+            Pressure::Wait => "wait",
+        }
+    }
+}
+
 /// A session's settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Config {
     pub(crate) path: PathBuf,
     pub(crate) detail: Detail,
+    pub(crate) pressure: Pressure,
     pub(crate) buffer_mib: u32,
     pub(crate) max_bytes: u64,
     /// Allocator calls per sampled `allocations` row.
@@ -53,6 +71,7 @@ impl Config {
         Config {
             path,
             detail,
+            pressure: Pressure::Drop,
             buffer_mib: default_buffer_mib(detail),
             max_bytes: DEFAULT_MAX_MIB << 20,
             alloc_sample: DEFAULT_ALLOC_SAMPLE,
@@ -77,6 +96,7 @@ pub(crate) enum Target {
 pub(crate) struct Request {
     pub(crate) target: Target,
     pub(crate) detail: Detail,
+    pub(crate) pressure: Pressure,
     /// `None` for the detail level's default.
     pub(crate) buffer_mib: Option<u32>,
     pub(crate) max_mib: u64,
@@ -136,15 +156,20 @@ pub(crate) fn parse(
             _ => return Err(format!("unknown flag {arg}")),
         }
     }
-    let target = match target {
-        Some(target) => target,
-        None => match env("ROC_HOST_OBSERVE").as_deref().map(str::trim) {
+    let env_parsed = if target.is_none() {
+        match env("ROC_HOST_OBSERVE").as_deref().map(str::trim) {
             None | Some("" | "0") => return Ok(None),
-            Some("1") => Target::Default,
-            Some(path) => Target::Path(PathBuf::from(path)),
-        },
+            Some("1") => EnvObserve::default(),
+            Some(raw) => match parse_env_observe(raw)? {
+                Some(parsed) => parsed,
+                None => return Ok(None),
+            },
+        }
+    } else {
+        EnvObserve::default()
     };
-    let detail = match detail {
+    let target = target.unwrap_or(env_parsed.target);
+    let detail = match detail.or(env_parsed.detail) {
         Some(detail) => detail,
         None => match env("ROC_HOST_OBSERVE_DETAIL") {
             Some(value) if !value.trim().is_empty() => parse_detail(value.trim())?,
@@ -154,13 +179,128 @@ pub(crate) fn parse(
     Ok(Some(Request {
         target,
         detail,
-        buffer_mib,
-        max_mib: max_mib.unwrap_or(DEFAULT_MAX_MIB),
-        alloc_sample: alloc_sample.unwrap_or(DEFAULT_ALLOC_SAMPLE),
+        pressure: env_parsed.pressure.unwrap_or(Pressure::Drop),
+        buffer_mib: buffer_mib.or(env_parsed.buffer_mib),
+        max_mib: max_mib.or(env_parsed.max_mib).unwrap_or(DEFAULT_MAX_MIB),
+        alloc_sample: alloc_sample
+            .or(env_parsed.alloc_sample)
+            .unwrap_or(DEFAULT_ALLOC_SAMPLE),
     }))
 }
 
+struct EnvObserve {
+    target: Target,
+    detail: Option<Detail>,
+    pressure: Option<Pressure>,
+    buffer_mib: Option<u32>,
+    max_mib: Option<u64>,
+    alloc_sample: Option<u32>,
+}
+
+impl Default for EnvObserve {
+    fn default() -> Self {
+        Self {
+            target: Target::Default,
+            detail: None,
+            pressure: None,
+            buffer_mib: None,
+            max_mib: None,
+            alloc_sample: None,
+        }
+    }
+}
+
+fn is_directive_token(word: &str) -> bool {
+    matches!(
+        word,
+        "summary"
+            | "brief"
+            | "standard"
+            | "full"
+            | "lossless"
+            | "wait"
+            | "drop"
+            | "sentry"
+            | "signposts"
+    ) || word.starts_with("detail=")
+        || word.starts_with("max=")
+        || word.starts_with("sample=")
+        || word.starts_with("buffer=")
+        || word.starts_with("to=")
+}
+
+fn parse_env_observe(raw: &str) -> Result<Option<EnvObserve>, String> {
+    if !raw.contains(',') && !is_directive_token(raw) {
+        return Ok(Some(EnvObserve {
+            target: Target::Path(PathBuf::from(raw)),
+            ..EnvObserve::default()
+        }));
+    }
+    let mut parsed = EnvObserve::default();
+    let mut tail = raw;
+    loop {
+        if let Some(path) = tail.strip_prefix("to=") {
+            if path.is_empty() {
+                return Err("ROC_HOST_OBSERVE `to=` requires a destination path".into());
+            }
+            if path == "none" {
+                return Ok(None);
+            }
+            parsed.target = Target::Path(PathBuf::from(path));
+            break;
+        }
+        let (word, rest) = match tail.split_once(',') {
+            Some((word, rest)) => (word.trim(), Some(rest.trim_start())),
+            None => (tail.trim(), None),
+        };
+        match word {
+            "summary" | "brief" => parsed.detail = Some(Detail::Summary),
+            "standard" => parsed.detail = Some(Detail::Standard),
+            "full" => parsed.detail = Some(Detail::Full),
+            "lossless" | "wait" => parsed.pressure = Some(Pressure::Wait),
+            "drop" => parsed.pressure = Some(Pressure::Drop),
+            "sentry" | "signposts" => {}
+            _ if word.starts_with("detail=") => {
+                parsed.detail = Some(parse_detail(&word["detail=".len()..])?);
+            }
+            _ if word.starts_with("max=") => {
+                parsed.max_mib = Some(parse_number(
+                    "ROC_HOST_OBSERVE max",
+                    &word["max=".len()..],
+                    1 << 20,
+                )?);
+            }
+            _ if word.starts_with("sample=") => {
+                parsed.alloc_sample = Some(parse_number(
+                    "ROC_HOST_OBSERVE sample",
+                    &word["sample=".len()..],
+                    MAX_ALLOC_SAMPLE,
+                )? as u32);
+            }
+            _ if word.starts_with("buffer=") => {
+                parsed.buffer_mib = Some(parse_number(
+                    "ROC_HOST_OBSERVE buffer",
+                    &word["buffer=".len()..],
+                    4096,
+                )? as u32);
+            }
+            other => {
+                return Err(format!("unknown ROC_HOST_OBSERVE setting {other:?}"));
+            }
+        }
+        match rest {
+            Some(next) if !next.is_empty() => tail = next,
+            Some(_) => return Err("ROC_HOST_OBSERVE has a trailing comma".into()),
+            None => break,
+        }
+    }
+    Ok(Some(parsed))
+}
+
 fn parse_detail(value: &str) -> Result<Detail, String> {
+    if value == "brief" {
+        return Ok(Detail::Summary);
+    }
     Detail::parse(value).ok_or_else(|| {
         format!("unknown observatory detail {value:?}; use summary, standard or full")
     })
@@ -204,6 +344,7 @@ pub(crate) fn resolve(
     Ok(Config {
         path,
         detail: request.detail,
+        pressure: request.pressure,
         buffer_mib: request
             .buffer_mib
             .unwrap_or_else(|| default_buffer_mib(request.detail)),
@@ -344,6 +485,7 @@ mod tests {
             Request {
                 target: Target::Path("C:\\caps\\a.db".into()),
                 detail: Detail::Full,
+                pressure: Pressure::Drop,
                 buffer_mib: Some(4),
                 max_mib: 64,
                 alloc_sample: 1,
@@ -416,6 +558,7 @@ mod tests {
         let request = Request {
             target: Target::Default,
             detail: Detail::Full,
+            pressure: Pressure::Drop,
             buffer_mib: Some(2),
             max_mib: 3,
             alloc_sample: 8,
@@ -454,5 +597,58 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("never overwrites"), "{error}");
+    }
+
+    #[test]
+    fn parses_comma_separated_observing_grammar() {
+        let env_val = |v: &str| {
+            let owned = v.to_owned();
+            move |name: &str| (name == "ROC_HOST_OBSERVE").then(|| owned.clone())
+        };
+
+        let r1 = parse(&[], env_val("lossless,sentry,to=D:\\cap.db"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(r1.target, Target::Path("D:\\cap.db".into()));
+        assert_eq!(r1.detail, Detail::Standard);
+        assert_eq!(r1.pressure, Pressure::Wait);
+
+        let r2 = parse(
+            &[],
+            env_val("full,lossless,max=512,sample=1,buffer=8,to=--a, b,"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r2.target, Target::Path("--a, b,".into()));
+        assert_eq!(r2.detail, Detail::Full);
+        assert_eq!(r2.pressure, Pressure::Wait);
+        assert_eq!(r2.max_mib, 512);
+        assert_eq!(r2.alloc_sample, 1);
+        assert_eq!(r2.buffer_mib, Some(8));
+
+        let r3 = parse(&[], env_val("brief")).unwrap().unwrap();
+        assert_eq!(r3.target, Target::Default);
+        assert_eq!(r3.detail, Detail::Summary);
+        assert_eq!(r3.pressure, Pressure::Drop);
+
+        let r4 = parse(&[], env_val("lossless,sentry")).unwrap().unwrap();
+        assert_eq!(r4.target, Target::Default);
+        assert_eq!(r4.pressure, Pressure::Wait);
+
+        let r5 = parse(&[], env_val("detail=full,wait,to=out.db"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(r5.target, Target::Path("out.db".into()));
+        assert_eq!(r5.detail, Detail::Full);
+        assert_eq!(r5.pressure, Pressure::Wait);
+
+        // `to=none` disables file capture cleanly.
+        assert_eq!(parse(&[], env_val("sentry,to=none")).unwrap(), None);
+
+        // Invalid grammar values are rejected rather than misinterpreted as filenames.
+        assert!(parse(&[], env_val("to=")).is_err());
+        assert!(parse(&[], env_val("full,bogus")).is_err());
+        assert!(parse(&[], env_val("max=0,to=out.db")).is_err());
+        assert!(parse(&[], env_val("full,")).is_err());
     }
 }

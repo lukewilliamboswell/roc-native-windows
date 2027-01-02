@@ -3,16 +3,17 @@ app [grants, main] { pf: platform "../../../platform/main.roc" }
 import Server
 import TcpStyle
 import pf.Dashboard
-import pf.Engine exposing [Elem, Signal]
 import pf.Format
 import pf.Forms
 import pf.Grants
+import pf.Program
+import pf.Signals as Engine exposing [Elem, Signal]
+import pf.SignalsUi as Ui
 import pf.System
 import pf.Tcp
-import pf.Ui
 import pf.Worker
 
-main : Engine.Program(_)
+main : Program.Program(_)
 main = Engine.program_store({}, |_| store, |_| view()).with_workers([open.registration(), ask.registration(), follow.registration()])
 
 ## Any host on port 443, and in a dev build the loopback test server in
@@ -539,8 +540,8 @@ connection_card = |design, endpoint_check| {
 	target = target_signal()
 	opening_progress = session.map(
 		|s| match s {
-			Opening(_, _) => Ui.Progress.Indeterminate
-			_ => Ui.Progress.Idle
+			Opening(_, _) => Indeterminate
+			_ => Idle
 		},
 	)
 	host_feedback : Signal(_, Forms.Feedback)
@@ -574,7 +575,6 @@ connection_card = |design, endpoint_check| {
 						Forms.field(
 							{
 								label: Engine.const("Host"),
-								label_placement: AccessibleOnly,
 								density: Compact,
 								feedback: host_feedback,
 							},
@@ -582,6 +582,7 @@ connection_card = |design, endpoint_check| {
 								cells.host.signal(),
 								{
 									label: "Host",
+									label_visibility: AccessibleOnly,
 									placeholder: "example.com",
 									tooltip: Engine.const("Host name to connect to on port 443 over TLS"),
 									enabled: cells.local.signal().map(|local| !local),
@@ -604,7 +605,7 @@ connection_card = |design, endpoint_check| {
 								label_visibility: AccessibleOnly,
 								pattern: port_mask,
 								placeholder: "443",
-								width: Fixed(96),
+								width: Fill,
 								enabled: cells.local.signal().map(|local| !local),
 								on_change: Engine.handle(|raw| [cells.port.set(raw)]),
 							},
@@ -647,6 +648,7 @@ connection_card = |design, endpoint_check| {
 								|_| [
 									cells.session.set(Disconnected),
 									cells.connection_status.set("Disconnected. Dropping the connection closed it."),
+									cells.answer_status.set("Connection closed."),
 									cells.error_banner.set(NoFailure),
 								],
 							),
@@ -719,8 +721,8 @@ ask_card = |design| {
 	session = cells.session.signal()
 	asking_progress = session.map(
 		|s| match s {
-			Asking(_, _, _) => Ui.Progress.Indeterminate
-			_ => Ui.Progress.Idle
+			Asking(_, _, _) => Indeterminate
+			_ => Idle
 		},
 	)
 	card(
@@ -815,7 +817,7 @@ ask_card = |design| {
 stream_card = |design| {
 	streaming = cells.streaming.signal()
 	stream_lines = cells.stream_lines.signal()
-	stream_progress = streaming.map(|s| if (s != NotStreaming) Ui.Progress.Indeterminate else Ui.Progress.Idle)
+	stream_progress = streaming.map(|s| if (s != NotStreaming) Indeterminate else Idle)
 	stream_badge = { streaming, count: stream_lines.map(|lines| lines.len()) }.Signal.map(|state| state)
 	card(
 		design,
@@ -970,4 +972,4 @@ expect validate_endpoint("example.com", "443").is_valid()
 expect !validate_endpoint("", "99999").is_valid()
 expect Format.bytes(2048, {}) == "2.0 KiB"
 expect Format.duration_ms(45, {}) == "45ms"
-expect Engine.mounts(main) > 0
+expect Program.mounts(main) > 0

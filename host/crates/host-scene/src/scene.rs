@@ -24,16 +24,16 @@ use crate::attrs::{
     parse_grid_tracks, parse_image_fit, parse_inset, parse_justify, parse_length_pct_auto,
     parse_max_length, parse_pick, parse_scrollbar_mode, parse_selection_range, parse_shadows,
     parse_shape_bars, parse_signed_edges, parse_state_inherit, parse_sticky, parse_stroke_cap,
-    parse_stroke_dash, parse_stroke_join, parse_stroke_scaling, parse_transform, parse_transitions,
-    parse_virtual_count, parse_virtual_overscan, parse_virtual_row_height, parse_wheel_policy,
-    resolve_font_stack,
+    parse_stroke_dash, parse_stroke_join, parse_stroke_scaling, parse_text_spans, parse_transform,
+    parse_transitions, parse_virtual_count, parse_virtual_overscan, parse_virtual_row_height,
+    parse_wheel_policy, resolve_font_stack,
 };
 use crate::buffer::{BufferErrorCode, PreparedBuffer};
 use crate::canvas::{
     CanvasProps, CanvasTransform, ForcedColors, LayerKind, LayerProps, MOUSE_PICK_RADIUS_DIP,
     MarkHit, MarkSpace, ResolvedLayer, build_label_layouts, pick_layer_counted,
 };
-use crate::text_edit::{DefaultWordBreaker, TextEditState, WordBreaker};
+use crate::text_edit::{DefaultWordBreaker, TextEditState, WordBreaker, text_edit_gutter_width};
 use crate::transition::{AnimValue, NodeTransitions, TransitionProp};
 use crate::types::{
     A11yAnnouncement, A11yChecked, A11yProps, A11yRole, CapturePolicy, ColorBrush, CursorKind,
@@ -227,6 +227,10 @@ pub struct SceneNode {
     pub content_h: f64,
     /// Virtual viewport state and hysteresis tracking (`prim-scroll`).
     pub virtual_scroll: Option<Box<VirtualScrollState>>,
+    /// Combined height in DIPs of direct `layout-sticky="top"` children (`prim-scroll`).
+    pub(crate) sticky_top_chrome_h: f64,
+    /// Combined height in DIPs of direct `layout-sticky="bottom"` children (`prim-scroll`).
+    pub(crate) sticky_bottom_chrome_h: f64,
     /// Descendants with `layout-sticky != None` cached per layout for O(sticky) scroll updates.
     pub sticky_descendants: Vec<NodeId>,
     /// Layout rect relative to parent in logical DIPs.
@@ -298,6 +302,8 @@ pub struct SceneNode {
     pub is_focused: bool,
     /// Whether an ancestor's disabled state is inherited by this node.
     pub is_disabled_inherited: bool,
+    /// Start timestamp in milliseconds for the host-side indeterminate progress sweep.
+    pub progress_sweep_start_ms: Option<u64>,
     /// Whether this node carries `spec-kind="radio-group"` for roving tabindex.
     pub is_radio_group: bool,
 }
@@ -329,6 +335,8 @@ impl SceneNode {
             content_w: 0.0,
             content_h: 0.0,
             virtual_scroll: None,
+            sticky_top_chrome_h: 0.0,
+            sticky_bottom_chrome_h: 0.0,
             sticky_descendants: Vec::new(),
             local_rect: Rect::ZERO,
             base_abs_rect: Rect::ZERO,
@@ -362,6 +370,7 @@ impl SceneNode {
             is_pressed: false,
             is_focused: false,
             is_disabled_inherited: false,
+            progress_sweep_start_ms: None,
             is_radio_group: false,
         }
     }
@@ -878,6 +887,8 @@ pub struct Scene {
     virtual_window_shifts: u64,
     sticky_resolves: u64,
     dnd_hit_tests: u64,
+    view_creates: u64,
+    view_removes: u64,
 }
 
 /// Monotonic intrinsic column-width state for one `layout-grid-sync="true"` scope
@@ -992,6 +1003,8 @@ impl Scene {
             virtual_window_shifts: 0,
             sticky_resolves: 0,
             dnd_hit_tests: 0,
+            view_creates: 0,
+            view_removes: 0,
         }
     }
 
@@ -1041,6 +1054,54 @@ impl Scene {
     /// Drain the `dnd-hit-test` counter since the last drain.
     pub fn take_dnd_hit_tests(&mut self) -> u64 {
         std::mem::take(&mut self.dnd_hit_tests)
+    }
+
+    /// Drain the `view-create` counter since the last drain.
+    pub fn take_view_creates(&mut self) -> u64 {
+        std::mem::take(&mut self.view_creates)
+    }
+
+    /// Drain the `view-remove` counter since the last drain.
+    pub fn take_view_removes(&mut self) -> u64 {
+        std::mem::take(&mut self.view_removes)
+    }
+
+    /// Clear hover tracking on `id` without emitting a `HoverChange` event (used on `UNLISTEN`).
+    pub fn clear_hover_for_node(&mut self, id: NodeId) {
+        if self.hovered == Some(id) {
+            self.hovered = None;
+        }
+        if self.scrollbar_hover.is_some_and(|(n, _)| n == id) {
+            self.scrollbar_hover = None;
+        }
+        if let Some(node) = self.nodes.get_mut(&id) {
+            node.is_hovered = false;
+        }
+        self.damage.mark_full();
+    }
+
+    /// Clear pointer press/capture tracking on `id` without emitting a `PointerCancel` event (used on `UNLISTEN`).
+    pub fn clear_pointer_for_node(&mut self, id: NodeId) {
+        if self.captured == Some(id) {
+            self.captured = None;
+            self.pending_move = None;
+        }
+        if self.pressed == Some(id) {
+            self.pressed = None;
+        }
+        if self.pan_drag.is_some_and(|(canvas, _)| canvas == id) {
+            self.pan_drag = None;
+        }
+        if self.scrollbar_drag.is_some_and(|d| d.node == id) {
+            self.scrollbar_drag = None;
+        }
+        if self.selection_drag == Some(id) {
+            self.selection_drag = None;
+        }
+        if let Some(node) = self.nodes.get_mut(&id) {
+            node.is_pressed = false;
+        }
+        self.damage.mark_full();
     }
 
     /// Register raw TTF/OTF font bytes into the scene's `FontContext`.
@@ -1206,6 +1267,7 @@ impl Scene {
             || matches!(self.drag_state, DragState::Dragging { .. })
             || self.nodes.values().any(|n| {
                 n.transitions.has_active()
+                    || (!self.reduced_motion && n.paint_props.progress_sweep)
                     || n.viewport.as_ref().is_some_and(|v| v.needs_step())
                     || n.selection_gesture.as_ref().is_some_and(|g| match g {
                         SelectionGesture::Brush(b) => b.pending_update,
@@ -1274,6 +1336,7 @@ impl Scene {
             self.remove_node(id);
         }
         self.nodes.insert(id, SceneNode::new(id, kind));
+        self.view_creates += 1;
         if self.root.is_none() {
             self.root = Some(id);
         }
@@ -1322,6 +1385,7 @@ impl Scene {
         let Some(removed) = self.nodes.remove(&id) else {
             return;
         };
+        self.view_removes += 1;
         self.synced_grids.remove(&id);
         self.damage.mark_rect(removed.damage_bounds());
 
@@ -1477,6 +1541,7 @@ impl Scene {
                 }
             }
             NodeKind::TextEdit => {
+                let prev_gutter = node_gutter_width(node);
                 node.text_edit_props.value = text.to_owned();
                 let controlled_sel = node.text_edit_props.selection_range;
                 if let Some(edit) = node.text_edit.as_mut()
@@ -1488,6 +1553,14 @@ impl Scene {
                             &mut self.font_cx,
                             &mut self.layout_cx,
                         );
+                    }
+                    if update_text_edit_width_for_gutter(
+                        node,
+                        prev_gutter,
+                        &mut self.font_cx,
+                        &mut self.layout_cx,
+                    ) {
+                        self.layout_dirty = true;
                     }
                     node.content_rev += 1;
                     let bounds = node.damage_bounds();
@@ -2306,6 +2379,14 @@ impl Scene {
                     visual_changed = true;
                 }
             }
+            "progress-sweep" => {
+                let active = matches!(value.trim(), "indeterminate" | "true");
+                if node.paint_props.progress_sweep != active {
+                    node.paint_props.progress_sweep = active;
+                    node.progress_sweep_start_ms = active.then_some(now_ms);
+                    visual_changed = true;
+                }
+            }
             "overflow" => {
                 let clip = match value.trim() {
                     "clip" | "hidden" => Some(true),
@@ -2750,6 +2831,7 @@ impl Scene {
 
             // --- Text-edit attrs ---
             "value" | "edit-value" => {
+                let prev_gutter = node_gutter_width(node);
                 node.text_edit_props.value = value.to_owned();
                 let controlled_sel = node.text_edit_props.selection_range;
                 if let Some(edit) = node.text_edit.as_mut()
@@ -2761,6 +2843,14 @@ impl Scene {
                             &mut self.font_cx,
                             &mut self.layout_cx,
                         );
+                    }
+                    if update_text_edit_width_for_gutter(
+                        node,
+                        prev_gutter,
+                        &mut self.font_cx,
+                        &mut self.layout_cx,
+                    ) {
+                        layout_changed = true;
                     }
                     visual_changed = true;
                 }
@@ -2841,6 +2931,30 @@ impl Scene {
             "caret-color" | "text-edit-caret" => {
                 if let Some(c) = parse_color(value) {
                     node.text_edit_props.caret_color = c;
+                    visual_changed = true;
+                }
+            }
+            "edit-spans" => {
+                let spans = parse_text_spans(value);
+                if node.text_edit_props.spans != spans {
+                    node.text_edit_props.spans = spans;
+                    visual_changed = true;
+                }
+            }
+            "line-numbers" | "edit-line-numbers" => {
+                if let Some(enabled) = parse_bool(value)
+                    && node.text_edit_props.line_numbers != enabled
+                {
+                    node.text_edit_props.line_numbers = enabled;
+                    layout_changed = true;
+                    visual_changed = true;
+                }
+            }
+            "line-number-color" | "text-edit-line-number-color" => {
+                if let Some(c) = parse_color(value)
+                    && node.text_edit_props.line_number_color != c
+                {
+                    node.text_edit_props.line_number_color = c;
                     visual_changed = true;
                 }
             }
@@ -3063,8 +3177,95 @@ impl Scene {
                 if let Some(&tid) = id_map.get(&id)
                     && let Ok(mut style) = taffy.style(tid).cloned()
                 {
+                    use taffy::style::{AlignItems, AlignSelf, Display, JustifyContent, Position};
+                    use taffy::style_helpers::{auto, length, percent};
+
                     style.flex_direction = taffy::FlexDirection::Column;
+                    if style.align_items == AlignItems::CENTER {
+                        style.align_items = AlignItems::START;
+                    }
+                    if style.justify_content == JustifyContent::SPACE_BETWEEN
+                        || style.justify_content == JustifyContent::SPACE_AROUND
+                        || style.justify_content == JustifyContent::SPACE_EVENLY
+                    {
+                        style.justify_content = JustifyContent::START;
+                    }
                     let _ = taffy.set_style(tid, style);
+
+                    if let Some(row_node) = nodes.get(&id) {
+                        for &cid in &row_node.children {
+                            let Some(child) = nodes.get(&cid) else {
+                                continue;
+                            };
+                            if child.layout_props.pos != Position::Relative {
+                                continue;
+                            }
+                            let Some(&ctid) = id_map.get(&cid) else {
+                                continue;
+                            };
+                            let Ok(mut cstyle) = taffy.style(ctid).cloned() else {
+                                continue;
+                            };
+
+                            let is_horizontal_spacer = child.kind == NodeKind::Box
+                                && child.children.is_empty()
+                                && child.layout_props.grow > 0.0
+                                && child.layout_props.height == auto()
+                                && child.layout_props.min_height == auto()
+                                && child.effective_fill().is_none()
+                                && child.paint_props.fill_gradient.is_none()
+                                && child.bg_image.is_none()
+                                && child.paint_props.border_width == EdgeWidths::default();
+
+                            if is_horizontal_spacer {
+                                cstyle.display = Display::None;
+                                cstyle.flex_grow = 0.0;
+                                cstyle.size.height = length(0.0);
+                                cstyle.min_size.height = length(0.0);
+                            } else {
+                                let width_is_pct_100 = child.layout_props.width == percent(1.0);
+                                let wants_col_stretch = child.layout_props.fill_width
+                                    || width_is_pct_100
+                                    || child.layout_props.grow > 0.0
+                                    || (child.kind == NodeKind::Scroll
+                                        && child.layout_props.width == auto());
+                                if wants_col_stretch {
+                                    if child.layout_props.align_self.is_none() {
+                                        cstyle.align_self = Some(AlignSelf::STRETCH);
+                                    }
+                                    if cstyle.min_size.width == auto()
+                                        && (child.layout_props.width == auto() || width_is_pct_100)
+                                    {
+                                        cstyle.min_size.width = length(0.0);
+                                    }
+                                }
+                                if child.kind == NodeKind::Text
+                                    && (child.layout_props.fill_width || width_is_pct_100)
+                                {
+                                    // Undo `build_taffy_subtree`'s Row-specific text flex transform.
+                                    cstyle.size.width = child.layout_props.width;
+                                    cstyle.flex_grow = 0.0;
+                                } else if child.layout_props.grow > 0.0
+                                    && child.layout_props.height == auto()
+                                {
+                                    // Horizontal `grow` in a Row must not stretch vertically in Column.
+                                    cstyle.flex_grow = 0.0;
+                                }
+                                if child.kind == NodeKind::Text
+                                    && child.text_props.wrap == TextWrap::Ellipsis
+                                    && child.layout_props.width == auto()
+                                {
+                                    if cstyle.min_size.width == auto() {
+                                        cstyle.min_size.width = length(0.0);
+                                    }
+                                    if cstyle.max_size.width == auto() {
+                                        cstyle.max_size.width = percent(1.0);
+                                    }
+                                }
+                            }
+                            let _ = taffy.set_style(ctid, cstyle);
+                        }
+                    }
                     flipped = true;
                 }
                 false
@@ -3619,7 +3820,7 @@ impl Scene {
                     max_right = max_right.max(f64::from(cl.location.x) + f64::from(cl.size.width));
                     max_bottom =
                         max_bottom.max(f64::from(cl.location.y) + f64::from(cl.size.height));
-                    if is_virtual && let Some(cn) = self.nodes.get(&cid) {
+                    if let Some(cn) = self.nodes.get(&cid) {
                         if cn.layout_props.sticky.top {
                             h_top += f64::from(cl.size.height);
                         } else if cn.layout_props.sticky.bottom {
@@ -3653,6 +3854,8 @@ impl Scene {
                     let content_w = max_right.max(eff_view_w);
                     node.content_w = content_w;
                     node.content_h = virtual_content_h.max(eff_view_h);
+                    node.sticky_top_chrome_h = h_top;
+                    node.sticky_bottom_chrome_h = h_bot;
                     let max_x = (content_w - eff_view_w).max(0.0);
                     let max_y = (virtual_body_h - body_view_h).max(0.0);
                     node.scroll_x = scroll_x.clamp(0.0, max_x);
@@ -3725,6 +3928,8 @@ impl Scene {
                 let (clamped_x, clamped_y) = {
                     let node = self.nodes.get_mut(&node_id).expect("scroll node exists");
                     node.virtual_scroll = None;
+                    node.sticky_top_chrome_h = h_top;
+                    node.sticky_bottom_chrome_h = h_bot;
                     node.content_w = content_w;
                     node.content_h = content_h;
                     let max_x = (content_w - eff_view_w).max(0.0);
@@ -4111,11 +4316,15 @@ impl Scene {
                 }
             }
             NodeKind::TextEdit => {
-                let pad_h = self
+                let inner_w = self
                     .nodes
                     .get(&node_id)
-                    .map_or(0.0, |n| n.layout_props.pad.left + n.layout_props.pad.right);
-                let inner_w = (width - pad_h).max(1.0);
+                    .map_or(width, |n| {
+                        let pad_h = n.layout_props.pad.left + n.layout_props.pad.right;
+                        let gutter_w = node_gutter_width(n);
+                        width - pad_h - gutter_w
+                    })
+                    .max(1.0);
                 if let Some(node) = self.nodes.get_mut(&node_id)
                     && let Some(edit) = node.text_edit.as_mut()
                 {
@@ -4304,20 +4513,26 @@ impl Scene {
                 if !has_v || r.height() <= 0.0 || r.width() <= 0.0 {
                     return None;
                 }
-                let track_len = (r.height() - corner).max(0.0);
+                let (top_chrome_h, bottom_chrome_h) = node.virtual_scroll.as_deref().map_or(
+                    (node.sticky_top_chrome_h, node.sticky_bottom_chrome_h),
+                    |vs| (vs.top_chrome_h, vs.bottom_chrome_h),
+                );
+                let track_y0 = r.y0 + top_chrome_h;
+                let track_len = (r.height() - corner - top_chrome_h - bottom_chrome_h).max(0.0);
                 if track_len <= 0.0 {
                     return None;
                 }
-                let view_len = node
-                    .virtual_scroll
-                    .as_deref()
-                    .map_or(r.height(), |vs| vs.body_view_h.max(1.0));
+                let view_len = node.virtual_scroll.as_deref().map_or(
+                    (r.height() - top_chrome_h - bottom_chrome_h).max(1.0),
+                    |vs| vs.body_view_h.max(1.0),
+                );
                 let content_len = node
                     .virtual_scroll
                     .as_deref()
-                    .map_or(node.content_h, |vs| {
-                        (vs.total_rows as f64) * vs.row_height.max(1.0)
-                    })
+                    .map_or(
+                        (node.content_h - top_chrome_h - bottom_chrome_h).max(view_len),
+                        |vs| (vs.total_rows as f64) * vs.row_height.max(1.0),
+                    )
                     .max(view_len);
                 let thumb_len = ((view_len / content_len) * track_len)
                     .clamp(SCROLLBAR_MIN_THUMB_DIP.min(track_len), track_len);
@@ -4329,9 +4544,13 @@ impl Scene {
                 };
                 let thumb_pos = frac * travel;
                 let x0 = (r.x1 - SCROLLBAR_GUTTER_DIP).max(r.x0);
-                let track_rect = Rect::new(x0, r.y0, r.x1, r.y0 + track_len);
-                let thumb_rect =
-                    Rect::new(x0, r.y0 + thumb_pos, r.x1, r.y0 + thumb_pos + thumb_len);
+                let track_rect = Rect::new(x0, track_y0, r.x1, track_y0 + track_len);
+                let thumb_rect = Rect::new(
+                    x0,
+                    track_y0 + thumb_pos,
+                    r.x1,
+                    track_y0 + thumb_pos + thumb_len,
+                );
                 Some(ScrollbarGeom {
                     track_rect,
                     thumb_rect,
@@ -4897,7 +5116,9 @@ impl Scene {
             if let Some(node) = self.nodes.get_mut(&focus_target)
                 && node.kind == NodeKind::TextEdit
             {
-                let local_x = x_dip - node.abs_rect.x0 as f32 - node.layout_props.pad.left;
+                let gutter_w = node_gutter_width(node);
+                let local_x =
+                    x_dip - node.abs_rect.x0 as f32 - node.layout_props.pad.left - gutter_w;
                 let local_y = y_dip - node.abs_rect.y0 as f32 - node.layout_props.pad.top;
                 if let Some(edit) = node.text_edit.as_mut() {
                     edit.move_to_point(
@@ -5098,7 +5319,8 @@ impl Scene {
             && let Some(node) = self.nodes.get_mut(&target)
             && node.kind == NodeKind::TextEdit
         {
-            let local_x = x_dip - node.abs_rect.x0 as f32 - node.layout_props.pad.left;
+            let gutter_w = node_gutter_width(node);
+            let local_x = x_dip - node.abs_rect.x0 as f32 - node.layout_props.pad.left - gutter_w;
             let local_y = y_dip - node.abs_rect.y0 as f32 - node.layout_props.pad.top;
             if let Some(edit) = node.text_edit.as_mut() {
                 edit.move_to_point(
@@ -5848,6 +6070,7 @@ impl Scene {
     /// Set the OS reduced-motion preference: it disables inertia and
     /// animated viewport jumps, and ends any coast at once.
     pub fn set_reduced_motion(&mut self, on: bool) {
+        let changed = self.reduced_motion != on;
         self.reduced_motion = on;
         let canvases: Vec<NodeId> = self
             .nodes
@@ -5861,6 +6084,18 @@ impl Scene {
                 state.set_reduced_motion(on, out);
                 before != state.preview
             });
+        }
+        if changed {
+            let mut sweep_rects = Vec::new();
+            for node in self.nodes.values_mut() {
+                if node.paint_props.progress_sweep {
+                    node.content_rev += 1;
+                    sweep_rects.push(node.damage_bounds());
+                }
+            }
+            for rect in sweep_rects {
+                self.damage.mark_rect(rect);
+            }
         }
     }
 
@@ -7028,9 +7263,11 @@ impl Scene {
 
         let mut text_changed: Option<String> = None;
         let mut selection_changed: Option<(usize, usize)> = None;
+        let mut gutter_changed = false;
         if let Some(node) = self.nodes.get_mut(&focused)
             && node.kind == NodeKind::TextEdit
         {
+            let prev_gutter = node_gutter_width(node);
             let bounds = node.damage_bounds();
             let mut touched = false;
             if let Some(edit) = node.text_edit.as_mut() {
@@ -7106,8 +7343,21 @@ impl Scene {
                 }
             }
             if touched {
+                if text_changed.is_some()
+                    && update_text_edit_width_for_gutter(
+                        node,
+                        prev_gutter,
+                        &mut self.font_cx,
+                        &mut self.layout_cx,
+                    )
+                {
+                    gutter_changed = true;
+                }
                 self.damage.mark_rect(bounds);
             }
+        }
+        if gutter_changed {
+            self.layout_dirty = true;
         }
 
         if let Some(text) = text_changed {
@@ -7169,11 +7419,19 @@ impl Scene {
         if node.kind != NodeKind::TextEdit || !node.is_enabled() || node.is_read_only() {
             return;
         }
+        let prev_gutter = node_gutter_width(node);
+        let mut gutter_changed = false;
         if let Some(edit) = node.text_edit.as_mut()
             && edit.insert_str(text, &mut self.font_cx, &mut self.layout_cx)
         {
             let committed = edit.committed_text();
             let selection_changed = edit.take_selection_change();
+            gutter_changed = update_text_edit_width_for_gutter(
+                node,
+                prev_gutter,
+                &mut self.font_cx,
+                &mut self.layout_cx,
+            );
             let bounds = node.damage_bounds();
             self.damage.mark_rect(bounds);
             self.events.push(SceneEvent::TextInput {
@@ -7187,6 +7445,9 @@ impl Scene {
                     focus,
                 });
             }
+        }
+        if gutter_changed {
+            self.layout_dirty = true;
         }
     }
 
@@ -7214,12 +7475,22 @@ impl Scene {
         if node.kind != NodeKind::TextEdit || !node.is_enabled() || node.is_read_only() {
             return None;
         }
+        let prev_gutter = node_gutter_width(node);
         let edit = node.text_edit.as_mut()?;
         let cut = edit.cut_selected_text(&mut self.font_cx, &mut self.layout_cx)?;
         let committed = edit.committed_text();
         let selection_changed = edit.take_selection_change();
+        let gutter_changed = update_text_edit_width_for_gutter(
+            node,
+            prev_gutter,
+            &mut self.font_cx,
+            &mut self.layout_cx,
+        );
         let bounds = node.damage_bounds();
         self.damage.mark_rect(bounds);
+        if gutter_changed {
+            self.layout_dirty = true;
+        }
         self.events.push(SceneEvent::TextInput {
             node: focused,
             text: committed,
@@ -7249,13 +7520,23 @@ impl Scene {
         if node.kind != NodeKind::TextEdit || !node.is_enabled() || node.is_read_only() {
             return false;
         }
+        let prev_gutter = node_gutter_width(node);
         if let Some(edit) = node.text_edit.as_mut()
             && edit.insert_str(text, &mut self.font_cx, &mut self.layout_cx)
         {
             let committed = edit.committed_text();
             let selection_changed = edit.take_selection_change();
+            let gutter_changed = update_text_edit_width_for_gutter(
+                node,
+                prev_gutter,
+                &mut self.font_cx,
+                &mut self.layout_cx,
+            );
             let bounds = node.damage_bounds();
             self.damage.mark_rect(bounds);
+            if gutter_changed {
+                self.layout_dirty = true;
+            }
             self.events.push(SceneEvent::TextInput {
                 node: focused,
                 text: committed,
@@ -7402,7 +7683,7 @@ impl Scene {
     /// the active IME / focused `prim-text-edit` caret or composition area.
     pub fn ime_caret_rect_dip(&mut self) -> Option<(f32, f32, f32, f32)> {
         let target = self.ime_node.or(self.focused)?;
-        let (abs_rect, pad, font_size) = {
+        let (abs_rect, pad, font_size, gutter_w) = {
             let node = self.nodes.get(&target)?;
             if node.kind != NodeKind::TextEdit {
                 return None;
@@ -7411,9 +7692,10 @@ impl Scene {
                 node.abs_rect,
                 node.layout_props.pad,
                 node.text_edit_props.font_size,
+                node_gutter_width(node),
             )
         };
-        let origin_x = abs_rect.x0 as f32 + pad.left;
+        let origin_x = abs_rect.x0 as f32 + pad.left + gutter_w;
         let origin_y = abs_rect.y0 as f32 + pad.top;
         let mut edit_opt = self.nodes.get_mut(&target).and_then(|n| n.text_edit.take());
         let local_rect = if let Some(mut edit) = edit_opt.take() {
@@ -7629,6 +7911,11 @@ impl Scene {
         }
 
         for node in self.nodes.values_mut() {
+            if !self.reduced_motion && node.paint_props.progress_sweep {
+                any_active = true;
+                node.content_rev += 1;
+                damaged_rects.push(node.damage_bounds());
+            }
             if !node.transitions.has_active() {
                 continue;
             }
@@ -8348,8 +8635,15 @@ fn measure_subtree_max_content_width(
 }
 
 /// Resolve synchronized pixel track widths from column kinds, watermarks, and
-/// available inner width `avail_w`.
-fn distribute_synced_columns(kinds: &[SyncColTrack], watermarks: &[f32], avail_w: f32) -> Vec<f32> {
+/// available inner width `avail_w`. When `scrolls_x` is `true`, `FitContent`
+/// columns keep their measured width (clamped by `max_px`) so the container
+/// scrolls horizontally instead of truncating them to fit `avail_w`.
+fn distribute_synced_columns(
+    kinds: &[SyncColTrack],
+    watermarks: &[f32],
+    avail_w: f32,
+    scrolls_x: bool,
+) -> Vec<f32> {
     let n = kinds.len();
     let mut widths = vec![0.0f32; n];
     let mut sum_fixed_and_fit = 0.0f32;
@@ -8421,9 +8715,9 @@ fn distribute_synced_columns(kinds: &[SyncColTrack], watermarks: &[f32], avail_w
                 }
             }
         }
-    } else {
-        // Narrow container: lock flex columns at `min_px` and shrink only the
-        // slack above `min_px` on `FitContent` columns proportionally.
+    } else if !scrolls_x {
+        // Narrow non-scrolling container: lock flex columns at `min_px` and
+        // shrink only the slack above `min_px` on `FitContent` columns proportionally.
         let excess = (sum_fixed_and_fit + sum_flex_min) - avail_w;
         let shrinkable: f32 = kinds
             .iter()
@@ -8504,12 +8798,22 @@ fn resolve_synced_grid_columns(
             nodes[&scope_id].scroll_props.axis,
             ScrollAxis::X | ScrollAxis::Both
         );
-        if !scrolls_x
-            && !kinds
+        let has_fit = kinds
+            .iter()
+            .any(|k| matches!(k, SyncColTrack::FitContent { .. }));
+        if !has_fit {
+            let min_required: f32 = kinds
                 .iter()
-                .any(|k| matches!(k, SyncColTrack::FitContent { .. }))
-        {
-            continue;
+                .map(|k| match *k {
+                    SyncColTrack::Fixed(px) => px,
+                    SyncColTrack::FitContent { min_px, .. } | SyncColTrack::Flex { min_px, .. } => {
+                        min_px
+                    }
+                })
+                .sum();
+            if !scrolls_x || min_required <= avail_w {
+                continue;
+            }
         }
 
         let matching_rows: Vec<NodeId> = grid_rows
@@ -8552,10 +8856,19 @@ fn resolve_synced_grid_columns(
             }
         }
 
-        let resolved = distribute_synced_columns(&kinds, &state.watermarks, avail_w);
+        let resolved = distribute_synced_columns(&kinds, &state.watermarks, avail_w, scrolls_x);
+        let sum: f32 = resolved.iter().sum();
+        let overflows_x = sum > avail_w + 0.5;
         let locked_tracks: Vec<taffy::style::GridTemplateComponent<String>> = resolved
             .iter()
-            .map(|&w| taffy::style_helpers::length(w))
+            .enumerate()
+            .map(|(j, &w)| {
+                if !overflows_x && matches!(kinds[j], SyncColTrack::Flex { .. }) {
+                    taffy::style::GridTemplateComponent::Single(flat_tracks[j])
+                } else {
+                    taffy::style_helpers::length(w)
+                }
+            })
             .collect();
 
         for row_id in matching_rows {
@@ -8564,10 +8877,10 @@ fn resolve_synced_grid_columns(
             {
                 style.grid_template_columns = locked_tracks.clone();
                 // Scroll extent comes from the row box, not its overflowing
-                // children. Include the full track width in horizontal grids.
-                if scrolls_x {
-                    style.min_size.width =
-                        taffy::style_helpers::length(resolved.iter().sum::<f32>());
+                // children. Only lock `min_size.width` on true horizontal overflow
+                // so fitting tables stay responsive across pass 2 without bloating.
+                if scrolls_x && overflows_x {
+                    style.min_size.width = taffy::style_helpers::length(sum);
                 }
                 let _ = taffy.set_style(tid, style);
                 any_changed = true;
@@ -8839,10 +9152,11 @@ fn measure_text_edit_node(
     known_dims: Size<Option<f32>>,
     avail_space: Size<AvailableSpace>,
 ) -> Size<f32> {
+    let gutter_w = node_gutter_width(node);
     let default_w = match avail_space.width {
         AvailableSpace::Definite(w) => w.max(0.0),
         AvailableSpace::MinContent => 0.0,
-        AvailableSpace::MaxContent => 180.0,
+        AvailableSpace::MaxContent => 180.0 + gutter_w,
     };
     let line_h = (node.text_edit_props.font_size * 1.4).ceil();
     let pad_v = node.layout_props.pad.top + node.layout_props.pad.bottom;
@@ -9044,6 +9358,35 @@ pub(crate) fn build_parley_text_layout(
     layout.set_alignment(alignment, AlignmentOptions::default());
     layout.break_all_lines(max_advance);
     layout
+}
+
+fn node_gutter_width(node: &SceneNode) -> f32 {
+    let text = node.text_edit.as_ref().map_or(
+        node.text_edit_props.value.as_str(),
+        TextEditState::displayed_text,
+    );
+    text_edit_gutter_width(&node.text_edit_props, text)
+}
+
+fn update_text_edit_width_for_gutter(
+    node: &mut SceneNode,
+    prev_gutter: f32,
+    font_cx: &mut FontContext,
+    layout_cx: &mut LayoutContext<ColorBrush>,
+) -> bool {
+    let next_gutter = node_gutter_width(node);
+    if (next_gutter - prev_gutter).abs() <= f32::EPSILON {
+        return false;
+    }
+    let width = node.abs_rect.width() as f32;
+    if width > 0.0
+        && let Some(edit) = node.text_edit.as_mut()
+    {
+        let pad_h = node.layout_props.pad.left + node.layout_props.pad.right;
+        let inner_w = (width - pad_h - next_gutter).max(1.0);
+        edit.set_layout_metrics(Some(inner_w), 1.0, font_cx, layout_cx);
+    }
+    true
 }
 
 fn apply_node_text_edit_props(
@@ -10117,7 +10460,7 @@ mod state_paint_tests {
             let mut expected = [100.0, 90.0, 90.0, 90.0];
             expected[wide] = 180.0;
             assert_eq!(
-                distribute_synced_columns(&tracks, &[100.0], 460.0),
+                distribute_synced_columns(&tracks, &[100.0], 460.0, false),
                 expected
             );
         }
@@ -10535,6 +10878,394 @@ mod state_paint_tests {
             "dot center y ({}) must equal thumb center y ({})",
             dot_rect.center().y,
             thumb_rect.center().y
+        );
+    }
+
+    #[test]
+    fn list_view_dual_axis_scroll_wide_narrow_and_fit_content() {
+        let build_list_scene =
+            |tracks: &str, total_min_w: f64, viewport_w: f64, col1_text: &str| {
+                let mut scene = Scene::new();
+                let vp = NodeId(1);
+                let header = NodeId(2);
+                let h0 = NodeId(3);
+                let h0_t = NodeId(4);
+                let h1 = NodeId(5);
+                let h1_t = NodeId(6);
+                let wrap = NodeId(10);
+                let row = NodeId(11);
+                let r0 = NodeId(12);
+                let r0_t = NodeId(13);
+                let r1 = NodeId(14);
+                let r1_t = NodeId(15);
+
+                scene.create_node(vp, NodeKind::Scroll);
+                scene.set_attr(vp, "scroll-axis", "both");
+                scene.set_attr(vp, "scrollbar-mode", "gutter");
+                scene.set_attr(vp, "layout-grid-sync", "true");
+                scene.set_attr(vp, "layout-dir", "column");
+                scene.set_attr(vp, "layout-w", &viewport_w.to_string());
+                scene.set_attr(vp, "layout-h", "140");
+
+                for grid_row in [header, row] {
+                    scene.create_node(grid_row, NodeKind::Box);
+                    scene.set_attr(grid_row, "layout-display", "grid");
+                    scene.set_attr(grid_row, "layout-grid-tracks", tracks);
+                    scene.set_attr(grid_row, "layout-w", "100%");
+                    scene.set_attr(grid_row, "layout-min-w", &total_min_w.to_string());
+                    scene.set_attr(grid_row, "layout-h", "32");
+                }
+
+                scene.create_node(wrap, NodeKind::Box);
+                scene.set_attr(wrap, "layout-dir", "column");
+                scene.set_attr(wrap, "layout-w", "100%");
+                scene.set_attr(wrap, "layout-min-w", &total_min_w.to_string());
+                scene.set_attr(wrap, "layout-h", "32");
+
+                for (cell, text_id, label) in [
+                    (h0, h0_t, "Name"),
+                    (h1, h1_t, "Notes"),
+                    (r0, r0_t, "Row 1"),
+                    (r1, r1_t, col1_text),
+                ] {
+                    scene.create_node(cell, NodeKind::Box);
+                    scene.set_attr(cell, "layout-dir", "row");
+                    scene.set_attr(cell, "layout-min-w", "0");
+                    scene.create_node(text_id, NodeKind::Text);
+                    scene.set_attr(text_id, "font-size", "14");
+                    scene.set_text(text_id, label);
+                    scene.set_children(cell, &[text_id]);
+                }
+
+                scene.set_children(header, &[h0, h1]);
+                scene.set_children(row, &[r0, r1]);
+                scene.set_children(wrap, &[row]);
+                scene.set_children(vp, &[header, wrap]);
+                scene.set_root(Some(vp));
+                scene.layout(viewport_w as f32, 140.0, 1.0);
+                (scene, vp, h1, r1)
+            };
+
+        // 1. Wide viewport: columns fit inside viewport -> no horizontal scrollbar.
+        let (wide, vp_w, _, _) = build_list_scene("minmax(100px,1fr) 120px", 220.0, 400.0, "Short");
+        let (max_x_wide, _) = Scene::scroll_max_offsets(wide.node(vp_w).unwrap());
+        assert!(
+            max_x_wide <= 0.5,
+            "expected no horizontal overflow when columns fit, got max_x={max_x_wide}"
+        );
+        assert!(
+            Scene::scrollbar_geom(wide.node(vp_w).unwrap(), ScrollbarAxis::Horizontal).is_none(),
+            "wide viewport must not emit a horizontal scrollbar"
+        );
+
+        // 2. Narrow viewport: total_min_w > viewport_w -> scrolls header and row in lockstep.
+        let (mut narrow, vp_n, h1_n, r1_n) =
+            build_list_scene("220px 260px", 480.0, 300.0, "Detail");
+        let (max_x_narrow, _) = Scene::scroll_max_offsets(narrow.node(vp_n).unwrap());
+        assert!(
+            max_x_narrow > 180.0,
+            "expected horizontal overflow when total_min_w > viewport_w, got max_x={max_x_narrow}"
+        );
+        assert!(
+            Scene::scrollbar_geom(narrow.node(vp_n).unwrap(), ScrollbarAxis::Horizontal).is_some(),
+            "narrow viewport must emit a horizontal scrollbar"
+        );
+        let h1_before = narrow.node(h1_n).unwrap().abs_rect.x0;
+        let r1_before = narrow.node(r1_n).unwrap().abs_rect.x0;
+        assert!((h1_before - r1_before).abs() < 0.01);
+        narrow.scroll_to(vp_n, 120.0, 0.0);
+        assert!((narrow.node(vp_n).unwrap().scroll_x - 120.0).abs() < 0.01);
+        let h1_after = narrow.node(h1_n).unwrap().abs_rect.x0;
+        let r1_after = narrow.node(r1_n).unwrap().abs_rect.x0;
+        assert!(
+            (h1_after - (h1_before - 120.0)).abs() < 0.01
+                && (r1_after - (r1_before - 120.0)).abs() < 0.01,
+            "header and row cell must scroll in lockstep: h1={h1_before}->{h1_after}, r1={r1_before}->{r1_after}"
+        );
+
+        // 3. FitContent/MaxContent column wider than viewport (with row wrapper like list_view).
+        let (mut fit, vp_f, h1_f, r1_f) = build_list_scene(
+            "minmax(120px,1fr) minmax(60px,max-content)",
+            180.0,
+            300.0,
+            "A very long single-line note that pushes max-content wider than the viewport width",
+        );
+        let (max_x_fit, _) = Scene::scroll_max_offsets(fit.node(vp_f).unwrap());
+        assert!(
+            max_x_fit > 0.5,
+            "FitContent content exceeding viewport must overflow horizontally, got max_x={max_x_fit}"
+        );
+        let hf_before = fit.node(h1_f).unwrap().abs_rect.x0;
+        let rf_before = fit.node(r1_f).unwrap().abs_rect.x0;
+        assert!((hf_before - rf_before).abs() < 0.01);
+        fit.scroll_to(vp_f, max_x_fit, 0.0);
+        assert!(
+            (fit.node(h1_f).unwrap().abs_rect.x0 - fit.node(r1_f).unwrap().abs_rect.x0).abs()
+                < 0.01
+        );
+    }
+
+    #[test]
+    fn edit_spans_attr_parses_skips_malformed_and_clears() {
+        let mut scene = Scene::new();
+        let edit = NodeId(1);
+        scene.create_node(edit, NodeKind::TextEdit);
+        scene.set_attr(
+            edit,
+            "edit-spans",
+            "0,3,#FF0000;bad;4,0,#00FF00;5,2,#0000FF80;9,2,#ZZZZZZ;1,2,3,4;",
+        );
+        let spans = &scene.node(edit).unwrap().text_edit_props.spans;
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].start, 0);
+        assert_eq!(spans[0].len, 3);
+        assert_eq!(spans[0].color, Color::from_rgba8(0xFF, 0x00, 0x00, 0xFF));
+        assert_eq!(spans[1].start, 5);
+        assert_eq!(spans[1].len, 2);
+        assert_eq!(spans[1].color, Color::from_rgba8(0x00, 0x00, 0xFF, 0x80));
+
+        scene.set_attr(edit, "edit-spans", "");
+        assert!(scene.node(edit).unwrap().text_edit_props.spans.is_empty());
+    }
+
+    #[test]
+    fn line_numbers_gutter_width_zero_disabled_and_widens_at_100_lines() {
+        let mut props = TextEditProps {
+            font_size: 14.0,
+            ..TextEditProps::default()
+        };
+        assert_eq!(text_edit_gutter_width(&props, "a\nb\nc"), 0.0);
+
+        props.line_numbers = true;
+        let w_1 = text_edit_gutter_width(&props, "");
+        let w_9 = text_edit_gutter_width(&props, &"x\n".repeat(8));
+        let w_10 = text_edit_gutter_width(&props, &"x\n".repeat(9));
+        let w_99 = text_edit_gutter_width(&props, &"x\n".repeat(98));
+        let w_100 = text_edit_gutter_width(&props, &"x\n".repeat(99));
+        let w_1000 = text_edit_gutter_width(&props, &"x\n".repeat(999));
+
+        assert!(w_1 > 0.0);
+        // 1..99 lines all reserve 2 digits so typing line 10 does not shift width.
+        assert_eq!(w_1, w_9);
+        assert_eq!(w_9, w_10);
+        assert_eq!(w_10, w_99);
+        assert!(w_100 > w_99);
+        assert!(w_1000 > w_100);
+        // Trailing newline counts toward the extra blank final line (99 '\n' => 100 lines).
+        assert_eq!(
+            w_100,
+            text_edit_gutter_width(&props, &format!("{}x", "x\n".repeat(99)))
+        );
+    }
+
+    #[test]
+    fn line_numbers_hit_test_and_ime_caret_shift_by_gutter_width() {
+        let mut scene = Scene::new();
+        let font_path = r"C:\Windows\Fonts\consola.ttf";
+        if let Ok(bytes) = std::fs::read(font_path) {
+            scene.register_font_arc(Arc::new(bytes));
+        } else {
+            return;
+        }
+        let edit = NodeId(1);
+        scene.create_node(edit, NodeKind::TextEdit);
+        scene.set_attr(edit, "layout-w", "260");
+        scene.set_attr(edit, "layout-h", "60");
+        scene.set_attr(edit, "layout-pad", "4,4,4,6");
+        scene.set_attr(edit, "font-family", "Consolas, monospace");
+        scene.set_attr(edit, "font-size", "16");
+        scene.set_attr(edit, "edit-multiline", "true");
+        scene.set_attr(edit, "edit-value", "abcdef");
+        scene.set_attr(edit, "line-numbers", "true");
+        scene.set_root(Some(edit));
+        scene.layout(260.0, 60.0, 1.0);
+
+        let gutter_w = node_gutter_width(scene.node(edit).unwrap());
+        assert!(gutter_w > 0.0);
+
+        // Clicking just inside the start of text (gutter_w + pad.left + 1) places caret at index 0.
+        scene.pointer_down(gutter_w + 6.0 + 1.0, 10.0, PointerButton::Primary);
+        let sel_start = scene
+            .node(edit)
+            .unwrap()
+            .text_edit
+            .as_ref()
+            .unwrap()
+            .selection_char_range();
+        assert_eq!(sel_start, (0, 0));
+
+        // Clicking inside the gutter also clamps to index 0 (never shifts right).
+        scene.pointer_down(4.0, 10.0, PointerButton::Primary);
+        let sel_gutter = scene
+            .node(edit)
+            .unwrap()
+            .text_edit
+            .as_ref()
+            .unwrap()
+            .selection_char_range();
+        assert_eq!(sel_gutter, (0, 0));
+
+        // IME caret X is shifted by gutter_w + pad.left.
+        let caret = scene.ime_caret_rect_dip().unwrap();
+        assert!(
+            caret.0 >= gutter_w + 6.0 - 0.5,
+            "expected IME caret x >= {}, got {}",
+            gutter_w + 6.0,
+            caret.0
+        );
+    }
+
+    #[test]
+    fn stack_below_resets_row_alignment_stretches_fill_children_and_collapses_spacer() {
+        let mut scene = Scene::new();
+        let root = NodeId(1);
+        let row = NodeId(2);
+        let label = NodeId(3);
+        let spacer = NodeId(4);
+        let slider = NodeId(5);
+
+        scene.create_node(root, NodeKind::Box);
+        scene.set_attr(root, "layout-dir", "column");
+        scene.set_attr(root, "layout-w", "100%");
+        scene.set_attr(root, "layout-h", "100%");
+
+        scene.create_node(row, NodeKind::Box);
+        scene.set_attr(row, "layout-dir", "row");
+        scene.set_attr(row, "layout-w", "100%");
+        scene.set_attr(row, "layout-align", "center");
+        scene.set_attr(row, "layout-justify", "between");
+        scene.set_attr(row, "layout-gap", "8");
+        scene.set_attr(row, "layout-stack-below", "400");
+
+        scene.create_node(label, NodeKind::Box);
+        scene.set_attr(label, "layout-w", "80");
+        scene.set_attr(label, "layout-h", "20");
+
+        // Horizontal-only Ui.spacer()
+        scene.create_node(spacer, NodeKind::Box);
+        scene.set_attr(spacer, "layout-grow", "1");
+
+        // Filling control (like Ui.slider / Ui.flex)
+        scene.create_node(slider, NodeKind::Box);
+        scene.set_attr(slider, "layout-fill-w", "true");
+        scene.set_attr(slider, "layout-grow", "1");
+        scene.set_attr(slider, "layout-h", "24");
+
+        scene.set_children(row, &[label, spacer, slider]);
+        scene.set_children(root, &[row]);
+        scene.set_root(Some(root));
+
+        // Narrow: flips to column, left-aligns label, collapses spacer, stretches slider full width.
+        scene.layout(300.0, 200.0, 1.0);
+        let label_r = scene.node(label).unwrap().abs_rect;
+        let spacer_r = scene.node(spacer).unwrap().abs_rect;
+        let slider_r = scene.node(slider).unwrap().abs_rect;
+        assert!(
+            label_r.x0.abs() < 0.5,
+            "stacked label must left-align, got {label_r:?}"
+        );
+        assert!(
+            spacer_r.height().abs() < 0.5,
+            "horizontal spacer must collapse vertically, got {spacer_r:?}"
+        );
+        assert!(
+            (slider_r.width() - 300.0).abs() < 0.5,
+            "fill-w child must stretch to full column width, got {slider_r:?}"
+        );
+        assert!(
+            (slider_r.y0 - (label_r.y1 + 8.0)).abs() < 0.5,
+            "collapsed spacer must not insert an extra gap: label={label_r:?}, slider={slider_r:?}"
+        );
+    }
+
+    #[test]
+    fn synced_grid_fitting_flex_tracks_stay_responsive_without_bloating() {
+        let mut scene = Scene::new();
+        let vp = NodeId(1);
+        let header = NodeId(2);
+        let h0 = NodeId(3);
+        let h1 = NodeId(4);
+        let row = NodeId(5);
+        let r0 = NodeId(6);
+        let r1 = NodeId(7);
+
+        scene.create_node(vp, NodeKind::Scroll);
+        scene.set_attr(vp, "scroll-axis", "both");
+        scene.set_attr(vp, "scrollbar-mode", "hidden");
+        scene.set_attr(vp, "layout-grid-sync", "true");
+        scene.set_attr(vp, "layout-dir", "column");
+        scene.set_attr(vp, "layout-w", "100%");
+        scene.set_attr(vp, "layout-h", "140");
+
+        for grid_row in [header, row] {
+            scene.create_node(grid_row, NodeKind::Box);
+            scene.set_attr(grid_row, "layout-display", "grid");
+            scene.set_attr(grid_row, "layout-grid-tracks", "minmax(80px,1fr) 120px");
+            scene.set_attr(grid_row, "layout-w", "100%");
+            scene.set_attr(grid_row, "layout-h", "32");
+        }
+        for cell in [h0, h1, r0, r1] {
+            scene.create_node(cell, NodeKind::Box);
+        }
+        scene.set_children(header, &[h0, h1]);
+        scene.set_children(row, &[r0, r1]);
+        scene.set_children(vp, &[header, row]);
+        scene.set_root(Some(vp));
+
+        scene.layout(500.0, 140.0, 1.0);
+        assert!((scene.node(r1).unwrap().abs_rect.x1 - 500.0).abs() < 0.5);
+        assert!(Scene::scroll_max_offsets(scene.node(vp).unwrap()).0 <= 0.5);
+
+        // Resizing narrower (still above min_required 200px) must keep filling exact width with 0 overflow.
+        scene.layout(320.0, 140.0, 1.0);
+        assert!((scene.node(r1).unwrap().abs_rect.x1 - 320.0).abs() < 0.5);
+        assert!(Scene::scroll_max_offsets(scene.node(vp).unwrap()).0 <= 0.5);
+    }
+
+    #[test]
+    fn vertical_scrollbar_sits_between_sticky_header_and_footer() {
+        let mut scene = Scene::new();
+        let scroll = NodeId(1);
+        let header = NodeId(2);
+        let body = NodeId(3);
+        let footer = NodeId(4);
+
+        scene.create_node(scroll, NodeKind::Scroll);
+        scene.set_attr(scroll, "scroll-axis", "y");
+        scene.set_attr(scroll, "scrollbar-mode", "gutter");
+        scene.set_attr(scroll, "layout-dir", "column");
+        scene.set_attr(scroll, "layout-w", "300");
+        scene.set_attr(scroll, "layout-h", "200");
+
+        scene.create_node(header, NodeKind::Box);
+        scene.set_attr(header, "layout-w", "100%");
+        scene.set_attr(header, "layout-h", "36");
+        scene.set_attr(header, "layout-sticky", "top");
+
+        scene.create_node(body, NodeKind::Box);
+        scene.set_attr(body, "layout-w", "100%");
+        scene.set_attr(body, "layout-h", "600");
+
+        scene.create_node(footer, NodeKind::Box);
+        scene.set_attr(footer, "layout-w", "100%");
+        scene.set_attr(footer, "layout-h", "28");
+        scene.set_attr(footer, "layout-sticky", "bottom");
+
+        scene.set_children(scroll, &[header, body, footer]);
+        scene.set_root(Some(scroll));
+        scene.layout(300.0, 200.0, 1.0);
+
+        let geom = Scene::scrollbar_geom(scene.node(scroll).unwrap(), ScrollbarAxis::Vertical)
+            .expect("vertical scrollbar present");
+        assert!(
+            (geom.track_rect.y0 - 36.0).abs() < 0.01,
+            "vertical scrollbar must start below sticky header: {:?}",
+            geom.track_rect
+        );
+        assert!(
+            (geom.track_rect.y1 - (200.0 - 28.0)).abs() < 0.01,
+            "vertical scrollbar must end above sticky footer: {:?}",
+            geom.track_rect
         );
     }
 }

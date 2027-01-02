@@ -390,3 +390,88 @@ module stream_delivery {
       .then(take).then(runTurn).then(finish).then(take).then(runTurn)
       .expect(page == List(3) and pageEnded and allInvariants)
 }
+
+module stream_queue {
+  type Load = { count: int, bytes: int }
+
+  // One update always fits.
+  pure def fits(most: int, mostBytes: int, unread: Load, wanted: int): bool =
+    unread.count == 0 or (unread.count < most and unread.bytes + wanted <= mostBytes)
+  pure def add(a: Load, b: Load): Load = { count: a.count + b.count, bytes: a.bytes + b.bytes }
+}
+
+// Capture-replay rules for `stream_delivery` (`host/src/effects/streams.rs`):
+// - `full [update_len, q_count, q_bytes]`
+// - `take [count, bytes]`
+// - `finishReading [q_count, q_bytes, woke]`
+// - `close []`
+module stream_delivery_rules {
+  import stream_queue.*
+  const MOST: int
+  const MOST_BYTES: int
+
+  type Native = { queued: Load, reading: List[Load], wanted: int, closed: bool }
+  var native: Native
+
+  pure def encode(n: Native): List[int] = n.reading.foldl(
+    List(MOST, MOST_BYTES, n.queued.count, n.queued.bytes, n.wanted, if (n.closed) 1 else 0),
+    (flat, frame) => flat.append(frame.count).append(frame.bytes))
+  action restore(data) = all {
+    data[0] == MOST, data[1] == MOST_BYTES,
+    native' = { queued: { count: data[2], bytes: data[3] }, wanted: data[4], closed: data[5] == 1,
+      reading: range(0, (data.length() - 6) / 2).foldl(List(), (frames, i) =>
+        frames.append({ count: data[6 + 2 * i], bytes: data[7 + 2 * i] })) },
+  }
+  def matches(data) = encode(native) == data
+
+  pure def total(n: Native): Load = n.reading.foldl(n.queued, add)
+  pure def bounded(n: Native): bool =
+    total(n).count <= 1 or (total(n).count <= MOST and total(n).bytes <= MOST_BYTES)
+  pure def grew(n: Native, count: int, bytes: int): bool = and {
+    count >= n.queued.count, bytes >= n.queued.bytes,
+    (n.wanted >= 0 or n.closed or count == n.queued.count) implies
+      (count == n.queued.count and bytes == n.queued.bytes),
+    bounded({ ...n, queued: { count: count, bytes: bytes } }),
+  }
+  pure def queued(n: Native, count: int, bytes: int): Native =
+    { ...n, queued: { count: count, bytes: bytes } }
+
+  action capture_full(args) = all {
+    args.length() == 3,
+    not(native.closed),
+    args[0] >= 0 and args[0] <= MOST_BYTES,
+    args[1] >= 0 and args[2] >= 0,
+    if (args[1] == 0 and args[2] == 0)
+      native' = { ...native, wanted: args[0] }
+    else {
+      val now = queued(native, args[1], args[2])
+      all {
+        native.wanted < 0,
+        grew(native, args[1], args[2]),
+        not(fits(MOST, MOST_BYTES, total(now), args[0])),
+        native' = { ...now, wanted: args[0] },
+      }
+    },
+  }
+  action capture_take(args) = {
+    val taken = { count: args[0], bytes: args[1] }
+    val woke = native.wanted >= 0 and fits(MOST, MOST_BYTES, taken, native.wanted)
+    all {
+      args.length() == 2,
+      not(native.closed),
+      args[0] > 0 and args[0] <= MOST and args[1] >= 0 and args[1] <= MOST_BYTES,
+      native' = { ...native, queued: { count: 0, bytes: 0 }, reading: List(taken), wanted: if (woke) -1 else native.wanted },
+    }
+  }
+  action capture_finishReading(args) = {
+    val rest = { ...queued(native, args[0], args[1]), reading: native.reading.tail() }
+    val hasRoom = rest.wanted >= 0 and fits(MOST, MOST_BYTES, total(rest), rest.wanted)
+    all { native.reading.length() > 0, grew(native, args[0], args[1]), (args[2] == 1) == hasRoom,
+      native' = if (hasRoom) { ...rest, wanted: -1 } else rest }
+  }
+  action capture_close(args) = all {
+    args == List(), not(native.closed),
+    native' = { ...native, queued: { count: 0, bytes: 0 }, wanted: -1, closed: true },
+  }
+  action checkpoint = all { bounded(native), native' = native }
+}

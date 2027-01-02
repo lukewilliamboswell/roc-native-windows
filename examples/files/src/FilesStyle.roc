@@ -1,4 +1,4 @@
-import pf.Ui
+import pf.SignalsUi as Ui
 
 ## "Darkroom": graphite surfaces and a safelight orange, so scans and photos
 ## sit on a neutral dark ground. The main and comparison windows share it.
@@ -25,7 +25,8 @@ FilesStyle := {
 	page : Ui.StackProps ?? { padding: 12, spacing: 8, align: Stretch },
 	header : Ui.StackProps ?? { spacing: 10, align: Center },
 	title : Ui.TextProps ?? { style: Title, tone: AccentText },
-	commands : Ui.StackProps ?? { spacing: 8, stack_below: 480, align: Center },
+	commands : Ui.WrapProps ?? { spacing_x: 8, spacing_y: 8 },
+	preview_frame : Ui.PanelProps ?? { surface: Inset, border: Subtle, width: Fill, padding: 8, radius: 8 },
 	queue_panel : Ui.PanelProps ?? { surface: Elevated, border: Subtle, width: Fill, height: Fill, padding: 10, radius: 8 },
 	queue_header : Ui.StackProps ?? { spacing: 8, align: Center, justify: SpaceBetween },
 	queue_title : Ui.TextProps ?? { style: BodyStrong },

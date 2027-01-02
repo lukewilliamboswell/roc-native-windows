@@ -25,9 +25,9 @@ and Roc 0.1.0 on your path.
 
 ```powershell
 zig cc -target x86_64-windows-gnu -Os -s tool/progress.c -o assets/progress.exe
-roc ../../cli/windows.roc -- test --check
-roc ../../cli/windows.roc -- test --target x64mingw
-roc ../../cli/windows.roc -- package --target x64mingw --format zip
+roc ../../cli/main.roc -- test --check
+roc ../../cli/main.roc -- test --target x64mingw
+roc ../../cli/main.roc -- package --target x64mingw --format zip
 ```
 
 The launcher names the app `cmd-app.exe` after the directory. For a native
@@ -47,7 +47,7 @@ programs. The command below runs all three programs on Windows and
 overwrites their fixtures if the spec passes.
 
 ```powershell
-roc ../../cli/windows.roc -- record-fixtures tests/specs/everything.scm
+roc ../../cli/main.roc -- record-fixtures tests/specs/everything.scm
 ```
 
 The recorder omits timing and comments. Restore the `wait` lines in

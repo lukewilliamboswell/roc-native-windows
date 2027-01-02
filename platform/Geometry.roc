@@ -13,10 +13,14 @@ Geometry := {
 	bounds : WorldRect,
 }.{
 	is_eq : _
+	encoder_for : _
+	parser_for : _
 
 	## Axis-aligned rectangle in world units (`w >= 0`, `h >= 0`).
 	WorldRect := { x : F32, y : F32, w : F32, h : F32 }.{
 		is_eq : _
+		encoder_for : _
+		parser_for : _
 
 		## A square with its top-left corner at (`x`, `y`) and side `size`.
 		square : F32, F32, F32 -> WorldRect
@@ -307,6 +311,8 @@ Geometry := {
 		scale_y : F32 ?? 1.0,
 	}.{
 		is_eq : _
+		encoder_for : _
+		parser_for : _
 
 		## The fitted rest view (`0,0,1,1`).
 		rest : Viewport

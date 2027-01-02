@@ -1,9 +1,10 @@
 import AdvancedOverlay
 import AdvancedPrimitives
 import AdvancedTokens
-import Engine
 import Geometry
 import Layout as LayoutMod
+import Program
+import Signals
 import Wire as WireMod
 
 ## Build custom controls and define how workers exchange data.
@@ -23,7 +24,7 @@ Advanced := [].{
 	## Show a menu, flyout, tooltip or dialog over the window.
 	Overlay : AdvancedOverlay
 
-	## Read scroll, size and visibility changes from `Engine.on_scroll`, `Engine.on_size` and `Engine.on_seen`.
+	## Read scroll, size and visibility changes from `Signals.on_scroll`, `Signals.on_size` and `Signals.on_seen`.
 	Layout : LayoutMod
 
 	## Define a worker codec for a custom type or send a block of bytes with `Bytes`.
@@ -33,9 +34,9 @@ Advanced := [].{
 ## All Advanced primitive, canvas, and host-tokenized overlay builders compose and mount cleanly in one program.
 expect {
 	geom = Geometry.build([{ id: 1, path: [MoveTo(0.0, 0.0), LineTo(10.0, 0.0), LineTo(10.0, 10.0), Close] }]) ?? Geometry.empty
-	mounted = Engine.mounts(
-		Engine.program(
-			|| Engine.state(
+	mounted = Program.mounts(
+		Signals.program(
+			|| Signals.state(
 				{ text: "query", open: Bool.False },
 				|local| {
 					text_sig = local.signal().map(|s| s.text)
@@ -46,7 +47,7 @@ expect {
 					on_scroll = local.set_value(|s, _| s)
 					items : List(AdvancedOverlay.MenuItem(_))
 					items = [
-						MenuAction({ key: "save", label: Engine.const("Save"), on_select: on_dismiss, icon: IconGlyph(Save) }),
+						MenuAction({ key: "save", label: Signals.const("Save"), on_select: on_dismiss, icon: IconGlyph(Save) }),
 						MenuSeparator,
 					]
 					AdvancedPrimitives.scroll(
@@ -84,32 +85,32 @@ expect {
 							}),
 							AdvancedPrimitives.canvas(
 								{
-									world: Engine.const(Geometry.WorldRect.{ x: 0.0, y: 0.0, w: 10.0, h: 10.0 }),
+									world: Signals.const(Geometry.WorldRect.{ x: 0.0, y: 0.0, w: 10.0, h: 10.0 }),
 									a11y: Described({ role: Role(GraphicsDocument), name: "Diagram" }),
-									viewport: Engine.const(AdvancedPrimitives.viewport_rest),
+									viewport: Signals.const(AdvancedPrimitives.viewport_rest),
 								},
 								[
 									AdvancedPrimitives.layer({
 										key: "shapes",
-										kind: Shapes(Engine.const(InlineGeometry(geom))),
-										fill: Same(Engine.const(Color(AdvancedTokens.data_viz_hue(AdvancedTokens.data_viz_palette(Light), 0)))),
+										kind: Shapes(Signals.const(InlineGeometry(geom))),
+										fill: Same(Signals.const(Color(AdvancedTokens.data_viz_hue(AdvancedTokens.data_viz_palette(Light), 0)))),
 									}),
 								],
 							),
 							AdvancedOverlay.tooltip(
-								{ text: Engine.const("Helpful tip") },
+								{ text: Signals.const("Helpful tip") },
 								AdvancedPrimitives.text_literal("Hover target", {}),
 							),
 							AdvancedOverlay.flyout(
-								{ open: open_sig, on_dismiss, label: Engine.const("Details") },
+								{ open: open_sig, on_dismiss, label: Signals.const("Details") },
 								AdvancedPrimitives.text_literal("Flyout body", {}),
 							),
 							AdvancedOverlay.menu_surface(
-								{ reference: "adv-menu", open: open_sig, on_dismiss, label: Engine.const("Actions") },
+								{ reference: "adv-menu", open: open_sig, on_dismiss, label: Signals.const("Actions") },
 								items,
 							),
 							AdvancedOverlay.dialog(
-								{ title: Engine.const("Confirm"), open: open_sig, on_close_request: on_dismiss },
+								{ title: Signals.const("Confirm"), open: open_sig, on_close_request: on_dismiss },
 								AdvancedPrimitives.empty(),
 							),
 						],

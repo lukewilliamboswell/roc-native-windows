@@ -332,6 +332,10 @@ impl Destination {
         &self.name
     }
 
+    pub(super) fn path(&self) -> PathBuf {
+        self.parent_path.join(&self.name)
+    }
+
     pub(super) fn open(&self) -> io::Result<File> {
         // This comparison is only an extra refusal. Opening a new file still
         // uses the held parent, never the directory reached by this lookup.

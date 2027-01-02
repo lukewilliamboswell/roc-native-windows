@@ -67,11 +67,33 @@ jobs:
           echo "RELEASE_VERSION=$version" >> "$GITHUB_ENV"
           echo "RELEASE_BASE_URL=https://github.com/$GITHUB_REPOSITORY/releases/download/$version" >> "$GITHUB_ENV"
       - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
+        with:
+          sha256-aarch64-darwin: e32a3639434ef05faf5963f7b9d28ce42d9687af93c58cf11fc99b6dc60ce758
       - id: renderer
         uses: lukewilliamboswell/roc-automation/actions/blueprint-tool@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
           task: docs-path
           label: Locked release notes renderer
+      - name: Check API bump against latest final release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          bump_version="$RELEASE_VERSION"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            bump_version="0.0.1-dryrun"
+          fi
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '[.[] | select(.draft == false and .prerelease == false)] | .[0].tag_name // ""')
+          if [ -n "$latest" ]; then
+            bundle=$(gh release view "$latest" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -E '^(roc-native-windows-[A-Za-z0-9_.-]+-)?[A-Za-z0-9]{32,44}\.tar\.zst$' | head -n1 || true)
+            if [ -n "$bundle" ]; then
+              roc scripts/release.roc -- bump "$bump_version" "$latest" "https://github.com/$GITHUB_REPOSITORY/releases/download/$latest/$bundle"
+            else
+              roc scripts/release.roc -- bump "$bump_version"
+            fi
+          else
+            roc scripts/release.roc -- bump "$bump_version"
+          fi
       - name: Download the pinned MSI packagers
         env:
           GH_TOKEN: ${{ github.token }}
@@ -82,13 +104,13 @@ jobs:
           (cd dist/msi && shasum -a 256 --check ../../packaging/msi-release.sha256)
       - name: Build the platform and stage the release
         run: |
+          roc scripts/build.roc -- host --reproduce
           roc scripts/build.roc -- bundle
           shopt -s nullglob
           bundles=(dist/platform/*.tar.zst)
           test "${#bundles[@]}" -eq 1
           roc scripts/release.roc -- --packagers dist/msi "$RELEASE_VERSION" "${bundles[0]}" "$RELEASE_BASE_URL" dist/release
           roc scripts/release.roc -- --local --packagers dist/msi "$RELEASE_VERSION" "${bundles[0]}" dist/release-preview
-          # The preview changes the launcher URLs. The platform must match.
           for asset in dist/release/roc-native-windows-*; do
             cmp "$asset" "dist/release-preview/${asset##*/}"
           done
@@ -156,23 +178,22 @@ jobs:
 
           roc check platform/main.roc
           roc test platform/main.roc
-          roc check cli/windows.roc
-          roc test cli/windows.roc
+          roc check cli/main.roc
+          roc test cli/main.roc
 
-          # The bundle URL makes the build use both staged hosts. Share the
-          # optimized import checks and fixture list with local builds.
           roc scripts/build.roc -- build
           roc scripts/build.roc -- test-star
 
           for app in examples/*/windows.json; do
-            (cd "${app%/*}" && roc ../../cli/windows.roc -- test --check)
+            (cd "${app%/*}" && roc ../../cli/main.roc -- test --check)
           done
-          (cd bench/app && roc ../../cli/windows.roc -- test --check)
-          (cd examples/tcp && roc ../../cli/windows.roc -- test --check --config dev --specs tests/dev)
-          (cd examples/tcp && roc ../../cli/windows.roc -- test --check --specs tests/live)
+          (cd bench/app && roc ../../cli/main.roc -- test --check)
+          (cd bench/tea && roc ../../cli/main.roc -- test --check)
+          (cd examples/tcp && roc ../../cli/main.roc -- test --check --config dev --specs tests/dev)
+          (cd examples/tcp && roc ../../cli/main.roc -- test --check --specs tests/live)
 
           for test_app in tests/*/src/main.roc; do
-            (cd "${test_app%/src/main.roc}" && roc ../../cli/windows.roc -- test --check)
+            (cd "${test_app%/src/main.roc}" && roc ../../cli/main.roc -- test --check)
           done
 
   smoke:

@@ -1,4 +1,4 @@
-import engine.Engine
+import Clock
 import engine.EngineHost
 import engine.WireCodec
 import HandleWire
@@ -35,7 +35,7 @@ Tcp := [].{
 	## Where to connect. `extra_roots` adds trusted roots (PEM
 	## certificates) for TLS on this connection, now or at a later
 	## `start_tls!`. It adds trust; it never removes a check.
-	ConnectProps := { host : Str, port : U16, connect_timeout : [Ms(Engine.Milliseconds)] ?? Ms(5_000), io_timeout : [Ms(Engine.Milliseconds), Unlimited] ?? Ms(30_000), extra_roots : [None, Pem(List(U8))] ?? None }
+	ConnectProps := { host : Str, port : U16, connect_timeout : [Ms(Clock.Milliseconds)] ?? Ms(5_000), io_timeout : [Ms(Clock.Milliseconds), Unlimited] ?? Ms(30_000), extra_roots : [None, Pem(List(U8))] ?? None }
 
 	## Why a connect failed. `NotGranted`: the app's grant does not list
 	## the endpoint as written. `TimedOut`: `connect_timeout` passed.

@@ -1,5 +1,10 @@
 # Roc rejects carriage returns in multiline strings, even under core.autocrlf=true.
 *.roc text eol=lf
+# Policy profile SHA-256 is verified against Blueprint.roc.
+/scripts/repository-policy.roc.txt text eol=lf
+# Parsed Quint models and sources are hashed and parsed as LF lines.
+*.qnt text eol=lf
+/models/parsed/**/*.txt text eol=lf
 # The shared manual renderer reads LF-delimited AsciiDoc on every system.
 *.adoc text eol=lf
 /host/glue/RustGlue.roc text eol=lf

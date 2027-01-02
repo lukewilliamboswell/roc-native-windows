@@ -1,3 +1,5 @@
+-- Ported from roc-native-windows (Copyright © 2026 Luke Boswell, UPL 1.0).
+
 -- health.sql: is this capture complete, and what did recording cost?
 --
 --   sqlite3 -readonly -header -column cap.db < observatory/queries/health.sql
@@ -13,7 +15,8 @@ WITH
 meta AS (
     SELECT
         (SELECT value FROM metadata WHERE key = 'final_state') AS final_state,
-        (SELECT value FROM metadata WHERE key = 'clean_shutdown') AS clean_shutdown
+        (SELECT value FROM metadata WHERE key = 'clean_shutdown') AS clean_shutdown,
+        (SELECT value FROM metadata WHERE key = 'pressure') AS pressure
 ),
 lost AS (
     SELECT COALESCE(SUM(lost), 0) AS lost, COUNT(DISTINCT family) AS families FROM gaps
@@ -28,7 +31,7 @@ status AS (
 )
 SELECT
     CASE
-        WHEN meta.final_state IS NULL OR status.unfinalized > 0 THEN 'not known'
+        WHEN meta.final_state IS NULL OR status.complete IS NULL OR status.unfinalized > 0 THEN 'not known'
         WHEN meta.final_state = 'complete' AND meta.clean_shutdown = '1'
             AND lost.lost = 0 AND COALESCE(status.partial, 0) = 0 THEN 'complete'
         WHEN lost.lost > 0 THEN 'partial: ' || lost.lost || ' omitted'
@@ -36,11 +39,15 @@ SELECT
     END AS evidence_status,
     CASE
         WHEN meta.final_state IS NULL THEN 'no final_state: the recorder did not finish (hard kill?); committed batches are still readable'
+        WHEN status.complete IS NULL THEN 'no measurement status rows'
         WHEN status.unfinalized > 0 THEN status.unfinalized || ' families were never finalized'
         ELSE 'final_state=' || meta.final_state || ', clean_shutdown=' || COALESCE(meta.clean_shutdown, '?')
-    END AS evidence_reason,
+    END
+        || CASE WHEN (SELECT value FROM metadata WHERE key = 'pressure') = 'wait'
+             THEN '; lossless recording: timings include producer waits' ELSE '' END AS evidence_reason,
     meta.final_state,
     meta.clean_shutdown,
+    meta.pressure,
     COALESCE(status.complete, 0) AS families_complete,
     COALESCE(status.partial, 0) AS families_partial,
     COALESCE(status.absent, 0) AS families_absent,
@@ -57,7 +64,9 @@ SELECT
         WHEN status = 'partial' THEN 'partial: ' || omitted_events || ' omitted'
         ELSE 'not known'
     END AS evidence_status,
-    status || CASE WHEN reason <> '' THEN ': ' || reason ELSE '' END AS evidence_reason,
+    status || CASE WHEN reason <> '' THEN ': ' || reason ELSE '' END
+        || CASE WHEN (SELECT value FROM metadata WHERE key = 'pressure') = 'wait'
+             THEN '; lossless recording: timings include producer waits' ELSE '' END AS evidence_reason,
     rows_recorded,
     omitted_events
 FROM measurement_status
@@ -67,6 +76,10 @@ ORDER BY
 
 -- 3. Losses, by family and thread. Empty when nothing was lost.
 SELECT
+    'partial: ' || SUM(g.lost) || ' omitted' AS evidence_status,
+    'records were dropped'
+        || CASE WHEN (SELECT value FROM metadata WHERE key = 'pressure') = 'wait'
+             THEN '; lossless recording: timings include producer waits' ELSE '' END AS evidence_reason,
     g.family,
     COALESCE(t.name, '#' || g.thread_id) AS thread,
     SUM(g.lost) AS lost,
@@ -94,7 +107,9 @@ SELECT
         WHEN h.writer_failed <> 0 THEN 'writer failed: ' || COALESCE(h.writer_error, '?')
         WHEN h.output_limited <> 0 THEN 'output limit reached: detail was shed'
         ELSE 'recorder_health'
-    END AS evidence_reason,
+    END
+        || CASE WHEN (SELECT value FROM metadata WHERE key = 'pressure') = 'wait'
+             THEN '; lossless recording: timings include producer waits' ELSE '' END AS evidence_reason,
     h.transactions,
     h.chunks,
     h.chunk_high_water,
@@ -111,4 +126,8 @@ SELECT
 FROM session LEFT JOIN recorder_health AS h ON 1;
 
 -- 5. Everything the session recorded about itself.
-SELECT key, value FROM metadata ORDER BY key;
+SELECT key, value, 'complete' AS evidence_status,
+    'recorded metadata'
+        || CASE WHEN (SELECT value FROM metadata WHERE key = 'pressure') = 'wait'
+             THEN '; lossless recording: timings include producer waits' ELSE '' END AS evidence_reason
+FROM metadata ORDER BY key;

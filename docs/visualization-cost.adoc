@@ -19,7 +19,7 @@ python scripts/check-viz-dce.py --target x64mingw --profile size
 ----
 
 Omit both options to check x64 and ARM64 with the size and speed
-profiles. The audit builds through `cli/windows.roc` and reads the
+profiles. The audit builds through `cli/main.roc` and reads the
 Windows executables directly, so you can cross-compile.
 
 Open `build/viz-dce.json` and choose one target and profile under `results`.

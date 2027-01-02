@@ -1,18 +1,20 @@
 app [grants, main] { logic: "../logic/main.roc", pf: platform "../../../platform/main.roc" }
 
 import logic.Player
+import logic.Transport
 import Peaks
 import pf.Audio
 import pf.Charts
-import pf.Video
-import logic.Transport
-import pf.Engine exposing [Elem, Signal]
+import pf.Effect
 import pf.Files
 import pf.Grants
-import pf.Ui
+import pf.Program
+import pf.Signals as Engine exposing [Elem, Signal]
+import pf.SignalsUi as Ui
+import pf.Video
 import pf.Worker
 
-main : Engine.Program(_)
+main : Program.Program(_)
 main = Engine.program_store({}, |_| store, |_| view()).with_workers([synth.registration()])
 
 grants = Grants.use([Grants.video, Grants.audio, Grants.direct3d, Grants.files, Grants.taskbar, Grants.workers])
@@ -25,7 +27,7 @@ is_video = |song| match song.source {
 	Music(_) => Bool.False
 }
 
-from_file : Engine.File -> [Added(Song), Unsupported]
+from_file : Files.File -> [Added(Song), Unsupported]
 from_file = |file| {
 	title = file.name()
 	match Player.kind(title) {
@@ -35,7 +37,7 @@ from_file = |file| {
 	}
 }
 
-playable : List(Engine.File) -> List(Song)
+playable : List(Files.File) -> List(Song)
 playable = |files| files.fold(
 	[],
 	|songs, file| match from_file(file) {
@@ -341,9 +343,9 @@ effects = || {
 			|m| match m.session {
 				Loading => []
 				Ready(track) => [
-					Engine.command(Audio.set_device(track, m.output)),
-					Engine.command(Audio.set_volume(track, m.volume.to_f32() / 100)),
-					Engine.command(
+					Effect.command(Audio.set_device(track, m.output)),
+					Effect.command(Audio.set_volume(track, m.volume.to_f32() / 100)),
+					Effect.command(
 						Audio.set_mute(
 							track,
 							if m.muted {
@@ -362,7 +364,7 @@ effects = || {
 			|(s, action)| match s {
 				Loading => []
 				Ready(track) => [
-					Engine.command(
+					Effect.command(
 						match action {
 							Play => Audio.play(track)
 							Pause => Audio.pause(track)
@@ -376,7 +378,7 @@ effects = || {
 		Engine.watch_changes(
 			session.map2(cells.seek.signal(), |s, request| (s, request)),
 			|(s, request)| match s {
-				Ready(track) if request.serial > 0 => [Engine.command(Audio.seek(track, { position_ms: request.position_ms }))]
+				Ready(track) if request.serial > 0 => [Effect.command(Audio.seek(track, { position_ms: request.position_ms }))]
 				_ => []
 			},
 			Engine.ignore({}),
@@ -436,7 +438,7 @@ effects = || {
 }
 
 choice : Str, Str -> Ui.Choice
-choice = |key, label| Ui.Choice.{ key, label }
+choice = |key, label| { key, label }
 
 wave_name : Player.Wave -> Str
 wave_name = |wave| match wave {
@@ -749,39 +751,39 @@ stage : () -> Elem(Engine.StoreRoot(_))
 stage = || {
 	song = cells.queue.signal().map(current)
 	state = cells.state.signal()
-	Engine.when(
-		song.map(is_video),
-		|| Video.view({
-			description: Described({ label: song.map(|entry| entry.title), details: cells.status.signal().map(|s| Details(time_label(s))) }),
-			source: song.map(
-				|entry| match entry.source {
-					Film(source) => source
-					Music(_) => NoVideo
-				},
-			),
-			playback: cells.transport.signal().map(|action| if (action == Play) Playing else Paused),
-			volume: cells.volume.signal().map(|v| v.to_f32() / 100.0),
-			mute: cells.muted.signal().map(|silent| if (silent) Muted else Unmuted),
-			playback_rate: cells.rate.signal(),
-			seek_request: cells.request.signal().map(seek),
-			fit: cells.fit.signal(),
-			height: Fill,
-			on_status: Handle(Engine.handle_by(cells.queue.signal(), status_changed)),
-		}),
-		|| Engine.element(
-			"prim-box",
-			[
-				Engine.attr("layout-dir", "column"),
-				Engine.attr("layout-align", "stretch"),
-				Engine.attr("layout-justify", "center"),
-				Engine.attr("layout-w", "100%"),
-				Engine.attr("layout-h", "100%"),
-				Engine.attr("fill", "#050918FF"),
-				Engine.attr("radius", "16"),
-				Engine.attr("clip", "true"),
-			],
-			[
-				Engine.when(
+	Engine.element(
+		"prim-box",
+		[
+			Engine.attr("layout-dir", "column"),
+			Engine.attr("layout-align", "stretch"),
+			Engine.attr("layout-justify", "center"),
+			Engine.attr("layout-w", "100%"),
+			Engine.attr("layout-h", "100%"),
+			Engine.attr("fill", "#050918FF"),
+			Engine.attr("radius", "16"),
+			Engine.attr("clip", "true"),
+		],
+		[
+			Engine.when(
+				song.map(is_video),
+				|| Video.signals_view({
+					description: Described({ label: song.map(|entry| entry.title), details: cells.status.signal().map(|s| Details(time_label(s))) }),
+					source: song.map(
+						|entry| match entry.source {
+							Film(source) => source
+							Music(_) => NoVideo
+						},
+					),
+					playback: cells.transport.signal().map(|action| if (action == Play) Playing else Paused),
+					volume: cells.volume.signal().map(|v| v.to_f32() / 100.0),
+					mute: cells.muted.signal().map(|silent| if (silent) Muted else Unmuted),
+					playback_rate: cells.rate.signal(),
+					seek_request: cells.request.signal().map(seek),
+					fit: cells.fit.signal(),
+					height: Fill,
+					on_status: Handle(Engine.handle_by(cells.queue.signal(), status_changed)),
+				}),
+				|| Engine.when(
 					cells.visual.signal(),
 					|| Ui.shader_view({
 						description: Described({ label: "Music visualization responding to bass, midrange and treble" }),
@@ -804,20 +806,25 @@ stage = || {
 								_ => Bool.False
 							},
 						),
-						|| Charts.sparkline({
-							values: song.map(
-								|item| match item.source {
-									Music(AssetSource("tidal")) => Peaks.tidal
-									Music(AssetSource("glass")) => Peaks.glass
-									Music(AssetSource("polymorphic")) => Peaks.polymorphic
-									_ => Peaks.afterglow
-								},
-							),
-							color_token: "@accent.default",
-							width: Fill,
-							height: 185,
-							show_last_dot: Bool.False,
-						}),
+						|| Ui.vstack(
+							{ padding: Axes({ x: 24, y: 20 }), align: Stretch },
+							[
+								Charts.sparkline({
+									values: song.map(
+										|item| match item.source {
+											Music(AssetSource("tidal")) => Peaks.tidal
+											Music(AssetSource("glass")) => Peaks.glass
+											Music(AssetSource("polymorphic")) => Peaks.polymorphic
+											_ => Peaks.afterglow
+										},
+									),
+									color_token: "@accent.default",
+									width: Fill,
+									height: 280,
+									show_last_dot: Bool.False,
+								}),
+							],
+						),
 						|| Ui.hstack(
 							{ justify: Center },
 							[
@@ -837,8 +844,8 @@ stage = || {
 						),
 					),
 				),
-			],
-		),
+			),
+		],
 	)
 }
 
@@ -935,7 +942,14 @@ transport = || {
 									"prim-box",
 									[Engine.attr("layout-w", "112"), Engine.attr("layout-align", "stretch")],
 									[
-										Ui.slider(cells.volume.signal(), { label: "Volume", label_visibility: AccessibleOnly, on_change: Engine.handle(|volume| [cells.volume.set(volume)]) }),
+										Ui.slider(
+											cells.volume.signal().map2(muted, |vol, silent| if (silent) 0 else vol),
+											{
+												label: "Volume",
+												label_visibility: AccessibleOnly,
+												on_change: Engine.handle(|volume| [cells.volume.set(volume)]),
+											},
+										),
 									],
 								),
 							],

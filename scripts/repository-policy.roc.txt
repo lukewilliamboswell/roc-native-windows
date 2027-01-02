@@ -1,0 +1,14 @@
+# The rules of Blueprint.roc's repository_policy that name no Blueprint value.
+# roc-policy reads this file only while its SHA-256 is the one Blueprint.roc
+# records, so a change here is a reviewed change there too.
+profile = {
+	schema_version: 2,
+	rules: [
+		{ id: "no-pin", kind: NoCompilerPin, include: ["platform/**/*.roc", "examples/**/*.roc", "bench/**/*.roc", "host/glue/**/*.roc", "cli/**/*.roc", "tests/**/*.roc"] },
+		{ id: "examples-src-platform", kind: Dependency, include: ["examples/*/src/main.roc"], name: "pf", value: "../../../platform/main.roc" },
+		{ id: "bench-src-platform", kind: Dependency, include: ["bench/*/src/main.roc"], name: "pf", value: "../../../platform/main.roc" },
+		{ id: "fixtures-src-platform", kind: Dependency, include: ["tests/*/src/main.roc"], name: "pf", value: "../../../platform/main.roc" },
+		{ id: "a11y-fixtures-src-platform", kind: Dependency, include: ["tests/accessibility/*/src/main.roc"], name: "pf", value: "../../../../platform/main.roc" },
+		{ id: "forged-src-platform", kind: Dependency, include: ["tests/forged-registration/*.roc"], name: "pf", value: "../../platform/main.roc" },
+	],
+}

@@ -3,18 +3,27 @@ app [grants, main] { logic: "../logic/main.roc", pf: platform "../../../platform
 import FilesStyle
 import logic.Inspector
 import pf.Dashboard
-import pf.Engine exposing [Elem, File, HandlerOf, Signal]
-import pf.Files
+import pf.Effect
+import pf.Files exposing [File]
 import pf.Format
 import pf.Grants
 import pf.Print
+import pf.Program
+import pf.Signals as Engine exposing [Elem, HandlerOf, Signal]
+import pf.SignalsUi as Ui
 import pf.SingleInstance
-import pf.Ui
 
-main : Engine.Program(_)
+main : Program.Program(_)
 main = Engine.program_store(
 	{ launch_files: AcceptLaunchFiles },
-	|boot| store_with_boot(boot),
+	|boot| store_with_boot(boot).sending([
+		cells.preview_focus.sent_by(
+			Engine.on_post(
+				|_| [Effect.command(Focus("comparison-divider"))],
+				Engine.react(|_, _| []),
+			),
+		),
+	]),
 	|_boot| view(),
 )
 
@@ -69,7 +78,7 @@ store_with_boot = |boot| {
 		Ok(first) => {
 			notice = if (refused > 0) { text: "${refused.to_str()} launch files could not be opened.", severity: Warning } else no_notice
 			(
-				Ui.Selection.Selected("1"),
+				Selected("1"),
 				Inspector.update(Inspector.idle, Choose(first.name(), first.size())),
 				Set.empty().insert(group_key(file_type(first))),
 				notice,
@@ -78,7 +87,7 @@ store_with_boot = |boot| {
 		Err(_) => {
 			notice = if (refused > 0) { text: "${refused.to_str()} launch files could not be opened.", severity: Warning } else no_notice
 			display = if (refused > 0) Inspector.update(Inspector.idle, Refused) else Inspector.idle
-			(Ui.Selection.NoSelection, display, Set.empty(), notice)
+			(NoSelection, display, Set.empty(), notice)
 		}
 	}
 	Engine.store(
@@ -94,12 +103,12 @@ store_with_boot = |boot| {
 			photo_mode: Engine.cell("original"),
 			contrast: Engine.cell(50.I32),
 			divider: Engine.cell(50.I32),
-			preview_focus: Engine.cell(Engine.outbox({})),
+			preview_focus: Engine.outbox_cell({}),
 			format: Engine.cell("text"),
 			detail: Engine.cell("preview"),
 			grouped: Engine.cell(Bool.False),
 			tree_columns: Engine.cell(Bool.False),
-			group_selection: Engine.cell(Ui.Selection.NoSelection),
+			group_selection: Engine.cell(NoSelection),
 			expanded: Engine.cell(initial_expanded),
 			folder: Engine.cell(no_folder),
 			reading_folder: Engine.cell(Bool.False),
@@ -116,7 +125,7 @@ store = Engine.store(
 	{
 		queue: Engine.table(Engine.Table.empty({})),
 		next_key: Engine.cell(1.U64),
-		selected: Engine.cell(Ui.Selection.NoSelection),
+		selected: Engine.cell(NoSelection),
 		display: Engine.cell(Inspector.idle),
 		copy_status: Engine.cell(""),
 		preview_bytes: Engine.cell(NoPreview),
@@ -124,12 +133,12 @@ store = Engine.store(
 		photo_mode: Engine.cell("original"),
 		contrast: Engine.cell(50.I32),
 		divider: Engine.cell(50.I32),
-		preview_focus: Engine.cell(Engine.outbox({})),
+		preview_focus: Engine.outbox_cell({}),
 		format: Engine.cell("text"),
 		detail: Engine.cell("preview"),
 		grouped: Engine.cell(Bool.False),
 		tree_columns: Engine.cell(Bool.False),
-		group_selection: Engine.cell(Ui.Selection.NoSelection),
+		group_selection: Engine.cell(NoSelection),
 		expanded: Engine.cell(Set.empty()),
 		folder: Engine.cell(no_folder),
 		reading_folder: Engine.cell(Bool.False),
@@ -187,6 +196,7 @@ view = || Ui.windows(
 			Ui.window(
 				{
 					appearance: Engine.const(design.appearance),
+					startup: { position: Centered, size: Size({ width: 860, height: 640 }) },
 					min_size: Engine.const(Constrained({ width: Dip(320), height: Dip(420) })),
 					title: entry.map(
 						|window| match window.file {
@@ -529,7 +539,7 @@ main_inspector = || {
 				),
 				label: Engine.const("File location"),
 			}),
-			Ui.hstack(
+			Ui.wrap(
 				design.commands,
 				[
 					Ui.file_button(
@@ -569,7 +579,7 @@ main_inspector = || {
 						},
 					),
 					Ui.button(
-						"Print...",
+						"Print…",
 						{
 							enabled: can_print,
 							on_press: Engine.handle(|_| [cells.print_seq.update(|n| n + 1)]),
@@ -588,16 +598,19 @@ main_inspector = || {
 				}),
 				|| Ui.vstack({}, []),
 			),
-			Ui.split_pane(
-				{
-					orientation: Horizontal,
-					initial_primary: 224,
-					min_primary: 112,
-					min_secondary: 152,
-					height: Natural,
-				},
-				Ui.panel(design.queue_panel, queue_pane),
-				Ui.panel(design.details_panel, details),
+			Ui.flex(
+				1,
+				Ui.split_pane(
+					{
+						orientation: Horizontal,
+						initial_primary: 224,
+						min_primary: 112,
+						min_secondary: 152,
+						height: Fill,
+					},
+					Ui.panel(design.queue_panel, queue_pane),
+					Ui.panel(design.details_panel, Ui.scroll_view({ axis: Vertical, height: Fill, width: Fill }, details)),
+				),
 			),
 			Engine.watch(
 				Engine.const({}),
@@ -663,11 +676,6 @@ main_inspector = || {
 				selection,
 				photo_requests,
 				Engine.react(|_, answer| [cells.photo.set(photo_result(answer))]),
-			),
-			Engine.on_post(
-				cells.preview_focus.signal(),
-				|_| [Engine.command(Focus("comparison-divider"))],
-				Engine.react(|_, _| []),
 			),
 			Engine.watch_latest(
 				selection,
@@ -799,7 +807,7 @@ is_photo = |selection| match selection {
 	Selected(file) => ["png", "jpeg", "jpg", "bmp"].contains(Inspector.extension(file.name()))
 }
 
-photo_requests : Selection -> List(Engine.Ask(Ui.Raster, Ui.RasterError))
+photo_requests : Selection -> List(Effect.Ask(Ui.Raster, Ui.RasterError))
 photo_requests = |selection| match selection {
 	Selected(file) if is_photo(selection) => [Ui.decode_image(file)]
 	_ => []
@@ -811,12 +819,18 @@ photo_result = |answer| match answer {
 	Err(problem) => PreviewRefused("Could not preview image: ${Str.inspect(problem)}")
 }
 
+preview_stage : Elem(ctx) -> Elem(ctx)
+preview_stage = |child| Ui.panel(
+	design.preview_frame,
+	Ui.hstack({ justify: Center, align: Center }, [child]),
+)
+
 photo_preview : () -> Elem(ctx) where [ctx.store : () -> Engine.Reach(ctx, _)]
 photo_preview = || {
 	photo = cells.photo.signal()
 	mode = cells.photo_mode.signal()
 	Ui.vstack(
-		{ spacing: 6 },
+		{ spacing: 6, align: Stretch },
 		[
 			Ui.combo_box(
 				{
@@ -842,9 +856,11 @@ photo_preview = || {
 				|key| match key {
 					"contrast" => contrast_photo(photo)
 					"compare" => compare_photo(photo)
-					"calibration" => Ui.image(
-						Engine.const(calibration.map_ok(|raster| RasterImage(raster)) ?? NoImage),
-						{ description: Described({ label: "Calibration reference" }), width: 300, height: 150, fit: Contain },
+					"calibration" => preview_stage(
+						Ui.image(
+							Engine.const(calibration.map_ok(|raster| RasterImage(raster)) ?? NoImage),
+							{ description: Described({ label: "Calibration reference" }), width: 300, height: 150, fit: Contain },
+						),
 					)
 					_ => original_photo(photo)
 				},
@@ -868,16 +884,18 @@ photo_status_row = |photo| Ui.hstack(
 
 original_photo : Signal(ctx, Photo) -> Elem(ctx)
 original_photo = |photo| Ui.vstack(
-	{ spacing: 4 },
+	{ spacing: 6, align: Stretch },
 	[
-		Ui.image(
-			photo.map(
-				|current| match current {
-					PreviewReady(raster) => RasterImage(raster)
-					_ => NoImage
-				},
+		preview_stage(
+			Ui.image(
+				photo.map(
+					|current| match current {
+						PreviewReady(raster) => RasterImage(raster)
+						_ => NoImage
+					},
+				),
+				{ description: Described({ label: "Original image" }), width: 300, height: 150, fit: Contain },
 			),
-			{ description: Described({ label: "Original image" }), width: 300, height: 150, fit: Contain },
 		),
 		photo_status_row(photo),
 	],
@@ -900,16 +918,18 @@ contrast_photo : Signal(ctx, Photo) -> Elem(ctx) where [ctx.store : () -> Engine
 contrast_photo = |photo| {
 	value = cells.contrast.signal()
 	Ui.vstack(
-		{ spacing: 6 },
+		{ spacing: 6, align: Stretch },
 		[
-			Ui.shader_view({
-				description: Described({ label: "Contrast-adjusted image" }),
-				shader: Ui.asset("scan-contrast"),
-				width: 300,
-				height: 150,
-				texture: photo.map(photo_texture),
-				parameters: value.map(|percent| [{ name: "contrast", value: percent.to_f32() / 50.F32 }]),
-			}),
+			preview_stage(
+				Ui.shader_view({
+					description: Described({ label: "Contrast-adjusted image" }),
+					shader: Ui.asset("scan-contrast"),
+					width: 300,
+					height: 150,
+					texture: photo.map(photo_texture),
+					parameters: value.map(|percent| [{ name: "contrast", value: percent.to_f32() / 50.F32 }]),
+				}),
+			),
 			Ui.slider(value, { label: "Contrast", on_change: Engine.handle(|percent| [cells.contrast.set(percent)]) }),
 			photo_status_row(photo),
 		],
@@ -925,7 +945,7 @@ compare_photo = |photo| Engine.state(
 		on_press = Engine.handle(
 			|pointer| {
 				if pointer.button == Main {
-					[cells.preview_focus.update(|outbox| outbox.post({}))].concat(divider_position(pointer))
+					[cells.preview_focus.post({})].concat(divider_position(pointer))
 				} else {
 					[]
 				}
@@ -939,28 +959,30 @@ compare_photo = |photo| Engine.state(
 		)
 		stop = drag.update(|_| Bool.False)
 		Ui.vstack(
-			{ spacing: 6 },
+			{ spacing: 6, align: Stretch },
 			[
-				Ui.shader_view({
-					description: Described({ label: "Image comparison" }),
-					shader: Ui.asset("image-compare"),
-					width: 300,
-					height: 150,
-					texture: photo_at_surface.map(photo_texture),
-					second_texture: Engine.const(calibration.map_ok(|raster| RasterTexture(raster)) ?? NoTexture),
-					parameters: divider.map(|percent| [{ name: "divider", value: percent.to_f32() / 100.F32 }].concat(guide_parameters)),
-					input: Interactive({
-						pointer: Pointer({
-							zone: "calibration-comparison",
-							down: Handle(on_press),
-							move: Handle(on_move),
-							up: Handle(stop),
-							cancel: Handle(stop),
-							capture: CaptureOnPress,
-							move_policy: LatestMove,
+				preview_stage(
+					Ui.shader_view({
+						description: Described({ label: "Image comparison" }),
+						shader: Ui.asset("image-compare"),
+						width: 300,
+						height: 150,
+						texture: photo_at_surface.map(photo_texture),
+						second_texture: Engine.const(calibration.map_ok(|raster| RasterTexture(raster)) ?? NoTexture),
+						parameters: divider.map(|percent| [{ name: "divider", value: percent.to_f32() / 100.F32 }].concat(guide_parameters)),
+						input: Interactive({
+							pointer: Pointer({
+								zone: "calibration-comparison",
+								down: Handle(on_press),
+								move: Handle(on_move),
+								up: Handle(stop),
+								cancel: Handle(stop),
+								capture: CaptureOnPress,
+								move_policy: LatestMove,
+							}),
 						}),
 					}),
-				}),
+				),
 				Ui.slider(
 					divider,
 					{
@@ -1181,7 +1203,7 @@ select = |queue, selection| {
 	[cells.selected.set(selection), cells.preview_bytes.set(NoPreview), cells.photo.set(Waiting), cells.copy_status.set(""), change(action)]
 }
 
-receive : U64, Engine.Received -> List(Engine.Write(_))
+receive : U64, Files.Received -> List(Engine.Write(_))
 receive = |base, { files, refused }| {
 	if files.is_empty() and refused == 0 {
 		[]
@@ -1269,7 +1291,7 @@ set_queue = |base, files, empty_action| {
 	}
 }
 
-read_outcome : Try(List(U8), Engine.FileError) -> Inspector.ReadOutcome
+read_outcome : Try(List(U8), _) -> Inspector.ReadOutcome
 read_outcome = |result| match result {
 	Ok(bytes) => Bytes(bytes)
 	Err(err) => Failed(Str.inspect(err))
@@ -1298,4 +1320,4 @@ empty_queue = |action| [
 
 expect extension_badge("inspection.png") == "PNG" and extension_badge(".profile") == ""
 expect Format.bytes(72, {}) == "72 B"
-expect Engine.mounts(main) > 0
+expect Program.mounts(main) > 0

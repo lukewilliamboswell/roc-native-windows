@@ -1,5 +1,6 @@
 (test "Browse read-only events and reuse the worker database for typed queries"
   (setup (window-size 1200 850))
+  (expect-jobs :cancelled 1)
   (steps
     (await-work)
     (expect-visible (text "sample.db"))
@@ -33,7 +34,7 @@
     (click (button "Edit query"))
     (expect-text (text-field "Parameter ?1") "42")
     (fill (text-field "Parameter ?1") "")
-    (fill (text-area "SQL") "DROP TABLE events")
+    (fill (test-id "sql-editor") "DROP TABLE events")
     (click (button "Run"))
     (await-work)
     (expect-visible (text "Database error"))

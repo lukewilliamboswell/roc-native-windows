@@ -288,7 +288,7 @@ function Invoke-ProbeRun($name, $directory, $label, $exePath, $animations) {
     }
 }
 
-$launcher = Join-Path $repo "cli/windows.roc"
+$launcher = Join-Path $repo "cli/main.roc"
 $privateDesktop = if ($effectiveMode -eq "Headless") { [RocPrivateDesktop]::new() }
 $failures = @()
 foreach ($name in $Example) {

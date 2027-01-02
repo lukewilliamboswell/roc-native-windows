@@ -4,17 +4,19 @@ import Stock
 import StockStyle
 import pf.Charts
 import pf.Dashboard
-import pf.Engine exposing [Elem, Signal]
 import pf.Files
+import pf.FluentDataGrid
 import pf.Format
 import pf.Forms
 import pf.Grants
 import pf.Notifications
 import pf.Print
-import pf.Ui
+import pf.Program
+import pf.Signals as Engine exposing [Elem, Signal]
+import pf.SignalsUi as Ui
 import pf.Worker
 
-main : Engine.Program(_)
+main : Program.Program(_)
 main = Engine.program_store({}, |_| store, |_| view()).with_workers([reconcile.registration(), export_counts.registration()])
 
 grants = Grants.use([
@@ -32,10 +34,10 @@ reconcile = Worker.task({
 
 ExportSnapshot : { order : List(Str), counts : List(Stock.Count) }
 
-## Write the submitted counts to an RFC 4180 CSV file via `Ui.export_grid_csv`
+## Write the submitted counts to an RFC 4180 CSV file via `FluentDataGrid.export_csv`
 ## (backed by `Format.csv_table`). Each builder operation answers only the
 ## refusals it can meet, and `?` gathers them into `Files.BuildError`.
-export_counts : Worker.Task(ExportSnapshot, Engine.File, Files.BuildError)
+export_counts : Worker.Task(ExportSnapshot, Files.File, Files.BuildError)
 export_counts = Worker.task({
 	name: "roc-native-windows.example/workers/export",
 	run!: |{ counts, order }| {
@@ -45,7 +47,7 @@ export_counts = Worker.task({
 			{ key: "counted", heading: "counted" },
 		]
 		rows = counts.map(|count| [count.expected.to_str(), count.counted.to_str()])
-		body = "${Ui.export_grid_csv(Ui.GridController.init({ columns: order }), columns, rows, { line_ending: CrLf })}\r\n"
+		body = "${FluentDataGrid.export_csv(FluentDataGrid.GridController.init({ columns: order }), columns, rows, { line_ending: CrLf })}\r\n"
 		csv.append!(body.to_utf8())?
 		csv.finish!()
 	},
@@ -80,7 +82,7 @@ Query : {
 	search : Str,
 	status_tags : List(Str),
 	expected_range : Ui.RangeValue,
-	sort_spec : Ui.MultiSort,
+	sort_spec : FluentDataGrid.MultiSort,
 }
 
 Job : { serial : U64, running : Bool, counts : List(Stock.Count) }
@@ -118,8 +120,8 @@ store = Engine.store(
 	{
 		counts: Engine.table(inventory),
 		picked: Engine.table(initial_picked),
-		grid: Engine.cell(Ui.GridController.init({ target: "stock-grid" })),
-		analytics_grid: Engine.cell(Ui.GridController.init({ target: "stock-analytics-grid" })),
+		grid: Engine.cell(FluentDataGrid.GridController.init({ target: "stock-grid" })),
+		analytics_grid: Engine.cell(FluentDataGrid.GridController.init({ target: "stock-analytics-grid" })),
 		analytics_mode: Engine.cell(Bool.False),
 		filters_open: Engine.cell(Bool.False),
 		reverse: Engine.cell(Bool.False),
@@ -169,7 +171,7 @@ name_rank = |name| {
 	b0 * 16_777_216 + b1 * 65_536 + b2 * 256 + b3
 }
 
-term_rank : Ui.SortTerm, Stock.Item -> U64
+term_rank : FluentDataGrid.SortTerm, Stock.Item -> U64
 term_rank = |{ column, direction }, item| {
 	raw = match column {
 		"expected" => item.expected.min(1_000_000)
@@ -198,7 +200,7 @@ ascii_lower = |value|
 rank : Query, U64 -> U64
 rank = |query, key| if (query.reverse) 4 - key else key
 
-paste_error : Ui.GridPasteError -> Str
+paste_error : FluentDataGrid.GridPasteError -> Str
 paste_error = |problem| match problem {
 	Unavailable => "The clipboard does not contain readable text."
 	Malformed => "Paste a rectangular set of tab-separated values."
@@ -603,7 +605,7 @@ view = || {
 }
 
 standard_stock_grid = |query, window, paste_context|
-	Ui.data_grid({
+	FluentDataGrid.signals_view({
 		id: "stock",
 		label: "Stock counts",
 		controller: cells.grid,
@@ -731,7 +733,7 @@ analytics_stock_grid = |query| {
 				"prim-box",
 				[Engine.test_id("analytics-stock-grid"), Engine.attr("layout-dir", "column"), Engine.attr("layout-w", "100%")],
 				[
-					Ui.data_grid({
+					FluentDataGrid.signals_view({
 						id: "analytics",
 						label: "Stock counts",
 						controller: cells.analytics_grid,
@@ -997,9 +999,9 @@ channel = |value| value.to_f32() / 255.F32
 expect {
 	cols = [{ key: "expected", heading: "expected" }, { key: "counted", heading: "counted" }]
 	rows = [["4", "4"], ["8", "8"], ["3", "3"], ["12", "12"]]
-	csv = "${Ui.export_grid_csv(Ui.GridController.init({}), cols, rows, { line_ending: CrLf })}\r\n"
-	moved = Ui.GridController.init({ columns: ["counted", "item", "expected"] })
-	csv.count_utf8_bytes() == 40 and Ui.export_grid_csv(moved, cols, [["4", "3"]], { line_ending: CrLf }) == "counted,expected\r\n3,4"
+	csv = "${FluentDataGrid.export_csv(FluentDataGrid.GridController.init({}), cols, rows, { line_ending: CrLf })}\r\n"
+	moved = FluentDataGrid.GridController.init({ columns: ["counted", "item", "expected"] })
+	csv.count_utf8_bytes() == 40 and FluentDataGrid.export_csv(moved, cols, [["4", "3"]], { line_ending: CrLf }) == "counted,expected\r\n3,4"
 }
 
 ## Equal expected and counted amounts match.
@@ -1012,4 +1014,4 @@ expect Stock.status_label({ ..Stock.new("Paper", 4), counted: 2 }) == "Short"
 expect Stock.status_label({ ..Stock.new("Paper", 4), counted: 7 }) == "Surplus"
 
 ## The inventory screen mounts with both worker tasks registered.
-expect Engine.mounts(main) > 0
+expect Program.mounts(main) > 0

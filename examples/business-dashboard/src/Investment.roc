@@ -2,10 +2,10 @@ import logic.Harbourline
 import Analytics
 import Desk
 import pf.Charts
-import pf.Engine exposing [Elem, Signal]
 import pf.Files
 import pf.Format
-import pf.Ui
+import pf.Signals as Engine exposing [Elem, Signal]
+import pf.SignalsUi as Ui
 import pf.Viz
 
 cells = Desk.cells
@@ -164,7 +164,7 @@ Investment := [].{
 													),
 												},
 											}),
-											|| Viz.view({
+											|| Viz.signals_view({
 												plan,
 												height: Fixed(308),
 												test_id: "exhibit",
@@ -190,7 +190,7 @@ Investment := [].{
 											{
 												label: "Visible figures",
 												label_visibility: AccessibleOnly,
-												columns: [{ key: "name", heading: "Item", width: Fixed(168) }, { key: "values", heading: "Values", width: Fill, numerals: Tabular }],
+												columns: [{ key: "name", heading: "Item", width: FitContent, min_width: 185, max_width: 240 }, { key: "values", heading: "Values", width: Fill, numerals: Tabular }],
 												visible_rows: 7,
 												selected: selected.map(|pick| if (pick == Cleared) NoSelection else Selected(Viz.key(pick))),
 												on_select: Engine.handle(

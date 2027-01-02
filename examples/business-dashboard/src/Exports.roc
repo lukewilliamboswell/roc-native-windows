@@ -1,9 +1,9 @@
 import logic.Ledger
 import pf.Canvas
-import pf.Engine exposing [Elem, Signal]
 import pf.Files
 import pf.Reports
-import pf.Ui
+import pf.Signals as Engine exposing [Elem, Signal]
+import pf.SignalsUi as Ui
 import pf.Viz
 import Review
 import PrintReview
@@ -61,7 +61,7 @@ Exports := [].{
 							on_press: Engine.handle_by(frozen, |item, _| [cells.capture.set(item)]),
 						},
 					),
-					Viz.view({
+					Viz.signals_view({
 						plan: frozen.map(
 							|s| match s {
 								Frozen(item) => item.chart()
@@ -296,7 +296,7 @@ Exports := [].{
 	}
 
 	chart : Str, Signal(Engine.StoreRoot(_), Viz.Plan) -> Elem(Engine.StoreRoot(_))
-	chart = |test_id, plan| Viz.view({
+	chart = |test_id, plan| Viz.signals_view({
 		plan,
 		test_id,
 		reference: test_id,
@@ -309,17 +309,18 @@ Exports := [].{
 
 	ledger : Signal(Engine.StoreRoot(_), Ledger.Review) -> Elem(Engine.StoreRoot(_))
 	ledger = |state| {
-		headings = ["Driver", "Plan", "Forecast", "Profit impact"].map(|label| Ui.flex(1, Ui.text_with(Engine.const(label), { style: BodyStrong })))
+		headings = ["Driver", "Plan", "Forecast", "Profit impact"].map(|label| Ui.text_with(Engine.const(label), { style: BodyStrong }))
+		cell = |text| Ui.vstack({ justify: Center }, [Ui.text_with(text, { numerals: Tabular })])
 		rows = [0, 1, 2, 3].map(
 			|i| {
 				row = state.map(|s| s.rows.get(i) ?? crash "ledger: missing built-in row")
 				Ui.grid(
 					{ columns: FixedColumns(4) },
 					[
-						Ui.flex(1, Ui.button(row.map(|r| r.label), { on_press: Engine.handle_by(row, |r, _| [cells.selection.set(Entity(r.key))]) })),
-						Ui.flex(1, Ui.text(row.map(|r| Ledger.money(r.plan)))),
-						Ui.flex(1, Ui.text(row.map(|r| Ledger.display(r.forecast)))),
-						Ui.flex(1, Ui.text(row.map(|r| Ledger.display(Ledger.impact(r))))),
+						Ui.button(row.map(|r| r.label), { on_press: Engine.handle_by(row, |r, _| [cells.selection.set(Entity(r.key))]) }),
+						cell(row.map(|r| Ledger.money(r.plan))),
+						cell(row.map(|r| Ledger.display(r.forecast))),
+						cell(row.map(|r| Ledger.display(Ledger.impact(r)))),
 					],
 				)
 			},

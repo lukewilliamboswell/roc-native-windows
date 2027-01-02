@@ -1,31 +1,34 @@
 app [grants, main] { pf: platform "../../../platform/main.roc" }
 
-import pf.Engine
 import pf.Grants
-import pf.Ui
+import pf.Tea
+import pf.TeaUi as Ui
 import pf.Video
 
+grants : Grants.Config
 grants = Grants.none
 
-main : Engine.Program(_)
-main = Engine.program_store({}, |_| store, |_| view())
+Model : { message : Str, active : Bool }
 
-store = Engine.store(Denied, { message: Engine.cell("Loading"), active: Engine.cell(Bool.True) }.Engine.Cells)
+Msg : [VideoStatus(Video.Status)]
 
-cells = store.cells()
-
-view = || Ui.window(
-	{},
-	Ui.vstack(
+main : Tea.Program(Model, Msg)
+main = Tea.program({
+	init: || ({ message: "Loading", active: Bool.True }, Tea.none()),
+	update: |_, VideoStatus(status)| ({ message: Str.inspect(status.state), active: Bool.False }, Tea.none()),
+	view: |model| Ui.window(
 		{},
-		[
-			Ui.text(cells.message.signal()),
-			Video.view({
-				description: Decorative,
-				source: Engine.const(AssetSource("missing")),
-				playback: cells.active.signal().map(|on| if (on) Playing else Paused),
-				on_status: Handle(Engine.handle(|status| [cells.message.set(Str.inspect(status.state)), cells.active.set(Bool.False)])),
-			}),
-		],
+		Ui.vstack(
+			{},
+			[
+				Ui.text(model.message),
+				Video.tea_view({
+					description: Decorative,
+					source: AssetSource("missing"),
+					playback: if (model.active) Playing else Paused,
+					on_status: Handle(|status| VideoStatus(status)),
+				}),
+			],
+		),
 	),
-)
+})

@@ -49,7 +49,7 @@ def prepare(app, samples):
 
 def run(app, target, profile):
     command = [
-        "roc", "../../cli/windows.roc", "--", "test", "--stage-native", "--skip-expects",
+        "roc", "../../cli/main.roc", "--", "test", "--stage-native", "--skip-expects",
         "--target", target, "--profile", profile,
     ]
     subprocess.run(command, cwd=app, check=True)

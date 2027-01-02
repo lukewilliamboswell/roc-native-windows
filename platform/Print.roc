@@ -1,6 +1,6 @@
-import engine.EngineHost
-import Engine
+import Effect
 import ServiceWire
+import Signals
 
 ## Print a view or a sequence of pages with the user's confirmation.
 ##
@@ -80,18 +80,18 @@ Print := [].{
 	]
 
 	## Name a mounted element for `Print.scene` or `SceneRef`. Include this
-	## attribute in `Engine.element`, using a unique, nonempty name. For
+	## attribute in `Signals.element`, using a unique, nonempty name. For
 	## `Canvas.view`, set its `reference` instead.
-	target : Str -> Engine.Attr(ctx)
-	target = |name| Engine.attr("print-ref", name)
+	target : Str -> Signals.Attr(ctx)
+	target = |name| Signals.attr("print-ref", name)
 
 	## Open the native Windows Print dialog and print the mounted element named by
 	## `target_ref`. Use the name from `Print.target` or a canvas `reference`.
 	## Printing captures the current view, so wait for any images to load. Requires
 	## `Grants.print`. Defaults to `Portrait`, `FitToPage`, `Standard` (300 DPI),
 	## 36 DIP margins, `LightPaper`, and `NativePreview`.
-	scene : ScenePrintProps -> Engine.Ask(PrintSummary, PrintError)
-	scene = |props| EngineHost.service_ask(
+	scene : ScenePrintProps -> Effect.Ask(PrintSummary, PrintError)
+	scene = |props| Effect.ask(
 		{
 			kind: scene_kind_for(props.dialog),
 			payload: encode_scene_request(props),
@@ -106,10 +106,10 @@ Print := [].{
 	## Requires `Grants.print`. Passing more than 256 pages returns
 	## `Err(TooManyPages({ limit: 256 }))` immediately without opening the dialog.
 	## Defaults to `NativePreview` for live multi-page preview.
-	pages : PagesPrintProps -> Engine.Ask(PrintSummary, PrintError)
+	pages : PagesPrintProps -> Effect.Ask(PrintSummary, PrintError)
 	pages = |props| {
 		too_many = props.pages.len() > 256
-		EngineHost.service_ask(
+		Effect.ask(
 			{
 				kind: pages_kind_for(props.dialog),
 				payload: if (too_many) [] else encode_pages_request(props),
@@ -152,7 +152,7 @@ print_ok_tag = 248
 print_err_tag : U16
 print_err_tag = 249
 
-one_shot_policy : EngineHost.ServicePolicy
+one_shot_policy : Effect.Policy
 one_shot_policy = { dispose: Cancel, supersede: Cancel, keep_current: Allow, delivery: OneShot, exclusive: 0 }
 
 encode_header : Str, Print.Orientation, Print.ScaleMode, Print.Quality, Print.Margins, Print.ThemeMode -> List(U8)
@@ -214,7 +214,7 @@ encode_pages_request = |props| {
 	)
 }
 
-read_print_outcome : EngineHost.ServiceOutcome -> Try(Print.PrintSummary, Print.PrintError)
+read_print_outcome : Effect.Outcome -> Try(Print.PrintSummary, Print.PrintError)
 read_print_outcome = |outcome| match outcome {
 	Answered({ tag, payload, handles: [] }) if tag == print_ok_tag and payload.len() == 8 => {
 		pages_printed = ServiceWire.get_u32(payload, 0) ?? crash "contract: malformed print summary"

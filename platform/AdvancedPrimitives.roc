@@ -1,9 +1,11 @@
 import engine.EngineHost
 import AdvancedTokens
-import Engine exposing [Attr, Elem, Handler, HandlerOf, Signal]
+import Effect
 import FluentLayout
 import Geometry
 import Primitive
+import Program
+import Signals exposing [Attr, Elem, Handler, HandlerOf, Signal]
 import SystemFacts
 
 ## Zero-waste DirectComposition scene primitives, canvas layers, and low-level
@@ -392,7 +394,7 @@ AdvancedPrimitives := [].{
 
 	## Leave no space in the layout when a branch has nothing to show.
 	empty : () -> Elem(ctx)
-	empty = || Engine.text("")
+	empty = || Signals.text("")
 
 	## Props for `Advanced.Primitives.box` (non-interactive layout/paint container).
 	BoxProps := {
@@ -799,8 +801,8 @@ AdvancedPrimitives := [].{
 	layer_spec : LayerProps(ctx) -> LayerSpec(ctx)
 	layer_spec = Primitive.layer_spec
 
-	## Lift a [LayerSpec] into a nested `Engine.state` or `Engine.derive` context.
-	lift_layer : LayerSpec(ctx) -> LayerSpec(Engine.In(ctx, s))
+	## Lift a [LayerSpec] into a nested `Signals.state` or `Signals.derive` context.
+	lift_layer : LayerSpec(ctx) -> LayerSpec(Signals.In(ctx, s))
 	lift_layer = Primitive.lift_layer
 
 	## Mount a [LayerSpec] as a `prim-layer` element.
@@ -818,13 +820,13 @@ AdvancedPrimitives := [].{
 		a11y : InteractiveA11y,
 		fit : CanvasFit ?? Contain,
 		y_axis : CanvasYAxis ?? YDown,
-		viewport : Signal(ctx, Viewport) ?? Engine.const(Primitive.Viewport.rest),
+		viewport : Signal(ctx, Viewport) ?? Signals.const(Primitive.Viewport.rest),
 		viewport_motion : ViewportMotion ?? Instant,
 		interaction : Interaction ?? Primitive.Interaction.{},
 		cache : CanvasCache ?? AutoCache,
-		brush_bounds : Signal(ctx, LayerClip) ?? Engine.const(NoClip),
-		brush_style : Signal(ctx, BrushStyle) ?? Engine.const(HostBrushStyle),
-		scale_bar : Signal(ctx, ScaleBarConfig) ?? Engine.const(NoScaleBar),
+		brush_bounds : Signal(ctx, LayerClip) ?? Signals.const(NoClip),
+		brush_style : Signal(ctx, BrushStyle) ?? Signals.const(HostBrushStyle),
+		scale_bar : Signal(ctx, ScaleBarConfig) ?? Signals.const(NoScaleBar),
 		reference : Str ?? "",
 		a11y_threshold : U32 ?? 500,
 		focus_ring : FocusRingColors ?? HostFocusRing,
@@ -855,10 +857,10 @@ AdvancedPrimitives := [].{
 			scale_bar: props.scale_bar,
 			reference: props.reference,
 			a11y_threshold: props.a11y_threshold,
-			focus_ring: Engine.const(props.focus_ring),
-			layout: Engine.const(props.layout),
-			paint: Engine.const(to_prim_paint(props.paint)),
-			a11y: Engine.const(resolve_interactive_a11y(props.a11y)),
+			focus_ring: Signals.const(props.focus_ring),
+			layout: Signals.const(props.layout),
+			paint: Signals.const(to_prim_paint(props.paint)),
+			a11y: Signals.const(resolve_interactive_a11y(props.a11y)),
 			input: to_prim_input(props.input),
 			on_mark: props.on_mark,
 			on_viewport: props.on_viewport,
@@ -908,7 +910,7 @@ AdvancedPrimitives := [].{
 	## Initial configuration for `VirtualViewport.init`.
 	VirtualViewportInit := { initial_count : U64 ?? 32 }
 
-	## Opaque virtual viewport state storing the active `Engine.Window` slice
+	## Opaque virtual viewport state storing the active `Signals.Window` slice
 	## and last observed viewport metrics.
 	VirtualViewport :: {
 		start : U64,
@@ -931,9 +933,9 @@ AdvancedPrimitives := [].{
 			},
 		)
 
-		## Active window to pass directly to `Engine.table_view_counted` or
-		## `Engine.ordered_view_counted`.
-		window : VirtualViewport -> Engine.Window
+		## Active window to pass directly to `Signals.table_view` or
+		## `Signals.ordered_view` (with `count: Counted("virtual-count")`).
+		window : VirtualViewport -> Signals.Window
 		window = |VirtualViewport.(state)| { start: state.start, count: state.count }
 
 		## Mounted window start index to pass as `virtual_window_start`.
@@ -976,92 +978,93 @@ AdvancedPrimitives := [].{
 		## Fixed row height in logical DIPs (`>= 1.0`).
 		row_height : Signal(ctx, F32),
 
-		## Current mounted window start (matches the `Engine.Window.start` passed
-		## to `Engine.table_view_counted`).
+		## Current mounted window start (matches the `Signals.Window.start` passed
+		## to `Signals.table_view`).
 		window_start : Signal(ctx, U64),
 
 		## Rows materialized above and below the visible band (default 6;
 		## hysteresis trigger margin = `overscan // 2`).
 		overscan : U32 ?? 6,
 
-		## Optional explicit count override when NOT using `table_view_counted`
-		## as a direct child. Default `FromCountedChild` lets `table_view_counted`
-		## write `virtual-count` directly onto this element.
+		## Optional explicit count override when NOT using a counted view
+		## (`count: Counted("virtual-count")`) as a direct child. Default
+		## `FromCountedChild` lets the counted view write `virtual-count`
+		## directly onto this element.
 		total_count : [FromCountedChild, ExplicitCount(Signal(ctx, U64))] ?? FromCountedChild,
 		layout : Layout ?? { grow: 1.0, min_h: Px(0.0), fill_w: Bool.True },
 		paint : Paint ?? {},
-		a11y : Signal(ctx, A11y) ?? Engine.const({}),
+		a11y : Signal(ctx, A11y) ?? Signals.const({}),
 		on_window : HandlerOf(ctx, Try(ViewportWindowEvent, ViewportWindowError)),
 		extra_attrs : List(Attr(ctx)) ?? [],
 		test_id : Str ?? "",
 	}
 
 	## Mount only the rows in the current window. With `FromCountedChild`,
-	## put `Engine.table_view_counted` directly inside this viewport and
-	## pass it `"virtual-count"`. Sticky headers and footers can be siblings.
+	## put `Signals.table_view` (with `count: Counted("virtual-count")`)
+	## directly inside this viewport. Sticky headers and footers can be siblings.
 	virtual_scroll : VirtualScrollProps(ctx), List(Elem(ctx)) -> Elem(ctx)
 	virtual_scroll = |props, children| {
 		var $attrs = Primitive.static_layout_attrs(props.layout)
 		$attrs = $attrs.concat(Primitive.static_paint_attrs(to_prim_paint(props.paint)))
 		if props.axis != Y {
-			$attrs = $attrs.append(Engine.attr("scroll-axis", Primitive.encode_scroll_axis(props.axis)))
+			$attrs = $attrs.append(Signals.attr("scroll-axis", Primitive.encode_scroll_axis(props.axis)))
 		}
 		if props.scrollbar != Overlay {
-			$attrs = $attrs.append(Engine.attr("scrollbar-mode", Primitive.encode_scrollbar_mode(props.scrollbar)))
+			$attrs = $attrs.append(Signals.attr("scrollbar-mode", Primitive.encode_scrollbar_mode(props.scrollbar)))
 		}
 		if !props.target.is_empty() {
-			$attrs = $attrs.append(Engine.attr("scroll-target", props.target))
+			$attrs = $attrs.append(Signals.attr("scroll-target", props.target))
 		}
-		$attrs = $attrs.append(Engine.attr_s("virtual-row-height", props.row_height.map(|h| h.to_str())))
-		$attrs = $attrs.append(Engine.attr_s("virtual-window-start", props.window_start.map(|s| s.to_str())))
+		$attrs = $attrs.append(Signals.attr_s("virtual-row-height", props.row_height.map(|h| h.to_str())))
+		$attrs = $attrs.append(Signals.attr_s("virtual-window-start", props.window_start.map(|s| s.to_str())))
 		if props.overscan != 6 {
-			$attrs = $attrs.append(Engine.attr("virtual-overscan", props.overscan.min(64).to_str()))
+			$attrs = $attrs.append(Signals.attr("virtual-overscan", props.overscan.min(64).to_str()))
 		}
 		match props.total_count {
 			FromCountedChild => {}
 			ExplicitCount(sig) => {
-				$attrs = $attrs.append(Engine.attr_s("virtual-count", sig.map(|c| c.to_str())))
+				$attrs = $attrs.append(Signals.attr_s("virtual-count", sig.map(|c| c.to_str())))
 			}
 		}
-		$attrs = $attrs.append(Engine.on("viewport-window", props.on_window.from_payload_by(Engine.const({}), |_, p| Primitive.decode_viewport_window(p))))
+		$attrs = $attrs.append(Signals.on("viewport-window", props.on_window.from_payload_by(Signals.const({}), |_, p| Primitive.decode_viewport_window(p))))
 		$attrs = $attrs.concat(Primitive.a11y_attrs(props.a11y))
 		$attrs = $attrs.concat(box_extra_attrs(props.paint.state_inherit, props.test_id))
 		$attrs = $attrs.concat(props.extra_attrs)
-		Engine.element("prim-scroll", $attrs, children)
+		Signals.element("prim-scroll", $attrs, children)
 	}
 
 	## Name the viewport and a zero-based row. Alignment defaults to `Nearest` and motion to `Instant`.
 	ScrollToIndexProps : Primitive.ScrollToIndexProps
 
 	## Bring a row into view in the virtual scroller named by `target`.
-	scroll_to_index : ScrollToIndexProps -> Engine.Command
+	scroll_to_index : ScrollToIndexProps -> Effect.Command
 	scroll_to_index = Primitive.scroll_to_index_command
 
 	## Set `x` or `y` to an offset in DIPs. Omitted axes keep their current position.
 	ScrollToOffsetProps : Primitive.ScrollToOffsetProps
 
 	## Move the named viewport to an absolute scroll position.
-	scroll_to_offset : ScrollToOffsetProps -> Engine.Command
+	scroll_to_offset : ScrollToOffsetProps -> Effect.Command
 	scroll_to_offset = Primitive.scroll_to_offset_command
 
 	## Supply signed distances in DIPs. Each axis defaults to zero.
 	ScrollByDeltaProps : Primitive.ScrollByDeltaProps
 
 	## Move the named viewport relative to its current scroll position.
-	scroll_by_delta : ScrollByDeltaProps -> Engine.Command
+	scroll_by_delta : ScrollByDeltaProps -> Effect.Command
 	scroll_by_delta = Primitive.scroll_by_delta_command
 
 	## Set column and row sizes, gaps and sticky edges. Only `columns` is required.
 	GridContainerProps(ctx) := {
 		columns : Signal(ctx, List(GridTrack)),
-		rows : Signal(ctx, List(GridTrack)) ?? Engine.const([]),
+		rows : Signal(ctx, List(GridTrack)) ?? Signals.const([]),
 		column_gap : F32 ?? 0.0,
 		row_gap : F32 ?? 0.0,
 		sticky : StickyEdge ?? NotSticky,
-		sticky_inset : Signal(ctx, Insets) ?? Engine.const({}),
+		sticky_inset : Signal(ctx, Insets) ?? Signals.const({}),
 		fill_token : Str ?? "",
 		border_token : Str ?? "",
-		a11y : Signal(ctx, A11y) ?? Engine.const({}),
+		a11y : Signal(ctx, A11y) ?? Signals.const({}),
 		extra_attrs : List(Attr(ctx)) ?? [],
 		test_id : Str ?? "",
 	}
@@ -1070,32 +1073,32 @@ AdvancedPrimitives := [].{
 	grid_container : GridContainerProps(ctx), List(Elem(ctx)) -> Elem(ctx)
 	grid_container = |props, children| {
 		var $attrs = [
-			Engine.attr_presence("layout-grid-tracks", props.columns.map(Primitive.encode_grid_tracks_presence)),
-			Engine.attr_presence("layout-grid-row-tracks", props.rows.map(Primitive.encode_grid_tracks_presence)),
+			Signals.attr_presence("layout-grid-tracks", props.columns.map(Primitive.encode_grid_tracks_presence)),
+			Signals.attr_presence("layout-grid-row-tracks", props.rows.map(Primitive.encode_grid_tracks_presence)),
 		]
 		if props.column_gap > 0.0 {
-			$attrs = $attrs.append(Engine.attr("layout-col-gap", props.column_gap.to_str()))
+			$attrs = $attrs.append(Signals.attr("layout-col-gap", props.column_gap.to_str()))
 		}
 		if props.row_gap > 0.0 {
-			$attrs = $attrs.append(Engine.attr("layout-row-gap", props.row_gap.to_str()))
+			$attrs = $attrs.append(Signals.attr("layout-row-gap", props.row_gap.to_str()))
 		}
 		match Primitive.encode_sticky_edge(props.sticky) {
 			Absent => {}
 			Present(edge) => {
-				$attrs = $attrs.append(Engine.attr("layout-sticky", edge))
-				$attrs = $attrs.append(Engine.attr_presence("layout-inset", props.sticky_inset.map(optional_insets)))
+				$attrs = $attrs.append(Signals.attr("layout-sticky", edge))
+				$attrs = $attrs.append(Signals.attr_presence("layout-inset", props.sticky_inset.map(optional_insets)))
 			}
 		}
 		if !props.fill_token.is_empty() {
-			$attrs = $attrs.append(Engine.attr("fill", props.fill_token))
+			$attrs = $attrs.append(Signals.attr("fill", props.fill_token))
 		}
 		if !props.border_token.is_empty() {
-			$attrs = $attrs.append(Engine.attr("border-color", props.border_token))
+			$attrs = $attrs.append(Signals.attr("border-color", props.border_token))
 		}
 		$attrs = $attrs.concat(Primitive.a11y_attrs(props.a11y))
 		$attrs = append_test_id($attrs, props.test_id)
 		$attrs = $attrs.concat(props.extra_attrs)
-		Engine.element("prim-box", $attrs, children)
+		Signals.element("prim-box", $attrs, children)
 	}
 
 	## Placement and sticky pinning for a child inside a `grid_container`.
@@ -1104,10 +1107,10 @@ AdvancedPrimitives := [].{
 		col_span : U16 ?? 1,
 		row_start : GridLine ?? AutoPlace,
 		row_span : U16 ?? 1,
-		sticky : Signal(ctx, StickyEdge) ?? Engine.const(NotSticky),
-		sticky_inset : Signal(ctx, Insets) ?? Engine.const({}),
+		sticky : Signal(ctx, StickyEdge) ?? Signals.const(NotSticky),
+		sticky_inset : Signal(ctx, Insets) ?? Signals.const({}),
 		fill_token : Str ?? "",
-		a11y : Signal(ctx, A11y) ?? Engine.const({}),
+		a11y : Signal(ctx, A11y) ?? Signals.const({}),
 		extra_attrs : List(Attr(ctx)) ?? [],
 		test_id : Str ?? "",
 	}
@@ -1120,33 +1123,33 @@ AdvancedPrimitives := [].{
 			AutoPlace => {}
 			Line(n) => {
 				if n >= 1 {
-					$attrs = $attrs.append(Engine.attr("layout-grid-col-start", n.to_str()))
+					$attrs = $attrs.append(Signals.attr("layout-grid-col-start", n.to_str()))
 				}
 			}
 		}
 		if props.col_span > 1 {
-			$attrs = $attrs.append(Engine.attr("layout-grid-col-span", props.col_span.to_str()))
+			$attrs = $attrs.append(Signals.attr("layout-grid-col-span", props.col_span.to_str()))
 		}
 		match props.row_start {
 			AutoPlace => {}
 			Line(n) => {
 				if n >= 1 {
-					$attrs = $attrs.append(Engine.attr("layout-grid-row-start", n.to_str()))
+					$attrs = $attrs.append(Signals.attr("layout-grid-row-start", n.to_str()))
 				}
 			}
 		}
 		if props.row_span > 1 {
-			$attrs = $attrs.append(Engine.attr("layout-grid-row-span", props.row_span.to_str()))
+			$attrs = $attrs.append(Signals.attr("layout-grid-row-span", props.row_span.to_str()))
 		}
-		$attrs = $attrs.append(Engine.attr_presence("layout-sticky", props.sticky.map(Primitive.encode_sticky_edge)))
-		$attrs = $attrs.append(Engine.attr_presence("layout-inset", props.sticky_inset.map(optional_insets)))
+		$attrs = $attrs.append(Signals.attr_presence("layout-sticky", props.sticky.map(Primitive.encode_sticky_edge)))
+		$attrs = $attrs.append(Signals.attr_presence("layout-inset", props.sticky_inset.map(optional_insets)))
 		if !props.fill_token.is_empty() {
-			$attrs = $attrs.append(Engine.attr("fill", props.fill_token))
+			$attrs = $attrs.append(Signals.attr("fill", props.fill_token))
 		}
 		$attrs = $attrs.concat(Primitive.a11y_attrs(props.a11y))
 		$attrs = append_test_id($attrs, props.test_id)
 		$attrs = $attrs.concat(props.extra_attrs)
-		Engine.element("prim-box", $attrs, children)
+		Signals.element("prim-box", $attrs, children)
 	}
 
 	## Props for `Advanced.Primitives.sticky_box` (a sticky-pinned `prim-box`).
@@ -1213,7 +1216,7 @@ AdvancedPrimitives := [].{
 		threshold_dip : F32 ?? 4.0,
 		axis : DragAxis ?? BothAxes,
 		ghost : DragGhost ?? CloneNode,
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
 		on_drag_start : [Ignore, Handle(HandlerOf(ctx, Try(DragStartEvent, DragDropError)))] ?? Ignore,
 		on_drag_end : [Ignore, Handle(HandlerOf(ctx, Try(DragEndEvent, DragDropError)))] ?? Ignore,
 	}
@@ -1224,7 +1227,7 @@ AdvancedPrimitives := [].{
 		accepts : List(Str),
 		modes : DropModes ?? BeforeAfter,
 		axis : DropAxis ?? AutoAxis,
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
 		on_drag_over : [Ignore, Handle(HandlerOf(ctx, Try(DragOverEvent, DragDropError)))] ?? Ignore,
 		on_drop : HandlerOf(ctx, Try(DropEvent, DragDropError)),
 	}
@@ -1233,33 +1236,33 @@ AdvancedPrimitives := [].{
 	drag_source_attrs : DragSourceProps(ctx) -> List(Attr(ctx))
 	drag_source_attrs = |props| {
 		var $attrs = [
-			Engine.attr_presence(
+			Signals.attr_presence(
 				"drag-source",
-				{ key: props.key, enabled: props.enabled }.Engine.Signal.map(|{ key, enabled }| if (enabled and !key.is_empty()) Present(key) else Absent),
+				{ key: props.key, enabled: props.enabled }.Signals.Signal.map(|{ key, enabled }| if (enabled and !key.is_empty()) Present(key) else Absent),
 			),
 		]
 		if !props.channel.is_empty() and props.channel != "default" {
-			$attrs = $attrs.append(Engine.attr("drag-channel", props.channel))
+			$attrs = $attrs.append(Signals.attr("drag-channel", props.channel))
 		}
 		if props.threshold_dip != 4.0 {
-			$attrs = $attrs.append(Engine.attr("drag-threshold", props.threshold_dip.max(0.0).to_str()))
+			$attrs = $attrs.append(Signals.attr("drag-threshold", props.threshold_dip.max(0.0).to_str()))
 		}
 		if props.axis != BothAxes {
-			$attrs = $attrs.append(Engine.attr("drag-axis", Primitive.encode_drag_axis(props.axis)))
+			$attrs = $attrs.append(Signals.attr("drag-axis", Primitive.encode_drag_axis(props.axis)))
 		}
 		if props.ghost != CloneNode {
-			$attrs = $attrs.append(Engine.attr("drag-ghost", Primitive.encode_drag_ghost(props.ghost)))
+			$attrs = $attrs.append(Signals.attr("drag-ghost", Primitive.encode_drag_ghost(props.ghost)))
 		}
 		match props.on_drag_start {
 			Ignore => {}
 			Handle(handler) => {
-				$attrs = $attrs.append(Engine.on("drag-start", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_drag_start(p))))
+				$attrs = $attrs.append(Signals.on("drag-start", handler.from_payload_by(Signals.const({}), |_, p| Primitive.decode_drag_start(p))))
 			}
 		}
 		match props.on_drag_end {
 			Ignore => {}
 			Handle(handler) => {
-				$attrs = $attrs.append(Engine.on("drag-end", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_drag_end(p))))
+				$attrs = $attrs.append(Signals.on("drag-end", handler.from_payload_by(Signals.const({}), |_, p| Primitive.decode_drag_end(p))))
 			}
 		}
 		$attrs
@@ -1269,35 +1272,35 @@ AdvancedPrimitives := [].{
 	drop_zone_attrs : DropZoneProps(ctx) -> List(Attr(ctx))
 	drop_zone_attrs = |props| {
 		var $attrs = [
-			Engine.attr_presence(
+			Signals.attr_presence(
 				"drop-zone",
-				{ key: props.key, enabled: props.enabled }.Engine.Signal.map(|{ key, enabled }| if (enabled and !key.is_empty()) Present(key) else Absent),
+				{ key: props.key, enabled: props.enabled }.Signals.Signal.map(|{ key, enabled }| if (enabled and !key.is_empty()) Present(key) else Absent),
 			),
-			Engine.attr("drop-accepts", Str.join_with(props.accepts, ",")),
+			Signals.attr("drop-accepts", Str.join_with(props.accepts, ",")),
 		]
 		if props.modes != BeforeAfter {
-			$attrs = $attrs.append(Engine.attr("drop-modes", Primitive.encode_drop_modes(props.modes)))
+			$attrs = $attrs.append(Signals.attr("drop-modes", Primitive.encode_drop_modes(props.modes)))
 		}
 		if props.axis != AutoAxis {
-			$attrs = $attrs.append(Engine.attr("drop-axis", Primitive.encode_drop_axis(props.axis)))
+			$attrs = $attrs.append(Signals.attr("drop-axis", Primitive.encode_drop_axis(props.axis)))
 		}
 		match props.on_drag_over {
 			Ignore => {}
 			Handle(handler) => {
-				$attrs = $attrs.append(Engine.on("drag-over", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_drag_over(p))))
+				$attrs = $attrs.append(Signals.on("drag-over", handler.from_payload_by(Signals.const({}), |_, p| Primitive.decode_drag_over(p))))
 			}
 		}
-		$attrs = $attrs.append(Engine.on("drop", props.on_drop.from_payload_by(Engine.const({}), |_, p| Primitive.decode_drop(p))))
+		$attrs = $attrs.append(Signals.on("drop", props.on_drop.from_payload_by(Signals.const({}), |_, p| Primitive.decode_drop(p))))
 		$attrs
 	}
 
 	## Wrap `children` in a draggable `prim-box`.
 	draggable : DragSourceProps(ctx), List(Elem(ctx)) -> Elem(ctx)
-	draggable = |props, children| Engine.element("prim-box", AdvancedPrimitives.drag_source_attrs(props), children)
+	draggable = |props, children| Signals.element("prim-box", AdvancedPrimitives.drag_source_attrs(props), children)
 
 	## Wrap `children` in a `drop-zone` `prim-box`.
 	drop_zone : DropZoneProps(ctx), List(Elem(ctx)) -> Elem(ctx)
-	drop_zone = |props, children| Engine.element("prim-box", AdvancedPrimitives.drop_zone_attrs(props), children)
+	drop_zone = |props, children| Signals.element("prim-box", AdvancedPrimitives.drop_zone_attrs(props), children)
 }
 
 # --- Private Wire Encoders & Conversion Helpers ---
@@ -1782,8 +1785,8 @@ resolve_interactive_a11y = |a11y| match a11y {
 to_prim_input : AdvancedPrimitives.Input(ctx) -> Primitive.Input(ctx)
 to_prim_input = |input| {
 	focusable = match input.focusable {
-		NotFocusable => Engine.const(Bool.False)
-		Focusable => Engine.const(Bool.True)
+		NotFocusable => Signals.const(Bool.False)
+		Focusable => Signals.const(Bool.True)
 		FocusableS(sig) => sig
 	}
 	Primitive.Input.{
@@ -1807,12 +1810,12 @@ to_prim_input = |input| {
 append_state_inherit : List(Attr(ctx)), AdvancedPrimitives.StateInherit -> List(Attr(ctx))
 append_state_inherit = |attrs, inherit| match inherit {
 	Auto => attrs
-	InheritParent => attrs.append(Engine.attr("state-inherit", "parent"))
-	OwnState => attrs.append(Engine.attr("state-inherit", "none"))
+	InheritParent => attrs.append(Signals.attr("state-inherit", "parent"))
+	OwnState => attrs.append(Signals.attr("state-inherit", "none"))
 }
 
 append_test_id : List(Attr(ctx)), Str -> List(Attr(ctx))
-append_test_id = |attrs, id| if (id.is_empty()) attrs else attrs.append(Engine.test_id(id))
+append_test_id = |attrs, id| if (id.is_empty()) attrs else attrs.append(Signals.test_id(id))
 
 box_extra_attrs : AdvancedPrimitives.StateInherit, Str -> List(Attr(ctx))
 box_extra_attrs = |inherit, test_id| append_test_id(append_state_inherit([], inherit), test_id)
@@ -1823,7 +1826,7 @@ text_extra_attrs = |s, test_id| {
 	match s.font_asset {
 		SystemFont => {}
 		PackagedFont(asset) => if !asset.is_empty() {
-			$out = $out.append(Engine.attr("font-asset", asset))
+			$out = $out.append(Signals.attr("font-asset", asset))
 		}
 	}
 	# `Primitive.static_text` omits `font-family`/`font-size`/`font-weight`
@@ -1831,19 +1834,19 @@ text_extra_attrs = |s, test_id| {
 	# non-Body typography preset back to those values.
 	match s.font_family {
 		FontFamily(name) if name == default_prim_font_family => {
-			$out = $out.append(Engine.attr("font-family", name))
+			$out = $out.append(Signals.attr("font-family", name))
 		}
 		_ => {}
 	}
 	match s.font_size {
 		FontSize(sz) if sz == 14.0 => {
-			$out = $out.append(Engine.attr("font-size", "14"))
+			$out = $out.append(Signals.attr("font-size", "14"))
 		}
 		_ => {}
 	}
 	match s.font_weight {
 		FontWeight(w) if w == 400 => {
-			$out = $out.append(Engine.attr("font-weight", "400"))
+			$out = $out.append(Signals.attr("font-weight", "400"))
 		}
 		_ => {}
 	}
@@ -1855,8 +1858,8 @@ image_extra_attrs : AdvancedPrimitives.ImageSource(ctx), AdvancedPrimitives.Stat
 image_extra_attrs = |source, inherit, test_id| {
 	var $out = match source {
 		Unbound => []
-		Asset(path) => if (path.is_empty()) [] else [Engine.attr("asset", path)]
-		AssetS(sig) => [Engine.attr_s("asset", sig)]
+		Asset(path) => if (path.is_empty()) [] else [Signals.attr("asset", path)]
+		AssetS(sig) => [Signals.attr_s("asset", sig)]
 	}
 	$out = append_state_inherit($out, inherit)
 	append_test_id($out, test_id)
@@ -1867,17 +1870,17 @@ text_edit_extra_attrs = |s, test_id| {
 	var $out = []
 	match s.font_family {
 		FontFamily(name) if name == default_prim_font_family => {
-			$out = $out.append(Engine.attr("font-family", name))
+			$out = $out.append(Signals.attr("font-family", name))
 		}
 		_ => {}
 	}
 	append_test_id($out, test_id)
 }
 
-append_solid_attr : List(Attr(ctx)), Engine.AttrName, AdvancedPrimitives.SolidBrush -> List(Attr(ctx))
+append_solid_attr : List(Attr(ctx)), Signals.AttrName, AdvancedPrimitives.SolidBrush -> List(Attr(ctx))
 append_solid_attr = |attrs, name, brush| {
 	encoded = encode_solid_brush(brush)
-	if (encoded.is_empty()) attrs else attrs.append(Engine.attr(name, encoded))
+	if (encoded.is_empty()) attrs else attrs.append(Signals.attr(name, encoded))
 }
 
 canvas_extra_attrs : AdvancedPrimitives.Paint, Str -> List(Attr(ctx))
@@ -1903,7 +1906,7 @@ optional_insets = |ins|
 
 # --- Tests ---
 
-mount_wire_bytes : (() -> Elem(Engine.Root)) -> List(U8)
+mount_wire_bytes : (() -> Elem(Signals.Root)) -> List(U8)
 mount_wire_bytes = |view| {
 	(_, commands, _) = (EngineHost.driver(EngineHost.program_raw({ max_inflight: 0 }, |_| view())).init)([])
 	commands
@@ -2223,7 +2226,7 @@ expect {
 ## Default AdvancedPrimitives.box emits a bare zero-hole prim-box, while tokenized Paint, StatePaint, and Transitions encode cleanly.
 expect {
 	default_box = mount_wire_bytes(|| AdvancedPrimitives.box({}, []))
-	bare_box = mount_wire_bytes(|| Engine.element("prim-box", [], []))
+	bare_box = mount_wire_bytes(|| Signals.element("prim-box", [], []))
 
 	styled_box = mount_wire_bytes(
 		|| AdvancedPrimitives.box(
@@ -2250,24 +2253,24 @@ expect {
 		),
 	)
 	expected_styled = mount_wire_bytes(
-		|| Engine.element(
+		|| Signals.element(
 			"prim-box",
 			[
-				Engine.attr("layout-dir", "row"),
-				Engine.attr("layout-gap", "8"),
-				Engine.attr("layout-pad", "6,12,6,12"),
-				Engine.attr("fill", "@card.default"),
-				Engine.attr("border-color", "@stroke.card.default"),
-				Engine.attr("border-width", "1"),
-				Engine.attr("radius", "6"),
-				Engine.attr("clip", "true"),
-				Engine.attr("transition", "fill:83:ease-out"),
-				Engine.attr("hover-fill", "@control.secondary"),
-				Engine.attr("pressed-fill", "@control.tertiary"),
-				Engine.attr("disabled-fill", "@control.disabled"),
-				Engine.attr("focus-border-color", "@stroke.focus.outer"),
-				Engine.attr("state-inherit", "parent"),
-				Engine.test_id("card-1"),
+				Signals.attr("layout-dir", "row"),
+				Signals.attr("layout-gap", "8"),
+				Signals.attr("layout-pad", "6,12,6,12"),
+				Signals.attr("fill", "@card.default"),
+				Signals.attr("border-color", "@stroke.card.default"),
+				Signals.attr("border-width", "1"),
+				Signals.attr("radius", "6"),
+				Signals.attr("clip", "true"),
+				Signals.attr("transition", "fill:83:ease-out"),
+				Signals.attr("hover-fill", "@control.secondary"),
+				Signals.attr("pressed-fill", "@control.tertiary"),
+				Signals.attr("disabled-fill", "@control.disabled"),
+				Signals.attr("focus-border-color", "@stroke.focus.outer"),
+				Signals.attr("state-inherit", "parent"),
+				Signals.test_id("card-1"),
 			],
 			[],
 		),
@@ -2287,11 +2290,11 @@ expect {
 	})
 	grad_box = mount_wire_bytes(|| AdvancedPrimitives.box({ paint: { fill: Gradient(grad) } }, []))
 	expected_grad = mount_wire_bytes(
-		|| Engine.element("prim-box", [Engine.attr("fill", "linear(90,#0078D4FF@0,#0078D400@1)")], []),
+		|| Signals.element("prim-box", [Signals.attr("fill", "linear(90,#0078D4FF@0,#0078D400@1)")], []),
 	)
 	color_box = mount_wire_bytes(|| AdvancedPrimitives.box({ paint: { fill: Color(AdvancedTokens.rgb(0x10, 0x20, 0x30)) } }, []))
 	expected_color = mount_wire_bytes(
-		|| Engine.element("prim-box", [Engine.attr("fill", "#102030FF")], []),
+		|| Signals.element("prim-box", [Signals.attr("fill", "#102030FF")], []),
 	)
 	grad_box == expected_grad and color_box == expected_color
 }
@@ -2300,7 +2303,7 @@ expect {
 expect {
 	deco_box = mount_wire_bytes(|| AdvancedPrimitives.interactive_box({ a11y: Decorative }, []))
 	expected_deco = mount_wire_bytes(
-		|| Engine.element("prim-box", [Engine.attr("a11y-hidden", "true")], []),
+		|| Signals.element("prim-box", [Signals.attr("a11y-hidden", "true")], []),
 	)
 
 	described_box = mount_wire_bytes(
@@ -2313,12 +2316,12 @@ expect {
 		),
 	)
 	expected_described = mount_wire_bytes(
-		|| Engine.element(
+		|| Signals.element(
 			"prim-box",
 			[
-				Engine.attr("a11y-role", "button"),
-				Engine.attr("a11y-name", "Zoom in"),
-				Engine.attr("focusable", "true"),
+				Signals.attr("a11y-role", "button"),
+				Signals.attr("a11y-name", "Zoom in"),
+				Signals.attr("focusable", "true"),
 			],
 			[],
 		),
@@ -2331,10 +2334,10 @@ expect {
 expect {
 	default_txt = mount_wire_bytes(|| AdvancedPrimitives.text_literal("Hello", {}))
 	expected_default = mount_wire_bytes(
-		|| Engine.element(
+		|| Signals.element(
 			"prim-text",
-			[Engine.attr("text-style", "body"), Engine.attr("text-tone", "primary")],
-			[Engine.text("Hello")],
+			[Signals.attr("text-style", "body"), Signals.attr("text-tone", "primary")],
+			[Signals.text("Hello")],
 		),
 	)
 
@@ -2357,20 +2360,20 @@ expect {
 		),
 	)
 	expected_custom = mount_wire_bytes(
-		|| Engine.element(
+		|| Signals.element(
 			"prim-text",
 			[
-				Engine.attr("text-style", "title"),
-				Engine.attr("color", "@text.accent"),
-				Engine.attr("text-italic", "true"),
-				Engine.attr("text-tabular", "true"),
-				Engine.attr("hover-color", "@text.accent.secondary"),
-				Engine.attr("font-asset", "asset-ref:mono.ttf"),
-				Engine.attr("font-size", "14"),
-				Engine.attr("font-weight", "400"),
-				Engine.attr("state-inherit", "parent"),
+				Signals.attr("text-style", "title"),
+				Signals.attr("color", "@text.accent"),
+				Signals.attr("text-italic", "true"),
+				Signals.attr("text-tabular", "true"),
+				Signals.attr("hover-color", "@text.accent.secondary"),
+				Signals.attr("font-asset", "asset-ref:mono.ttf"),
+				Signals.attr("font-size", "14"),
+				Signals.attr("font-weight", "400"),
+				Signals.attr("state-inherit", "parent"),
 			],
-			[Engine.text("42.00")],
+			[Signals.text("42.00")],
 		),
 	)
 
@@ -2380,7 +2383,7 @@ expect {
 ## AdvancedPrimitives.shape, AdvancedPrimitives.image, AdvancedPrimitives.scroll, and AdvancedPrimitives.text_edit encode typed tokens, states, loop transitions, and required a11y cleanly.
 expect {
 	default_scroll = mount_wire_bytes(|| AdvancedPrimitives.scroll({}, []))
-	bare_scroll = mount_wire_bytes(|| Engine.element("prim-scroll", [], []))
+	bare_scroll = mount_wire_bytes(|| Signals.element("prim-scroll", [], []))
 
 	spinning_shape = mount_wire_bytes(
 		|| AdvancedPrimitives.shape({
@@ -2398,19 +2401,19 @@ expect {
 		}),
 	)
 	expected_shape = mount_wire_bytes(
-		|| Engine.element(
+		|| Signals.element(
 			"prim-shape",
 			[
-				Engine.attr("layout-w", "20"),
-				Engine.attr("layout-h", "20"),
-				Engine.attr("shape-path", "M2 10 A8 8 0 1 1 18 10"),
-				Engine.attr("stroke-color", "@accent.default"),
-				Engine.attr("stroke-width", "2"),
-				Engine.attr("transition", "transform:900:linear:loop"),
-				Engine.attr("hover-fill", "@subtle.secondary"),
-				Engine.attr("a11y-hidden", "true"),
-				Engine.attr("state-inherit", "none"),
-				Engine.test_id("spinner"),
+				Signals.attr("layout-w", "20"),
+				Signals.attr("layout-h", "20"),
+				Signals.attr("shape-path", "M2 10 A8 8 0 1 1 18 10"),
+				Signals.attr("stroke-color", "@accent.default"),
+				Signals.attr("stroke-width", "2"),
+				Signals.attr("transition", "transform:900:linear:loop"),
+				Signals.attr("hover-fill", "@subtle.secondary"),
+				Signals.attr("a11y-hidden", "true"),
+				Signals.attr("state-inherit", "none"),
+				Signals.test_id("spinner"),
 			],
 			[],
 		),
@@ -2425,22 +2428,22 @@ expect {
 		}),
 	)
 	expected_img = mount_wire_bytes(
-		|| Engine.element(
+		|| Signals.element(
 			"prim-image",
 			[
-				Engine.attr("image-fit", "cover"),
-				Engine.attr("layout-w", "120"),
-				Engine.attr("layout-h", "80"),
-				Engine.attr("a11y-role", "image"),
-				Engine.attr("a11y-name", "Diagram preview"),
-				Engine.attr("asset", "asset-ref:diagram.png"),
+				Signals.attr("image-fit", "cover"),
+				Signals.attr("layout-w", "120"),
+				Signals.attr("layout-h", "80"),
+				Signals.attr("a11y-role", "image"),
+				Signals.attr("a11y-name", "Diagram preview"),
+				Signals.attr("asset", "asset-ref:diagram.png"),
 			],
 			[],
 		),
 	)
 
 	edit_bytes = mount_wire_bytes(
-		|| Engine.state(
+		|| Signals.state(
 			"hello",
 			|local| AdvancedPrimitives.text_edit({
 				value: local.signal(),
@@ -2454,24 +2457,24 @@ expect {
 		),
 	)
 	expected_edit = mount_wire_bytes(
-		|| Engine.state(
+		|| Signals.state(
 			"hello",
-			|local| Engine.element(
+			|local| Signals.element(
 				"prim-text-edit",
 				[
-					Engine.attr("edit-read-only", "true"),
-					Engine.attr_s("value", local.signal()),
-					Engine.attr("placeholder", "Write a note"),
-					Engine.attr("multiline", "true"),
-					Engine.attr("enabled", "false"),
-					Engine.attr("color", "@text.primary"),
-					Engine.attr("placeholder-color", "@field.placeholder"),
-					Engine.attr("selection-color", "@field.selection"),
-					Engine.attr("caret-color", "@field.caret"),
-					Engine.on("input", local.set_value(|_, next| next)),
-					Engine.attr("a11y-role", "text-input"),
-					Engine.attr("a11y-name", "Notes"),
-					Engine.attr("a11y-read-only", "true"),
+					Signals.attr("edit-read-only", "true"),
+					Signals.attr_s("value", local.signal()),
+					Signals.attr("placeholder", "Write a note"),
+					Signals.attr("multiline", "true"),
+					Signals.attr("enabled", "false"),
+					Signals.attr("color", "@text.primary"),
+					Signals.attr("placeholder-color", "@field.placeholder"),
+					Signals.attr("selection-color", "@field.selection"),
+					Signals.attr("caret-color", "@field.caret"),
+					Signals.on("input", local.set_value(|_, next| next)),
+					Signals.attr("a11y-role", "text-input"),
+					Signals.attr("a11y-name", "Notes"),
+					Signals.attr("a11y-read-only", "true"),
 				],
 				[],
 			),
@@ -2487,7 +2490,7 @@ expect {
 ## `AdvancedPrimitives.text_edit` forwards `text_align`, `numerals`, `max_length`, `selection_range`, and `wheel_policy`, and re-exports selection/wheel decoders.
 expect {
 	numeric_edit = mount_wire_bytes(
-		|| Engine.state(
+		|| Signals.state(
 			"42.00",
 			|local| AdvancedPrimitives.text_edit({
 				value: local.signal(),
@@ -2501,24 +2504,24 @@ expect {
 		),
 	)
 	expected_numeric = mount_wire_bytes(
-		|| Engine.state(
+		|| Signals.state(
 			"42.00",
-			|local| Engine.element(
+			|local| Signals.element(
 				"prim-text-edit",
 				[
-					Engine.attr_s("value", local.signal()),
-					Engine.attr("max-length", "16"),
-					Engine.attr("selection-range", "0,5"),
-					Engine.attr("wheel-policy", "capture-when-focused"),
-					Engine.attr("text-align", "end"),
-					Engine.attr("text-tabular", "true"),
-					Engine.attr("color", "@text.primary"),
-					Engine.attr("placeholder-color", "@field.placeholder"),
-					Engine.attr("selection-color", "@field.selection"),
-					Engine.attr("caret-color", "@field.caret"),
-					Engine.on("input", local.set_value(|_, next| next)),
-					Engine.attr("a11y-role", "spin-button"),
-					Engine.attr("a11y-name", "Amount"),
+					Signals.attr_s("value", local.signal()),
+					Signals.attr("max-length", "16"),
+					Signals.attr("selection-range", "0,5"),
+					Signals.attr("wheel-policy", "capture-when-focused"),
+					Signals.attr("text-align", "end"),
+					Signals.attr("text-tabular", "true"),
+					Signals.attr("color", "@text.primary"),
+					Signals.attr("placeholder-color", "@field.placeholder"),
+					Signals.attr("selection-color", "@field.selection"),
+					Signals.attr("caret-color", "@field.caret"),
+					Signals.on("input", local.set_value(|_, next| next)),
+					Signals.attr("a11y-role", "spin-button"),
+					Signals.attr("a11y-name", "Amount"),
 				],
 				[],
 			),
@@ -2550,9 +2553,9 @@ expect {
 
 ## Virtual scroll, CSS Grid container/item, sticky_box, draggable, and drop_zone compose and mount cleanly.
 expect {
-	mounted = Engine.mounts(
-		Engine.program(
-			|| Engine.state(
+	mounted = Program.mounts(
+		Signals.program(
+			|| Signals.state(
 				AdvancedPrimitives.VirtualViewport.init({ initial_count: 20 }),
 				|vp| {
 					on_win = vp.set_value(
@@ -2570,9 +2573,9 @@ expect {
 							target: "grid-1",
 							axis: Both,
 							scrollbar: Gutter,
-							row_height: Engine.const(32.0),
+							row_height: Signals.const(32.0),
 							window_start: vp.signal().map(|s| s.window_start()),
-							total_count: ExplicitCount(Engine.const(100000)),
+							total_count: ExplicitCount(Signals.const(100000)),
 							on_window: on_win,
 							test_id: "vs-1",
 						},
@@ -2582,13 +2585,13 @@ expect {
 								[
 									AdvancedPrimitives.grid_container(
 										{
-											columns: Engine.const([Px(36.0), MinMax(MinPx(120.0), MaxFr(1.0)), Fr(1.0)]),
+											columns: Signals.const([Px(36.0), MinMax(MinPx(120.0), MaxFr(1.0)), Fr(1.0)]),
 											column_gap: 8.0,
 											fill_token: "@grid.header.bg",
 										},
 										[
 											AdvancedPrimitives.grid_item(
-												{ col_span: 2, sticky: Engine.const(StickyTopLeft) },
+												{ col_span: 2, sticky: Signals.const(StickyTopLeft) },
 												[AdvancedPrimitives.text_literal("Header", {})],
 											),
 										],
@@ -2596,10 +2599,10 @@ expect {
 								],
 							),
 							AdvancedPrimitives.draggable(
-								{ key: Engine.const("row-1"), channel: "rows", axis: VerticalOnly, ghost: CompactPill("Row 1") },
+								{ key: Signals.const("row-1"), channel: "rows", axis: VerticalOnly, ghost: CompactPill("Row 1") },
 								[
 									AdvancedPrimitives.drop_zone(
-										{ key: Engine.const("row-1"), accepts: ["rows"], modes: BeforeAfterInside, axis: VerticalSplit, on_drop },
+										{ key: Signals.const("row-1"), accepts: ["rows"], modes: BeforeAfterInside, axis: VerticalSplit, on_drop },
 										[AdvancedPrimitives.text_literal("Row 1", {})],
 									),
 								],

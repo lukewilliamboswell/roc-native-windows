@@ -41,7 +41,7 @@ pub enum Owner {
 /// A worker request: a number the host gives it, unique among requests
 /// that may still own slots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct RequestKey(pub u32);
+pub struct RequestKey(pub u64);
 
 /// One attempt of a worker request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

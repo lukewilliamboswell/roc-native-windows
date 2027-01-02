@@ -1,6 +1,5 @@
 import engine.EngineHost
 import engine.WireCodec
-import Engine
 import FileInternal
 import Files
 import FilesInternal
@@ -48,7 +47,7 @@ Sqlite := [].{
 
 	## Read a complete file from a picker or a folder. Slices and temporary
 	## worker buffers cannot serve as database files.
-	open_readonly_file! : Engine.File => Try(Db, OpenError)
+	open_readonly_file! : FileInternal.File => Try(Db, OpenError)
 	open_readonly_file! = |file| {
 		{ token, start, len } = FileInternal.file_ref(file)
 		open!(ServiceWire.put_u64(ServiceWire.put_u64(ServiceWire.put_u64([2], token), start), len))

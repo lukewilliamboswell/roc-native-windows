@@ -1,4 +1,4 @@
-import pf.Ui
+import pf.SignalsUi as Ui
 
 ## "Terminal": a near-black developer tool with a cyan prompt accent. The
 ## light tokens are a matching paper terminal, used only if `scheme` changes.

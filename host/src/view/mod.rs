@@ -205,6 +205,39 @@ impl Surface {
         self.scene_host.is_some()
     }
 
+    /// Clear per-node scene/tooltip listener state when Roc executes `UNLISTEN`.
+    pub(crate) fn clear_unlistened_scene_state(&mut self, key: Key, event: &str) {
+        let id = host_scene::NodeId(key as u64);
+        match event {
+            "hover-change" | "hover" => {
+                let _ = self.overlays.tooltip_pointer_leave(key);
+                if let Some(host) = &self.scene_host
+                    && let Ok(mut host) = host.inner().try_borrow_mut()
+                {
+                    host.scene_mut().clear_hover_for_node(id);
+                }
+            }
+            "pointer-down" | "pointer-move" | "pointer-up" | "pointer-cancel" | "pointer" => {
+                if let Some(host) = &self.scene_host
+                    && let Ok(mut host) = host.inner().try_borrow_mut()
+                {
+                    host.scene_mut().clear_pointer_for_node(id);
+                }
+            }
+            "focus-change" | "blur" => {
+                let _ = self.overlays.tooltip_blur(key);
+            }
+            "size" => {
+                if let Some(host) = &self.scene_host
+                    && let Ok(mut host) = host.inner().try_borrow_mut()
+                {
+                    host.scene_mut().set_observes_size(id, false);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Compare an incrementally synced surface against a fresh mount of the
     /// same wire tree (used by `ROC_WINDOWS_SPEC_VERIFY=fresh`).
     pub(crate) fn verify_matches(&self, fresh: &Self, tree: &Tree) -> Vec<String> {
@@ -653,7 +686,7 @@ impl Surface {
 
     #[cfg(test)]
     pub(crate) fn reference(&mut self, tree: &Tree, op: u8, key: Key) -> Result<()> {
-        self.reference_guarded(tree, op, key, false, false)
+        self.reference_guarded(tree, op, key, false, false, false)
     }
 
     pub(crate) fn reference_guarded(
@@ -663,8 +696,10 @@ impl Surface {
         key: Key,
         focus_changed: bool,
         native_dirty: bool,
+        allow_background: bool,
     ) -> Result<()> {
         let active = self.active();
+        let can_focus = active || allow_background;
         if op == 4 && !native_dirty {
             if let Some(edit_key) = spec_scene_text_edit(tree, key) {
                 let desired = tree
@@ -684,7 +719,7 @@ impl Surface {
             return Ok(());
         }
         if op == 2
-            && active
+            && can_focus
             && !focus_changed
             && let Some(host) = &self.scene_host
         {
@@ -694,7 +729,7 @@ impl Surface {
             }
             return Ok(());
         }
-        if matches!(op, 1 | 3 | 5) && active && !focus_changed {
+        if matches!(op, 1 | 3 | 5) && can_focus && !focus_changed {
             if tree.contains(key) && self.spec_disabled(tree, key).unwrap_or(false) {
                 return Ok(());
             }
@@ -712,8 +747,10 @@ impl Surface {
                     self.pending_a11y.push(events);
                 }
                 drop(h);
-                // SAFETY: The top-level scene window is live on this UI thread.
-                unsafe { SetFocus(self.window) };
+                if active {
+                    // SAFETY: The top-level scene window is live and active on this UI thread.
+                    unsafe { SetFocus(self.window) };
+                }
             }
         }
         Ok(())

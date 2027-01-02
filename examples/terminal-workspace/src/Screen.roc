@@ -1,6 +1,6 @@
 import logic.VtGrid
 import pf.Canvas
-import pf.Engine exposing [Elem, HandlerOf, Signal]
+import pf.Signals as Engine exposing [Elem, HandlerOf, Signal]
 
 Screen := [].{
 	view : Signal(ctx, VtGrid), HandlerOf(ctx, Canvas.Size) -> Elem(ctx)
@@ -18,7 +18,7 @@ Screen := [].{
 				At({ y, .. }) => 25.0 + y.to_f32() * 19.0
 			},
 		)
-		Canvas.view(
+		Canvas.signals_view(
 			{
 				description: Described({ label: Engine.const("Terminal"), details: grid.map(|screen| Details(screen.copy())) }),
 				test_id: "terminal",
@@ -50,6 +50,7 @@ Screen := [].{
 						x: glyphs.map(|marks| marks.x),
 						y: glyphs.map(|marks| marks.y),
 						text: glyphs.map(|marks| marks.labels),
+						font_family: "Consolas",
 						font_size: Same(Engine.const(14.0)),
 						numerals: Tabular,
 						anchor: TopLeft,

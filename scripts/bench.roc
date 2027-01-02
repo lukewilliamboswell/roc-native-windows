@@ -23,7 +23,7 @@ import cli.System
 # identity, its counters, span timings and handle counts. The harness reads
 # those rows with basic-cli's Sqlite module. See docs/contributing.adoc#benchmark-the-host.
 
-usage = "Usage: scripts/bench.roc -- --charts BASELINE_CHECKOUT [--repeat N] [--only NAME] | [--large] [--repeat N] [--sizes N,N,...] [--only SCENARIO] [--no-examples | --examples-only] [--update-baseline] [--target x64mingw|arm64mingw]"
+usage = "Usage: scripts/bench.roc -- --charts BASELINE_CHECKOUT [--repeat N] [--only NAME] | [--large] [--repeat N] [--sizes N,N,...] [--only SCENARIO] [--no-examples | --examples-only] [--tea-only | --no-tea] [--update-baseline] [--target x64mingw|arm64mingw]"
 
 examples = [
 	("media-player", "examples/media-player"),
@@ -45,13 +45,14 @@ Options : {
 	sizes : List(U64),
 	only : Str,
 	sweep : Bool,
+	tea : Bool,
 	samples : Bool,
 	update : Bool,
 	target : Str,
 }
 
 defaults : Options
-defaults = { large: Bool.False, repeats: 3, sizes: [], only: "", sweep: Bool.True, samples: Bool.True, update: Bool.False, target: "x64mingw" }
+defaults = { large: Bool.False, repeats: 3, sizes: [], only: "", sweep: Bool.True, tea: Bool.True, samples: Bool.True, update: Bool.False, target: "x64mingw" }
 
 OptionError : [InvalidRepeat, InvalidSizes, Usage]
 
@@ -70,6 +71,7 @@ BenchError : [
 	CrawlNoResult({ size : U64, stderr_line : Str }),
 	StageRunFailed({ dir : Str, detail : Str }),
 	StageFailed({ dir : Str, output : Str }),
+	TeaBenchFailed({ output : Str }),
 	ResolvePathFailed({ context : Str, detail : Str }),
 	ListPlansFailed({ dir : Str, detail : Str }),
 	ReadFileFailed({ path : Str, detail : Str }),
@@ -108,6 +110,7 @@ format_bench_error = |err| match err {
 	CrawlNoResult({ size, stderr_line }) => "crawl ${size.to_str()} produced no result: ${stderr_line}"
 	StageRunFailed({ dir, detail }) => "${dir}: could not stage scenarios: ${detail}"
 	StageFailed({ dir, output }) => "${dir}: staging failed: ${output}"
+	TeaBenchFailed({ output }) => "bench/tea failed:\n${output}"
 	ResolvePathFailed({ context, detail }) => if (context.is_empty()) detail else "${context}: ${detail}"
 	ListPlansFailed({ dir, detail }) => "Could not list ${dir}: ${detail}"
 	ReadFileFailed({ path, detail }) => "Could not read ${path}: ${detail}"
@@ -128,7 +131,9 @@ parse_options = |args, options| match args {
 	}
 	["--update-baseline", .. as rest] => parse_options(rest, { ..options, update: Bool.True })
 	["--no-examples", .. as rest] => parse_options(rest, { ..options, samples: Bool.False })
-	["--examples-only", .. as rest] => parse_options(rest, { ..options, sweep: Bool.False })
+	["--examples-only", .. as rest] => parse_options(rest, { ..options, sweep: Bool.False, tea: Bool.False })
+	["--tea-only", .. as rest] => parse_options(rest, { ..options, sweep: Bool.False, samples: Bool.False, tea: Bool.True })
+	["--no-tea", .. as rest] => parse_options(rest, { ..options, tea: Bool.False })
 	["--only", name, .. as rest] => parse_options(rest, { ..options, only: name, samples: Bool.False })
 	["--target", target, .. as rest] if ["x64mingw", "arm64mingw"].contains(target) => parse_options(rest, { ..options, target })
 	["--sizes", text, .. as rest] => {
@@ -214,7 +219,22 @@ run! = |args| {
 	mkdir!(out_dir)?
 	revision = git_revision!()
 	started = Monotonic.now!()
-	sweeps = if (options.sweep) sweep!(roc, options)? else []
+	tea_filter = tea_specs_for(options)
+	run_app_sweep = options.sweep and options.only != "tea" and !(options.only.starts_with("tea-") and !tea_filter.is_empty())
+	app_only_tea = options.tea and tea_filter.is_empty() and !options.only.is_empty() and options.only != "tea"
+	sweeps = if run_app_sweep {
+		match sweep!(roc, options) {
+			Ok(found) => found
+			Err(NoMatchingScenario(name)) if options.tea and !tea_filter.is_empty() => {
+				_ = name
+				[]
+			}
+			Err(problem) => return Err(problem)
+		}
+	} else []
+	if options.tea and !app_only_tea {
+		tea_bench!(roc, options, tea_filter)?
+	}
 	sampled = if (options.samples) sample_examples!(roc, options)? else []
 	elapsed = Monotonic.now!().since(started).to_millis()
 	fits = sweeps.join_map(fit_scenario)
@@ -266,7 +286,7 @@ Step : { line : Str, column : Str, command : Str, args : List(Str) }
 ## `source` is the spec file the plan came from, or "" when unknown.
 Plan : { mode : Str, name : Str, source : Str, setup : List(Step), steps : List(Step) }
 
-## The CLI's plan framing (cli/windows.roc `spec_encode`): NUL-terminated
+## The CLI's plan framing (cli/main.roc `spec_encode`): NUL-terminated
 ## fields, then per step its line, column, field count and fields.
 decode_plan : List(U8) -> Try(Plan, PlanError)
 decode_plan = |bytes| {
@@ -409,7 +429,7 @@ io_bench! = |args| {
 ## Build the scenario executable and write its plans with the CLI itself.
 stage! = |roc, dir, target| {
 	# Benchmarks measure the optimized build that apps ship with.
-	cmd = command(roc, ["../../cli/windows.roc", "--", "test", "--stage-native", "--skip-expects", "--profile", "speed", "--target", target])
+	cmd = command(roc, ["../../cli/main.roc", "--", "test", "--stage-native", "--skip-expects", "--profile", "speed", "--target", target])
 		.cwd(Path.utf8(dir))
 		.env(OsStr.from_str("ROC_WINDOWS_ROC"), OsStr.from_str(roc))
 		.stdout(Capture)
@@ -793,6 +813,46 @@ sweep! = |roc, options| {
 		$sweeps = $sweeps.append({ scenario: name, points: $points })
 	}
 	Ok($sweeps)
+}
+
+tea_specs : List(Str)
+tea_specs = ["keyed", "lazy", "depth", "island"]
+
+tea_specs_for : Options -> List(Str)
+tea_specs_for = |options|
+	if options.only.is_empty() or options.only == "tea" {
+		[]
+	} else if tea_specs.contains(options.only) {
+		[options.only]
+	} else if options.only.starts_with("tea-") and tea_specs.contains(options.only.drop_prefix("tea-")) {
+		[options.only.drop_prefix("tea-")]
+	} else {
+		[]
+	}
+
+## Build and run `bench/tea` specs in `speed` profile with Observatory capture
+## and `growth.sql` growth verification via `cli/main.roc`.
+tea_bench! : Str, Options, List(Str) => Try({}, BenchError)
+tea_bench! = |roc, options, specs| {
+	say!("+ run bench/tea (Observatory + growth.sql)")
+	args = ["../../cli/main.roc", "--", "test", "--skip-expects", "--observe", "--profile", "speed", "--target", options.target].concat(specs)
+	outcome = command(roc, args)
+		.cwd(Path.utf8("bench/tea"))
+		.env(OsStr.from_str("ROC_WINDOWS_ROC"), OsStr.from_str(roc))
+		.stdout(Capture)
+		.stderr(Capture)
+		.timeout(Duration.seconds(1800))
+		.output_limit(MaxBytes(4_000_000))
+		.run!() ? |error| StageRunFailed({ dir: "bench/tea", detail: Str.inspect(error) })
+	stdout = Str.from_utf8_lossy(outcome.stdout_bytes)
+	stderr = Str.from_utf8_lossy(outcome.stderr_bytes)
+	if !stdout.trim().is_empty() {
+		say!(stdout.trim_end())
+	}
+	if outcome.status != Exited(0) {
+		return Err(TeaBenchFailed({ output: "${stderr}${stdout}" }))
+	}
+	Ok({})
 }
 
 ## Per step and counter, the least or greatest count over repeated runs.
@@ -1365,4 +1425,13 @@ expect {
 	defaults_chart = { repeats: 21, only: "" }
 	chart_options(["--only", "chart-selection", "--repeat", "2"], defaults_chart) == Ok({ repeats: 2, only: "chart-selection" })
 		and chart_options(["--repeat", "0"], defaults_chart) == Err(InvalidRepeat)
+}
+
+expect {
+	tea_only = parse_options(["--tea-only", "--only", "tea-island"], defaults)
+	no_tea = parse_options(["--no-tea"], defaults)
+	only_keyed = parse_options(["--only", "keyed"], defaults)
+	tea_only.map_ok(|o| (o.tea, o.sweep, tea_specs_for(o))) == Ok((Bool.True, Bool.False, ["island"]))
+		and no_tea.map_ok(|o| o.tea) == Ok(Bool.False)
+		and only_keyed.map_ok(tea_specs_for) == Ok(["keyed"])
 }

@@ -1,10 +1,12 @@
+import engine.Engine as Upstream exposing [Elem, In, Signal]
 import engine.EngineHost
-import WorkerRuntime
-import FileInternal
-import ServiceWire
-import engine.Engine exposing [Elem, In, Signal]
-import FileWire as Wire
 import engine.WireCodec
+import Clock
+import Effect
+import FileInternal
+import FileWire as Wire
+import ServiceWire
+import WorkerRuntime
 
 ## Background Roc tasks, streaming tasks, and prepared stateful workers.
 ##
@@ -173,7 +175,7 @@ Worker := [].{
 	TaskProps(input, output, error) := {
 		name : Str,
 		run! : input => Try(output, error),
-		timeout : [Unlimited, Ms(Engine.Milliseconds)] ?? Unlimited,
+		timeout : [Unlimited, Ms(Clock.Milliseconds)] ?? Unlimited,
 		on_dispose : [Stop, Keep] ?? Stop,
 		on_cancel : [Stop, Finish] ?? Stop,
 		memory_expect : [Auto, Mib(U32)] ?? Auto,
@@ -205,7 +207,7 @@ Worker := [].{
 		registration = |t| WorkerRuntime.registration(t.name, t.entry!)
 
 		## Ask for a job and carry this task's output reader with its input.
-		ask : Task(input, output, error), input -> Engine.Ask(output, Error(error))
+		ask : Task(input, output, error), input -> Effect.Ask(output, Error(error))
 		ask = |t, input| EngineHost.make_ask(t.request(input), |raw| t.result(raw))
 
 		## The task's name, as the props record gave it: what a request
@@ -221,7 +223,7 @@ Worker := [].{
 		## the payload bound is not sent: the request is refused, and its result
 		## is `TooDeep`; one with two NaN keys in a dictionary likewise, and its
 		## result is `NanKeys`.
-		request : Task(input, output, error), input -> Engine.Request
+		request : Task(input, output, error), input -> Upstream.Request
 		request = |t, input| match (t.send)(input) {
 			Ok({ bytes, handles }) => WorkerRuntime.request({ task: t.name, input: bytes, handles, timeout_ms: t.timeout_ms, on_dispose: t.on_dispose, on_cancel: t.on_cancel, prepared: Unprepared, memory_expect_mib: t.memory_expect_mib, memory_limit_mib: t.memory_limit_mib, refusal: None })
 			Err(why) => WorkerRuntime.request({ task: t.name, input: [], handles: [], timeout_ms: t.timeout_ms, on_dispose: t.on_dispose, on_cancel: t.on_cancel, prepared: Unprepared, memory_expect_mib: t.memory_expect_mib, memory_limit_mib: t.memory_limit_mib, refusal: refusal_of(why) })
@@ -231,7 +233,7 @@ Worker := [].{
 		## task's output, whose files are now handles the page holds, or why
 		## there is none (see [Error]). A result that is not from a worker
 		## request is a contract error.
-		result : Task(input, output, error), Engine.Result -> Try(output, Error(error))
+		result : Task(input, output, error), Upstream.Result -> Try(output, Error(error))
 		result = |t, res| answered(res, t.receive)
 	}
 
@@ -273,16 +275,16 @@ Worker := [].{
 	##
 	## `task` is a [Task] or a preparation's [PreparedTask]: anything with
 	## `request` and `result`.
-	resource : work, Signal(ctx, input), (Signal(In(ctx, Engine.Remote(output, Error(error))), Engine.Remote(output, Error(error))) -> Elem(In(ctx, Engine.Remote(output, Error(error))))) -> Elem(ctx)
-		where [work.request : work, input -> Engine.Request, work.result : work, Engine.Result -> Try(output, Error(error)), input.is_eq : input, input -> Bool, output.is_eq : output, output -> Bool, error.is_eq : error, error -> Bool]
-	resource = |work, input, body| Engine.resource(input, EngineHost.follow(work), body)
+	resource : work, Signal(ctx, input), (Signal(In(ctx, Upstream.Remote(output, Error(error))), Upstream.Remote(output, Error(error))) -> Elem(In(ctx, Upstream.Remote(output, Error(error))))) -> Elem(ctx)
+		where [work.request : work, input -> Upstream.Request, work.result : work, Upstream.Result -> Try(output, Error(error)), input.is_eq : input, input -> Bool, output.is_eq : output, output -> Bool, error.is_eq : error, error -> Bool]
+	resource = |work, input, body| Upstream.resource(input, EngineHost.follow(work), body)
 
 	## Like `resource`, for an input that is sometimes not a question: `Run(i)`
 	## asks for a job on `i`, and `Skip` stops any job and clears the answer
 	## (an empty search box, a form that is not valid yet).
-	resource_when : work, Signal(ctx, [Run(input), Skip]), (Signal(In(ctx, Engine.Remote(output, Error(error))), Engine.Remote(output, Error(error))) -> Elem(In(ctx, Engine.Remote(output, Error(error))))) -> Elem(ctx)
-		where [work.request : work, input -> Engine.Request, work.result : work, Engine.Result -> Try(output, Error(error)), input.is_eq : input, input -> Bool, output.is_eq : output, output -> Bool, error.is_eq : error, error -> Bool]
-	resource_when = |work, input, body| Engine.resource(input, EngineHost.follow_when(work), body)
+	resource_when : work, Signal(ctx, [Run(input), Skip]), (Signal(In(ctx, Upstream.Remote(output, Error(error))), Upstream.Remote(output, Error(error))) -> Elem(In(ctx, Upstream.Remote(output, Error(error))))) -> Elem(ctx)
+		where [work.request : work, input -> Upstream.Request, work.result : work, Upstream.Result -> Try(output, Error(error)), input.is_eq : input, input -> Bool, output.is_eq : output, output -> Bool, error.is_eq : error, error -> Bool]
+	resource_when = |work, input, body| Upstream.resource(input, EngineHost.follow_when(work), body)
 
 	## `gather(task, inputs, body)` asks the task one job per input (the
 	## shards, ranges or batches of one question, which the pool spreads
@@ -293,9 +295,9 @@ Worker := [].{
 	## keeps its prepared state. Each job takes a slot of the in-flight
 	## bound, so split a question into no more parts than it allows; the
 	## pool queues the jobs beyond `maxWorkers` by itself.
-	gather : work, Signal(ctx, List(input)), (Signal(In(ctx, Engine.Gathered(output, Error(error))), Engine.Gathered(output, Error(error))) -> Elem(In(ctx, Engine.Gathered(output, Error(error))))) -> Elem(ctx)
-		where [work.request : work, input -> Engine.Request, work.result : work, Engine.Result -> Try(output, Error(error)), input.is_eq : input, input -> Bool, output.is_eq : output, output -> Bool, error.is_eq : error, error -> Bool]
-	gather = |work, inputs, body| Engine.gather(|input| EngineHost.make_ask(work.request(input), |raw| work.result(raw)), inputs, body)
+	gather : work, Signal(ctx, List(input)), (Signal(In(ctx, Upstream.Gathered(output, Error(error))), Upstream.Gathered(output, Error(error))) -> Elem(In(ctx, Upstream.Gathered(output, Error(error))))) -> Elem(ctx)
+		where [work.request : work, input -> Upstream.Request, work.result : work, Upstream.Result -> Try(output, Error(error)), input.is_eq : input, input -> Bool, output.is_eq : output, output -> Bool, error.is_eq : error, error -> Bool]
+	gather = |work, inputs, body| Upstream.gather(|input| EngineHost.make_ask(work.request(input), |raw| work.result(raw)), inputs, body)
 
 	## A snapshot of the worker pool's memory budget and job counts.
 	##
@@ -326,8 +328,8 @@ Worker := [].{
 	## Like other subscriptions, this takes one slot of the engine's
 	## `max_inflight` bound (32 by default; see `Engine.program_boot`), and
 	## answers `Refused` if the bound is already full.
-	capacity : {} -> Engine.Ask(Capacity, [Refused])
-	capacity = |_| EngineHost.service_ask(
+	capacity : {} -> Effect.Ask(Capacity, [Refused])
+	capacity = |_| Effect.ask(
 		{
 			kind: WorkerRuntime.capacity_kind,
 			payload: [],
@@ -348,7 +350,7 @@ Worker := [].{
 	## A worker resource's value as a [Status], so a view matches one flat union
 	## instead of `Failed(Failed(problem))`. While a newer job is `Working`,
 	## `remote.answered()` still gives the previous answer.
-	status : Engine.Remote(output, Error(error)) -> Status(output, error)
+	status : Upstream.Remote(output, Error(error)) -> Status(output, error)
 	status = |remote| match (remote.request, remote.answer) {
 		(Pending, _) => Working
 		(Idle, Answered(output)) => Answered(output)
@@ -387,7 +389,7 @@ Worker := [].{
 		name : Str,
 		run! : input => Try(Stream(Try(update, error)), error),
 		keep : [All, Latest] ?? All,
-		timeout : [Unlimited, Ms(Engine.Milliseconds)] ?? Unlimited,
+		timeout : [Unlimited, Ms(Clock.Milliseconds)] ?? Unlimited,
 		memory_expect : [Auto, Mib(U32)] ?? Auto,
 		memory_limit : [Unlimited, Mib(U32)] ?? Unlimited,
 	}
@@ -431,13 +433,13 @@ Worker := [].{
 		## Ask for a stream on `input`. Every frame reaches the site's
 		## reaction, one turn each: each update in order, then the end.
 		## Disposing the site stops the job.
-		ask : StreamTask(input, update, error), input -> Engine.Ask(Frame(update), StreamError(error))
+		ask : StreamTask(input, update, error), input -> Effect.Ask(Frame(update), StreamError(error))
 		ask = |t, input| EngineHost.make_ask(t.request(input), |raw| t.result(raw))
 
 		## The raw request of a stream on `input`, for the asker protocol and
 		## pure tests: a subscription that holds one slot of the engine's
 		## in-flight bound until the stream ends or its site is disposed.
-		request : StreamTask(input, update, error), input -> Engine.Request
+		request : StreamTask(input, update, error), input -> Upstream.Request
 		request = |t, input| {
 			props = |bytes, handles, refusal| { task: t.name, input: bytes, handles, timeout_ms: t.timeout_ms, on_dispose: Stop, on_cancel: Stop, prepared: Unprepared, memory_expect_mib: t.memory_expect_mib, memory_limit_mib: t.memory_limit_mib, refusal }
 			match (t.send)(input) {
@@ -447,7 +449,7 @@ Worker := [].{
 		}
 
 		## Read one frame of a stream through the task's declared protocol.
-		result : StreamTask(input, update, error), Engine.Result -> Try(Frame(update), StreamError(error))
+		result : StreamTask(input, update, error), Upstream.Result -> Try(Frame(update), StreamError(error))
 		result = |t, res| frame_of(WorkerRuntime.stream_outcome(res), t.receive_update, t.receive)
 	}
 
@@ -512,7 +514,7 @@ Worker := [].{
 	## site stops its job: that is the whole of unsubscribing.
 	stream_resource : StreamTask(input, update, error), Signal(ctx, input), (Signal(In(ctx, Streaming(update, error)), Streaming(update, error)) -> Elem(In(ctx, Streaming(update, error)))) -> Elem(ctx)
 		where [input.is_eq : input, input -> Bool, update.is_eq : update, update -> Bool, error.is_eq : error, error -> Bool]
-	stream_resource = |streaming, input, body| Engine.resource(
+	stream_resource = |streaming, input, body| Upstream.resource(
 		input,
 		{
 			init: not_streaming({}),
@@ -528,7 +530,7 @@ Worker := [].{
 	## and clears the record to `Unasked`.
 	stream_resource_when : StreamTask(input, update, error), Signal(ctx, [Run(input), Skip]), (Signal(In(ctx, Streaming(update, error)), Streaming(update, error)) -> Elem(In(ctx, Streaming(update, error)))) -> Elem(ctx)
 		where [input.is_eq : input, input -> Bool, update.is_eq : update, update -> Bool, error.is_eq : error, error -> Bool]
-	stream_resource_when = |streaming, input, body| Engine.resource(
+	stream_resource_when = |streaming, input, body| Upstream.resource(
 		input,
 		{
 			init: not_streaming({}),
@@ -585,7 +587,7 @@ Worker := [].{
 		{
 			name,
 			build!: |bytes, handles| prepare!(held_input(name, bytes, handles)),
-			send: |init| sent(name, init),
+			send: |init| Wire.encode_with_handles(name, init, ForLookup),
 			fail: |error| encoded_answer(name, error, 1),
 		}
 	}
@@ -596,7 +598,7 @@ Worker := [].{
 	PreparedTaskProps(state, input, output, error) := {
 		name : Str,
 		run! : (state, input => Try(output, error)),
-		timeout : [Unlimited, Ms(Engine.Milliseconds)] ?? Unlimited,
+		timeout : [Unlimited, Ms(Clock.Milliseconds)] ?? Unlimited,
 		on_dispose : [Stop, Keep] ?? Stop,
 		on_cancel : [Stop, Finish] ?? Stop,
 		memory_expect : [Auto, Mib(U32)] ?? Auto,
@@ -639,7 +641,7 @@ Worker := [].{
 		name = |t| t.name
 
 		## Ask over a preparation with this task's own result reader retained.
-		ask : PreparedTask(init, state, input, output, error), Question(init, input) -> Engine.Ask(output, Error(error))
+		ask : PreparedTask(init, state, input, output, error), Question(init, input) -> Effect.Ask(output, Error(error))
 		ask = |t, input| EngineHost.make_ask(t.request(input), |raw| t.result(raw))
 
 		## The raw request to run the task on `input` over the preparation's
@@ -648,7 +650,7 @@ Worker := [].{
 		## either is nested past the payload bound, nothing is sent and the
 		## result is `TooDeep`; if either holds two NaN keys in a dictionary,
 		## `NanKeys`.
-		request : PreparedTask(init, state, input, output, error), Question(init, input) -> Engine.Request
+		request : PreparedTask(init, state, input, output, error), Question(init, input) -> Upstream.Request
 		request = |t, { init, input }| match ((t.send_init)(init), (t.send_input)(input)) {
 			(Ok(initialized), Ok(asked)) => {
 				of = Prepared({ name: t.prep, input_len: initialized.bytes.len(), input_handles: initialized.handles.len() })
@@ -658,7 +660,7 @@ Worker := [].{
 		}
 
 		## The answer to a `request`, as `Task.result`.
-		result : PreparedTask(init, state, input, output, error), Engine.Result -> Try(output, Error(error))
+		result : PreparedTask(init, state, input, output, error), Upstream.Result -> Try(output, Error(error))
 		result = |t, res| answered(res, t.receive)
 	}
 }
@@ -745,7 +747,7 @@ WorkerPreparation(init, state, error) :: {
 held_input : Str, List(U8), List(WorkerRuntime.Handle) -> input where [input.Wire.Sendable]
 held_input = |name, bytes, handles| match Wire.decode_with_held(bytes, handles) {
 	Ok(input) => input
-	Err(_) => crash "contract: worker task \"${name}\" was sent bytes that are not its input type"
+	Err(_) => crash "contract: worker task \"${name}\" was sent bytes that are not its input type, or its encoder wrote a key twice"
 }
 
 ## A job's answer as its entry returns it: the tokens of the files it
@@ -765,7 +767,7 @@ answer_of = |name, answer| match answer {
 
 ## One side of an answer, with its flag byte.
 encoded_answer : Str, value, U8 -> List(U8) where [value.Wire.Sendable]
-encoded_answer = |name, value, flag| match Wire.encode_with_handles(name, value) {
+encoded_answer = |name, value, flag| match Wire.encode_with_handles(name, value, AsGiven) {
 	Ok({ handles, .. }) if handles.len() > WorkerRuntime.answer_file_limit => WorkerRuntime.task_answer(name, [3], [])
 	Ok({ bytes, handles }) => WorkerRuntime.task_answer(name, bytes.append(flag), handles)
 	Err(TooDeep) => WorkerRuntime.task_answer(name, [2], [])
@@ -837,7 +839,7 @@ received_end = |name, bytes, handles| {
 ## bound, or holding two NaN keys in a dictionary. An update that holds a
 ## file is the app's contract error: updates carry bytes only.
 sent_update : Str, update -> Try(List(U8), [TooDeep, NanKeys]) where [update.Wire.Sendable]
-sent_update = |name, update| match Wire.encode_with_handles(name, update) {
+sent_update = |name, update| match Wire.encode_with_handles(name, update, AsGiven) {
 	Ok({ bytes, handles: [] }) => Ok(bytes)
 	Ok(_) => crash "contract: streaming task \"${name}\" sent an update holding a file; updates carry no files"
 	Err(why) => Err(why)
@@ -890,11 +892,11 @@ received = |name, bytes, handles| {
 	match bytes.last() {
 		Ok(0) => match Wire.decode_with_held(body, handles) {
 			Ok(value) => Value(value)
-			Err(_) => crash "contract: worker task \"${name}\" answered with bytes that are not its output type"
+			Err(_) => crash "contract: worker task \"${name}\" answered with bytes that are not its output type, or its encoder wrote a key twice"
 		}
 		Ok(1) => match Wire.decode_with_held(body, handles) {
 			Ok(error) => TaskError(error)
-			Err(_) => crash "contract: worker task \"${name}\" answered with bytes that are not its error type"
+			Err(_) => crash "contract: worker task \"${name}\" answered with bytes that are not its error type, or its encoder wrote a key twice"
 		}
 		Ok(2) if body.is_empty() => TooDeep
 		Ok(3) if body.is_empty() => TooManyFiles
@@ -904,7 +906,7 @@ received = |name, bytes, handles| {
 }
 
 ## A worker request's result as a task's: its answer, or why there is none.
-answered : Engine.Result, (List(U8), List(WorkerRuntime.Handle) -> Answer(output, error)) -> Try(output, [Failed(error), NotGranted, Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)])
+answered : Upstream.Result, (List(U8), List(WorkerRuntime.Handle) -> Answer(output, error)) -> Try(output, [Failed(error), NotGranted, Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)])
 answered = |res, receive| answer_from(WorkerRuntime.outcome(res), receive)
 
 answer_from : WorkerRuntime.Outcome, (List(U8), List(WorkerRuntime.Handle) -> Answer(output, error)) -> Try(output, [Failed(error), NotGranted, Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)])
@@ -929,7 +931,7 @@ answer_from = |outcome, receive| match outcome {
 ## `TooDeep` when the input is nested past the payload bound, `NanKeys` when
 ## a dictionary in it holds two NaN keys.
 sent : Str, input -> Try({ bytes : List(U8), handles : List(WorkerRuntime.Held) }, [TooDeep, NanKeys]) where [input.Wire.Sendable]
-sent = |name, input| Wire.encode_with_handles(name, input)
+sent = |name, input| Wire.encode_with_handles(name, input, AsGiven)
 
 ## Why a request's input is not sent, as the request's `refusal`.
 refusal_of : [TooDeep, NanKeys] -> [None, TooDeep, NanKeys]
@@ -939,7 +941,7 @@ refusal_of = |why| match why {
 }
 
 ## Convert a non-zero millisecond timeout (or `Unlimited`) to wire milliseconds.
-timeout_ms_of : [Unlimited, Ms(Engine.Milliseconds)] -> U32
+timeout_ms_of : [Unlimited, Ms(Clock.Milliseconds)] -> U32
 timeout_ms_of = |timeout| match timeout {
 	Unlimited => 0
 	Ms(ms) => ms.to_u32()

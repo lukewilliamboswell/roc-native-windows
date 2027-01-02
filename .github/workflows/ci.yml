@@ -1,436 +1,67 @@
 name: CI
 
+# Fast pull-request smoke gate: runs `blueprint run check -- --smoke` on Windows
+# (`windows-2025`), building the native x64mingw host once per fingerprint.
+# Full deep validation (reproducible hosts, full specs, Quint search, Cachegrind,
+# ARM64 staging, accessibility, and full release verification) runs in `deep.yml`.
+
 on:
   pull_request:
   push:
     branches: [main]
-  workflow_dispatch:
-    inputs:
-      accessibility:
-        description: Run the interactive Tier 2 Windows UI Automation probe
-        type: boolean
-        default: false
-      windows_arm:
-        description: Run native scenarios on Windows on Arm
-        type: boolean
-        default: false
-      standalone:
-        description: Validate Aurora generated from a staged release
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}-${{ github.event_name }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
-  # Build both hosts and the platform bundle once. Every later job builds and
-  # tests apps against this bundle, the artifact a release would ship.
-  platform:
-    name: Build the platform bundle
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
-        with:
-          cache: 'true'
-          cache-workload: windows-platform
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-        with:
-          version: 0.17.1
-      - name: Install the repository Rust toolchain
-        run: rustup show
-      - name: Bundle the platform and both hosts
-        run: blueprint run bundle
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: platform-bundle
-          path: dist/platform/*.tar.zst
-          if-no-files-found: error
-
-  # Formatting, clippy, Rust and Roc tests, and Roc checks of every app with
-  # warnings as errors. No hosts or app executables are built here.
-  source:
-    name: Source checks
-    runs-on: macos-15
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
-        with:
-          cache: 'true'
-          cache-workload: windows-platform
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-        with:
-          version: 0.17.1
-      - name: Install the repository Rust toolchain
-        run: rustup show
-      - name: Run the source checks
-        run: blueprint run check
-
-  viz-growth:
-    name: Visualization growth (${{ matrix.family }})
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        family: [charts, plots, diagrams]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
-        with:
-          cache: 'true'
-          cache-workload: windows-platform
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-        with:
-          version: 0.17.1
-      - name: Install Cachegrind for the instrumented growth check
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends valgrind
-      - name: Check linear growth with roc-star
-        env:
-          ROC_WINDOWS_CACHEGRIND: '1'
-        # These VMs lack hardware counters. Keep all cases on the same
-        # logical CPU so migration does not distort the wall-time fit.
-        run: |
-          cpu=$(python3 -c 'import os; print(max(os.sched_getaffinity(0)))')
-          taskset -c "$cpu" blueprint run bench-viz -- ${{ matrix.family }}
-      - name: Require a verdict for every linear growth limit
-        shell: python
-        env:
-          FAMILY: ${{ matrix.family }}
-        run: |
-          import json, os, pathlib
-          family = os.environ["FAMILY"]
-          report = pathlib.Path(f"build/star/viz-{family}/results/bench.json")
-          workloads = json.loads(report.read_bytes())["workloads"]
-          minimum, sizes = {"charts": (15, 6), "plots": (28, 5), "diagrams": (13, 5)}[family]
-          if len({w["name"] for w in workloads}) < minimum:
-              raise SystemExit(f"Expected at least {minimum} distinct {family} workloads")
-          # The wider sweeps distinguish fixed setup and cache transitions
-          # from sustained growth on runners without instruction counters.
-          sweeps = {
-              "charts": dict.fromkeys(("line scene", "histogram", "box summary"), (64, 11)),
-              "plots": {"Ranked peers": (8, 10), "Network routes": (8, 9), "Shared domains": (8, 8)},
-              "diagrams": {"Decision labels": (32, 8)},
-          }[family]
-          for w in workloads:
-              limit = w["max_growth"]
-              if limit["declared"] != "Linear" or not limit["judged"] or limit["over"]:
-                  raise SystemExit(f"{w['name']} needs a passing linear verdict. Got {limit}")
-              measured = {c["size"] for c in w["cases"] if c["failed"] is None}
-              if len(measured) < sizes:
-                  raise SystemExit(f"{w['name']} needs at least {sizes} successful input sizes")
-              if w["name"] in sweeps:
-                  first, count = sweeps.pop(w["name"])
-                  missing = {first << i for i in range(count)} - measured
-                  if missing:
-                      raise SystemExit(f"{w['name']} missing sizes: {sorted(missing)}")
-          if sweeps:
-              raise SystemExit(f"Missing {family} workloads: {sorted(sweeps)}")
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always()
-        with:
-          name: roc-star-${{ matrix.family }}
-          path: build/star/viz-${{ matrix.family }}/results/bench.json
-          if-no-files-found: error
-
-  viz-dce:
-    name: Visualization cost on x64 and ARM64
-    needs: platform
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
-        with:
-          cache: 'true'
-          cache-workload: windows-platform
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-        with:
-          version: 0.17.1
-      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
-        with:
-          name: platform-bundle
-          path: dist/platform
-      - name: Compare unused and reachable chart and report code
-        run: |
-          tar -xf dist/platform/*.tar.zst -C platform --wildcards 'targets/*'
-          blueprint run viz-dce -- --jobs 2
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: ${{ !cancelled() }}
-        with:
-          name: visualization-cost
-          path: build/viz-dce.json
-          if-no-files-found: error
-
-  cross-build:
-    name: Linux cross-build
-    needs: platform
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
-        with:
-          cache: 'true'
-          cache-workload: windows-platform
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-        with:
-          version: 0.17.1
-      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
-        with:
-          name: platform-bundle
-          path: dist/platform
-      - name: Cross-build every app against the bundle
-        shell: bash
-        run: |
-          eval "$(tests/serve-bundle.sh dist/platform)"
-          blueprint run build
-
-  windows:
-    name: Windows x64 behavior
-    needs: platform
+  check:
+    name: Smoke check
     runs-on: windows-2025
-    timeout-minutes: 75
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
-        with:
-          cache: 'true'
-          cache-workload: windows-platform
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-        with:
-          version: 0.17.1
-      - name: Install the repository Rust toolchain
-        run: rustup show
-      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
-        with:
-          name: platform-bundle
-          path: dist/platform
-      - name: Run the source checks on Windows
-        run: blueprint run check
-      - name: Run native Windows scenarios
-        env:
-          ROC_HOST_ANIMATIONS: '1'
-        if: ${{ !cancelled() }}
-        shell: pwsh
-        run: |
-          tests/serve-bundle.ps1 -Directory dist/platform
-          $log = Join-Path $env:RUNNER_TEMP "windows-scenarios.log"
-          blueprint run test-native -- --target x64mingw --observe | Tee-Object -FilePath $log
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -m unittest discover -s scripts -p test_check_observatory.py
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python scripts/check_observatory.py $log
-      - name: Verify native scenarios against a fresh mount
-        env:
-          ROC_HOST_ANIMATIONS: '0'
-        if: ${{ !cancelled() }}
-        shell: pwsh
-        run: |
-          tests/serve-bundle.ps1 -Directory dist/platform
-          blueprint run test-native-verify -- --target x64mingw
-      - name: Verify the frozen report in all five saved formats
-        run: python examples/business-dashboard/tests/check_exports.py
-      - name: Probe Windows UI Automation (Tier 1 Headless)
-        if: ${{ !cancelled() && !inputs.accessibility }}
-        shell: pwsh
-        run: |
-          tests/serve-bundle.ps1 -Directory dist/platform
-          blueprint run test-accessibility -- -Target x64mingw -Mode Headless -BuildProfile dev
-      - name: Probe Windows UI Automation (Tier 2 Full)
-        if: ${{ !cancelled() && inputs.accessibility }}
-        shell: pwsh
-        run: |
-          tests/serve-bundle.ps1 -Directory dist/platform
-          blueprint run test-accessibility -- -Target x64mingw -Mode Full -FreshPlayer -BuildProfile dev
-
-  # The host's unit tests on Windows on Arm, with ARM64 clock preemption
-  # (Tier 1) opted in, so the preemption tests run on real ARM64. ARM64 apps
-  # stay cooperative by default until this job has passed (see
-  # docs/architecture.adoc#clock-preemption). Unit tests only: no benchmarks or
-  # long fuzz runs here. This job runs cargo directly instead of a Blueprint
-  # task: Roc has no Windows ARM64 release, so the `dev` environment can't
-  # resolve here.
-  windows-arm-host:
-    name: Windows ARM64 host unit tests
-    runs-on: windows-11-arm
-    timeout-minutes: 30
-    env:
-      ROC_WINDOWS_ARM64_PREEMPT: '1'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - name: Install the repository Rust toolchain
-        shell: pwsh
-        run: |
-          if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
-            $installer = Join-Path $env:RUNNER_TEMP 'rustup-init.exe'
-            Invoke-WebRequest -Uri 'https://static.rust-lang.org/rustup/dist/aarch64-pc-windows-msvc/rustup-init.exe' -OutFile $installer
-            & $installer -y --default-toolchain none --profile minimal
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
-            Add-Content -Path $env:GITHUB_PATH -Value $cargoBin
-            $env:Path = "$cargoBin;$env:Path"
-          }
-          rustup show
-      - name: Run Windows ARM64 host unit tests
-        run: cargo test --locked --manifest-path host/Cargo.toml --workspace
-
-  stage-windows:
-    name: Stage Windows validation artifacts
-    needs: platform
-    if: inputs.windows_arm || inputs.standalone
-    runs-on: macos-15
     timeout-minutes: 45
-    outputs:
-      arm_artifact: ${{ steps.upload-arm.outputs.artifact-id }}
-      preview_artifact: ${{ steps.upload-preview.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@c554614bc0fe370558c10845ba94e9ef355fe11e # tools-0.14.0
         with:
+          sha256-x86_64-windows: 823e40cbe37b85ac5bb3671e30b1805b5d8b1e9af357b92a5d70081222a5db0e
           cache: 'true'
-          cache-workload: stage-windows
+          cache-workload: windows-smoke
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.1
       - name: Install the repository Rust toolchain
         run: rustup show
-      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
-        id: bundle
-        with:
-          name: platform-bundle
-          path: dist/platform
-      - name: Stage the standalone release preview
-        id: preview
-        if: ${{ !cancelled() && inputs.standalone && steps.bundle.conclusion == 'success' }}
-        shell: bash
-        run: |
-          rustup target add x86_64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl
-          shopt -s nullglob
-          bundles=(dist/platform/*.tar.zst)
-          test "${#bundles[@]}" -eq 1
-          blueprint run release -- --local 0.1.0 "${bundles[0]}" dist/release-preview
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        id: upload-preview
-        if: ${{ !cancelled() && inputs.standalone && steps.preview.conclusion == 'success' }}
-        with:
-          name: windows-release-preview
-          path: dist/release-preview/
-          if-no-files-found: error
-      - name: Build native ARM64 scenarios and accessibility apps
-        id: arm
-        if: ${{ !cancelled() && inputs.windows_arm && steps.bundle.conclusion == 'success' }}
-        shell: bash
-        env:
-          ACCESSIBILITY: ${{ inputs.accessibility }}
-        run: |
-          eval "$(tests/serve-bundle.sh dist/platform)"
-          staging="$RUNNER_TEMP/windows-arm64-validation"
-          blueprint run test-native -- --target arm64mingw --stage "$staging"
-          if [[ "$ACCESSIBILITY" == true ]]; then
-            blueprint run test-accessibility -- --target arm64mingw --stage "$staging"
-          fi
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        id: upload-arm
-        if: ${{ !cancelled() && steps.arm.conclusion == 'success' }}
-        with:
-          name: windows-arm64-validation
-          path: ${{ runner.temp }}/windows-arm64-validation/
-          if-no-files-found: error
-
-  windows-arm:
-    name: Windows ARM64 ${{ matrix.suite }}
-    needs: stage-windows
-    if: ${{ !cancelled() && inputs.windows_arm && needs.stage-windows.outputs.arm_artifact != '' }}
-    runs-on: windows-11-arm
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: ${{ fromJSON(inputs.accessibility && '["scenarios", "accessibility"]' || '["scenarios"]') }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
-        with:
-          name: windows-arm64-validation
-          path: ${{ runner.temp }}/windows-arm64-validation
-      - name: Run native Windows scenarios
-        if: matrix.suite == 'scenarios'
+      - id: fingerprint
         shell: pwsh
-        run: tests/run-staged-scenarios.ps1 -Directory "$env:RUNNER_TEMP/windows-arm64-validation/scenarios"
-      - name: Prepare the hosted ARM64 desktop
-        if: matrix.suite == 'accessibility'
-        shell: powershell
-        run: tests/accessibility/prepare-hosted-desktop.ps1
-      - name: Probe Windows UI Automation
-        if: matrix.suite == 'accessibility'
-        shell: powershell
-        run: tests/accessibility/run.ps1 -Target arm64mingw -Mode Full -FreshPlayer -BuiltApps "$env:RUNNER_TEMP/windows-arm64-validation/accessibility"
-
-  windows-standalone:
-    name: Windows x64 standalone Aurora
-    needs: stage-windows
-    if: ${{ !cancelled() && inputs.standalone && needs.stage-windows.outputs.preview_artifact != '' }}
-    runs-on: windows-2025
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - name: Ensure unzip is available for setup-roc
-        shell: bash
         run: |
-          if ! command -v unzip >/dev/null 2>&1; then
-            mkdir -p "$RUNNER_TEMP/bin"
-            cat <<'EOF' > "$RUNNER_TEMP/bin/unzip"
-          #!/usr/bin/env bash
-          set -euo pipefail
-          archive=""
-          for arg in "$@"; do
-            case "$arg" in
-              -*) ;;
-              *) archive="$arg"; break ;;
-            esac
-          done
-          exec /c/Windows/System32/tar.exe -xf "$archive"
-          EOF
-            chmod +x "$RUNNER_TEMP/bin/unzip"
-            cygpath -w "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-          fi
-      - uses: roc-lang/setup-roc@19c9da4f0158ca74c4ac27d8999c17b5c2739cbf
+          $fp = (blueprint run build -- host --fingerprint | Select-Object -Last 1).Trim()
+          echo "fingerprint=$fp" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - id: cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
         with:
-          version: 0.1.0
-          cache: 'false'
-      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+          key: libhost-windows-x64-${{ steps.fingerprint.outputs.fingerprint }}
+          path: |
+            platform/targets/x64mingw/libhost.a
+            platform/targets/x64mingw/libhost.fingerprint
+            platform/targets/x64mingw/windows.res
+            platform/targets/x64mingw/crt2.obj
+            platform/targets/x64mingw/runtime.lib
+      - run: blueprint check
+      - run: blueprint run check -- --smoke
+      - if: >-
+          !cancelled() && steps.cache.outputs.cache-hit != 'true' &&
+          hashFiles('platform/targets/x64mingw/libhost.fingerprint') != ''
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
         with:
-          name: windows-release-preview
-          path: ${{ runner.temp }}/windows-release-preview
-      - name: Verify the standalone-generated app
-        shell: pwsh
-        run: tests/accessibility/standalone.ps1 -ReleaseDirectory "$env:RUNNER_TEMP/windows-release-preview"
+          key: libhost-windows-x64-${{ steps.fingerprint.outputs.fingerprint }}
+          path: |
+            platform/targets/x64mingw/libhost.a
+            platform/targets/x64mingw/libhost.fingerprint
+            platform/targets/x64mingw/windows.res
+            platform/targets/x64mingw/crt2.obj
+            platform/targets/x64mingw/runtime.lib

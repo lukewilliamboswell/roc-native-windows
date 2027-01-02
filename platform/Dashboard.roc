@@ -1,21 +1,29 @@
 import engine.EngineHost
-import Engine exposing [Attr, Elem, HandlerOf, Signal]
+import App
+import Clock
+import Effect
+import FileInternal
 import FluentControls
 import FluentLayout
 import FluentOverlays
 import FluentTokens
 import Geometry
 import IconInternal
+import Look
 import Primitive
+import Program
+import RasterInternal
+import ServiceWire
+import Signals exposing [Attr, Elem, HandlerOf, Signal]
+import SignalsUi
 import System
-import Ui
 
 ## Adapt a window's layout and navigation to its width.
 ##
 ## **When to use:** You need a navigation pane, command bar, status bar or
 ## a dashboard whose panels change at different window widths.
 ## **Where to start:** Pass `Dashboard.breakpoint_queries` to
-## `Engine.program_store` and call `Dashboard.initial_breakpoint` with
+## `Signals.program_store` and call `Dashboard.initial_breakpoint` with
 ## the boot facts. Use the result to lay out `Dashboard.navigation_view`.
 Dashboard := [].{
 
@@ -36,7 +44,7 @@ Dashboard := [].{
 		is_eq : _
 	}
 
-	## Standard media queries to pass in `Engine.program_store({ media: Dashboard.breakpoint_queries }, ...)`.
+	## Standard media queries to pass in `Signals.program_store({ media: Dashboard.breakpoint_queries }, ...)`.
 	breakpoint_queries : List(Str)
 	breakpoint_queries = [
 		bp_query_medium,
@@ -57,30 +65,30 @@ Dashboard := [].{
 			Compact
 		}
 
-	## Read the initial [Breakpoint] synchronously from [Engine.Boot] at mount time.
-	initial_breakpoint : Engine.Boot -> Breakpoint
+	## Read the initial [Breakpoint] synchronously from [App.Boot] at mount time.
+	initial_breakpoint : App.Boot -> Breakpoint
 	initial_breakpoint = |boot| Dashboard.breakpoint_from_flags({
-		is_medium_or_up: Engine.boot_media(boot, bp_query_medium) ?? Bool.False,
-		is_expanded_or_up: Engine.boot_media(boot, bp_query_expanded) ?? Bool.False,
-		is_wide_or_up: Engine.boot_media(boot, bp_query_wide) ?? Bool.False,
+		is_medium_or_up: App.boot_media(boot, bp_query_medium) ?? Bool.False,
+		is_expanded_or_up: App.boot_media(boot, bp_query_expanded) ?? Bool.False,
+		is_wide_or_up: App.boot_media(boot, bp_query_wide) ?? Bool.False,
 	})
 
 	## Configuration for [Dashboard.watch_breakpoint].
 	WatchBreakpointProps(st) := {
 		initial : Breakpoint ?? Expanded,
-		on_change : Breakpoint -> List(Engine.Write(st)),
+		on_change : Breakpoint -> List(Signals.Write(st)),
 	}
 
-	## Subscribe to discrete viewport breakpoint transitions via `Engine.media_changes`
+	## Subscribe to discrete viewport breakpoint transitions via `Signals.media_changes`
 	## without waking Roc between crossings. Mount once inside the root view; calls
 	## `on_change` only when the derived [Breakpoint] changes.
 	watch_breakpoint : WatchBreakpointProps(st) -> Elem(ctx)
-		where [ctx.store : () -> Engine.Reach(ctx, st)]
-	watch_breakpoint = |props| Engine.state(
+		where [ctx.store : () -> Signals.Reach(ctx, st)]
+	watch_breakpoint = |props| Signals.state(
 		flags_for_breakpoint(props.initial),
 		|flags| {
 			watch_one = |query, update_flag| {
-				on_store = Engine.react_by(
+				on_store = Signals.react_by(
 					flags.signal(),
 					|prev, _, res| match res {
 						Ok(matched) => {
@@ -99,16 +107,16 @@ Dashboard := [].{
 						Err(_) => prev
 					},
 				)
-				Engine.watch(
-					Engine.const(query),
-					|q| [Engine.media_changes(q)],
+				Signals.watch(
+					Signals.const(query),
+					|q| [App.media_changes(q)],
 					on_store.also(on_local),
 				)
 			}
 			Primitive.static_box(
 				{
 					layout: Primitive.Layout.{ pos: Absolute, w: Px(0.0), h: Px(0.0), shrink: 0.0 },
-					extra_attrs: [Engine.attr("spec-kind", "breakpoint-watcher")],
+					extra_attrs: [Signals.attr("spec-kind", "breakpoint-watcher")],
 				},
 				[
 					watch_one(bp_query_medium, |f, v| BreakpointFlags.{ is_medium_or_up: v, is_expanded_or_up: f.is_expanded_or_up, is_wide_or_up: f.is_wide_or_up }),
@@ -119,14 +127,14 @@ Dashboard := [].{
 		},
 	)
 
-	## Scope a subtree to a specific [Ui.Density] without affecting the rest of the window.
-	density_scope : Ui.Density, Elem(ctx) -> Elem(ctx)
+	## Scope a subtree to a specific [SignalsUi.Density] without affecting the rest of the window.
+	density_scope : SignalsUi.Density, Elem(ctx) -> Elem(ctx)
 	density_scope = |density, content| Primitive.static_box(
 		{
 			layout: Primitive.Layout.{ dir: Column, align: Stretch, w: Pct(100.0) },
 			extra_attrs: [
 				Primitive.density_attr(density_attr_value(density)),
-				Engine.attr("spec-kind", "density-scope"),
+				Signals.attr("spec-kind", "density-scope"),
 			],
 		},
 		[content],
@@ -140,23 +148,23 @@ Dashboard := [].{
 	NavDisplayMode : [Auto, Expanded, Compact, Minimal]
 
 	## Optional status badge attached to a navigation item.
-	NavBadge : [NoBadge, Count(U32), Dot(Ui.SemanticTone), Label(Str)]
+	NavBadge : [NoBadge, Count(U32), Dot(SignalsUi.SemanticTone), Label(Str)]
 
 	## One selectable destination inside [Dashboard.navigation_view].
 	NavItemProps(ctx) := {
 		key : Str,
 		label : Signal(ctx, Str),
-		icon : Ui.Glyph,
-		badge : Signal(ctx, NavBadge) ?? Engine.const(NoBadge),
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
-		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+		icon : IconInternal.Glyph,
+		badge : Signal(ctx, NavBadge) ?? Signals.const(NoBadge),
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
+		tooltip : Signal(ctx, Str) ?? Signals.const(""),
 	}
 
 	## A collapsible group of navigation destinations.
 	NavGroupProps(ctx) := {
 		key : Str,
 		label : Signal(ctx, Str),
-		icon : Ui.Glyph,
+		icon : IconInternal.Glyph,
 		children : List(NavItemProps(ctx)),
 		expanded_by_default : Bool ?? Bool.True,
 	}
@@ -173,14 +181,14 @@ Dashboard := [].{
 	NavigationViewProps(ctx) := {
 		selected : Signal(ctx, Str),
 		on_select : HandlerOf(ctx, Str),
-		breakpoint : Signal(ctx, Breakpoint) ?? Engine.const(Expanded),
+		breakpoint : Signal(ctx, Breakpoint) ?? Signals.const(Expanded),
 		mode : NavDisplayMode ?? Auto,
 		pane_width : U32 ?? 240,
-		pane_title : Signal(ctx, Str) ?? Engine.const(""),
-		header : Elem(ctx) ?? Ui.empty(),
+		pane_title : Signal(ctx, Str) ?? Signals.const(""),
+		header : Elem(ctx) ?? SignalsUi.empty(),
 		footer_items : List(NavEntry(ctx)) ?? [],
-		footer_slot : Elem(ctx) ?? Ui.empty(),
-		label : Signal(ctx, Str) ?? Engine.const("Navigation"),
+		footer_slot : Elem(ctx) ?? SignalsUi.empty(),
+		label : Signal(ctx, Str) ?? Signals.const("Navigation"),
 	}
 
 	## Pure helper resolving the effective navigation pane presentation from
@@ -209,9 +217,9 @@ Dashboard := [].{
 		is_expanded = effective_mode.map(|m| m == Expanded)
 		is_compact = effective_mode.map(|m| m == Compact)
 
-		nav_items_expanded = nav_items_state(entries, props.selected, props.on_select, Bool.False, Engine.const({}), NoOverlayClose)
+		nav_items_expanded = nav_items_state(entries, props.selected, props.on_select, Bool.False, Signals.const({}), NoOverlayClose)
 		footer_items_expanded = if props.footer_items.is_empty() {
-			Ui.empty()
+			SignalsUi.empty()
 		} else {
 			Primitive.static_box(
 				{
@@ -219,14 +227,14 @@ Dashboard := [].{
 				},
 				[
 					nav_separator_view(),
-					nav_items_state(props.footer_items, props.selected, props.on_select, Bool.False, Engine.const({}), NoOverlayClose),
+					nav_items_state(props.footer_items, props.selected, props.on_select, Bool.False, Signals.const({}), NoOverlayClose),
 				],
 			)
 		}
 
-		nav_items_compact = nav_items_state(entries, props.selected, props.on_select, Bool.True, Engine.const({}), NoOverlayClose)
+		nav_items_compact = nav_items_state(entries, props.selected, props.on_select, Bool.True, Signals.const({}), NoOverlayClose)
 		footer_items_compact = if props.footer_items.is_empty() {
-			Ui.empty()
+			SignalsUi.empty()
 		} else {
 			Primitive.static_box(
 				{
@@ -234,7 +242,7 @@ Dashboard := [].{
 				},
 				[
 					nav_separator_view(),
-					nav_items_state(props.footer_items, props.selected, props.on_select, Bool.True, Engine.const({}), NoOverlayClose),
+					nav_items_state(props.footer_items, props.selected, props.on_select, Bool.True, Signals.const({}), NoOverlayClose),
 				],
 			)
 		}
@@ -258,13 +266,13 @@ Dashboard := [].{
 				},
 				a11y: Primitive.A11y.{ role: Role(Navigation), landmark: Bool.True },
 				extra_attrs: [
-					Engine.attr("spec-kind", "navigation-pane"),
-					Engine.attr("spec-nav-mode", "expanded"),
-					Engine.attr_s("a11y-name", props.label),
+					Signals.attr("spec-kind", "navigation-pane"),
+					Signals.attr("spec-nav-mode", "expanded"),
+					Signals.attr_s("a11y-name", props.label),
 				],
 			},
 			[
-				Engine.when(
+				Signals.when(
 					props.pane_title.map(|t| !t.is_empty()),
 					|| Primitive.static_text(
 						props.pane_title,
@@ -280,7 +288,7 @@ Dashboard := [].{
 							},
 						},
 					),
-					|| Ui.empty(),
+					|| SignalsUi.empty(),
 				),
 				props.header,
 				Primitive.static_scroll(
@@ -314,9 +322,9 @@ Dashboard := [].{
 				},
 				a11y: Primitive.A11y.{ role: Role(Navigation), landmark: Bool.True },
 				extra_attrs: [
-					Engine.attr("spec-kind", "navigation-pane"),
-					Engine.attr("spec-nav-mode", "compact"),
-					Engine.attr_s("a11y-name", props.label),
+					Signals.attr("spec-kind", "navigation-pane"),
+					Signals.attr("spec-nav-mode", "compact"),
+					Signals.attr_s("a11y-name", props.label),
 				],
 			},
 			[
@@ -324,6 +332,7 @@ Dashboard := [].{
 					{
 						axis: Y,
 						layout: Primitive.Layout.{ dir: Column, align: Center, grow: 1.0, min_h: Px(0.0) },
+						extra_attrs: [Signals.attr("scrollbar-mode", "hidden")],
 					},
 					[nav_items_compact],
 				),
@@ -331,7 +340,7 @@ Dashboard := [].{
 			],
 		)
 
-		minimal_chrome = Engine.state(
+		minimal_chrome = Signals.state(
 			Bool.False,
 			|overlay_open| {
 				open_sig = overlay_open.signal()
@@ -376,8 +385,8 @@ Dashboard := [].{
 							on_click: OnClick(toggle_open),
 						},
 						extra_attrs: [
-							Engine.attr("spec-kind", "nav-toggle"),
-							Engine.attr_s("a11y-expanded", open_sig.map(bool_word)),
+							Signals.attr("spec-kind", "nav-toggle"),
+							Signals.attr_s("a11y-expanded", open_sig.map(bool_word)),
 						],
 					},
 					[glyph_elem(Menu, 16.0, "@text.primary")],
@@ -401,9 +410,9 @@ Dashboard := [].{
 						},
 						a11y: Primitive.A11y.{ role: Role(Navigation), landmark: Bool.True },
 						extra_attrs: [
-							Engine.attr("spec-kind", "navigation-pane"),
-							Engine.attr("spec-nav-mode", "minimal"),
-							Engine.attr_s("a11y-name", label_l),
+							Signals.attr("spec-kind", "navigation-pane"),
+							Signals.attr("spec-nav-mode", "minimal"),
+							Signals.attr_s("a11y-name", label_l),
 						],
 					},
 					[
@@ -421,18 +430,18 @@ Dashboard := [].{
 					],
 				)
 
-				drawer_overlay = Engine.when(
+				drawer_overlay = Signals.when(
 					open_sig,
 					|| {
-						nav_list = nav_items_state(entries_l, selected_l, on_select_l, Bool.False, Engine.const({}), CloseOnSelect(close_overlay))
+						nav_list = nav_items_state(entries_l, selected_l, on_select_l, Bool.False, Signals.const({}), CloseOnSelect(close_overlay))
 						footer_list = if footer_l.is_empty() {
-							Ui.empty()
+							SignalsUi.empty()
 						} else {
 							Primitive.static_box(
 								{ layout: Primitive.Layout.{ dir: Column, align: Stretch, gap: 2.0, shrink: 0.0 } },
 								[
 									nav_separator_view(),
-									nav_items_state(footer_l, selected_l, on_select_l, Bool.False, Engine.const({}), CloseOnSelect(close_overlay)),
+									nav_items_state(footer_l, selected_l, on_select_l, Bool.False, Signals.const({}), CloseOnSelect(close_overlay)),
 								],
 							)
 						}
@@ -447,7 +456,7 @@ Dashboard := [].{
 								input: {
 									on_key_down: Handle(on_key_close),
 								},
-								extra_attrs: [Engine.attr("spec-kind", "nav-minimal-overlay")],
+								extra_attrs: [Signals.attr("spec-kind", "nav-minimal-overlay")],
 							},
 							[
 								Primitive.static_box(
@@ -467,7 +476,7 @@ Dashboard := [].{
 											border_width: PerEdge(Primitive.Edges.{ top: 0.0, right: 1.0, bottom: 0.0, left: 0.0 }),
 										},
 										a11y: Primitive.A11y.{ role: Role(Navigation), landmark: Bool.True },
-										extra_attrs: [Engine.attr_s("a11y-name", label_l)],
+										extra_attrs: [Signals.attr_s("a11y-name", label_l)],
 									},
 									[
 										Primitive.static_box(
@@ -500,14 +509,14 @@ Dashboard := [].{
 										layout: Primitive.Layout.{ grow: 1.0, h: Pct(100.0) },
 										paint: Primitive.Paint.{ fill_token: "@smoke" },
 										input: { on_click: OnClick(close_overlay) },
-										extra_attrs: [Engine.attr("spec-kind", "nav-backdrop")],
+										extra_attrs: [Signals.attr("spec-kind", "nav-backdrop")],
 									},
 									[],
 								),
 							],
 						)
 					},
-					|| Ui.empty(),
+					|| SignalsUi.empty(),
 				)
 
 				Primitive.static_box(
@@ -530,7 +539,7 @@ Dashboard := [].{
 					h: Pct(100.0),
 				},
 				a11y: Primitive.A11y.{ role: Role(Region), landmark: Bool.True, name: "Main content" },
-				extra_attrs: [Engine.attr("spec-kind", "navigation-content")],
+				extra_attrs: [Signals.attr("spec-kind", "navigation-content")],
 			},
 			[content],
 		)
@@ -545,10 +554,10 @@ Dashboard := [].{
 					min_w: Px(0.0),
 					min_h: Px(0.0),
 				},
-				extra_attrs: [Engine.attr("spec-kind", "navigation-view")],
+				extra_attrs: [Signals.attr("spec-kind", "navigation-view")],
 			},
 			[
-				Engine.when(is_minimal, || minimal_chrome, || Ui.empty()),
+				Signals.when(is_minimal, || minimal_chrome, || SignalsUi.empty()),
 				Primitive.static_box(
 					{
 						layout: Primitive.Layout.{
@@ -561,8 +570,8 @@ Dashboard := [].{
 						},
 					},
 					[
-						Engine.when(is_expanded, || expanded_pane, || Ui.empty()),
-						Engine.when(is_compact, || compact_pane, || Ui.empty()),
+						Signals.when(is_expanded, || expanded_pane, || SignalsUi.empty()),
+						Signals.when(is_compact, || compact_pane, || SignalsUi.empty()),
 						main_content,
 					],
 				),
@@ -576,7 +585,7 @@ Dashboard := [].{
 	BreadcrumbItem := {
 		key : Str,
 		label : Str,
-		icon : Ui.CommandIcon ?? NoIcon,
+		icon : IconInternal.CommandIcon ?? NoIcon,
 	}.{
 		is_eq : BreadcrumbItem, BreadcrumbItem -> Bool
 		is_eq = |a, b| a.key == b.key and a.label == b.label and IconInternal.command_icon_wire(a.icon) == IconInternal.command_icon_wire(b.icon)
@@ -588,7 +597,7 @@ Dashboard := [].{
 		on_navigate : HandlerOf(ctx, Str),
 		max_visible : U32 ?? 4,
 		keep_root : Bool ?? Bool.True,
-		label : Signal(ctx, Str) ?? Engine.const("Breadcrumb"),
+		label : Signal(ctx, Str) ?? Signals.const("Breadcrumb"),
 	}
 
 	## Pure helper splitting breadcrumb segments into leading, collapsed overflow,
@@ -634,7 +643,7 @@ Dashboard := [].{
 			Primitive.static_box(
 				{ layout: Primitive.Layout.{ dir: Row, align: Center } },
 				[
-					Engine.when(
+					Signals.when(
 						is_last,
 						|| Primitive.static_box(
 							{
@@ -646,7 +655,7 @@ Dashboard := [].{
 									pad: Primitive.Edges.{ top: 2.0, right: 6.0, bottom: 2.0, left: 6.0 },
 								},
 								a11y: Primitive.A11y.{ role: Role(Label), selected: Selected(Bool.True) },
-								extra_attrs: [Engine.attr("spec-kind", "breadcrumb-current")],
+								extra_attrs: [Signals.attr("spec-kind", "breadcrumb-current")],
 							},
 							[
 								Primitive.static_text(
@@ -691,8 +700,8 @@ Dashboard := [].{
 											on_click: OnClick(on_click),
 										},
 										extra_attrs: [
-											Engine.attr("spec-kind", "breadcrumb-item"),
-											Engine.attr_s("a11y-name", label_sig),
+											Signals.attr("spec-kind", "breadcrumb-item"),
+											Signals.attr_s("a11y-name", label_sig),
 										],
 									},
 									[
@@ -717,9 +726,9 @@ Dashboard := [].{
 			)
 		}
 
-		overflow_view = Engine.when(
+		overflow_view = Signals.when(
 			has_overflow,
-			|| Engine.state(
+			|| Signals.state(
 				Bool.False,
 				|open_st| {
 					open_sig = open_st.signal()
@@ -730,7 +739,7 @@ Dashboard := [].{
 					Primitive.static_box(
 						{
 							layout: Primitive.Layout.{ dir: Row, align: Center, gap: 2.0 },
-							extra_attrs: [Engine.attr("spec-kind", "breadcrumb-overflow")],
+							extra_attrs: [Signals.attr("spec-kind", "breadcrumb-overflow")],
 						},
 						[
 							Primitive.static_box(
@@ -758,7 +767,7 @@ Dashboard := [].{
 										focusable: Focusable,
 										on_click: OnClick(toggle_open),
 									},
-									extra_attrs: [Engine.attr_s("a11y-expanded", open_sig.map(bool_word))],
+									extra_attrs: [Signals.attr_s("a11y-expanded", open_sig.map(bool_word))],
 								},
 								[glyph_elem(More, 12.0, "@text.secondary")],
 							),
@@ -766,7 +775,7 @@ Dashboard := [].{
 								{
 									open: open_sig,
 									on_dismiss: close_menu,
-									label: Engine.const("Collapsed path segments"),
+									label: Signals.const("Collapsed path segments"),
 									placement: BottomStart,
 								},
 								Primitive.static_box(
@@ -774,13 +783,13 @@ Dashboard := [].{
 										layout: Primitive.Layout.{ dir: Column, align: Stretch, gap: 2.0, min_w: Px(140.0) },
 									},
 									[
-										Engine.each(
-											overflow_sig.map(|items| Engine.Rows.distinct(items, |item| item.key)),
+										Signals.each(
+											overflow_sig.map(|items| Signals.Rows.distinct(items, |item| item.key)),
 											|row| {
 												it = row.item()
 												on_pick = nav_l.lift_row()
 													.from_payload_by(it, |i, _| i.key)
-													.also(close_menu.lift_row().from_payload_by(Engine.const({}), |_, _| {}))
+													.also(close_menu.lift_row().from_payload_by(Signals.const({}), |_, _| {}))
 												Primitive.static_box(
 													{
 														layout: Primitive.Layout.{
@@ -804,7 +813,7 @@ Dashboard := [].{
 															focusable: Focusable,
 															on_click: OnClick(on_pick),
 														},
-														extra_attrs: [Engine.attr_s("a11y-name", it.map(|i| i.label))],
+														extra_attrs: [Signals.attr_s("a11y-name", it.map(|i| i.label))],
 													},
 													[
 														Primitive.static_text(
@@ -823,7 +832,7 @@ Dashboard := [].{
 					)
 				},
 			),
-			|| Ui.empty(),
+			|| SignalsUi.empty(),
 		)
 
 		Primitive.static_box(
@@ -836,14 +845,14 @@ Dashboard := [].{
 				},
 				a11y: Primitive.A11y.{ role: Role(Navigation), landmark: Bool.True },
 				extra_attrs: [
-					Engine.attr("spec-kind", "breadcrumb-bar"),
-					Engine.attr_s("a11y-name", props.label),
+					Signals.attr("spec-kind", "breadcrumb-bar"),
+					Signals.attr_s("a11y-name", props.label),
 				],
 			},
 			[
-				Engine.each(leading_rows.map(|items| Engine.Rows.distinct(items, |r| r.item.key)), render_crumb),
+				Signals.each(leading_rows.map(|items| Signals.Rows.distinct(items, |r| r.item.key)), render_crumb),
 				overflow_view,
-				Engine.each(trailing_rows.map(|items| Engine.Rows.distinct(items, |r| r.item.key)), render_crumb),
+				Signals.each(trailing_rows.map(|items| Signals.Rows.distinct(items, |r| r.item.key)), render_crumb),
 			],
 		)
 	}
@@ -852,20 +861,20 @@ Dashboard := [].{
 
 	## Configuration for [Dashboard.split_button].
 	SplitButtonProps(ctx) := {
-		on_press : HandlerOf(ctx, Engine.Click),
+		on_press : HandlerOf(ctx, Signals.Click),
 		items : List(FluentOverlays.MenuItem(ctx)),
-		icon : Signal(ctx, Ui.CommandIcon) ?? Engine.const(NoIcon),
+		icon : Signal(ctx, IconInternal.CommandIcon) ?? Signals.const(NoIcon),
 		emphasis : [Standard, Accent] ?? Standard,
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
-		tooltip : Signal(ctx, Str) ?? Engine.const(""),
-		menu_label : Signal(ctx, Str) ?? Engine.const("More options"),
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
+		tooltip : Signal(ctx, Str) ?? Signals.const(""),
+		menu_label : Signal(ctx, Str) ?? Signals.const("More options"),
 	}
 
 	## Fluent 2 `SplitButton`: primary action button paired with an attached
 	## chevron button opening a `BottomStart` menu.
 	split_button : Signal(ctx, Str), SplitButtonProps(ctx) -> Elem(ctx)
 	split_button = |title, props| {
-		body = Engine.state(
+		body = Signals.state(
 			Bool.False,
 			|open_st| {
 				open_sig = open_st.signal()
@@ -915,9 +924,9 @@ Dashboard := [].{
 							on_key_down: Handle(on_key_open),
 						},
 						extra_attrs: [
-							Engine.attr("spec-kind", "button"),
-							Engine.attr_s("a11y-name", title_l),
-							Engine.attr_s("a11y-disabled", enabled_l.map(|en| bool_word(!en))),
+							Signals.attr("spec-kind", "button"),
+							Signals.attr_s("a11y-name", title_l),
+							Signals.attr_s("a11y-disabled", enabled_l.map(|en| bool_word(!en))),
 						],
 					},
 					[
@@ -969,10 +978,10 @@ Dashboard := [].{
 							on_key_down: Handle(on_key_open),
 						},
 						extra_attrs: [
-							Engine.attr("spec-kind", "button"),
-							Engine.attr_s("a11y-name", menu_label_l),
-							Engine.attr_s("a11y-expanded", open_sig.map(bool_word)),
-							Engine.attr_s("a11y-disabled", enabled_l.map(|en| bool_word(!en))),
+							Signals.attr("spec-kind", "button"),
+							Signals.attr_s("a11y-name", menu_label_l),
+							Signals.attr_s("a11y-expanded", open_sig.map(bool_word)),
+							Signals.attr_s("a11y-disabled", enabled_l.map(|en| bool_word(!en))),
 						],
 					},
 					[glyph_elem(ChevronDown, 10.0, text_tok)],
@@ -997,7 +1006,7 @@ Dashboard := [].{
 							clip: Bool.True,
 						},
 						a11y: Primitive.A11y.{ role: Role(Group) },
-						extra_attrs: [Engine.attr("spec-kind", "split-button")],
+						extra_attrs: [Signals.attr("spec-kind", "split-button")],
 					},
 					[primary_seg, divider, chevron_seg, menu],
 				)
@@ -1010,10 +1019,10 @@ Dashboard := [].{
 	ToggleButtonProps(ctx) := {
 		checked : Signal(ctx, Bool),
 		on_toggle : HandlerOf(ctx, Bool),
-		icon : Signal(ctx, Ui.CommandIcon) ?? Engine.const(NoIcon),
+		icon : Signal(ctx, IconInternal.CommandIcon) ?? Signals.const(NoIcon),
 		emphasis : [Standard, Subtle] ?? Standard,
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
-		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
+		tooltip : Signal(ctx, Str) ?? Signals.const(""),
 	}
 
 	## Stateful Fluent 2 `ToggleButton` exposing `a11y-checked` and Accent fill
@@ -1021,7 +1030,7 @@ Dashboard := [].{
 	toggle_button : Signal(ctx, Str), ToggleButtonProps(ctx) -> Elem(ctx)
 	toggle_button = |title, props| {
 		on_click = props.on_toggle.from_payload_by(
-			{ checked: props.checked, enabled: props.enabled }.Engine.Signal,
+			{ checked: props.checked, enabled: props.enabled }.Signals.Signal,
 			|{ checked, enabled }, _| if (enabled) !checked else checked,
 		)
 		unchecked_fill = match props.emphasis {
@@ -1068,14 +1077,14 @@ Dashboard := [].{
 					on_click: OnClick(on_click),
 				},
 				extra_attrs: [
-					Engine.attr("spec-kind", "toggle-button"),
-					Engine.attr_s("fill", fill_sig),
-					Engine.attr_s("hover-fill", hover_sig),
-					Engine.attr_s("pressed-fill", press_sig),
-					Engine.attr_s("border-color", border_sig),
-					Engine.attr_s("a11y-name", title),
-					Engine.attr_s("a11y-checked", props.checked.map(bool_word)),
-					Engine.attr_s("a11y-disabled", props.enabled.map(|en| bool_word(!en))),
+					Signals.attr("spec-kind", "toggle-button"),
+					Signals.attr_s("fill", fill_sig),
+					Signals.attr_s("hover-fill", hover_sig),
+					Signals.attr_s("pressed-fill", press_sig),
+					Signals.attr_s("border-color", border_sig),
+					Signals.attr_s("a11y-name", title),
+					Signals.attr_s("a11y-checked", props.checked.map(bool_word)),
+					Signals.attr_s("a11y-disabled", props.enabled.map(|en| bool_word(!en))),
 				],
 			},
 			[
@@ -1087,7 +1096,7 @@ Dashboard := [].{
 							text_style: "body",
 							wrap: NoWrap,
 						},
-						extra_attrs: [Engine.attr_s("color", fg_sig)],
+						extra_attrs: [Signals.attr_s("color", fg_sig)],
 					},
 				),
 			],
@@ -1101,35 +1110,35 @@ Dashboard := [].{
 	CommandBarCommandProps(ctx) := {
 		key : Str,
 		label : Signal(ctx, Str),
-		icon : Ui.CommandIcon ?? NoIcon,
-		on_press : HandlerOf(ctx, Engine.Click),
-		emphasis : Ui.ButtonEmphasis ?? Subtle,
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		icon : IconInternal.CommandIcon ?? NoIcon,
+		on_press : HandlerOf(ctx, Signals.Click),
+		emphasis : SignalsUi.ButtonEmphasis ?? Subtle,
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
 		shortcut : Str ?? "",
-		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+		tooltip : Signal(ctx, Str) ?? Signals.const(""),
 	}
 
 	## Props for a stateful toggle button inside [Dashboard.command_bar].
 	CommandBarToggleProps(ctx) := {
 		key : Str,
 		label : Signal(ctx, Str),
-		icon : Ui.CommandIcon ?? NoIcon,
+		icon : IconInternal.CommandIcon ?? NoIcon,
 		checked : Signal(ctx, Bool),
 		on_toggle : HandlerOf(ctx, Bool),
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
 		shortcut : Str ?? "",
-		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+		tooltip : Signal(ctx, Str) ?? Signals.const(""),
 	}
 
 	## Props for a split button inside [Dashboard.command_bar].
 	CommandBarSplitProps(ctx) := {
 		key : Str,
 		label : Signal(ctx, Str),
-		icon : Ui.CommandIcon ?? NoIcon,
-		on_press : HandlerOf(ctx, Engine.Click),
+		icon : IconInternal.CommandIcon ?? NoIcon,
+		on_press : HandlerOf(ctx, Signals.Click),
 		items : List(FluentOverlays.MenuItem(ctx)),
-		emphasis : Ui.ButtonEmphasis ?? Standard,
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		emphasis : SignalsUi.ButtonEmphasis ?? Standard,
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
 	}
 
 	## One item inside [Dashboard.command_bar].
@@ -1144,10 +1153,10 @@ Dashboard := [].{
 	CommandBarProps(ctx) := {
 		primary : List(CommandBarItem(ctx)),
 		secondary : List(FluentOverlays.MenuItem(ctx)) ?? [],
-		max_primary : Signal(ctx, U32) ?? Engine.const(8),
-		trailing : Elem(ctx) ?? Ui.empty(),
+		max_primary : Signal(ctx, U32) ?? Signals.const(8),
+		trailing : Elem(ctx) ?? SignalsUi.empty(),
 		label_position : [LabelRight, LabelCollapsed] ?? LabelRight,
-		label : Signal(ctx, Str) ?? Engine.const("Commands"),
+		label : Signal(ctx, Str) ?? Signals.const("Commands"),
 	}
 
 	## Pure helper removing leading, trailing, and consecutive duplicate
@@ -1185,7 +1194,7 @@ Dashboard := [].{
 		cases = u32_range(0, max_case)
 		clamped_max = props.max_primary.map(|limit| if (limit > max_case) max_case else limit)
 
-		primary_zone = Engine.switch(
+		primary_zone = Signals.switch(
 			clamped_max,
 			cases,
 			|limit| {
@@ -1203,16 +1212,7 @@ Dashboard := [].{
 				overflow_btn = if overflow_menu_items.is_empty() {
 					[]
 				} else {
-					[
-						FluentOverlays.hosted_uncontrolled_menu_button(
-							Engine.const("..."),
-							{
-								emphasis: Subtle,
-								tooltip: Engine.const("More options"),
-							},
-							overflow_menu_items,
-						),
-					]
+					[command_bar_overflow_button(overflow_menu_items)]
 				}
 				Primitive.static_box(
 					{
@@ -1222,7 +1222,7 @@ Dashboard := [].{
 							gap_token: "@space.gap-sm",
 							wrap: Bool.False,
 						},
-						extra_attrs: [Engine.attr("spec-kind", "command-bar-primary")],
+						extra_attrs: [Signals.attr("spec-kind", "command-bar-primary")],
 					},
 					inline_views.concat(overflow_btn),
 				)
@@ -1242,8 +1242,8 @@ Dashboard := [].{
 				},
 				a11y: Primitive.A11y.{ role: Role(Toolbar), landmark: Bool.True },
 				extra_attrs: [
-					Engine.attr("spec-kind", "command-bar"),
-					Engine.attr_s("a11y-name", props.label),
+					Signals.attr("spec-kind", "command-bar"),
+					Signals.attr_s("a11y-name", props.label),
 				],
 			},
 			[
@@ -1266,8 +1266,8 @@ Dashboard := [].{
 	## Configuration for [Dashboard.menu_bar].
 	MenuBarProps(ctx) := {
 		menus : List(MenuBarMenu(ctx)),
-		trailing : Elem(ctx) ?? Ui.empty(),
-		label : Signal(ctx, Str) ?? Engine.const("Application menu"),
+		trailing : Elem(ctx) ?? SignalsUi.empty(),
+		label : Signal(ctx, Str) ?? Signals.const("Application menu"),
 	}
 
 	## Classic Windows desktop `MenuBar` (`File / Edit / View / Help`) with
@@ -1276,7 +1276,7 @@ Dashboard := [].{
 	menu_bar : MenuBarProps(ctx) -> Elem(ctx)
 	menu_bar = |props| {
 		menu_count = props.menus.len()
-		headers = Engine.state(
+		headers = Signals.state(
 			Closed,
 			|open_state| {
 				open_sig = open_state.signal()
@@ -1332,8 +1332,8 @@ Dashboard := [].{
 											on_key_down: Handle(on_key),
 										},
 										extra_attrs: [
-											Engine.attr("spec-kind", "menu-bar-item"),
-											Engine.attr_s("a11y-expanded", is_open.map(bool_word)),
+											Signals.attr("spec-kind", "menu-bar-item"),
+											Signals.attr_s("a11y-expanded", is_open.map(bool_word)),
 										],
 									},
 									[
@@ -1348,7 +1348,7 @@ Dashboard := [].{
 										reference: "menubar-${menu.key}",
 										open: is_open,
 										on_dismiss: close_all,
-										label: Engine.const(menu.title),
+										label: Signals.const(menu.title),
 										placement: BottomStart,
 									},
 									lift_menu_items(menu.items),
@@ -1378,8 +1378,8 @@ Dashboard := [].{
 				},
 				a11y: Primitive.A11y.{ role: Role(MenuBar), landmark: Bool.True },
 				extra_attrs: [
-					Engine.attr("spec-kind", "menu-bar"),
-					Engine.attr_s("a11y-name", props.label),
+					Signals.attr("spec-kind", "menu-bar"),
+					Signals.attr_s("a11y-name", props.label),
 				],
 			},
 			[headers, props.trailing],
@@ -1395,7 +1395,7 @@ Dashboard := [].{
 		group : Str ?? "Commands",
 		subtitle : Str ?? "",
 		shortcut : Str ?? "",
-		icon : Ui.CommandIcon ?? NoIcon,
+		icon : IconInternal.CommandIcon ?? NoIcon,
 		keywords : Str ?? "",
 		enabled : Bool ?? Bool.True,
 	}.{
@@ -1417,7 +1417,7 @@ Dashboard := [].{
 		on_open_change : HandlerOf(ctx, Bool),
 		commands : Signal(ctx, List(PaletteCommand)),
 		on_execute : HandlerOf(ctx, Str),
-		recent_keys : Signal(ctx, List(Str)) ?? Engine.const([]),
+		recent_keys : Signal(ctx, List(Str)) ?? Signals.const([]),
 		placeholder : Str ?? "Type a command or search...",
 		empty_text : Str ?? "No matching commands",
 		shortcut_key : Str ?? "k",
@@ -1553,18 +1553,18 @@ Dashboard := [].{
 	## result navigation and live screen-reader result-count announcements
 	## (`a11y-announce`).
 	command_palette : CommandPaletteProps(ctx) -> Elem(ctx)
-		where [ctx.outside_rows : () -> Engine.OutsideRows(ctx)]
+		where [ctx.outside_rows : () -> Signals.OutsideRows(ctx)]
 	command_palette = |props| {
 		shortcut_hook = if props.register_shortcut {
-			toggle_chord = Engine.Chord.plain(props.shortcut_key).with_ctrl()
+			toggle_chord = Signals.Chord.plain(props.shortcut_key).with_ctrl()
 			on_doc_key = props.on_open_change.from_payload_by(props.open, |is_open, _| !is_open)
 			Primitive.static_box(
 				{
 					layout: Primitive.Layout.{ pos: Absolute, w: Px(0.0), h: Px(0.0), shrink: 0.0 },
 					extra_attrs: [
-						Engine.attr("spec-kind", "command-palette-shortcut"),
-						Engine.on_document_key(
-							{ keymap: Engine.const(Engine.Keymap.prevent([toggle_chord])) },
+						Signals.attr("spec-kind", "command-palette-shortcut"),
+						Signals.on_document_key(
+							{ keymap: Signals.const(Signals.Keymap.prevent([toggle_chord])) },
 							on_doc_key,
 						),
 					],
@@ -1572,10 +1572,10 @@ Dashboard := [].{
 				[],
 			)
 		} else {
-			Ui.empty()
+			SignalsUi.empty()
 		}
 
-		palette_body = Engine.state(
+		palette_body = Signals.state(
 			{ query: "", active: 0.U64 },
 			|local| {
 				open_l = props.open.lift()
@@ -1587,12 +1587,12 @@ Dashboard := [].{
 				query_sig = local_sig.map(|s| s.query)
 				active_sig = local_sig.map(|s| s.active)
 
-				filtered_sig = { query: query_sig, commands: commands_l, recents: recents_l }.Engine.Signal.map(
+				filtered_sig = { query: query_sig, commands: commands_l, recents: recents_l }.Signals.Signal.map(
 					|{ query, commands, recents }| Dashboard.filter_commands(query, commands, recents),
 				)
 				count_sig = filtered_sig.map(|list| list.len())
 
-				announcement_sig = { is_open: open_l, count: count_sig, query: query_sig }.Engine.Signal.map(
+				announcement_sig = { is_open: open_l, count: count_sig, query: query_sig }.Signals.Signal.map(
 					|{ is_open, count, query }| {
 						text = if !is_open {
 							""
@@ -1616,10 +1616,10 @@ Dashboard := [].{
 
 				on_input = local.set_value(|_, text| { query: text, active: 0 })
 				on_close = local.set_value(|_, _| { query: "", active: 0 })
-					.also(on_open_l.from_payload_by(Engine.const({}), |_, _| Bool.False))
+					.also(on_open_l.from_payload_by(Signals.const({}), |_, _| Bool.False))
 
 				on_key_local = local.set_value_by(
-					{ count: count_sig, is_open: open_l }.Engine.Signal,
+					{ count: count_sig, is_open: open_l }.Signals.Signal,
 					|s, { count, is_open }, ev| match ev {
 						Ok(key_ev) if props.register_shortcut and Dashboard.is_palette_shortcut_key(props.shortcut_key, key_ev) => { query: "", active: 0 }
 						Ok(key_ev) if key_ev.key == "ArrowDown" and count > 0 => { ..s, active: (s.active + 1) % count }
@@ -1630,7 +1630,7 @@ Dashboard := [].{
 					},
 				)
 				on_key_exec = on_exec_l.from_payload_by(
-					{ filtered: filtered_sig, active: active_sig }.Engine.Signal,
+					{ filtered: filtered_sig, active: active_sig }.Signals.Signal,
 					|{ filtered, active }, ev| match ev {
 						Ok(key_ev) if key_ev.key == "Enter" =>
 							match filtered.get(active) {
@@ -1641,7 +1641,7 @@ Dashboard := [].{
 					},
 				)
 				on_key_close = on_open_l.from_payload_by(
-					{ query: query_sig, count: count_sig }.Engine.Signal,
+					{ query: query_sig, count: count_sig }.Signals.Signal,
 					|{ query, count }, ev| match ev {
 						Ok(key_ev) if Dashboard.palette_key_closes(key_ev, { shortcut: if (props.register_shortcut) props.shortcut_key else "", query, count }) => Bool.False
 						_ => Bool.True
@@ -1654,7 +1654,7 @@ Dashboard := [].{
 					},
 				).also(
 					on_open_l.from_payload_by(
-						Engine.const({}),
+						Signals.const({}),
 						|_, ev| match ev {
 							Ok(key_ev) if props.register_shortcut and Dashboard.is_palette_shortcut_key(props.shortcut_key, key_ev) => Bool.False
 							_ => Bool.True
@@ -1682,7 +1682,12 @@ Dashboard := [].{
 							value: query_sig,
 							placeholder: props.placeholder,
 							reference: "dashboard-command-palette-input",
-							layout: Primitive.Layout.{ grow: 1.0, min_w: Px(0.0), min_h_token: "@size.control-h" },
+							layout: Primitive.Layout.{
+								grow: 1.0,
+								min_w: Px(0.0),
+								min_h_token: "@size.control-h",
+								pad: Primitive.Edges.{ top: 5.0, right: 6.0, bottom: 6.0, left: 2.0 },
+							},
 							style: {
 								color_token: "@text.primary",
 								placeholder_color_token: "@field.placeholder",
@@ -1692,7 +1697,7 @@ Dashboard := [].{
 							a11y: Primitive.A11y.{ role: Role(TextInput), name: "Command palette search" },
 							on_input,
 							on_key_down: Handle(on_key_close.also(on_key_exec).also(on_key_local)),
-							extra_attrs: [Engine.attr("spec-kind", "text-field")],
+							extra_attrs: [Signals.attr("spec-kind", "text-field")],
 						}),
 						keycap_pill("Esc"),
 					],
@@ -1702,7 +1707,7 @@ Dashboard := [].{
 					|list| indexed_map(list, |idx, cmd| { idx, cmd }),
 				)
 
-				results_list = Engine.when(
+				results_list = Signals.when(
 					count_sig.map(|c| c == 0),
 					|| Primitive.static_box(
 						{
@@ -1722,14 +1727,14 @@ Dashboard := [].{
 							a11y: Primitive.A11y.{ role: Role(ListBox), name: "Command results" },
 						},
 						[
-							Engine.each(
-								indexed_results.map(|items| Engine.Rows.distinct(items, |row| row.cmd.key)),
+							Signals.each(
+								indexed_results.map(|items| Signals.Rows.distinct(items, |row| row.cmd.key)),
 								|row| {
 									it = row.item()
-									is_active = { active: active_sig.lift_row(), it }.Engine.Signal.map(|{ active, it: r }| r.idx == active)
+									is_active = { active: active_sig.lift_row(), it }.Signals.Signal.map(|{ active, it: r }| r.idx == active)
 									on_pick = on_exec_l.lift_row()
 										.from_payload_by(it, |r, _| r.cmd.key)
-										.also(on_close.lift_row().from_payload_by(Engine.const({}), |_, _| {}))
+										.also(on_close.lift_row().from_payload_by(Signals.const({}), |_, _| {}))
 									Primitive.static_box(
 										{
 											layout: Primitive.Layout.{
@@ -1756,10 +1761,10 @@ Dashboard := [].{
 												on_click: OnClick(on_pick),
 											},
 											extra_attrs: [
-												Engine.attr("spec-kind", "command-palette-item"),
-												Engine.attr_s("fill", is_active.map(|a| if (a) "@menu.item.hover" else "@subtle.transparent")),
-												Engine.attr_s("a11y-selected", is_active.map(bool_word)),
-												Engine.attr_s("a11y-name", it.map(|r| r.cmd.title)),
+												Signals.attr("spec-kind", "command-palette-item"),
+												Signals.attr_s("fill", is_active.map(|a| if (a) "@menu.item.hover" else "@subtle.transparent")),
+												Signals.attr_s("a11y-selected", is_active.map(bool_word)),
+												Signals.attr_s("a11y-name", it.map(|r| r.cmd.title)),
 											],
 										},
 										[
@@ -1772,16 +1777,16 @@ Dashboard := [].{
 														it.map(|r| r.cmd.title),
 														{
 															style: Primitive.TextPaint.{ text_style: "body", text_tone: "primary", wrap: Ellipsis },
-															extra_attrs: [Engine.attr("spec-kind", "text")],
+															extra_attrs: [Signals.attr("spec-kind", "text")],
 														},
 													),
-													Engine.when(
+													Signals.when(
 														it.map(|r| !r.cmd.subtitle.is_empty()),
 														|| Primitive.static_text(
 															it.map(|r| r.cmd.subtitle),
 															{ style: Primitive.TextPaint.{ text_style: "caption", text_tone: "secondary", wrap: Ellipsis } },
 														),
-														|| Ui.empty(),
+														|| SignalsUi.empty(),
 													),
 												],
 											),
@@ -1792,7 +1797,7 @@ Dashboard := [].{
 														it.map(|r| r.cmd.group),
 														{ style: Primitive.TextPaint.{ text_style: "caption", text_tone: "secondary", wrap: NoWrap } },
 													),
-													Engine.when(
+													Signals.when(
 														it.map(|r| !r.cmd.shortcut.is_empty()),
 														|| Primitive.static_box(
 															{
@@ -1813,7 +1818,7 @@ Dashboard := [].{
 																),
 															],
 														),
-														|| Ui.empty(),
+														|| SignalsUi.empty(),
 													),
 												],
 											),
@@ -1832,7 +1837,7 @@ Dashboard := [].{
 
 				FluentOverlays.hosted_dialog(
 					{
-						title: Engine.const("Command Palette"),
+						title: Signals.const("Command Palette"),
 						open: open_l,
 						on_close_request: on_close,
 						footer: Footer(footer_hint),
@@ -1844,7 +1849,7 @@ Dashboard := [].{
 						{
 							layout: Primitive.Layout.{ dir: Column, align: Stretch, gap: 6.0, w: Pct(100.0) },
 							input: { on_key_down: Handle(on_palette_key) },
-							extra_attrs: [Engine.attr("spec-kind", "command-palette")],
+							extra_attrs: [Signals.attr("spec-kind", "command-palette")],
 						},
 						[
 							search_row,
@@ -1881,12 +1886,12 @@ Dashboard := [].{
 		open : Signal(ctx, Bool),
 		on_close : HandlerOf(ctx, {}),
 		title : Signal(ctx, Str),
-		subtitle : Signal(ctx, Str) ?? Engine.const(""),
+		subtitle : Signal(ctx, Str) ?? Signals.const(""),
 		side : DrawerSide ?? End,
 		mode : DrawerMode ?? Overlay,
 		size : DrawerSize ?? Standard,
 		dismiss_on_outside : Bool ?? Bool.True,
-		header_actions : Elem(ctx) ?? Ui.empty(),
+		header_actions : Elem(ctx) ?? SignalsUi.empty(),
 		footer : [NoFooter, Footer(Elem(ctx))] ?? NoFooter,
 	}
 
@@ -1907,13 +1912,13 @@ Dashboard := [].{
 	drawer = |props, body| {
 		width = Dashboard.drawer_width_dip(props.size).to_f32()
 		on_key_close = props.on_close.from_payload_by(
-			Engine.const({}),
+			Signals.const({}),
 			|_, ev| match ev {
 				Ok(key_ev) if key_ev.key == "Escape" => {}
 				_ => {}
 			},
 		)
-		close_click = props.on_close.from_payload_by(Engine.const({}), |_, _| {})
+		close_click = props.on_close.from_payload_by(Signals.const({}), |_, _| {})
 		border_edges = match props.side {
 			Start => Primitive.Edges.{ top: 0.0, right: 1.0, bottom: 0.0, left: 0.0 }
 			End => Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 0.0, left: 1.0 }
@@ -1943,13 +1948,13 @@ Dashboard := [].{
 							props.title,
 							{ style: Primitive.TextPaint.{ text_style: "subtitle", text_tone: "primary", wrap: Wrap } },
 						),
-						Engine.when(
+						Signals.when(
 							props.subtitle.map(|s| !s.is_empty()),
 							|| Primitive.static_text(
 								props.subtitle,
 								{ style: Primitive.TextPaint.{ text_style: "caption", text_tone: "secondary", wrap: Wrap } },
 							),
-							|| Ui.empty(),
+							|| SignalsUi.empty(),
 						),
 					],
 				),
@@ -1963,7 +1968,7 @@ Dashboard := [].{
 			],
 		)
 		footer_elem = match props.footer {
-			NoFooter => Ui.empty()
+			NoFooter => SignalsUi.empty()
 			Footer(foot) => Primitive.static_box(
 				{
 					layout: Primitive.Layout.{
@@ -2007,8 +2012,8 @@ Dashboard := [].{
 					on_key_down: Handle(on_key_close),
 				},
 				extra_attrs: [
-					Engine.attr("spec-kind", "drawer"),
-					Engine.attr_s("a11y-name", props.title),
+					Signals.attr("spec-kind", "drawer"),
+					Signals.attr_s("a11y-name", props.title),
 				],
 			},
 			[
@@ -2029,7 +2034,7 @@ Dashboard := [].{
 				footer_elem,
 			],
 		)
-		Engine.when(
+		Signals.when(
 			props.open,
 			|| match props.mode {
 				Inline => panel
@@ -2044,7 +2049,7 @@ Dashboard := [].{
 							layout: Primitive.Layout.{ grow: 1.0, h: Pct(100.0) },
 							paint: Primitive.Paint.{ fill_token: "@smoke" },
 							input: backdrop_input,
-							extra_attrs: [Engine.attr("spec-kind", "drawer-backdrop")],
+							extra_attrs: [Signals.attr("spec-kind", "drawer-backdrop")],
 						},
 						[],
 					)
@@ -2060,13 +2065,13 @@ Dashboard := [].{
 								pos: Absolute,
 								inset: Primitive.Insets.{ top: Px(0.0), right: Px(0.0), bottom: Px(0.0), left: Px(0.0) },
 							},
-							extra_attrs: [Engine.attr("spec-kind", "drawer-overlay")],
+							extra_attrs: [Signals.attr("spec-kind", "drawer-overlay")],
 						},
 						row_children,
 					)
 				}
 			},
-			|| Ui.empty(),
+			|| SignalsUi.empty(),
 		)
 	}
 
@@ -2249,7 +2254,7 @@ Dashboard := [].{
 	## hits while individual toast cards stay interactive. Supports hover
 	## pause/resume and automatic screen-reader live announcements
 	## (`a11y-announce`). Mount inside
-	## `Ui.window({ toast_layer: ToastLayer(Dashboard.toast_stack(...)) }, content)`.
+	## `SignalsUi.window({ toast_layer: ToastLayer(Dashboard.toast_stack(...)) }, content)`.
 	toast_stack : ToastStackProps(ctx) -> Elem(ctx)
 	toast_stack = |props| {
 		(align_x, justify_y) = match props.anchor {
@@ -2264,11 +2269,11 @@ Dashboard := [].{
 		toast_card = |row| {
 			item_sig = row.item()
 			on_dismiss = props.on_queue_change.lift_row().from_payload_by(
-				{ q: props.queue.lift_row(), item: item_sig }.Engine.Signal,
+				{ q: props.queue.lift_row(), item: item_sig }.Signals.Signal,
 				|{ q, item }, _| q.dismiss(item.id),
 			)
 			on_hover = props.on_queue_change.lift_row().from_payload_by(
-				{ q: props.queue.lift_row(), item: item_sig }.Engine.Signal,
+				{ q: props.queue.lift_row(), item: item_sig }.Signals.Signal,
 				|{ q, item }, hovered| q.set_paused({ id: item.id, paused: hovered }),
 			)
 			on_act = props.on_action.lift_row().from_payload_by(
@@ -2310,8 +2315,8 @@ Dashboard := [].{
 						on_hover_change: Handle(on_hover),
 					},
 					extra_attrs: [
-						Engine.attr("spec-kind", "toast-card"),
-						Engine.attr_s("a11y-name", item_sig.map(|i| i.title)),
+						Signals.attr("spec-kind", "toast-card"),
+						Signals.attr_s("a11y-name", item_sig.map(|i| i.title)),
 					],
 				},
 				[
@@ -2326,7 +2331,7 @@ Dashboard := [].{
 								shrink: 0.0,
 							},
 							paint: Primitive.Paint.{ radius: 10.0 },
-							extra_attrs: [Engine.attr_s("fill", sev_sig.map(toast_icon_bg_token))],
+							extra_attrs: [Signals.attr_s("fill", sev_sig.map(toast_icon_bg_token))],
 						},
 						[
 							Primitive.static_text(
@@ -2338,7 +2343,7 @@ Dashboard := [].{
 										align: Center,
 										wrap: NoWrap,
 									},
-									extra_attrs: [Engine.attr_s("color", sev_sig.map(toast_icon_fg_token))],
+									extra_attrs: [Signals.attr_s("color", sev_sig.map(toast_icon_fg_token))],
 								},
 							),
 						],
@@ -2352,26 +2357,26 @@ Dashboard := [].{
 								item_sig.map(|i| i.title),
 								{
 									style: Primitive.TextPaint.{ text_style: "body-strong", text_tone: "primary", wrap: Wrap },
-									extra_attrs: [Engine.attr("spec-kind", "text")],
+									extra_attrs: [Signals.attr("spec-kind", "text")],
 								},
 							),
-							Engine.when(
+							Signals.when(
 								has_msg,
 								|| Primitive.static_text(
 									item_sig.map(|i| i.message),
 									{ style: Primitive.TextPaint.{ text_style: "caption", text_tone: "secondary", wrap: Wrap } },
 								),
-								|| Ui.empty(),
+								|| SignalsUi.empty(),
 							),
-							Engine.when(
+							Signals.when(
 								has_act,
 								|| Primitive.static_box(
 									{ layout: Primitive.Layout.{ dir: Row, align: Center, pad: Primitive.Edges.{ top: 4.0, right: 0.0, bottom: 0.0, left: 0.0 } } },
 									[
-										Ui.button(act_label, { on_press: on_act, emphasis: Subtle }),
+										SignalsUi.button(act_label, { on_press: on_act, emphasis: Subtle }),
 									],
 								),
-								|| Ui.empty(),
+								|| SignalsUi.empty(),
 							),
 						],
 					),
@@ -2393,11 +2398,11 @@ Dashboard := [].{
 				},
 				input: { pick: Pick(NotPickable) },
 				a11y: Primitive.A11y.{ role: Role(Status), live: Polite, name: "Notifications", landmark: Bool.True },
-				extra_attrs: [Engine.attr("spec-kind", "toast-stack")],
+				extra_attrs: [Signals.attr("spec-kind", "toast-stack")],
 			},
 			[
 				FluentLayout.hosted_announce_tracked(announcement_sig),
-				Engine.each(visible_sig.map(|items| Engine.Rows.distinct(items, |t| t.id.to_str())), toast_card),
+				Signals.each(visible_sig.map(|items| Signals.Rows.distinct(items, |t| t.id.to_str())), toast_card),
 			],
 		)
 	}
@@ -2405,11 +2410,11 @@ Dashboard := [].{
 	## Mount once beside the stack. Each timed card starts when it becomes
 	## visible. Hovering pauses its clock and leaving gives at least 1200 ms.
 	## Dismissal cancels that card's timer. Sticky cards start no timer.
-	auto_dismiss_toasts : Engine.Cell(st, ToastQueue) -> Elem(ctx)
-		where [ctx.store : () -> Engine.Reach(ctx, st)]
+	auto_dismiss_toasts : Signals.Cell(st, ToastQueue) -> Elem(ctx)
+		where [ctx.store : () -> Signals.Reach(ctx, st)]
 	auto_dismiss_toasts = |queue| {
 		timed = queue.signal().map(
-			|q| Engine.Rows.distinct(
+			|q| Signals.Rows.distinct(
 				q.visible_items().keep_oks(
 					|item| match item.duration_ms {
 						Sticky => Err(Sticky)
@@ -2419,16 +2424,16 @@ Dashboard := [].{
 				|t| t.id.to_str(),
 			),
 		)
-		Engine.each(
+		Signals.each(
 			timed,
 			|row| Primitive.static_box(
 				{ layout: Primitive.Layout.{ pos: Absolute, w: Px(0.0), h: Px(0.0) } },
 				[
-					Engine.state(
+					Signals.state(
 						fresh_clock,
 						|clock| {
 							card = row.item().lift()
-							sample = Engine.watch_latest(
+							sample = Signals.watch_latest(
 								card,
 								|_| [System.monotonic({})],
 								clock.on_result(
@@ -2438,8 +2443,8 @@ Dashboard := [].{
 									},
 								),
 							)
-							alarm = Engine.watch_latest(
-								{ item: card, clock: clock.signal() }.Engine.Signal.map(
+							alarm = Signals.watch_latest(
+								{ item: card, clock: clock.signal() }.Signals.Signal.map(
 									|{ item, clock: state }|
 										if item.paused {
 											NoTimer
@@ -2453,9 +2458,9 @@ Dashboard := [].{
 								),
 								|delay| match delay {
 									NoTimer => []
-									AfterMs({ ms, .. }) => [Engine.timer(ms)]
+									AfterMs({ ms, .. }) => [Clock.timer(ms)]
 								},
-								Engine.react(
+								Signals.react(
 									|delay, result| match (delay, result) {
 										(AfterMs({ id, .. }), Ok(_)) => [queue.update(|q| q.dismiss(id))]
 										_ => []
@@ -2474,9 +2479,9 @@ Dashboard := [].{
 
 	## Geometry-preserving placeholder shape for [Dashboard.skeleton].
 	SkeletonShape : [
-		TextLine({ width : Ui.SizeSpec }),
+		TextLine({ width : SignalsUi.SizeSpec }),
 		TextBlock({ lines : U32, last_line_pct : U32 }),
-		Rect({ width : Ui.SizeSpec, height : U32, radius : U32 }),
+		Rect({ width : SignalsUi.SizeSpec, height : U32, radius : U32 }),
 		Circle({ diameter : U32 }),
 		KpiCardPlaceholder,
 		TableRowsPlaceholder({ rows : U32 }),
@@ -2508,7 +2513,7 @@ Dashboard := [].{
 					transitions,
 				},
 				a11y: Primitive.A11y.{ hidden: Bool.True },
-				extra_attrs: [Engine.attr("spec-kind", "skeleton-shape")],
+				extra_attrs: [Signals.attr("spec-kind", "skeleton-shape")],
 			},
 			[],
 		)
@@ -2587,7 +2592,7 @@ Dashboard := [].{
 			{
 				layout: Primitive.Layout.{ dir: Column, align: Stretch, gap: 8.0, w: Pct(100.0) },
 				a11y: Primitive.A11y.{ role: Role(Status), live: Polite, name: props.label },
-				extra_attrs: [Engine.attr("spec-kind", "skeleton")],
+				extra_attrs: [Signals.attr("spec-kind", "skeleton")],
 			},
 			content,
 		)
@@ -2597,12 +2602,12 @@ Dashboard := [].{
 
 	## Configuration for [Dashboard.empty_state].
 	EmptyStateProps(ctx) := {
-		icon : Ui.Glyph ?? Search,
+		icon : IconInternal.Glyph ?? Search,
 		title : Signal(ctx, Str),
-		description : Signal(ctx, Str) ?? Engine.const(""),
+		description : Signal(ctx, Str) ?? Signals.const(""),
 		size : [Compact, Standard] ?? Standard,
-		primary_action : Elem(ctx) ?? Ui.empty(),
-		secondary_action : Elem(ctx) ?? Ui.empty(),
+		primary_action : Elem(ctx) ?? SignalsUi.empty(),
+		secondary_action : Elem(ctx) ?? SignalsUi.empty(),
 	}
 
 	## Centered zero-data / empty-filter recovery surface.
@@ -2624,8 +2629,8 @@ Dashboard := [].{
 				},
 				a11y: Primitive.A11y.{ role: Role(Region) },
 				extra_attrs: [
-					Engine.attr("spec-kind", "empty-state"),
-					Engine.attr_s("a11y-name", props.title),
+					Signals.attr("spec-kind", "empty-state"),
+					Signals.attr_s("a11y-name", props.title),
 				],
 			},
 			[
@@ -2656,10 +2661,10 @@ Dashboard := [].{
 							align: Center,
 							wrap: Wrap,
 						},
-						extra_attrs: [Engine.attr("spec-kind", "text")],
+						extra_attrs: [Signals.attr("spec-kind", "text")],
 					},
 				),
-				Engine.when(
+				Signals.when(
 					props.description.map(|d| !d.is_empty()),
 					|| Primitive.static_text(
 						props.description,
@@ -2671,10 +2676,10 @@ Dashboard := [].{
 								align: Center,
 								wrap: Wrap,
 							},
-							extra_attrs: [Engine.attr("spec-kind", "text")],
+							extra_attrs: [Signals.attr("spec-kind", "text")],
 						},
 					),
-					|| Ui.empty(),
+					|| SignalsUi.empty(),
 				),
 				Primitive.static_box(
 					{
@@ -2716,19 +2721,19 @@ Dashboard := [].{
 	KpiCardProps(ctx) := {
 		label : Signal(ctx, Str),
 		value : Signal(ctx, Str),
-		delta : Signal(ctx, [NoDelta, Delta(KpiDelta)]) ?? Engine.const(NoDelta),
-		comparison : Signal(ctx, Str) ?? Engine.const(""),
-		icon : Signal(ctx, Ui.CommandIcon) ?? Engine.const(NoIcon),
-		sparkline : Elem(ctx) ?? Ui.empty(),
-		on_press : [StaticCard, OnPress(HandlerOf(ctx, Engine.Click))] ?? StaticCard,
-		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+		delta : Signal(ctx, [NoDelta, Delta(KpiDelta)]) ?? Signals.const(NoDelta),
+		comparison : Signal(ctx, Str) ?? Signals.const(""),
+		icon : Signal(ctx, IconInternal.CommandIcon) ?? Signals.const(NoIcon),
+		sparkline : Elem(ctx) ?? SignalsUi.empty(),
+		on_press : [StaticCard, OnPress(HandlerOf(ctx, Signals.Click))] ?? StaticCard,
+		tooltip : Signal(ctx, Str) ?? Signals.const(""),
 	}
 
 	## Fluent 2 KPI metric card with tabular numerals, semantic trend pill,
 	## optional sparkline slot, and optional click drill-down.
 	kpi_card : KpiCardProps(ctx) -> Elem(ctx)
 	kpi_card = |props| {
-		a11y_summary = { label: props.label, value: props.value, delta: props.delta }.Engine.Signal.map(
+		a11y_summary = { label: props.label, value: props.value, delta: props.delta }.Signals.Signal.map(
 			|{ label, value, delta }| match delta {
 				NoDelta => "${label}: ${value}"
 				Delta(d) => "${label}: ${value}, ${d.text}"
@@ -2738,7 +2743,7 @@ Dashboard := [].{
 			StaticCard => (Region, Primitive.StaticInput.{}, "", Default)
 			OnPress(handler) => (Button, Primitive.StaticInput.{ focusable: Focusable, on_click: OnClick(handler) }, "@control.secondary", Pointer)
 		}
-		delta_view = Engine.when(
+		delta_view = Signals.when(
 			props.delta.map(|d| d != NoDelta),
 			|| {
 				d_text = props.delta.map(
@@ -2767,7 +2772,7 @@ Dashboard := [].{
 							pad: Primitive.Edges.{ top: 2.0, right: 8.0, bottom: 2.0, left: 8.0 },
 						},
 						paint: Primitive.Paint.{ radius: 10.0 },
-						extra_attrs: [Engine.attr_s("fill", d_fill)],
+						extra_attrs: [Signals.attr_s("fill", d_fill)],
 					},
 					[
 						Primitive.static_text(
@@ -2778,13 +2783,13 @@ Dashboard := [].{
 									numerals: Tabular,
 									wrap: NoWrap,
 								},
-								extra_attrs: [Engine.attr_s("color", d_fg)],
+								extra_attrs: [Signals.attr_s("color", d_fg)],
 							},
 						),
 					],
 				)
 			},
-			|| Ui.empty(),
+			|| SignalsUi.empty(),
 		)
 
 		card = Primitive.static_box(
@@ -2808,8 +2813,8 @@ Dashboard := [].{
 				a11y: Primitive.A11y.{ role: Role(card_role) },
 				input: card_input,
 				extra_attrs: [
-					Engine.attr("spec-kind", "kpi-card"),
-					Engine.attr_s("a11y-name", a11y_summary),
+					Signals.attr("spec-kind", "kpi-card"),
+					Signals.attr_s("a11y-name", a11y_summary),
 				],
 			},
 			[
@@ -2838,13 +2843,13 @@ Dashboard := [].{
 					{ layout: Primitive.Layout.{ dir: Row, align: Center, gap: 8.0, wrap: Bool.True } },
 					[
 						delta_view,
-						Engine.when(
+						Signals.when(
 							props.comparison.map(|c| !c.is_empty()),
 							|| Primitive.static_text(
 								props.comparison,
 								{ style: Primitive.TextPaint.{ text_style: "caption", text_tone: "secondary", wrap: NoWrap } },
 							),
-							|| Ui.empty(),
+							|| SignalsUi.empty(),
 						),
 					],
 				),
@@ -2859,14 +2864,14 @@ Dashboard := [].{
 		key : Str,
 		label : Signal(ctx, Str),
 		value : Signal(ctx, Str),
-		delta : Signal(ctx, [NoDelta, Delta(KpiDelta)]) ?? Engine.const(NoDelta),
-		tone : Signal(ctx, Ui.SemanticTone) ?? Engine.const(Primary),
+		delta : Signal(ctx, [NoDelta, Delta(KpiDelta)]) ?? Signals.const(NoDelta),
+		tone : Signal(ctx, SignalsUi.SemanticTone) ?? Signals.const(Primary),
 	}
 
 	## Configuration for [Dashboard.stat_strip].
 	StatStripProps(ctx) := {
 		items : List(StatStripItem(ctx)),
-		breakpoint : Signal(ctx, Breakpoint) ?? Engine.const(Expanded),
+		breakpoint : Signal(ctx, Breakpoint) ?? Signals.const(Expanded),
 	}
 
 	## Single elevated horizontal KPI strip with hairline dividers that switches
@@ -2885,7 +2890,7 @@ Dashboard := [].{
 					min_w: Px(0.0),
 					pad_token: "@space.card-pad",
 				},
-				extra_attrs: [Engine.attr("spec-kind", "stat-strip-item")],
+				extra_attrs: [Signals.attr("spec-kind", "stat-strip-item")],
 			},
 			[
 				Primitive.static_text(
@@ -2900,10 +2905,10 @@ Dashboard := [].{
 							numerals: Tabular,
 							wrap: NoWrap,
 						},
-						extra_attrs: [Engine.attr_s("color", item.tone.map(semantic_text_token))],
+						extra_attrs: [Signals.attr_s("color", item.tone.map(semantic_text_token))],
 					},
 				),
-				Engine.when(
+				Signals.when(
 					item.delta.map(|d| d != NoDelta),
 					|| Primitive.static_text(
 						item.delta.map(
@@ -2915,7 +2920,7 @@ Dashboard := [].{
 						{
 							style: Primitive.TextPaint.{ text_style: "caption", numerals: Tabular, wrap: NoWrap },
 							extra_attrs: [
-								Engine.attr_s(
+								Signals.attr_s(
 									"color",
 									item.delta.map(
 										|d| match d {
@@ -2927,7 +2932,7 @@ Dashboard := [].{
 							],
 						},
 					),
-					|| Ui.empty(),
+					|| SignalsUi.empty(),
 				),
 			],
 		)
@@ -2935,7 +2940,7 @@ Dashboard := [].{
 		row_children = interleave_dividers(fresh_map(props.items, render_cell))
 		grid_children = fresh_map(props.items, render_cell)
 
-		Engine.when(
+		Signals.when(
 			is_compact,
 			|| Primitive.static_box(
 				{
@@ -2952,7 +2957,7 @@ Dashboard := [].{
 						radius: 8.0,
 					},
 					a11y: Primitive.A11y.{ role: Role(Region), name: "Key metrics" },
-					extra_attrs: [Engine.attr("spec-kind", "stat-strip")],
+					extra_attrs: [Signals.attr("spec-kind", "stat-strip")],
 				},
 				grid_children,
 			),
@@ -2966,7 +2971,7 @@ Dashboard := [].{
 						radius: 8.0,
 					},
 					a11y: Primitive.A11y.{ role: Role(Region), name: "Key metrics" },
-					extra_attrs: [Engine.attr("spec-kind", "stat-strip")],
+					extra_attrs: [Signals.attr("spec-kind", "stat-strip")],
 				},
 				row_children,
 			),
@@ -2977,9 +2982,9 @@ Dashboard := [].{
 	MetricTileProps(ctx) := {
 		label : Signal(ctx, Str),
 		value : Signal(ctx, Str),
-		icon : Signal(ctx, Ui.CommandIcon) ?? Engine.const(NoIcon),
-		status_dot : Signal(ctx, [NoDot, Dot(Ui.SemanticTone)]) ?? Engine.const(NoDot),
-		badge : Signal(ctx, Str) ?? Engine.const(""),
+		icon : Signal(ctx, IconInternal.CommandIcon) ?? Signals.const(NoIcon),
+		status_dot : Signal(ctx, [NoDot, Dot(SignalsUi.SemanticTone)]) ?? Signals.const(NoDot),
+		badge : Signal(ctx, Str) ?? Signals.const(""),
 	}
 
 	## Compact 1-line metric row for sidebars, drawers, and alert summaries.
@@ -2996,8 +3001,8 @@ Dashboard := [].{
 			},
 			a11y: Primitive.A11y.{ role: Role(Region) },
 			extra_attrs: [
-				Engine.attr("spec-kind", "metric-tile"),
-				Engine.attr_s("a11y-name", { l: props.label, v: props.value }.Engine.Signal.map(|{ l, v }| "${l}: ${v}")),
+				Signals.attr("spec-kind", "metric-tile"),
+				Signals.attr_s("a11y-name", { l: props.label, v: props.value }.Signals.Signal.map(|{ l, v }| "${l}: ${v}")),
 			],
 		},
 		[
@@ -3021,10 +3026,10 @@ Dashboard := [].{
 					},
 				},
 			),
-			Engine.when(
+			Signals.when(
 				props.badge.map(|b| !b.is_empty()),
-				|| Ui.badge(props.badge, { tone: Engine.const(Secondary) }),
-				|| Ui.empty(),
+				|| SignalsUi.badge(props.badge, { tone: Signals.const(Secondary) }),
+				|| SignalsUi.empty(),
 			),
 		],
 	)
@@ -3038,7 +3043,7 @@ Dashboard := [].{
 	## to a semantic tone.
 	GaugeThreshold := {
 		up_to : F32,
-		tone : Ui.SemanticTone,
+		tone : SignalsUi.SemanticTone,
 	}.{
 		is_eq : _
 	}
@@ -3048,17 +3053,17 @@ Dashboard := [].{
 		value : Signal(ctx, F32),
 		label : Signal(ctx, Str),
 		value_text : Signal(ctx, Str),
-		caption : Signal(ctx, Str) ?? Engine.const(""),
+		caption : Signal(ctx, Str) ?? Signals.const(""),
 		shape : GaugeShape ?? Ring,
 		diameter : U32 ?? 104,
 		stroke_width : F32 ?? 8.0,
-		tone : Signal(ctx, Ui.SemanticTone) ?? Engine.const(Accent),
+		tone : Signal(ctx, SignalsUi.SemanticTone) ?? Signals.const(Accent),
 		thresholds : List(GaugeThreshold) ?? [],
 	}
 
 	## Pure helper resolving a gauge's tone from ordered [GaugeThreshold] entries
 	## (falling back to `fallback_tone` when `thresholds` is empty).
-	select_gauge_tone : F32, Ui.SemanticTone, List(GaugeThreshold) -> Ui.SemanticTone
+	select_gauge_tone : F32, SignalsUi.SemanticTone, List(GaugeThreshold) -> SignalsUi.SemanticTone
 	select_gauge_tone = |value, fallback_tone, thresholds| {
 		clamped = clamp_unit_f32(value)
 		var $chosen = fallback_tone
@@ -3101,33 +3106,33 @@ Dashboard := [].{
 				InlineGeometry(geom)
 			},
 		)
-		eff_tone = { v: clamped_sig, base: props.tone }.Engine.Signal.map(
+		eff_tone = { v: clamped_sig, base: props.tone }.Signals.Signal.map(
 			|{ v, base }| Dashboard.select_gauge_tone(v, base, props.thresholds),
 		)
 		stroke_color_sig = eff_tone.map(|t| Token(semantic_accent_token(t)))
-		world = Engine.const(Geometry.WorldRect.{ x: 0.0, y: 0.0, w: d, h: d })
+		world = Signals.const(Geometry.WorldRect.{ x: 0.0, y: 0.0, w: d, h: d })
 
 		arc_canvas = Primitive.canvas(
 			{
 				world,
 				fit: Contain,
 				y_axis: YDown,
-				layout: Engine.const(Primitive.Layout.{ w: Px(d), h: Px(d), shrink: 0.0 }),
-				a11y: Engine.const(Primitive.A11y.{ hidden: Bool.True }),
+				layout: Signals.const(Primitive.Layout.{ w: Px(d), h: Px(d), shrink: 0.0 }),
+				a11y: Signals.const(Primitive.A11y.{ hidden: Bool.True }),
 			},
 			[
 				Primitive.layer({
 					key: "track",
-					kind: Shapes(Engine.const(InlineGeometry(track_geom))),
-					stroke: Same(Engine.const(Token("@progress.track"))),
-					stroke_width: Same(Engine.const(sw)),
+					kind: Shapes(Signals.const(InlineGeometry(track_geom))),
+					stroke: Same(Signals.const(Token("@progress.track"))),
+					stroke_width: Same(Signals.const(sw)),
 					cap: Round,
 				}),
 				Primitive.layer({
 					key: "value",
 					kind: Shapes(value_geom_sig),
 					stroke: Same(stroke_color_sig),
-					stroke_width: Same(Engine.const(sw)),
+					stroke_width: Same(Signals.const(sw)),
 					cap: Round,
 				}),
 			],
@@ -3156,7 +3161,7 @@ Dashboard := [].{
 						},
 					},
 				),
-				Engine.when(
+				Signals.when(
 					props.caption.map(|c| !c.is_empty()),
 					|| Primitive.static_text(
 						props.caption,
@@ -3169,7 +3174,7 @@ Dashboard := [].{
 							},
 						},
 					),
-					|| Ui.empty(),
+					|| SignalsUi.empty(),
 				),
 			],
 		)
@@ -3190,10 +3195,10 @@ Dashboard := [].{
 					value_max: Val(100.0),
 				},
 				extra_attrs: [
-					Engine.attr("spec-kind", "gauge"),
-					Engine.attr_s("a11y-name", props.label),
-					Engine.attr_s("a11y-value-now", clamped_sig.map(|v| (v.to_f64() * 100.0).to_str())),
-					Engine.attr_s("a11y-value-text", props.value_text),
+					Signals.attr("spec-kind", "gauge"),
+					Signals.attr_s("a11y-name", props.label),
+					Signals.attr_s("a11y-value-now", clamped_sig.map(|v| (v.to_f64() * 100.0).to_str())),
+					Signals.attr_s("a11y-value-text", props.value_text),
 				],
 			},
 			[arc_canvas, center_readout],
@@ -3206,9 +3211,9 @@ Dashboard := [].{
 	SegmentItem(ctx) := {
 		key : Str,
 		label : Signal(ctx, Str),
-		icon : Signal(ctx, Ui.CommandIcon) ?? Engine.const(NoIcon),
-		tooltip : Signal(ctx, Str) ?? Engine.const(""),
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		icon : Signal(ctx, IconInternal.CommandIcon) ?? Signals.const(NoIcon),
+		tooltip : Signal(ctx, Str) ?? Signals.const(""),
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
 	}
 
 	## Configuration for [Dashboard.segmented_control].
@@ -3236,7 +3241,7 @@ Dashboard := [].{
 				is_sel = props.selected.map(|cur| cur == item.key)
 				on_click = props.on_select.from_payload_by(item.enabled, |en, _| if (en) item.key else "")
 				on_key = props.on_select.from_payload_by(
-					{ sel: props.selected, en: item.enabled }.Engine.Signal,
+					{ sel: props.selected, en: item.enabled }.Signals.Signal,
 					|{ sel, en }, ev|
 						if !en or total == 0 {
 							sel
@@ -3279,14 +3284,14 @@ Dashboard := [].{
 							on_key_down: Handle(on_key),
 						},
 						extra_attrs: [
-							Engine.attr("spec-kind", "segment-item"),
-							Engine.attr_s("fill", is_sel.map(|s| if (s) "@control.solid" else "@subtle.transparent")),
-							Engine.attr_s("hover-fill", is_sel.map(|s| if (s) "@control.secondary" else "@subtle.secondary")),
-							Engine.attr_s("pressed-fill", is_sel.map(|s| if (s) "@control.tertiary" else "@subtle.tertiary")),
-							Engine.attr_s("border-color", is_sel.map(|s| if (s) "@stroke.control.default" else "@subtle.transparent")),
-							Engine.attr_s("a11y-name", item.label),
-							Engine.attr_s("a11y-checked", is_sel.map(bool_word)),
-							Engine.attr_s("a11y-disabled", item.enabled.map(|en| bool_word(!en))),
+							Signals.attr("spec-kind", "segment-item"),
+							Signals.attr_s("fill", is_sel.map(|s| if (s) "@control.solid" else "@subtle.transparent")),
+							Signals.attr_s("hover-fill", is_sel.map(|s| if (s) "@control.secondary" else "@subtle.secondary")),
+							Signals.attr_s("pressed-fill", is_sel.map(|s| if (s) "@control.tertiary" else "@subtle.tertiary")),
+							Signals.attr_s("border-color", is_sel.map(|s| if (s) "@stroke.control.default" else "@subtle.transparent")),
+							Signals.attr_s("a11y-name", item.label),
+							Signals.attr_s("a11y-checked", is_sel.map(bool_word)),
+							Signals.attr_s("a11y-disabled", item.enabled.map(|en| bool_word(!en))),
 						],
 					},
 					[
@@ -3299,7 +3304,7 @@ Dashboard := [].{
 									wrap: NoWrap,
 								},
 								extra_attrs: [
-									Engine.attr_s("color", is_sel.map(|s| if (s) "@text.primary" else "@text.secondary")),
+									Signals.attr_s("color", is_sel.map(|s| if (s) "@text.primary" else "@text.secondary")),
 								],
 							},
 						),
@@ -3325,8 +3330,8 @@ Dashboard := [].{
 				},
 				a11y: Primitive.A11y.{ role: Role(Group) },
 				extra_attrs: [
-					Engine.attr("spec-kind", "segmented-control"),
-					Engine.attr_s("a11y-name", props.label),
+					Signals.attr("spec-kind", "segmented-control"),
+					Signals.attr_s("a11y-name", props.label),
 				],
 			},
 			segments,
@@ -3339,22 +3344,22 @@ Dashboard := [].{
 	ChipVariant(ctx) := [
 		Filter({ selected : Signal(ctx, Bool), on_toggle : HandlerOf(ctx, Bool) }),
 		Dismissible({ on_dismiss : HandlerOf(ctx, {}) }),
-		Static(Ui.SemanticTone),
+		Static(SignalsUi.SemanticTone),
 	]
 
 	## Configuration for [Dashboard.chip].
 	ChipProps(ctx) := {
 		label : Signal(ctx, Str),
 		variant : ChipVariant(ctx),
-		icon : Signal(ctx, Ui.CommandIcon) ?? Engine.const(NoIcon),
-		count : Signal(ctx, [NoCount, Count(U32)]) ?? Engine.const(NoCount),
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		icon : Signal(ctx, IconInternal.CommandIcon) ?? Signals.const(NoIcon),
+		count : Signal(ctx, [NoCount, Count(U32)]) ?? Signals.const(NoCount),
+		enabled : Signal(ctx, Bool) ?? Signals.const(Bool.True),
 	}
 
 	## Compact rounded filter, dismissible, or static semantic tag chip.
 	chip : ChipProps(ctx) -> Elem(ctx)
 	chip = |props| {
-		count_elem = Engine.when(
+		count_elem = Signals.when(
 			props.count.map(|c| c != NoCount),
 			|| Primitive.static_text(
 				props.count.map(
@@ -3365,12 +3370,12 @@ Dashboard := [].{
 				),
 				{ style: Primitive.TextPaint.{ text_style: "caption", text_tone: "secondary", numerals: Tabular, wrap: NoWrap } },
 			),
-			|| Ui.empty(),
+			|| SignalsUi.empty(),
 		)
 		match props.variant {
 			Filter({ selected, on_toggle }) => {
 				on_click = on_toggle.from_payload_by(
-					{ sel: selected, en: props.enabled }.Engine.Signal,
+					{ sel: selected, en: props.enabled }.Signals.Signal,
 					|{ sel, en }, _| if (en) !sel else sel,
 				)
 				Primitive.static_box(
@@ -3394,21 +3399,21 @@ Dashboard := [].{
 							on_click: OnClick(on_click),
 						},
 						extra_attrs: [
-							Engine.attr("spec-kind", "chip-filter"),
-							Engine.attr_s("fill", selected.map(|s| if (s) "@badge.accent.fill" else "@control.default")),
-							Engine.attr_s("border-color", selected.map(|s| if (s) "@badge.accent.border" else "@stroke.control.default")),
-							Engine.attr_s("a11y-name", props.label),
-							Engine.attr_s("a11y-checked", selected.map(bool_word)),
+							Signals.attr("spec-kind", "chip-filter"),
+							Signals.attr_s("fill", selected.map(|s| if (s) "@badge.accent.fill" else "@control.default")),
+							Signals.attr_s("border-color", selected.map(|s| if (s) "@badge.accent.border" else "@stroke.control.default")),
+							Signals.attr_s("a11y-name", props.label),
+							Signals.attr_s("a11y-checked", selected.map(bool_word)),
 						],
 					},
 					[
-						Engine.when(selected, || glyph_elem(Check, 11.0, "@badge.accent.text"), || Ui.empty()),
+						Signals.when(selected, || glyph_elem(Check, 11.0, "@badge.accent.text"), || SignalsUi.empty()),
 						command_icon_elem(props.icon, 12.0, "@text.primary"),
 						Primitive.static_text(
 							props.label,
 							{
 								style: Primitive.TextPaint.{ text_style: "caption", wrap: NoWrap },
-								extra_attrs: [Engine.attr_s("color", selected.map(|s| if (s) "@badge.accent.text" else "@text.primary"))],
+								extra_attrs: [Signals.attr_s("color", selected.map(|s| if (s) "@badge.accent.text" else "@text.primary"))],
 							},
 						),
 						count_elem,
@@ -3416,9 +3421,9 @@ Dashboard := [].{
 				)
 			}
 			Dismissible({ on_dismiss }) => {
-				on_click = on_dismiss.from_payload_by(Engine.const({}), |_, _| {})
+				on_click = on_dismiss.from_payload_by(Signals.const({}), |_, _| {})
 				on_key = on_dismiss.from_payload_by(
-					Engine.const({}),
+					Signals.const({}),
 					|_, ev| match ev {
 						Ok(key_ev) if key_ev.key == "Backspace" or key_ev.key == "Delete" => {}
 						_ => {}
@@ -3446,8 +3451,8 @@ Dashboard := [].{
 							on_key_down: Handle(on_key),
 						},
 						extra_attrs: [
-							Engine.attr("spec-kind", "chip-dismissible"),
-							Engine.attr_s("a11y-name", props.label),
+							Signals.attr("spec-kind", "chip-dismissible"),
+							Signals.attr_s("a11y-name", props.label),
 						],
 					},
 					[
@@ -3475,8 +3480,8 @@ Dashboard := [].{
 									on_click: OnClick(on_click),
 								},
 								extra_attrs: [
-									Engine.attr("spec-kind", "chip-close"),
-									Engine.attr_s("a11y-name", props.label.map(|l| "Remove ${l}")),
+									Signals.attr("spec-kind", "chip-close"),
+									Signals.attr_s("a11y-name", props.label.map(|l| "Remove ${l}")),
 								],
 							},
 							[glyph_elem(Close, 9.0, "@text.secondary")],
@@ -3501,7 +3506,7 @@ Dashboard := [].{
 							border_width: Uniform(1.0),
 							radius: 14.0,
 						},
-						extra_attrs: [Engine.attr("spec-kind", "chip-static")],
+						extra_attrs: [Signals.attr("spec-kind", "chip-static")],
 					},
 					[
 						command_icon_elem(props.icon, 12.0, text_tok),
@@ -3529,10 +3534,10 @@ Dashboard := [].{
 		clear_elem = match props.on_clear_all {
 			NoClearAll => []
 			ClearAll(handler) => [
-				Ui.button(
-					Engine.const(props.clear_label),
+				SignalsUi.button(
+					Signals.const(props.clear_label),
 					{
-						on_press: handler.from_payload_by(Engine.const({}), |_, _| {}),
+						on_press: handler.from_payload_by(Signals.const({}), |_, _| {}),
 						emphasis: Subtle,
 					},
 				),
@@ -3550,8 +3555,8 @@ Dashboard := [].{
 				},
 				a11y: Primitive.A11y.{ role: Role(List) },
 				extra_attrs: [
-					Engine.attr("spec-kind", "chip-group"),
-					Engine.attr_s("a11y-name", props.label),
+					Signals.attr("spec-kind", "chip-group"),
+					Signals.attr_s("a11y-name", props.label),
 				],
 			},
 			chips.concat(clear_elem),
@@ -3629,41 +3634,41 @@ Dashboard := [].{
 	## and collapsed First / Previous / page pills / Next / Last navigation.
 	pagination_bar : PaginationBarProps(ctx) -> Elem(ctx)
 	pagination_bar = |props| {
-		total_pages_sig = { total: props.total_items, size: props.page_size }.Engine.Signal.map(
+		total_pages_sig = { total: props.total_items, size: props.page_size }.Signals.Signal.map(
 			|{ total, size }| Dashboard.total_pages_for(total, size),
 		)
-		clamped_page = { page: props.page, total_pages: total_pages_sig }.Engine.Signal.map(
+		clamped_page = { page: props.page, total_pages: total_pages_sig }.Signals.Signal.map(
 			|{ page, total_pages }| page.max(1).min(total_pages),
 		)
-		summary_sig = { page: clamped_page, page_size: props.page_size, total_items: props.total_items }.Engine.Signal.map(
+		summary_sig = { page: clamped_page, page_size: props.page_size, total_items: props.total_items }.Signals.Signal.map(
 			Dashboard.page_range_summary,
 		)
-		slots_sig = { current: clamped_page, total_pages: total_pages_sig }.Engine.Signal.map(
+		slots_sig = { current: clamped_page, total_pages: total_pages_sig }.Signals.Signal.map(
 			|args| indexed_map(Dashboard.page_window(args), |idx, slot| { idx, slot }),
 		)
 
 		can_prev = clamped_page.map(|p| p > 1)
-		can_next = { p: clamped_page, t: total_pages_sig }.Engine.Signal.map(|{ p, t }| p < t)
+		can_next = { p: clamped_page, t: total_pages_sig }.Signals.Signal.map(|{ p, t }| p < t)
 
-		on_first = props.on_page_change.from_payload_by(Engine.const({}), |_, _| 1)
+		on_first = props.on_page_change.from_payload_by(Signals.const({}), |_, _| 1)
 		on_prev = props.on_page_change.from_payload_by(clamped_page, |p, _| if (p > 1) p - 1 else 1)
 		on_next = props.on_page_change.from_payload_by(
-			{ p: clamped_page, t: total_pages_sig }.Engine.Signal,
+			{ p: clamped_page, t: total_pages_sig }.Signals.Signal,
 			|{ p, t }, _| if (p < t) p + 1 else t,
 		)
 		on_last = props.on_page_change.from_payload_by(total_pages_sig, |t, _| t)
 
 		size_picker = match props.on_page_size_change {
-			FixedSize => Ui.empty()
+			FixedSize => SignalsUi.empty()
 			OnPageSizeChange(on_size) =>
 				if props.page_sizes.is_empty() {
-					Ui.empty()
+					SignalsUi.empty()
 				} else {
-					choices = fresh_map(props.page_sizes, |n| Ui.Choice.{ key: n.to_str(), label: "${n.to_str()} / page" })
-					Ui.combo_box(
+					choices = fresh_map(props.page_sizes, |n| { key: n.to_str(), label: "${n.to_str()} / page" })
+					SignalsUi.combo_box(
 						{
-							label: Engine.const("Rows per page"),
-							selected: props.page_size.map(|n| Ui.Selection.Selected(n.to_str())),
+							label: Signals.const("Rows per page"),
+							selected: props.page_size.map(|n| Selected(n.to_str())),
 							on_select: on_size.from_payload_by(
 								props.page_size,
 								|cur, sel| match sel {
@@ -3672,9 +3677,8 @@ Dashboard := [].{
 								},
 							),
 							width: Fixed(120),
-							label_visibility: AccessibleOnly,
 						},
-						Ui.options(choices),
+						SignalsUi.options(choices),
 					)
 				}
 		}
@@ -3705,7 +3709,7 @@ Dashboard := [].{
 					focusable: FocusableS(enabled_sig),
 					on_click: OnClick(on_click),
 				},
-				extra_attrs: [Engine.attr_s("a11y-disabled", enabled_sig.map(|en| bool_word(!en)))],
+				extra_attrs: [Signals.attr_s("a11y-disabled", enabled_sig.map(|en| bool_word(!en)))],
 			},
 			[
 				Primitive.static_text_literal(
@@ -3734,7 +3738,7 @@ Dashboard := [].{
 					w: Pct(100.0),
 				},
 				a11y: Primitive.A11y.{ role: Role(Navigation), name: "Pagination" },
-				extra_attrs: [Engine.attr("spec-kind", "pagination-bar")],
+				extra_attrs: [Signals.attr("spec-kind", "pagination-bar")],
 			},
 			[
 				Primitive.static_box(
@@ -3752,9 +3756,9 @@ Dashboard := [].{
 					[
 						nav_pill("First", can_prev, on_first),
 						nav_pill("Prev", can_prev, on_prev),
-						Engine.each(
+						Signals.each(
 							slots_sig.map(
-								|items| Engine.Rows.distinct(
+								|items| Signals.Rows.distinct(
 									items,
 									|entry| match entry.slot {
 										Page(n) => "p-${n.to_str()}"
@@ -3771,12 +3775,12 @@ Dashboard := [].{
 										Ellipsis => 1
 									},
 								)
-								is_cur = { p: clamped_page.lift_row(), n: page_num }.Engine.Signal.map(|{ p, n }| p == n)
+								is_cur = { p: clamped_page.lift_row(), n: page_num }.Signals.Signal.map(|{ p, n }| p == n)
 								on_pick = props.on_page_change.lift_row().from_payload_by(page_num, |n, _| n)
 								Primitive.static_box(
 									{ layout: Primitive.Layout.{ dir: Row, align: Center } },
 									[
-										Engine.when(
+										Signals.when(
 											is_ellipsis,
 											|| Primitive.static_text_literal(
 												"...",
@@ -3808,12 +3812,12 @@ Dashboard := [].{
 														on_click: OnClick(on_pick),
 													},
 													extra_attrs: [
-														Engine.attr("spec-kind", "pagination-page"),
-														Engine.attr_s("fill", is_cur.map(|c| if (c) "@accent.default" else "@subtle.transparent")),
-														Engine.attr_s("hover-fill", is_cur.map(|c| if (c) "@accent.secondary" else "@subtle.secondary")),
-														Engine.attr_s("pressed-fill", is_cur.map(|c| if (c) "@accent.tertiary" else "@subtle.tertiary")),
-														Engine.attr_s("a11y-name", page_num.map(|n| "Page ${n.to_str()}")),
-														Engine.attr_s("a11y-selected", is_cur.map(bool_word)),
+														Signals.attr("spec-kind", "pagination-page"),
+														Signals.attr_s("fill", is_cur.map(|c| if (c) "@accent.default" else "@subtle.transparent")),
+														Signals.attr_s("hover-fill", is_cur.map(|c| if (c) "@accent.secondary" else "@subtle.secondary")),
+														Signals.attr_s("pressed-fill", is_cur.map(|c| if (c) "@accent.tertiary" else "@subtle.tertiary")),
+														Signals.attr_s("a11y-name", page_num.map(|n| "Page ${n.to_str()}")),
+														Signals.attr_s("a11y-selected", is_cur.map(bool_word)),
 													],
 												},
 												[
@@ -3821,7 +3825,7 @@ Dashboard := [].{
 														page_num.map(|n| n.to_str()),
 														{
 															style: Primitive.TextPaint.{ text_style: "caption", numerals: Tabular, wrap: NoWrap },
-															extra_attrs: [Engine.attr_s("color", is_cur.map(|c| if (c) "@text.on-accent" else "@text.primary"))],
+															extra_attrs: [Signals.attr_s("color", is_cur.map(|c| if (c) "@text.on-accent" else "@text.primary"))],
 														},
 													),
 												],
@@ -3846,7 +3850,7 @@ Dashboard := [].{
 		key : Str,
 		label : Signal(ctx, Str),
 		value : Elem(ctx),
-		copy_text : [NotCopyable, Copyable({ text : Signal(ctx, Str), on_result : HandlerOf(ctx, Ui.CopyResult) })] ?? NotCopyable,
+		copy_text : [NotCopyable, Copyable({ text : Signal(ctx, Str), on_result : HandlerOf(ctx, SignalsUi.CopyResult) })] ?? NotCopyable,
 	}
 
 	## Layout arrangement of [Dashboard.property_grid].
@@ -3856,7 +3860,7 @@ Dashboard := [].{
 	PropertyGridProps(ctx) := {
 		layout : DescriptionLayout ?? Horizontal({ label_width: 140 }),
 		dividers : Bool ?? Bool.True,
-		label : Signal(ctx, Str) ?? Engine.const("Properties"),
+		label : Signal(ctx, Str) ?? Signals.const("Properties"),
 	}
 
 	## Structured key-value inspector for detail drawers, selected grid rows,
@@ -3866,13 +3870,12 @@ Dashboard := [].{
 		total = rows.len()
 		render_row = |idx, row| {
 			copy_elem = match row.copy_text {
-				NotCopyable => Ui.empty()
-				Copyable({ text, on_result }) => Ui.copy_button(
-					Engine.const("Copy"),
+				NotCopyable => SignalsUi.empty()
+				Copyable({ text, on_result }) => SignalsUi.copy_button(
+					Signals.const("Copy"),
 					{
 						text,
 						on_result,
-						icon: Engine.const(IconGlyph(Copy)),
 						emphasis: Subtle,
 					},
 				)
@@ -3894,7 +3897,7 @@ Dashboard := [].{
 							border_width: PerEdge(Primitive.Edges.{ top: 0.0, right: 0.0, bottom: border_w, left: 0.0 }),
 						},
 						a11y: Primitive.A11y.{ role: Role(ListItem) },
-						extra_attrs: [Engine.attr("spec-kind", "property-row"), Engine.attr_s("a11y-name", row.label)],
+						extra_attrs: [Signals.attr("spec-kind", "property-row"), Signals.attr_s("a11y-name", row.label)],
 					},
 					[
 						Primitive.static_text(
@@ -3925,7 +3928,7 @@ Dashboard := [].{
 							border_width: PerEdge(Primitive.Edges.{ top: 0.0, right: 0.0, bottom: border_w, left: 0.0 }),
 						},
 						a11y: Primitive.A11y.{ role: Role(ListItem) },
-						extra_attrs: [Engine.attr("spec-kind", "property-row"), Engine.attr_s("a11y-name", row.label)],
+						extra_attrs: [Signals.attr("spec-kind", "property-row"), Signals.attr_s("a11y-name", row.label)],
 					},
 					[
 						Primitive.static_text(
@@ -3955,8 +3958,8 @@ Dashboard := [].{
 				layout: container_layout,
 				a11y: Primitive.A11y.{ role: Role(List) },
 				extra_attrs: [
-					Engine.attr("spec-kind", "property-grid"),
-					Engine.attr_s("a11y-name", props.label),
+					Signals.attr("spec-kind", "property-grid"),
+					Signals.attr_s("a11y-name", props.label),
 				],
 			},
 			row_elems,
@@ -3971,11 +3974,17 @@ Dashboard := [].{
 	## User availability state conveyed by both semantic color and distinct glyph.
 	PresenceStatus : [Available, Busy, Away, DoNotDisturb, Offline, Unknown]
 
+	## Immutable raster image backing used in [AvatarSource].
+	Raster : RasterInternal.Raster
+
+	## Use `NoImage` to clear an avatar photo or `RasterImage` to display pixel data.
+	ImageSource : [NoImage, RasterImage(Raster)]
+
 	## Visual source for [Dashboard.avatar].
 	AvatarSource(ctx) := [
 		Initials,
 		Asset(Signal(ctx, Str)),
-		Photo(Signal(ctx, Ui.ImageSource)),
+		Photo(Signal(ctx, ImageSource)),
 	]
 
 	## Configuration for [Dashboard.presence_badge].
@@ -3989,17 +3998,17 @@ Dashboard := [].{
 		name : Signal(ctx, Str),
 		source : AvatarSource(ctx) ?? Initials,
 		size : AvatarSize ?? Md,
-		presence : Signal(ctx, [NoPresence, Presence(PresenceStatus)]) ?? Engine.const(NoPresence),
+		presence : Signal(ctx, [NoPresence, Presence(PresenceStatus)]) ?? Signals.const(NoPresence),
 	}
 
 	## Configuration for [Dashboard.persona].
 	PersonaProps(ctx) := {
 		name : Signal(ctx, Str),
-		secondary : Signal(ctx, Str) ?? Engine.const(""),
-		tertiary : Signal(ctx, Str) ?? Engine.const(""),
+		secondary : Signal(ctx, Str) ?? Signals.const(""),
+		tertiary : Signal(ctx, Str) ?? Signals.const(""),
 		source : AvatarSource(ctx) ?? Initials,
 		size : AvatarSize ?? Md,
-		presence : Signal(ctx, [NoPresence, Presence(PresenceStatus)]) ?? Engine.const(NoPresence),
+		presence : Signal(ctx, [NoPresence, Presence(PresenceStatus)]) ?? Signals.const(NoPresence),
 		text_position : [TextAfter, AvatarOnly] ?? TextAfter,
 	}
 
@@ -4040,9 +4049,9 @@ Dashboard := [].{
 				},
 				a11y: Primitive.A11y.{ role: Role(Status) },
 				extra_attrs: [
-					Engine.attr("spec-kind", "presence-badge"),
-					Engine.attr_s("fill", props.status.map(presence_fill_token)),
-					Engine.attr_s("a11y-name", props.status.map(presence_label)),
+					Signals.attr("spec-kind", "presence-badge"),
+					Signals.attr_s("fill", props.status.map(presence_fill_token)),
+					Signals.attr_s("a11y-name", props.status.map(presence_label)),
 				],
 			},
 			[
@@ -4055,7 +4064,7 @@ Dashboard := [].{
 							align: Center,
 							wrap: NoWrap,
 						},
-						extra_attrs: [Engine.attr_s("color", props.status.map(presence_fg_token))],
+						extra_attrs: [Signals.attr_s("color", props.status.map(presence_fg_token))],
 					},
 				),
 			],
@@ -4075,7 +4084,7 @@ Dashboard := [].{
 			Lg => 15.0.F32
 			Xl => 18.0.F32
 		}
-		a11y_label = { name: props.name, presence: props.presence }.Engine.Signal.map(
+		a11y_label = { name: props.name, presence: props.presence }.Signals.Signal.map(
 			|{ name, presence }| match presence {
 				NoPresence => name
 				Presence(st) => "${name}, ${presence_label(st)}"
@@ -4091,11 +4100,11 @@ Dashboard := [].{
 						align: Center,
 						wrap: NoWrap,
 					},
-					extra_attrs: [Engine.attr_s("color", props.name.map(avatar_text_token))],
+					extra_attrs: [Signals.attr_s("color", props.name.map(avatar_text_token))],
 				},
 			)
-			Asset(path) => Ui.asset_image(path, { description: Decorative, width: d_u32, height: d_u32, fit: Contain })
-			Photo(img) => Ui.image(img, { description: Decorative, width: d_u32, height: d_u32, fit: Contain })
+			Asset(path) => FluentLayout.hosted_asset_image(path, { description: Decorative, width: d_u32, height: d_u32, fit: Contain })
+			Photo(img) => raster_image(img, { width: d_u32, height: d_u32, fit: Contain })
 		}
 		circle = Primitive.static_box(
 			{
@@ -4111,11 +4120,11 @@ Dashboard := [].{
 					radius: d / 2.0,
 					clip: Bool.True,
 				},
-				extra_attrs: [Engine.attr_s("fill", props.name.map(avatar_fill_token))],
+				extra_attrs: [Signals.attr_s("fill", props.name.map(avatar_fill_token))],
 			},
 			[circle_content],
 		)
-		presence_overlay = Engine.when(
+		presence_overlay = Signals.when(
 			props.presence.map(|p| p != NoPresence),
 			|| Primitive.static_box(
 				{
@@ -4136,7 +4145,7 @@ Dashboard := [].{
 					}),
 				],
 			),
-			|| Ui.empty(),
+			|| SignalsUi.empty(),
 		)
 		Primitive.static_box(
 			{
@@ -4148,8 +4157,8 @@ Dashboard := [].{
 				},
 				a11y: Primitive.A11y.{ role: Role(Image) },
 				extra_attrs: [
-					Engine.attr("spec-kind", "avatar"),
-					Engine.attr_s("a11y-name", a11y_label),
+					Signals.attr("spec-kind", "avatar"),
+					Signals.attr_s("a11y-name", a11y_label),
 				],
 			},
 			[circle, presence_overlay],
@@ -4171,7 +4180,7 @@ Dashboard := [].{
 			TextAfter => Primitive.static_box(
 				{
 					layout: Primitive.Layout.{ dir: Row, align: Center, gap_token: "@space.gap" },
-					extra_attrs: [Engine.attr("spec-kind", "persona")],
+					extra_attrs: [Signals.attr("spec-kind", "persona")],
 				},
 				[
 					av,
@@ -4182,21 +4191,21 @@ Dashboard := [].{
 								props.name,
 								{ style: Primitive.TextPaint.{ text_style: "body-strong", text_tone: "primary", wrap: Ellipsis } },
 							),
-							Engine.when(
+							Signals.when(
 								props.secondary.map(|s| !s.is_empty()),
 								|| Primitive.static_text(
 									props.secondary,
 									{ style: Primitive.TextPaint.{ text_style: "caption", text_tone: "secondary", wrap: Ellipsis } },
 								),
-								|| Ui.empty(),
+								|| SignalsUi.empty(),
 							),
-							Engine.when(
+							Signals.when(
 								props.tertiary.map(|t| !t.is_empty()),
 								|| Primitive.static_text(
 									props.tertiary,
 									{ style: Primitive.TextPaint.{ text_style: "caption", text_tone: "secondary", wrap: Ellipsis } },
 								),
-								|| Ui.empty(),
+								|| SignalsUi.empty(),
 							),
 						],
 					),
@@ -4212,7 +4221,7 @@ Dashboard := [].{
 		title : Signal(ctx, Str),
 		description : Signal(ctx, Str),
 		shortcut : Str ?? "",
-		footer : Elem(ctx) ?? Ui.empty(),
+		footer : Elem(ctx) ?? SignalsUi.empty(),
 		placement : FluentOverlays.Placement ?? Top,
 	}
 
@@ -4221,7 +4230,7 @@ Dashboard := [].{
 	rich_tooltip : RichTooltipProps(ctx), Elem(ctx) -> Elem(ctx)
 	rich_tooltip = |props, owner| {
 		shortcut_elem = if props.shortcut.is_empty() {
-			Ui.empty()
+			SignalsUi.empty()
 		} else {
 			keycap_pill(props.shortcut)
 		}
@@ -4243,16 +4252,16 @@ Dashboard := [].{
 				},
 				a11y: Primitive.A11y.{ role: Role(Tooltip) },
 				extra_attrs: [
-					Engine.attr("overlay-kind", "tooltip"),
-					Engine.attr("overlay-open", "false"),
-					Engine.attr("overlay-placement", FluentOverlays.encode_placement(props.placement)),
-					Engine.attr("overlay-backdrop", "acrylic"),
-					Engine.attr("spec-kind", "rich-tooltip"),
-					Engine.attr("tooltip-trigger", "automatic"),
-					Engine.attr("tooltip-delay-ms", "600"),
-					Engine.attr("tooltip-reshow-ms", "300"),
-					Engine.attr("tooltip-hide-ms", "150"),
-					Engine.attr_s("a11y-name", props.title),
+					Signals.attr("overlay-kind", "tooltip"),
+					Signals.attr("overlay-open", "false"),
+					Signals.attr("overlay-placement", FluentOverlays.encode_placement(props.placement)),
+					Signals.attr("overlay-backdrop", "acrylic"),
+					Signals.attr("spec-kind", "rich-tooltip"),
+					Signals.attr("tooltip-trigger", "automatic"),
+					Signals.attr("tooltip-delay-ms", "600"),
+					Signals.attr("tooltip-reshow-ms", "300"),
+					Signals.attr("tooltip-hide-ms", "150"),
+					Signals.attr_s("a11y-name", props.title),
 				],
 			},
 			[
@@ -4274,7 +4283,7 @@ Dashboard := [].{
 			],
 		)
 		Primitive.static_box(
-			{ extra_attrs: [Engine.attr("spec-kind", "tooltip-owner")] },
+			{ extra_attrs: [Signals.attr("spec-kind", "tooltip-owner")] },
 			[owner, surface],
 		)
 	}
@@ -4285,26 +4294,26 @@ Dashboard := [].{
 		on_close : HandlerOf(ctx, {}),
 		title : Signal(ctx, Str),
 		subtitle : Signal(ctx, Str),
-		icon : Signal(ctx, Ui.CommandIcon) ?? Engine.const(NoIcon),
-		hero : Elem(ctx) ?? Ui.empty(),
+		icon : Signal(ctx, IconInternal.CommandIcon) ?? Signals.const(NoIcon),
+		hero : Elem(ctx) ?? SignalsUi.empty(),
 		placement : FluentOverlays.Placement ?? BottomStart,
 		light_dismiss : Bool ?? Bool.False,
-		primary_action : [NoAction, Action({ label : Str, on_press : HandlerOf(ctx, Engine.Click) })] ?? NoAction,
-		secondary_action : [NoAction, Action({ label : Str, on_press : HandlerOf(ctx, Engine.Click) })] ?? NoAction,
+		primary_action : [NoAction, Action({ label : Str, on_press : HandlerOf(ctx, Signals.Click) })] ?? NoAction,
+		secondary_action : [NoAction, Action({ label : Str, on_press : HandlerOf(ctx, Signals.Click) })] ?? NoAction,
 	}
 
 	## Anchored Fluent 2 `TeachingTip` callout for onboarding and feature
 	## discovery.
 	teaching_tip : TeachingTipProps(ctx), Elem(ctx) -> Elem(ctx)
 	teaching_tip = |props, anchor| {
-		close_click = props.on_close.from_payload_by(Engine.const({}), |_, _| {})
+		close_click = props.on_close.from_payload_by(Signals.const({}), |_, _| {})
 		primary_btn = match props.primary_action {
-			NoAction => Ui.empty()
-			Action({ label, on_press }) => Ui.button(Engine.const(label), { on_press, emphasis: Accent })
+			NoAction => SignalsUi.empty()
+			Action({ label, on_press }) => FluentControls.hosted_button(Signals.const(label), { on_press, emphasis: Accent })
 		}
 		secondary_btn = match props.secondary_action {
-			NoAction => Ui.empty()
-			Action({ label, on_press }) => Ui.button(Engine.const(label), { on_press, emphasis: Subtle })
+			NoAction => SignalsUi.empty()
+			Action({ label, on_press }) => FluentControls.hosted_button(Signals.const(label), { on_press, emphasis: Subtle })
 		}
 		has_primary = match props.primary_action {
 			NoAction => Bool.False
@@ -4321,15 +4330,15 @@ Dashboard := [].{
 				[secondary_btn, primary_btn],
 			)
 		} else {
-			Ui.empty()
+			SignalsUi.empty()
 		}
 		tip_body = Primitive.static_box(
 			{
 				layout: Primitive.Layout.{ dir: Column, align: Stretch, gap: 8.0, max_w: Px(336.0) },
 				a11y: Primitive.A11y.{ role: Role(Dialog) },
 				extra_attrs: [
-					Engine.attr("spec-kind", "teaching-tip"),
-					Engine.attr_s("a11y-name", props.title),
+					Signals.attr("spec-kind", "teaching-tip"),
+					Signals.attr_s("a11y-name", props.title),
 				],
 			},
 			[
@@ -4360,10 +4369,10 @@ Dashboard := [].{
 		flyout_dismiss = if props.light_dismiss {
 			props.on_close
 		} else {
-			props.on_close.from_payload_by(Engine.const({}), |_, _| {})
+			props.on_close.from_payload_by(Signals.const({}), |_, _| {})
 		}
 		Primitive.static_box(
-			{ extra_attrs: [Engine.attr("spec-kind", "teaching-tip-anchor")] },
+			{ extra_attrs: [Signals.attr("spec-kind", "teaching-tip-anchor")] },
 			[
 				anchor,
 				FluentOverlays.hosted_flyout(
@@ -4387,12 +4396,12 @@ Dashboard := [].{
 	StatusPart(ctx) := {
 		text : Signal(ctx, Str),
 		width : U32 ?? 128,
-		tone : Signal(ctx, Ui.SemanticTone) ?? Engine.const(Secondary),
-		dot : Signal(ctx, [NoDot, Dot(Ui.SemanticTone)]) ?? Engine.const(NoDot),
-		progress : Signal(ctx, [NoInlineProgress, InlineProgress(Ui.Progress)]) ?? Engine.const(NoInlineProgress),
-		badge : Signal(ctx, Str) ?? Engine.const(""),
-		on_press : [StaticPane, OnPress(HandlerOf(ctx, Engine.Click))] ?? StaticPane,
-		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+		tone : Signal(ctx, SignalsUi.SemanticTone) ?? Signals.const(Secondary),
+		dot : Signal(ctx, [NoDot, Dot(SignalsUi.SemanticTone)]) ?? Signals.const(NoDot),
+		progress : Signal(ctx, [NoInlineProgress, InlineProgress(SignalsUi.Progress)]) ?? Signals.const(NoInlineProgress),
+		badge : Signal(ctx, Str) ?? Signals.const(""),
+		on_press : [StaticPane, OnPress(HandlerOf(ctx, Signals.Click))] ?? StaticPane,
+		tooltip : Signal(ctx, Str) ?? Signals.const(""),
 	}
 
 	## Configuration for [Dashboard.status_bar].
@@ -4404,7 +4413,7 @@ Dashboard := [].{
 
 	## Single-surface interactive Fluent 2 status bar scaled by `@size.status-bar-h`,
 	## supporting clickable segments, semantic status dots, inline progress bars,
-	## and badge pills. Pass inside `Ui.window({ status_bar: StatusBar(Dashboard.status_bar(...)) }, content)`.
+	## and badge pills. Pass inside `SignalsUi.window({ status_bar: StatusBar(Dashboard.status_bar(...)) }, content)`.
 	status_bar : StatusBarProps(ctx) -> Elem(ctx)
 	status_bar = |props| {
 		leading_views = fresh_map(props.leading, render_status_part)
@@ -4421,9 +4430,9 @@ Dashboard := [].{
 				},
 				paint: Primitive.Paint.{ clip: Bool.True },
 				extra_attrs: [
-					Engine.attr("spec-kind", "status-part"),
-					Engine.attr("spec-status-primary", "true"),
-					Engine.attr_s("spec-text", props.text),
+					Signals.attr("spec-kind", "status-part"),
+					Signals.attr("spec-status-primary", "true"),
+					Signals.attr_s("spec-text", props.text),
 				],
 			},
 			[
@@ -4457,7 +4466,7 @@ Dashboard := [].{
 					clip: Bool.True,
 				},
 				a11y: Primitive.A11y.{ role: Role(Status), landmark: Bool.True, name: "Status bar" },
-				extra_attrs: [Engine.attr("spec-kind", "status-bar")],
+				extra_attrs: [Signals.attr("spec-kind", "status-bar")],
 			},
 			leading_views.append(primary_pane).concat(trailing_views),
 		)
@@ -4485,7 +4494,7 @@ flags_for_breakpoint = |bp| match bp {
 	Wide => Dashboard.BreakpointFlags.{ is_medium_or_up: Bool.True, is_expanded_or_up: Bool.True, is_wide_or_up: Bool.True }
 }
 
-density_attr_value : Ui.Density -> [Compact, Standard, Comfortable, Inherit]
+density_attr_value : SignalsUi.Density -> [Compact, Standard, Comfortable, Inherit]
 density_attr_value = |density| match density {
 	Compact => Compact
 	Standard => Standard
@@ -4553,7 +4562,7 @@ u32_range = |lo, hi| {
 	$out
 }
 
-glyph_text : Ui.Glyph -> Str
+glyph_text : IconInternal.Glyph -> Str
 glyph_text = |glyph| match glyph {
 	Add => "\u(E710)"
 	Back => "\u(E72B)"
@@ -4590,7 +4599,7 @@ glyph_text = |glyph| match glyph {
 	Codepoint(_) => "\u(E734)"
 }
 
-glyph_elem : Ui.Glyph, F32, Str -> Elem(ctx)
+glyph_elem : IconInternal.Glyph, F32, Str -> Elem(ctx)
 glyph_elem = |glyph, size, color_token| Primitive.static_text_literal(
 	glyph_text(glyph),
 	{
@@ -4606,8 +4615,8 @@ glyph_elem = |glyph, size, color_token| Primitive.static_text_literal(
 	},
 )
 
-command_icon_elem : Signal(ctx, Ui.CommandIcon), F32, Str -> Elem(ctx)
-command_icon_elem = |icon_sig, size, color_token| Engine.when(
+command_icon_elem : Signal(ctx, IconInternal.CommandIcon), F32, Str -> Elem(ctx)
+command_icon_elem = |icon_sig, size, color_token| Signals.when(
 	icon_sig.map(
 		|ic| match ic {
 			NoIcon => Bool.False
@@ -4633,11 +4642,11 @@ command_icon_elem = |icon_sig, size, color_token| Engine.when(
 			a11y: Primitive.A11y.{ hidden: Bool.True },
 		},
 	),
-	|| Ui.empty(),
+	|| SignalsUi.empty(),
 )
 
-command_icon_elem_s : Signal(ctx, Ui.CommandIcon), F32, Signal(ctx, Str) -> Elem(ctx)
-command_icon_elem_s = |icon_sig, size, color_sig| Engine.when(
+command_icon_elem_s : Signal(ctx, IconInternal.CommandIcon), F32, Signal(ctx, Str) -> Elem(ctx)
+command_icon_elem_s = |icon_sig, size, color_sig| Signals.when(
 	icon_sig.map(
 		|ic| match ic {
 			NoIcon => Bool.False
@@ -4660,13 +4669,13 @@ command_icon_elem_s = |icon_sig, size, color_sig| Engine.when(
 				wrap: NoWrap,
 			},
 			a11y: Primitive.A11y.{ hidden: Bool.True },
-			extra_attrs: [Engine.attr_s("color", color_sig)],
+			extra_attrs: [Signals.attr_s("color", color_sig)],
 		},
 	),
-	|| Ui.empty(),
+	|| SignalsUi.empty(),
 )
 
-icon_close_button : Str, HandlerOf(ctx, Engine.Click) -> Elem(ctx)
+icon_close_button : Str, HandlerOf(ctx, Signals.Click) -> Elem(ctx)
 icon_close_button = |a11y_name, on_click| Primitive.static_box(
 	{
 		layout: Primitive.Layout.{
@@ -4692,7 +4701,7 @@ icon_close_button = |a11y_name, on_click| Primitive.static_box(
 			focusable: Focusable,
 			on_click: OnClick(on_click),
 		},
-		extra_attrs: [Engine.attr("spec-kind", "icon-close-button")],
+		extra_attrs: [Signals.attr("spec-kind", "icon-close-button")],
 	},
 	[glyph_elem(Close, 10.0, "@text.secondary")],
 )
@@ -4721,7 +4730,7 @@ keycap_pill = |label| Primitive.static_box(
 
 # --- NavigationView internals ---
 
-lift_nav_item : Dashboard.NavItemProps(ctx) -> Dashboard.NavItemProps(Engine.In(ctx, s))
+lift_nav_item : Dashboard.NavItemProps(ctx) -> Dashboard.NavItemProps(Signals.In(ctx, s))
 lift_nav_item = |item| Dashboard.NavItemProps.{
 	key: item.key,
 	label: item.label.lift(),
@@ -4731,7 +4740,7 @@ lift_nav_item = |item| Dashboard.NavItemProps.{
 	tooltip: item.tooltip.lift(),
 }
 
-lift_nav_entries : List(Dashboard.NavEntry(ctx)) -> List(Dashboard.NavEntry(Engine.In(ctx, s)))
+lift_nav_entries : List(Dashboard.NavEntry(ctx)) -> List(Dashboard.NavEntry(Signals.In(ctx, s)))
 lift_nav_entries = |entries| fresh_map(
 	entries,
 	|entry| match entry {
@@ -4765,7 +4774,7 @@ nav_separator_view = || Primitive.static_box(
 )
 
 nav_badge_view : Signal(ctx, Dashboard.NavBadge), Bool -> Elem(ctx)
-nav_badge_view = |badge_sig, compact| Engine.when(
+nav_badge_view = |badge_sig, compact| Signals.when(
 	badge_sig.map(|b| b != NoBadge),
 	||
 		if compact {
@@ -4778,7 +4787,7 @@ nav_badge_view = |badge_sig, compact| Engine.when(
 						h: Px(6.0),
 					},
 					paint: Primitive.Paint.{ radius: 3.0 },
-					extra_attrs: [Engine.attr_s("fill", badge_sig.map(nav_badge_dot_token))],
+					extra_attrs: [Signals.attr_s("fill", badge_sig.map(nav_badge_dot_token))],
 				},
 				[],
 			)
@@ -4792,20 +4801,20 @@ nav_badge_view = |badge_sig, compact| Engine.when(
 						shrink: 0.0,
 					},
 					paint: Primitive.Paint.{ radius: 8.0 },
-					extra_attrs: [Engine.attr_s("fill", badge_sig.map(nav_badge_fill_token))],
+					extra_attrs: [Signals.attr_s("fill", badge_sig.map(nav_badge_fill_token))],
 				},
 				[
 					Primitive.static_text(
 						badge_sig.map(nav_badge_text),
 						{
 							style: Primitive.TextPaint.{ text_style: "caption", numerals: Tabular, wrap: NoWrap },
-							extra_attrs: [Engine.attr_s("color", badge_sig.map(nav_badge_text_token))],
+							extra_attrs: [Signals.attr_s("color", badge_sig.map(nav_badge_text_token))],
 						},
 					),
 				],
 			)
 		},
-	|| Ui.empty(),
+	|| SignalsUi.empty(),
 )
 
 nav_badge_text : Dashboard.NavBadge -> Str
@@ -4834,7 +4843,7 @@ nav_badge_text_token = |badge| match badge {
 	_ => "@badge.accent.text"
 }
 
-nav_item_view : Dashboard.NavItemProps(ctx), Signal(ctx, Str), HandlerOf(ctx, Str), Bool, [NoOverlayClose, CloseOnSelect(HandlerOf(ctx, Engine.Click))] -> Elem(ctx)
+nav_item_view : Dashboard.NavItemProps(ctx), Signal(ctx, Str), HandlerOf(ctx, Str), Bool, [NoOverlayClose, CloseOnSelect(HandlerOf(ctx, Signals.Click))] -> Elem(ctx)
 nav_item_view = |item, selected, on_select, compact, overlay_close| {
 	is_sel = selected.map(|s| s == item.key)
 	base_click = on_select.from_payload_by(item.enabled, |en, _| if (en) item.key else "")
@@ -4842,7 +4851,7 @@ nav_item_view = |item, selected, on_select, compact, overlay_close| {
 		NoOverlayClose => base_click
 		CloseOnSelect(close_h) => base_click.also(close_h)
 	}
-	pill = Engine.when(
+	pill = Signals.when(
 		is_sel,
 		|| Primitive.static_box(
 			{
@@ -4855,7 +4864,7 @@ nav_item_view = |item, selected, on_select, compact, overlay_close| {
 					fill_token: "@accent.default",
 					radius: 1.5,
 				},
-				extra_attrs: [Engine.attr("spec-kind", "nav-active-pill")],
+				extra_attrs: [Signals.attr("spec-kind", "nav-active-pill")],
 			},
 			[],
 		),
@@ -4887,11 +4896,11 @@ nav_item_view = |item, selected, on_select, compact, overlay_close| {
 					on_click: OnClick(on_click),
 				},
 				extra_attrs: [
-					Engine.attr("spec-kind", "nav-item"),
-					Engine.attr_s("fill", is_sel.map(|s| if (s) "@subtle.secondary" else "@subtle.transparent")),
-					Engine.attr_s("a11y-name", item.label),
-					Engine.attr_s("a11y-selected", is_sel.map(bool_word)),
-					Engine.attr_s("a11y-disabled", item.enabled.map(|en| bool_word(!en))),
+					Signals.attr("spec-kind", "nav-item"),
+					Signals.attr_s("fill", is_sel.map(|s| if (s) "@subtle.secondary" else "@subtle.transparent")),
+					Signals.attr_s("a11y-name", item.label),
+					Signals.attr_s("a11y-selected", is_sel.map(bool_word)),
+					Signals.attr_s("a11y-disabled", item.enabled.map(|en| bool_word(!en))),
 				],
 			},
 			[
@@ -4926,11 +4935,11 @@ nav_item_view = |item, selected, on_select, compact, overlay_close| {
 					on_click: OnClick(on_click),
 				},
 				extra_attrs: [
-					Engine.attr("spec-kind", "nav-item"),
-					Engine.attr_s("fill", is_sel.map(|s| if (s) "@subtle.secondary" else "@subtle.transparent")),
-					Engine.attr_s("a11y-name", item.label),
-					Engine.attr_s("a11y-selected", is_sel.map(bool_word)),
-					Engine.attr_s("a11y-disabled", item.enabled.map(|en| bool_word(!en))),
+					Signals.attr("spec-kind", "nav-item"),
+					Signals.attr_s("fill", is_sel.map(|s| if (s) "@subtle.secondary" else "@subtle.transparent")),
+					Signals.attr_s("a11y-name", item.label),
+					Signals.attr_s("a11y-selected", is_sel.map(bool_word)),
+					Signals.attr_s("a11y-disabled", item.enabled.map(|en| bool_word(!en))),
 				],
 			},
 			[
@@ -4948,14 +4957,14 @@ nav_item_view = |item, selected, on_select, compact, overlay_close| {
 		)
 	}
 	tip_sig = if compact {
-		{ tip: item.tooltip, label: item.label }.Engine.Signal.map(|{ tip, label }| if (tip.is_empty()) label else tip)
+		{ tip: item.tooltip, label: item.label }.Signals.Signal.map(|{ tip, label }| if (tip.is_empty()) label else tip)
 	} else {
 		item.tooltip
 	}
 	FluentOverlays.hosted_tooltip({ text: tip_sig, placement: Right }, row_btn)
 }
 
-nav_items_state : List(Dashboard.NavEntry(ctx)), Signal(ctx, Str), HandlerOf(ctx, Str), Bool, Signal(ctx, {}), [NoOverlayClose, CloseOnSelect(HandlerOf(ctx, Engine.Click))] -> Elem(ctx)
+nav_items_state : List(Dashboard.NavEntry(ctx)), Signal(ctx, Str), HandlerOf(ctx, Str), Bool, Signal(ctx, {}), [NoOverlayClose, CloseOnSelect(HandlerOf(ctx, Signals.Click))] -> Elem(ctx)
 nav_items_state = |entries, selected, on_select, compact, _unused, overlay_close| {
 	elems = fresh_map(
 		entries,
@@ -4963,7 +4972,7 @@ nav_items_state = |entries, selected, on_select, compact, _unused, overlay_close
 			Item(it) => nav_item_view(it, selected, on_select, compact, overlay_close)
 			Header(title) =>
 				if compact {
-					Ui.empty()
+					SignalsUi.empty()
 				} else {
 					Primitive.static_text(
 						title,
@@ -4976,7 +4985,7 @@ nav_items_state = |entries, selected, on_select, compact, _unused, overlay_close
 					)
 				}
 			Separator => nav_separator_view()
-			Group(group) => Engine.state(
+			Group(group) => Signals.state(
 				if (compact) Bool.False else group.expanded_by_default,
 				|open_st| {
 					open_sig = open_st.signal()
@@ -5017,9 +5026,9 @@ nav_items_state = |entries, selected, on_select, compact, _unused, overlay_close
 									on_click: OnClick(toggle),
 								},
 								extra_attrs: [
-									Engine.attr("spec-kind", "nav-group"),
-									Engine.attr_s("a11y-name", label_l),
-									Engine.attr_s("a11y-expanded", open_sig.map(bool_word)),
+									Signals.attr("spec-kind", "nav-group"),
+									Signals.attr_s("a11y-name", label_l),
+									Signals.attr_s("a11y-expanded", open_sig.map(bool_word)),
 								],
 							},
 							[glyph_elem(group.icon, 16.0, "@text.primary")],
@@ -5073,9 +5082,9 @@ nav_items_state = |entries, selected, on_select, compact, _unused, overlay_close
 									on_click: OnClick(toggle),
 								},
 								extra_attrs: [
-									Engine.attr("spec-kind", "nav-group"),
-									Engine.attr_s("a11y-name", label_l),
-									Engine.attr_s("a11y-expanded", open_sig.map(bool_word)),
+									Signals.attr("spec-kind", "nav-group"),
+									Signals.attr_s("a11y-name", label_l),
+									Signals.attr_s("a11y-expanded", open_sig.map(bool_word)),
 								],
 							},
 							[
@@ -5109,7 +5118,7 @@ nav_items_state = |entries, selected, on_select, compact, _unused, overlay_close
 							{ layout: Primitive.Layout.{ dir: Column, align: Stretch, gap: 2.0 } },
 							[
 								header_btn,
-								Engine.when(
+								Signals.when(
 									open_sig,
 									|| Primitive.static_box(
 										{
@@ -5122,7 +5131,7 @@ nav_items_state = |entries, selected, on_select, compact, _unused, overlay_close
 										},
 										child_views,
 									),
-									|| Ui.empty(),
+									|| SignalsUi.empty(),
 								),
 							],
 						)
@@ -5154,10 +5163,10 @@ mark_breadcrumb_rows = |items, last_is_terminal| {
 
 # --- MenuItem lifting ---
 
-lift_menu_items : List(FluentOverlays.MenuItem(ctx)) -> List(FluentOverlays.MenuItem(Engine.In(ctx, s)))
+lift_menu_items : List(FluentOverlays.MenuItem(ctx)) -> List(FluentOverlays.MenuItem(Signals.In(ctx, s)))
 lift_menu_items = |items| fresh_map(items, lift_menu_item)
 
-lift_menu_item : FluentOverlays.MenuItem(ctx) -> FluentOverlays.MenuItem(Engine.In(ctx, s))
+lift_menu_item : FluentOverlays.MenuItem(ctx) -> FluentOverlays.MenuItem(Signals.In(ctx, s))
 lift_menu_item = |item| match item {
 	MenuAction(act) => MenuAction({
 		key: act.key,
@@ -5238,7 +5247,7 @@ command_item_to_menu = |item| match item {
 	Command(c) => MenuAction({
 		key: c.key,
 		label: c.label,
-		on_select: c.on_press.from_payload_by(Engine.const({}), |_, _| { ctrl: Bool.False, alt: Bool.False, shift: Bool.False, meta: Bool.False, link: NoLink }),
+		on_select: c.on_press.from_payload_by(Signals.const({}), |_, _| { ctrl: Bool.False, alt: Bool.False, shift: Bool.False, meta: Bool.False, link: NoLink }),
 		shortcut: c.shortcut,
 		icon: c.icon,
 		enabled: c.enabled,
@@ -5261,6 +5270,79 @@ command_item_to_menu = |item| match item {
 	Separator => MenuSeparator
 }
 
+command_bar_overflow_button : List(FluentOverlays.MenuItem(ctx)) -> Elem(ctx)
+command_bar_overflow_button = |items| Signals.state(
+	Bool.False,
+	|local| {
+		open_sig = local.signal()
+		on_click = local.set_value(|open, _| !open)
+		on_key = local.set_value(
+			|open, ev| match ev {
+				Ok(key_ev) if FluentOverlays.is_menu_open_key(key_ev) => Bool.True
+				_ => open
+			},
+		)
+		on_a11y = local.set_value(|open, ev| FluentOverlays.apply_menu_button_a11y_action(open, Bool.True, ev))
+		on_dismiss = local.set_value(|_, _| Bool.False)
+		menu = FluentOverlays.hosted_menu_surface(
+			{
+				reference: "",
+				open: open_sig,
+				on_dismiss,
+				label: Signals.const("More options"),
+				placement: BottomStart,
+			},
+			lift_menu_items(items),
+		)
+		Primitive.static_box(
+			{
+				layout: Primitive.Layout.{
+					dir: Row,
+					align: Center,
+					justify: Center,
+					min_w: Px(32.0),
+					min_h_token: "@size.control-h",
+					pad: Primitive.Edges.{ top: 4.0, right: 8.0, bottom: 4.0, left: 8.0 },
+					shrink: 0.0,
+				},
+				paint: Primitive.Paint.{
+					fill_token: "@subtle.transparent",
+					hover_fill: "@subtle.secondary",
+					pressed_fill: "@subtle.tertiary",
+					border_token: "@subtle.transparent",
+					focus_border: "@stroke.focus.outer",
+					border_width: Uniform(1.0),
+					radius: 4.0,
+					cursor: Pointer,
+					transitions: [{ prop: "fill", duration_ms: FluentTokens.brush_transition_ms, ease: EaseOut }],
+				},
+				a11y: Primitive.A11y.{
+					role: Role(Button),
+					name: "More options",
+					description: "More options",
+					actions: [Click, Focus],
+				},
+				input: {
+					focusable: Focusable,
+					capture_pointer: CaptureOnPress,
+					on_click: OnClick(on_click),
+					on_key_down: Handle(on_key),
+					on_a11y_action: Handle(on_a11y),
+				},
+				extra_attrs: [
+					Signals.attr("spec-kind", "menu-button"),
+					Signals.attr("tooltip", "More options"),
+					Signals.attr_s("a11y-expanded", open_sig.map(bool_word)),
+				],
+			},
+			[
+				glyph_elem(More, 14.0, "@text.primary"),
+				menu,
+			],
+		)
+	},
+)
+
 render_command_bar_item : Dashboard.CommandBarItem(ctx), [LabelRight, LabelCollapsed] -> Elem(ctx)
 render_command_bar_item = |item, label_pos| match item {
 	Separator => Primitive.static_box(
@@ -5278,19 +5360,26 @@ render_command_bar_item = |item, label_pos| match item {
 	Command(c) => {
 		btn_title = match label_pos {
 			LabelRight => c.label
-			LabelCollapsed => Engine.const("")
+			LabelCollapsed => Signals.const("")
 		}
 		tip = match label_pos {
 			LabelRight => c.tooltip
-			LabelCollapsed => { t: c.tooltip, l: c.label }.Engine.Signal.map(|{ t, l }| if (t.is_empty()) l else t)
+			LabelCollapsed => { t: c.tooltip, l: c.label }.Signals.Signal.map(|{ t, l }| if (t.is_empty()) l else t)
 		}
-		Ui.button(
+		emp : FluentControls.ButtonEmphasis
+		emp = match c.emphasis {
+			Standard => Standard
+			Accent => Accent
+			Subtle => Subtle
+			Critical => Critical
+		}
+		FluentControls.hosted_button(
 			btn_title,
 			{
 				on_press: c.on_press,
 				enabled: c.enabled,
-				icon: Engine.const(c.icon),
-				emphasis: c.emphasis,
+				icon: Signals.const(c.icon),
+				emphasis: emp,
 				tooltip: tip,
 			},
 		)
@@ -5298,18 +5387,18 @@ render_command_bar_item = |item, label_pos| match item {
 	Toggle(t) => {
 		btn_title = match label_pos {
 			LabelRight => t.label
-			LabelCollapsed => Engine.const("")
+			LabelCollapsed => Signals.const("")
 		}
 		tip = match label_pos {
 			LabelRight => t.tooltip
-			LabelCollapsed => { tt: t.tooltip, l: t.label }.Engine.Signal.map(|{ tt, l }| if (tt.is_empty()) l else tt)
+			LabelCollapsed => { tt: t.tooltip, l: t.label }.Signals.Signal.map(|{ tt, l }| if (tt.is_empty()) l else tt)
 		}
 		Dashboard.toggle_button(
 			btn_title,
 			{
 				checked: t.checked,
 				on_toggle: t.on_toggle,
-				icon: Engine.const(t.icon),
+				icon: Signals.const(t.icon),
 				emphasis: Subtle,
 				enabled: t.enabled,
 				tooltip: tip,
@@ -5321,7 +5410,7 @@ render_command_bar_item = |item, label_pos| match item {
 		{
 			on_press: s.on_press,
 			items: s.items,
-			icon: Engine.const(s.icon),
+			icon: Signals.const(s.icon),
 			emphasis: match s.emphasis {
 				Accent => Accent
 				_ => Standard
@@ -5484,7 +5573,7 @@ toast_glyph_text = |sev| match sev {
 
 # --- KPI, Gauge, Semantic Tokens & StatusBar Internals ---
 
-size_spec_dim : Ui.SizeSpec -> Primitive.Dim
+size_spec_dim : SignalsUi.SizeSpec -> Primitive.Dim
 size_spec_dim = |spec| match spec {
 	Natural => Auto
 	Fixed(dip) => Px(dip.to_f32())
@@ -5512,7 +5601,7 @@ sentiment_text_token = |s| match s {
 	Neutral => "@badge.neutral.text"
 }
 
-semantic_text_token : Ui.SemanticTone -> Str
+semantic_text_token : SignalsUi.SemanticTone -> Str
 semantic_text_token = |tone| match tone {
 	Primary => "@text.primary"
 	Secondary => "@text.secondary"
@@ -5522,7 +5611,7 @@ semantic_text_token = |tone| match tone {
 	Critical => "@text.critical"
 }
 
-semantic_accent_token : Ui.SemanticTone -> Str
+semantic_accent_token : SignalsUi.SemanticTone -> Str
 semantic_accent_token = |tone| match tone {
 	Primary => "@text.primary"
 	Secondary => "@text.secondary"
@@ -5532,7 +5621,7 @@ semantic_accent_token = |tone| match tone {
 	Critical => "@text.critical"
 }
 
-badge_tokens_for_tone : Ui.SemanticTone -> (Str, Str, Str)
+badge_tokens_for_tone : SignalsUi.SemanticTone -> (Str, Str, Str)
 badge_tokens_for_tone = |tone| match tone {
 	Primary => ("@badge.neutral.fill", "@badge.neutral.border", "@badge.neutral.text")
 	Secondary => ("@badge.neutral.fill", "@badge.neutral.border", "@badge.secondary.text")
@@ -5565,8 +5654,8 @@ interleave_dividers = |items| {
 	$out
 }
 
-status_dot_view : Signal(ctx, [NoDot, Dot(Ui.SemanticTone)]) -> Elem(ctx)
-status_dot_view = |dot_sig| Engine.when(
+status_dot_view : Signal(ctx, [NoDot, Dot(SignalsUi.SemanticTone)]) -> Elem(ctx)
+status_dot_view = |dot_sig| Signals.when(
 	dot_sig.map(|d| d != NoDot),
 	|| Primitive.static_box(
 		{
@@ -5574,8 +5663,8 @@ status_dot_view = |dot_sig| Engine.when(
 			paint: Primitive.Paint.{ radius: 3.5 },
 			a11y: Primitive.A11y.{ hidden: Bool.True },
 			extra_attrs: [
-				Engine.attr("spec-kind", "status-dot"),
-				Engine.attr_s(
+				Signals.attr("spec-kind", "status-dot"),
+				Signals.attr_s(
 					"fill",
 					dot_sig.map(
 						|d| match d {
@@ -5588,7 +5677,7 @@ status_dot_view = |dot_sig| Engine.when(
 		},
 		[],
 	),
-	|| Ui.empty(),
+	|| SignalsUi.empty(),
 )
 
 clamp_unit_f32 : F32 -> F32
@@ -5694,7 +5783,7 @@ presence_label = |st| match st {
 
 render_status_part : Dashboard.StatusPart(ctx) -> Elem(ctx)
 render_status_part = |part| {
-	inline_prog = Engine.when(
+	inline_prog = Signals.when(
 		part.progress.map(
 			|p| match p {
 				NoInlineProgress | InlineProgress(Idle) => Bool.False
@@ -5721,18 +5810,18 @@ render_status_part = |part| {
 					{
 						layout: Primitive.Layout.{ h: Pct(100.0) },
 						paint: Primitive.Paint.{ fill_token: "@progress.fill", radius: 2.0 },
-						extra_attrs: [Engine.attr_s("layout-w", part.progress.map(inline_progress_width_pct))],
+						extra_attrs: [Signals.attr_s("layout-w", part.progress.map(inline_progress_width_pct))],
 					},
 					[],
 				),
 			],
 		),
-		|| Ui.empty(),
+		|| SignalsUi.empty(),
 	)
-	badge_elem = Engine.when(
+	badge_elem = Signals.when(
 		part.badge.map(|b| !b.is_empty()),
-		|| Ui.badge(part.badge, { tone: part.tone }),
-		|| Ui.empty(),
+		|| SignalsUi.badge(part.badge, { tone: part.tone }),
+		|| SignalsUi.empty(),
 	)
 	(pane_role, pane_input, hover_fill, press_fill, border_tok, border_w, focus_border, cursor) = match part.on_press {
 		StaticPane => (NoRole, Primitive.StaticInput.{}, "", "", "@stroke.divider", PerEdge(Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 0.0, left: 1.0 }), "", Default)
@@ -5762,9 +5851,9 @@ render_status_part = |part| {
 			a11y: Primitive.A11y.{ role: pane_role },
 			input: pane_input,
 			extra_attrs: [
-				Engine.attr("spec-kind", "status-part"),
-				Engine.attr_s("spec-text", part.text),
-				Engine.attr_s("a11y-name", part.text),
+				Signals.attr("spec-kind", "status-part"),
+				Signals.attr_s("spec-text", part.text),
+				Signals.attr_s("a11y-name", part.text),
 			],
 		},
 		[
@@ -5775,7 +5864,7 @@ render_status_part = |part| {
 				{
 					layout: Primitive.Layout.{ grow: 1.0, min_w: Px(0.0) },
 					style: Primitive.TextPaint.{ text_style: "caption", wrap: Ellipsis },
-					extra_attrs: [Engine.attr_s("color", part.tone.map(semantic_text_token))],
+					extra_attrs: [Signals.attr_s("color", part.tone.map(semantic_text_token))],
 				},
 			),
 			badge_elem,
@@ -5784,7 +5873,7 @@ render_status_part = |part| {
 	FluentOverlays.hosted_tooltip({ text: part.tooltip }, pane)
 }
 
-inline_progress_width_pct : [NoInlineProgress, InlineProgress(Ui.Progress)] -> Str
+inline_progress_width_pct : [NoInlineProgress, InlineProgress(SignalsUi.Progress)] -> Str
 inline_progress_width_pct = |p| match p {
 	NoInlineProgress | InlineProgress(Idle) => "0%"
 	InlineProgress(Indeterminate) => "45%"
@@ -5946,8 +6035,8 @@ expect Dashboard.trim_separators([MenuSeparator, MenuSeparator]).is_empty()
 
 ## Mounting core Dashboard content widgets produces valid wire batches without errors.
 expect {
-	prog = Engine.program(
-		|| Engine.state(
+	prog = Signals.program(
+		|| Signals.state(
 			{
 				selected: "home",
 				checked: Bool.False,
@@ -5969,14 +6058,14 @@ expect {
 
 				Dashboard.density_scope(
 					Compact,
-					Ui.vstack(
+					SignalsUi.vstack(
 						{ spacing: 8 },
 						[
 							Dashboard.menu_bar({
 								menus: [{ key: "file", title: "File", items: [] }],
 							}),
 							Dashboard.breadcrumb_bar({
-								items: Engine.const([
+								items: Signals.const([
 									{ key: "root", label: "Workspace" },
 									{ key: "prod", label: "Production" },
 								]),
@@ -5984,92 +6073,92 @@ expect {
 							}),
 							Dashboard.command_bar({
 								primary: [
-									Command({ key: "new", label: Engine.const("New"), icon: IconGlyph(Add), on_press: noop_click }),
-									Toggle({ key: "pin", label: Engine.const("Pin"), checked: sig.map(|s| s.checked), on_toggle: set_chk }),
+									Command({ key: "new", label: Signals.const("New"), icon: IconGlyph(Add), on_press: noop_click }),
+									Toggle({ key: "pin", label: Signals.const("Pin"), checked: sig.map(|s| s.checked), on_toggle: set_chk }),
 									Separator,
-									Split({ key: "export", label: Engine.const("Export"), on_press: noop_click, items: [] }),
+									Split({ key: "export", label: Signals.const("Export"), on_press: noop_click, items: [] }),
 								],
-								max_primary: Engine.const(2),
+								max_primary: Signals.const(2),
 							}),
 							Dashboard.stat_strip({
 								items: [
-									{ key: "m1", label: Engine.const("Uptime"), value: Engine.const("99.98%") },
-									{ key: "m2", label: Engine.const("Latency"), value: Engine.const("14 ms") },
+									{ key: "m1", label: Signals.const("Uptime"), value: Signals.const("99.98%") },
+									{ key: "m2", label: Signals.const("Latency"), value: Signals.const("14 ms") },
 								],
 							}),
 							Dashboard.kpi_card({
-								label: Engine.const("ARR"),
-								value: Engine.const("$4.2M"),
-								delta: Engine.const(Delta({ text: "+12%", direction: Up, sentiment: Positive })),
-								comparison: Engine.const("vs prior 30d"),
+								label: Signals.const("ARR"),
+								value: Signals.const("$4.2M"),
+								delta: Signals.const(Delta({ text: "+12%", direction: Up, sentiment: Positive })),
+								comparison: Signals.const("vs prior 30d"),
 							}),
 							Dashboard.metric_tile({
-								label: Engine.const("Workers"),
-								value: Engine.const("8 / 8"),
-								status_dot: Engine.const(Dot(Positive)),
-								badge: Engine.const("Healthy"),
+								label: Signals.const("Workers"),
+								value: Signals.const("8 / 8"),
+								status_dot: Signals.const(Dot(Positive)),
+								badge: Signals.const("Healthy"),
 							}),
 							Dashboard.gauge({
-								value: Engine.const(0.84),
-								label: Engine.const("CPU"),
-								value_text: Engine.const("84%"),
-								caption: Engine.const("Load"),
+								value: Signals.const(0.84),
+								label: Signals.const("CPU"),
+								value_text: Signals.const("84%"),
+								caption: Signals.const("Load"),
 								shape: SemiCircle,
 							}),
 							Dashboard.segmented_control(
 								{
-									label: Engine.const("Range"),
+									label: Signals.const("Range"),
 									selected: sig.map(|s| s.seg),
 									on_select: set_seg,
 								},
 								[
-									{ key: "1h", label: Engine.const("1H") },
-									{ key: "24h", label: Engine.const("24H") },
+									{ key: "1h", label: Signals.const("1H") },
+									{ key: "24h", label: Signals.const("24H") },
 								],
 							),
 							Dashboard.chip_group(
-								{ label: Engine.const("Filters"), on_clear_all: ClearAll(noop_unit) },
+								{ label: Signals.const("Filters"), on_clear_all: ClearAll(noop_unit) },
 								[
-									Dashboard.chip({ label: Engine.const("Active"), variant: Filter({ selected: sig.map(|s| s.checked), on_toggle: set_chk }) }),
-									Dashboard.chip({ label: Engine.const("Tag"), variant: Dismissible({ on_dismiss: noop_unit }) }),
-									Dashboard.chip({ label: Engine.const("Beta"), variant: Static(Accent) }),
+									Dashboard.chip({ label: Signals.const("Active"), variant: Filter({ selected: sig.map(|s| s.checked), on_toggle: set_chk }) }),
+									Dashboard.chip({ label: Signals.const("Tag"), variant: Dismissible({ on_dismiss: noop_unit }) }),
+									Dashboard.chip({ label: Signals.const("Beta"), variant: Static(Accent) }),
 								],
 							),
 							Dashboard.pagination_bar({
 								page: sig.map(|s| s.page),
-								page_size: Engine.const(25),
-								total_items: Engine.const(1420),
+								page_size: Signals.const(25),
+								total_items: Signals.const(1420),
 								on_page_change: set_page,
 							}),
 							Dashboard.property_grid(
 								{},
 								[
-									{ key: "id", label: Engine.const("Cluster"), value: Ui.text(Engine.const("us-east-1")) },
+									{ key: "id", label: Signals.const("Cluster"), value: SignalsUi.text(Signals.const("us-east-1")) },
 								],
 							),
 							Dashboard.persona({
-								name: Engine.const("Ada Lovelace"),
-								secondary: Engine.const("Principal Engineer"),
-								presence: Engine.const(Presence(Available)),
+								name: Signals.const("Ada Lovelace"),
+								secondary: Signals.const("Principal Engineer"),
+								presence: Signals.const(Presence(Available)),
 							}),
 							Dashboard.skeleton({ shape: KpiCardPlaceholder }),
-							Dashboard.empty_state({ title: Engine.const("No alerts"), description: Engine.const("All systems nominal.") }),
+							Dashboard.empty_state({ title: Signals.const("No alerts"), description: Signals.const("All systems nominal.") }),
 							Dashboard.rich_tooltip(
-								{ title: Engine.const("Metric"), description: Engine.const("Details"), shortcut: "Ctrl+I" },
-								Ui.text(Engine.const("Hover me")),
+								{ title: Signals.const("Metric"), description: Signals.const("Details"), shortcut: "Ctrl+I" },
+								SignalsUi.text(Signals.const("Hover me")),
 							),
 							Dashboard.teaching_tip(
-								{ open: Engine.const(Bool.False), on_close: noop_unit, title: Engine.const("Tip"), subtitle: Engine.const("Try Ctrl+K") },
-								Ui.text(Engine.const("Anchor")),
+								{ open: Signals.const(Bool.False), on_close: noop_unit, title: Signals.const("Tip"), subtitle: Signals.const("Try Ctrl+K") },
+								SignalsUi.text(Signals.const("Anchor")),
 							),
 							Dashboard.drawer(
-								{ open: sig.map(|s| s.drawer_open), on_close: set_drw, title: Engine.const("Inspector") },
-								Ui.text(Engine.const("Details")),
+								{ open: sig.map(|s| s.drawer_open), on_close: set_drw, title: Signals.const("Inspector") },
+								SignalsUi.text(Signals.const("Details")),
 							),
 							Dashboard.command_palette({
 								open: sig.map(|s| s.palette_open),
 								on_open_change: set_pal,
-								commands: Engine.const([{ key: "a", title: "Toggle Theme" }]),
+								commands: Signals.const([{ key: "a", title: "Toggle Theme" }]),
 								on_execute: set_sel,
 							}),
 						],
@@ -6078,13 +6167,13 @@ expect {
 			},
 		),
 	)
-	Engine.mounts(prog) > 0
+	Program.mounts(prog) > 0
 }
 
 ## Mounting Dashboard navigation shell, status bar, and toast stack in a window produces valid wire batches.
 expect {
-	prog = Engine.program(
-		|| Engine.state(
+	prog = Signals.program(
+		|| Signals.state(
 			{
 				selected: "home",
 				toasts: Dashboard.ToastQueue.empty({}).push({ title: "Ready", message: "Connected", severity: Success, action: Action({ key: "undo", label: "Undo" }) }).0,
@@ -6100,44 +6189,39 @@ expect {
 					{
 						selected: sig.map(|s| s.selected),
 						on_select: set_sel,
-						pane_title: Engine.const("Monitor"),
+						pane_title: Signals.const("Monitor"),
 					},
 					[
-						Item({ key: "home", label: Engine.const("Overview"), icon: Home }),
+						Item({ key: "home", label: Signals.const("Overview"), icon: Home }),
 						Group({
 							key: "ops",
-							label: Engine.const("Operations"),
+							label: Signals.const("Operations"),
 							icon: Settings,
-							children: [{ key: "logs", label: Engine.const("Logs"), icon: File }],
+							children: [{ key: "logs", label: Signals.const("Logs"), icon: File }],
 						}),
 					],
-					Ui.text(Engine.const("Body")),
+					SignalsUi.text(Signals.const("Body")),
 				)
 
-				Ui.window(
-					{
-						status_bar: StatusBar(
-							Dashboard.status_bar({
-								text: Engine.const("Ready"),
-								trailing: [
-									{ text: Engine.const("Connected"), dot: Engine.const(Dot(Positive)), on_press: OnPress(noop_click) },
-								],
-							}),
-						),
-						toast_layer: ToastLayer(
-							Dashboard.toast_stack({
-								queue: sig.map(|s| s.toasts),
-								on_queue_change: set_toasts,
-								on_action: on_toast_act,
-							}),
-						),
-					},
-					shell,
+				status_bar = Dashboard.status_bar({
+					text: Signals.const("Ready"),
+					trailing: [
+						{ text: Signals.const("Connected"), dot: Signals.const(Dot(Positive)), on_press: OnPress(noop_click) },
+					],
+				})
+				toast_layer = Dashboard.toast_stack({
+					queue: sig.map(|s| s.toasts),
+					on_queue_change: set_toasts,
+					on_action: on_toast_act,
+				})
+				SignalsUi.window(
+					{},
+					SignalsUi.vstack({}, [shell, status_bar, toast_layer]),
 				)
 			},
 		),
 	)
-	Engine.mounts(prog) > 0
+	Program.mounts(prog) > 0
 }
 
 ## `Ctrl+K` closes an open `Dashboard.command_palette` when `register_shortcut` is enabled,
@@ -6150,8 +6234,8 @@ expect {
 	esc_key = Primitive.KeyEvent.{ key: "Escape", mods: Primitive.KeyMods.{} }
 	enter_key = Primitive.KeyEvent.{ key: "Enter", mods: Primitive.KeyMods.{} }
 
-	prog = Engine.program(
-		|| Engine.state(
+	prog = Signals.program(
+		|| Signals.state(
 			{ checked: Bool.True, open: Bool.True, page: 2.U32 },
 			|st| {
 				sig = st.signal()
@@ -6164,23 +6248,23 @@ expect {
 					{ layout: Primitive.Layout.{ dir: Column } },
 					[
 						Dashboard.toggle_button(
-							Engine.const("Pin"),
+							Signals.const("Pin"),
 							{ checked: sig.map(|s| s.checked), on_toggle: set_checked, emphasis: Subtle },
 						),
 						Dashboard.split_button(
-							Engine.const("Deploy"),
+							Signals.const("Deploy"),
 							{ on_press: noop_click, emphasis: Accent, items: [] },
 						),
 						Dashboard.pagination_bar({
 							page: sig.map(|s| s.page),
-							page_size: Engine.const(10),
-							total_items: Engine.const(50),
+							page_size: Signals.const(10),
+							total_items: Signals.const(50),
 							on_page_change: set_page,
 						}),
 						Dashboard.command_palette({
 							open: sig.map(|s| s.open),
 							on_open_change: set_open,
-							commands: Engine.const([{ key: "run", title: "Run" }]),
+							commands: Signals.const([{ key: "run", title: "Run" }]),
 							on_execute: noop_str,
 						}),
 					],
@@ -6201,7 +6285,7 @@ expect {
 		and !Dashboard.palette_key_closes(esc_key, { shortcut: "k", query: "abc", count: 1 })
 		and Dashboard.palette_key_closes(enter_key, { shortcut: "k", query: "abc", count: 1 })
 		and !Dashboard.palette_key_closes(enter_key, { shortcut: "k", query: "abc", count: 0 })
-		and Engine.mounts(prog) > 0
+		and Program.mounts(prog) > 0
 }
 
 ## The command palette search field follows the window theme on every overlay mount.
@@ -6209,12 +6293,12 @@ expect {
 	driver = EngineHost.driver(
 		EngineHost.program_raw(
 			{ max_inflight: 0 },
-			|_| Engine.state(
+			|_| Signals.state(
 				Bool.True,
 				|open| Dashboard.command_palette({
 					open: open.signal(),
 					on_open_change: open.set_value(|_, value| value),
-					commands: Engine.const([{ key: "graphics", title: "Graphics" }]),
+					commands: Signals.const([{ key: "graphics", title: "Graphics" }]),
 					on_execute: open.set_value(|_, _| Bool.False),
 				}),
 			),
@@ -6233,4 +6317,53 @@ expect {
 	queued = q.push(old).0.push(old).0.push({ title: "Notice" }).0
 	kept = queued.dismiss_action("undo")
 	kept.len() == 1 and kept.visible_items().map(|t| t.title) == ["Notice"] and kept.push(old).1 == 4
+}
+
+raster_image : Signals.Signal(ctx, Dashboard.ImageSource), { width : U32, height : U32, fit : [Stretch, Contain] } -> Signals.Elem(ctx)
+raster_image = |source, props| {
+	raster_input = Signals.state(
+		0.U64,
+		|local| {
+			update = { binding: local.signal(), source: source.lift() }.Signals.Signal
+			bind = Signals.on("roc-raster-bind", local.set_value(|_, token| U64.from_str(token) ?? 0))
+			attachment = Signals.watch(
+				update,
+				|{ binding, source: current }| if (binding == 0) [] else [Effect.command(bind_raster_command(binding, current))],
+				Signals.ignore({}),
+			)
+			Signals.element("ui-image-raster", [bind], [attachment])
+		},
+	)
+	FluentLayout.hosted_image({
+		description: Decorative,
+		width: props.width,
+		height: props.height,
+		fit: props.fit,
+		present: source.map(|current| current != NoImage),
+		attachments: [raster_input],
+	})
+}
+
+bind_raster_command : U64, Dashboard.ImageSource -> Effect.Command
+bind_raster_command = |binding, source| match source {
+	NoImage => Effect.service_command({
+		kind: 120,
+		payload: ServiceWire.put_u64([], binding).append(0),
+		handles: [],
+	})
+	RasterImage(raster) => match RasterInternal.data(raster) {
+		Raw({ width, height, rgba }) => Effect.service_command({
+			kind: 120,
+			payload: ServiceWire.put_u32(ServiceWire.put_u32(ServiceWire.put_u32(ServiceWire.put_u64([], binding).append(1), width), height), rgba.len().to_u32_wrap()).concat(rgba),
+			handles: [],
+		})
+		Decoded(file) => {
+			{ start, len, .. } = FileInternal.file_ref(file)
+			Effect.service_command({
+				kind: 120,
+				payload: ServiceWire.put_u64(ServiceWire.put_u64(ServiceWire.put_u64([], binding).append(2), start), len),
+				handles: [FileInternal.blob_handle(file)],
+			})
+		}
+	}
 }

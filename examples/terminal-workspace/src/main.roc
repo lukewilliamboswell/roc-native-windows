@@ -2,13 +2,14 @@ app [grants, main] { logic: "../logic/main.roc", pf: platform "../../../platform
 
 import Screen
 import logic.VtGrid
-import pf.Advanced exposing [Wire]
 import pf.Canvas
 import pf.Clipboard
-import pf.Engine exposing [Elem, Signal]
 import pf.Grants
+import pf.Program
 import pf.Pty
-import pf.Ui
+import pf.Signals as Engine exposing [Elem, Signal]
+import pf.SignalsUi as Ui
+import pf.Wire
 import pf.Worker
 
 grants = Grants.use([
@@ -18,7 +19,7 @@ grants = Grants.use([
 	Grants.clipboard_read,
 ])
 
-main : Engine.Program(_)
+main : Program.Program(_)
 main = Engine.program_store({}, |_| store, |_| view()).with_workers([
 	launch.registration(),
 	output.registration(),
@@ -402,7 +403,7 @@ sidebar : Signal(Engine.StoreRoot(_), Workspace) -> Elem(Engine.StoreRoot(_))
 sidebar = |workspace| {
 	selected = workspace.map(|state| state.selected)
 	Ui.vstack(
-		{ spacing: 12, padding: 8 },
+		{ spacing: 12, padding: 8, align: Stretch },
 		[
 			Ui.text_with("Profiles", { style: Subtitle }),
 			Ui.combo_box(
@@ -424,7 +425,7 @@ sidebar = |workspace| {
 						],
 					),
 				},
-				Ui.options([PowerShell, CommandPrompt, Wsl].map(|profile| Ui.Choice.{ key: profile_name(profile), label: profile_name(profile) })),
+				Ui.options([PowerShell, CommandPrompt, Wsl].map(|profile| { key: profile_name(profile), label: profile_name(profile) })),
 			),
 			Ui.button(
 				"New tab",
@@ -449,7 +450,23 @@ sidebar = |workspace| {
 				},
 			),
 			Ui.text_with("Shortcuts", { style: Subtitle }),
-			Ui.text_with("Ctrl+Shift+C    Copy screen\nCtrl+Shift+V    Paste\nCtrl+C              Interrupt\nTab                   Complete", { style: Caption }),
+			Ui.vstack(
+				{ spacing: 4, align: Stretch },
+				[
+					("Ctrl+Shift+C", "Copy screen"),
+					("Ctrl+Shift+V", "Paste"),
+					("Ctrl+C", "Interrupt"),
+					("Tab", "Complete"),
+				].map(
+					|(keys, action)| Ui.hstack(
+						{ spacing: 8, align: Center },
+						[
+							Ui.panel({ surface: Transparent, padding: 0, width: Fixed(86) }, Ui.text_with(Engine.const(keys), { style: Caption })),
+							Ui.text_with(Engine.const(action), { style: Caption, tone: SecondaryText }),
+						],
+					),
+				),
+			),
 			Ui.text_with("Paste sends each line straight to the shell.", { style: Caption, tone: SecondaryText }),
 		],
 	)
@@ -540,7 +557,21 @@ view = || {
 					Ui.split_pane(
 						{ orientation: Horizontal, initial_primary: 210, min_primary: 180, min_secondary: 320, height: Fill },
 						sidebar(workspace),
-						Screen.view(screen, Engine.handle(|box| [cells.workspace.update(|state| resize(state, box))])),
+						Engine.element(
+							"prim-box",
+							[
+								Engine.attr("layout-dir", "column"),
+								Engine.attr("layout-align", "stretch"),
+								Engine.attr("layout-w", "100%"),
+								Engine.attr("layout-h", "100%"),
+								Engine.attr("fill", "@layer.default"),
+								Engine.attr("border-color", "@stroke.card.default"),
+								Engine.attr("border-width", "1"),
+								Engine.attr("radius", "8"),
+								Engine.attr("clip", "true"),
+							],
+							[Screen.view(screen, Engine.handle(|box| [cells.workspace.update(|state| resize(state, box))]))],
+						),
 					),
 				),
 				Ui.hstack({ align: Center }, [Ui.status_text(status, {}), Ui.spacer(), Ui.text(cells.message.signal())]),

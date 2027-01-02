@@ -96,7 +96,7 @@ DiagramLayout := [].{
 		if !metrics.width.is_finite() or !metrics.height.is_finite() or metrics.width < 0 or metrics.height <= 0 or metrics.width > 8192 or metrics.height > 8192 {
 			return Err(BadMetrics(card.key))
 		}
-		Ok({ width: (metrics.width + 36.0).max(92.0), height: metrics.height + 20.0 })
+		Ok({ width: (metrics.width + 52.0).max(108.0), height: metrics.height + 20.0 })
 	}
 
 	## Validate the whole hierarchy before folding it. A hidden parent cycle

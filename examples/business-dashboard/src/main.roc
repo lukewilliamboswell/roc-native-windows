@@ -8,9 +8,10 @@ app [grants, main] {
 
 import logic.Harbourline
 import pf.Dashboard
-import pf.Engine exposing [Elem, Signal]
 import pf.Grants
-import pf.Ui
+import pf.Program
+import pf.Signals as Engine exposing [Elem, Signal]
+import pf.SignalsUi as Ui
 import Analytics
 import Desk
 import Exports
@@ -20,7 +21,7 @@ import Service
 
 grants = Grants.use([Grants.files, Grants.workers])
 
-main : Engine.Program(_)
+main : Program.Program(_)
 main = Engine.program_store(
 	{ media: Dashboard.breakpoint_queries },
 	|boot| Desk.store.with_initial(cells.breakpoint, Dashboard.initial_breakpoint(boot)),
@@ -217,7 +218,7 @@ page = || Engine.switch(
 	|key| Ui.scroll_view(
 		{},
 		Ui.vstack(
-			{ align: Stretch, spacing: 12, padding: Edges({ top: 8, bottom: 20, left: 2, right: 8 }) },
+			{ align: Stretch, spacing: 12, padding: Edges({ top: 8, bottom: 20, left: 2, right: 16 }) },
 			[
 				match key {
 					"portfolio" => Investment.view()

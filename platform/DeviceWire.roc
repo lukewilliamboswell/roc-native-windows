@@ -1,5 +1,4 @@
-import engine.EngineHost
-import Engine
+import Effect
 import ServiceWire
 
 DeviceWire :: [].{
@@ -44,8 +43,8 @@ DeviceWire :: [].{
 		Ok(decode(payload) ?? crash "contract: malformed device list")
 	}
 
-	watch : U16 -> Engine.Ask(Change, WatchError)
-	watch = |kind| EngineHost.service_ask(
+	watch : U16 -> Effect.Ask(Change, WatchError)
+	watch = |kind| Effect.ask(
 		{
 			kind,
 			payload: [],
@@ -77,7 +76,7 @@ decode = |payload| {
 	Ok($rows)
 }
 
-read_change : EngineHost.ServiceOutcome -> Try(DeviceWire.Change, DeviceWire.WatchError)
+read_change : Effect.Outcome -> Try(DeviceWire.Change, DeviceWire.WatchError)
 read_change = |result| match result {
 	Answered({ tag: 320, payload: [action, .. as bytes], handles: [] }) => {
 		(path, end) = ServiceWire.get_str(bytes, 0) ?? crash "contract: invalid device change"

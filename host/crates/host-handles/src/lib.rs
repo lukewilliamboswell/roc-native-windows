@@ -17,6 +17,56 @@
 //! with the model's actions and invariants, and `tests/loom.rs` checks the
 //! lock-free protocols under `--cfg loom`.
 
+pub mod sync_exports {
+    /// Optional observer invoked on `host-handles` table transitions (`handle_table`).
+    pub trait TransitionObserver: Send + Sync {
+        fn snapshot(&self, model: &str, instance: &str, args: String);
+        fn step(&self, model: &str, instance: &str, action: &str, args: String);
+    }
+}
+
+pub use sync_exports::TransitionObserver;
+
+#[cfg(not(loom))]
+static TRANSITION_OBSERVER: std::sync::OnceLock<&'static dyn TransitionObserver> =
+    std::sync::OnceLock::new();
+
+/// Register a process-wide observer for `host-handles` transitions.
+/// Safe to call multiple times; the first registration wins.
+#[cfg(not(loom))]
+pub fn set_transition_observer(observer: &'static dyn TransitionObserver) {
+    let _ = TRANSITION_OBSERVER.set(observer);
+}
+
+#[cfg(loom)]
+pub fn set_transition_observer(_observer: &'static dyn TransitionObserver) {}
+
+#[cfg(not(loom))]
+pub(crate) fn trace_snapshot(model: &str, instance: &str, args: impl FnOnce() -> String) {
+    if let Some(obs) = TRANSITION_OBSERVER.get() {
+        obs.snapshot(model, instance, args());
+    }
+}
+
+#[cfg(loom)]
+pub(crate) fn trace_snapshot(_model: &str, _instance: &str, _args: impl FnOnce() -> String) {}
+
+#[cfg(not(loom))]
+pub(crate) fn trace_step(model: &str, instance: &str, action: &str, args: impl FnOnce() -> String) {
+    if let Some(obs) = TRANSITION_OBSERVER.get() {
+        obs.step(model, instance, action, args());
+    }
+}
+
+#[cfg(loom)]
+pub(crate) fn trace_step(
+    _model: &str,
+    _instance: &str,
+    _action: &str,
+    _args: impl FnOnce() -> String,
+) {
+}
+
 mod cell;
 pub mod guard;
 pub mod heap;

@@ -22,10 +22,19 @@ document	guides	Number and name allocations	../allocations.html	allocations.adoc
 document	guides	Contributing	../contributing.html	contributing.adoc
 term	api	Grants	Grants/	permissions capabilities native features authority security allowlist origins endpoints
 term	api	Grants.none	Grants/#Grants.none	zero authority default no permissions empty grants
-term	api	Ui.asset	Ui/#Ui.asset	packaged resources fonts icons images shaders assets.json
-term	api	Ui.data_grid	Ui/#Ui.data_grid	table spreadsheet grid rows columns editable cells
-term	api	Ui.list_view	Ui/#Ui.list_view	virtualized report list rows columns groups selection
-term	api	Ui.tree_grid	Ui/#Ui.tree_grid	hierarchical tree table expandable rows multi-column grid
+term	api	Tea	Tea/	elm architecture model update view cmd sub lazy memo lazy_versioned Versioned keyed island fragment performance
+term	api	Tea.lazy	Tea/#Tea.lazy	memoize subtree skip diff MLazy Versioned memo lazy_versioned rc
+term	api	Tea.memo	Tea/#Tea.memo	memoize subtree u64 id rev zero allocation cache key
+term	api	Tea.lazy_versioned	Tea/#Tea.lazy_versioned	memoize Versioned subtree O(1) id rev skip diff
+term	api	Tea.island	Tea/#Tea.island	embed signals store inside tea island_store emit_to_tea bridge
+term	api	TeaUi	TeaUi/	fluent 2 controls windows dialogs layout tea declarative view
+term	api	Versioned	Versioned/	versioned opaque token take commit id rev rc 1 in-place update memoization
+term	api	Signals	Signals/	reactive cells store table ordered_table program_store fine-grained updates
+term	api	SignalsUi	SignalsUi/	fluent 2 controls windows dialogs layout reactive signals
+term	api	SignalsUi.asset	SignalsUi/#SignalsUi.asset	packaged resources fonts icons images shaders assets.json
+term	api	FluentDataGrid	FluentDataGrid/	table spreadsheet grid rows columns editable cells
+term	api	SignalsUi.list_view	SignalsUi/#SignalsUi.list_view	virtualized report list rows columns groups selection
+term	api	SignalsUi.tree_grid	SignalsUi/#SignalsUi.tree_grid	hierarchical tree table expandable rows multi-column grid
 term	api	Canvas.view	Canvas/#Canvas.view	vector graphics 2d drawing plot chart diagram pan zoom layers
 term	api	Canvas.Geometry	Canvas/#Canvas.Geometry	svg path vector shapes polygons rgeo arc circle square
 term	api	Canvas.data_table	Canvas/#Canvas.data_table	accessible companion table screen reader data
@@ -40,17 +49,17 @@ term	api	Dashboard	Dashboard/	adaptive shell navigation view command bar command
 term	api	Format	Format/	locale number currency compact si percent delta bytes duration date csv tsv
 term	api	Forms	Forms/	form layout validation check number_box masked_text_field tag_picker date_range_picker date_time_picker undo stack wizard
 term	api	GeoMap	GeoMap/	choropleth map geographic spatial layers palette projection table twin hud
-term	api	Advanced.Primitives	Advanced/#Advanced.Primitives	custom controls prim-box prim-text prim-shape prim-scroll directcomposition
-term	api	Advanced.Tokens	Advanced/#Advanced.Tokens	theme tokens colors fluent2 dark mode high contrast palette
-term	api	Advanced.Overlay	Advanced/#Advanced.Overlay	popup flyout menu tooltip dialog anchor overlay
-term	api	Advanced.Layout	Advanced/#Advanced.Layout	scroll size seen geometry observation on_size on_scroll
-term	api	Advanced.Wire	Advanced/#Advanced.Wire	serialization codec cbor worker sendable bytes
+term	api	Look.Scene	Look/#Look.Scene	custom controls prim-box prim-text prim-shape prim-scroll directcomposition
+term	api	SignalsUi.Tokens	SignalsUi/#SignalsUi.Tokens	theme tokens colors fluent2 dark mode high contrast palette
+term	api	Look.OverlayProps	Look/#Look.OverlayProps	popup flyout menu tooltip dialog anchor overlay
+term	api	Layout	Layout/	scroll size seen geometry observation on_size on_scroll
+term	api	Wire	Wire/	serialization codec cbor worker sendable bytes
 term	api	Files	Files/	file picker folder bookmark read write filesystem
 term	api	Clipboard	Clipboard/	copy paste text images clipboard history watch clipboard_read
 term	api	Pty	Pty/	terminal console conpty shell session stream resize
 term	api	Sqlite	Sqlite/	database query transactions SQL worker
 term	api	SystemFacts	SystemFacts/	accessibility reduced motion contrast theme DPI
-term	api	Ui.shader_view	Ui/#Ui.shader_view	direct3d shaders animated pointer frames
+term	api	SignalsUi.shader_view	SignalsUi/#SignalsUi.shader_view	direct3d shaders animated pointer frames
 term	api	Cmd	Cmd/	subprocess process exec command line spawn stdout stderr
 term	api	Serial	Serial/	com port serial baud usb uart device
 term	api	Hid	Hid/	usb device report vid pid controller

@@ -44,6 +44,7 @@ const NOT_A_STREAM: u8 = 144;
 const TOO_LARGE: u8 = 145;
 
 struct Inner {
+    id: u64,
     delivery: Delivery,
     waiter: Option<Waiter>,
 }
@@ -53,8 +54,14 @@ struct Inner {
 pub(crate) struct Channel(Mutex<Inner>);
 
 impl Channel {
-    pub(crate) fn new(keep: Keep, limits: Limits) -> Arc<Self> {
+    pub(crate) fn open(id: u64, keep: Keep, limits: Limits) -> Arc<Self> {
+        crate::observe::emit_transition_snapshot(
+            "stream_delivery",
+            &format!("stream-{id}"),
+            format!("{} {} 0 0 -1 0", limits.updates, limits.bytes),
+        );
         Arc::new(Self(Mutex::new(Inner {
+            id,
             delivery: Delivery::new(keep, limits),
             waiter: None,
         })))
@@ -67,16 +74,26 @@ impl Channel {
     /// The pump's take: the updates to deliver, in order, after waking a
     /// producer the take made room for.
     fn take(&self) -> Vec<Vec<u8>> {
-        let (taken, waiter) = {
+        let (id, taken, waiter) = {
             let mut inner = self.lock();
+            let id = inner.id;
             let taken = inner.delivery.take();
             let waiter = if taken.wake {
                 inner.waiter.take()
             } else {
                 None
             };
-            (taken, waiter)
+            (id, taken, waiter)
         };
+        if !taken.updates.is_empty() {
+            let bytes: usize = taken.updates.iter().map(Vec::len).sum();
+            crate::observe::emit_transition_step(
+                "stream_delivery",
+                &format!("stream-{id}"),
+                "take",
+                format!("{} {bytes}", taken.updates.len()),
+            );
+        }
         if let Some(waiter) = waiter {
             waiter.fire(WakeCause::Ready);
         }
@@ -113,7 +130,11 @@ fn emit(update: Vec<u8>) -> Result<(), EmitError> {
     };
     // The page may see this update: the job must never run again (D7).
     preempt::mark_active_run();
-    let emitted = channel.lock().delivery.emit(update);
+    let update_len = update.len();
+    let (channel_id, emitted) = {
+        let mut inner = channel.lock();
+        (inner.id, inner.delivery.emit(update))
+    };
     match emitted {
         Emit::Queued => {
             drop(channel);
@@ -126,6 +147,12 @@ fn emit(update: Vec<u8>) -> Result<(), EmitError> {
             Err(EmitError::TooLarge)
         }
         Emit::Held => {
+            crate::observe::emit_transition_step(
+                "stream_delivery",
+                &format!("stream-{channel_id}"),
+                "full",
+                format!("{update_len} 0 0"),
+            );
             // Nothing owned may live on this frame across the park, and a
             // stop that already fired ends the job inside `wait_register`.
             drop(channel);
@@ -200,18 +227,18 @@ fn error_answer(err: EmitError) -> RocList {
 
 /// The page side: the open streams, by effect id.
 #[derive(Default)]
-pub(crate) struct Streams(HashMap<u32, Arc<Channel>>);
+pub(crate) struct Streams(HashMap<u64, Arc<Channel>>);
 
 impl Streams {
     /// Open the delivery queue of streaming request `id`.
-    pub(crate) fn open(&mut self, id: u32, keep: Keep) -> Arc<Channel> {
-        let channel = Channel::new(keep, Limits::DEFAULT);
+    pub(crate) fn open(&mut self, id: u64, keep: Keep) -> Arc<Channel> {
+        let channel = Channel::open(id, keep, Limits::DEFAULT);
         self.0.insert(id, Arc::clone(&channel));
         channel
     }
 
     /// Every open stream's updates, as `(id, frame)` in order.
-    pub(crate) fn take(&self) -> Vec<(u32, Vec<u8>)> {
+    pub(crate) fn take(&self) -> Vec<(u64, Vec<u8>)> {
         let mut frames = Vec::new();
         for (&id, channel) in &self.0 {
             for update in channel.take() {
@@ -223,7 +250,7 @@ impl Streams {
 
     /// Request `id` ended: its last updates, which go before its end. A
     /// request that is not a stream has none.
-    pub(crate) fn end(&mut self, id: u32) -> Vec<Vec<u8>> {
+    pub(crate) fn end(&mut self, id: u64) -> Vec<Vec<u8>> {
         self.0.remove(&id).map_or_else(Vec::new, |channel| {
             channel
                 .take()
@@ -235,13 +262,19 @@ impl Streams {
 
     /// The page disposed request `id`'s site: drop what it buffered. Its
     /// job is stopped by the cancel.
-    pub(crate) fn close(&mut self, id: u32) {
+    pub(crate) fn close(&mut self, id: u64) {
         if let Some(channel) = self.0.remove(&id) {
             let waiter = {
                 let mut inner = channel.lock();
                 inner.delivery.close();
                 inner.waiter.take()
             };
+            crate::observe::emit_transition_step(
+                "stream_delivery",
+                &format!("stream-{id}"),
+                "close",
+                String::new(),
+            );
             // The stop fires the latch; the waiter's references just go.
             drop(waiter);
         }
@@ -340,7 +373,7 @@ mod tests {
     /// index's bytes, padded to `size`) and counts each emit that returned.
     fn open_stream(
         effects: &mut Effects,
-        id: u32,
+        id: u64,
         keep: Keep,
         mut job: workers::JobRequest,
         count: u32,
@@ -367,13 +400,11 @@ mod tests {
     }
 
     /// The turns so far, as `(id, payload)` in delivery order.
-    fn turns(receive: &mpsc::Receiver<Event>) -> Vec<(u32, Vec<u8>)> {
+    fn turns(receive: &mpsc::Receiver<Event>) -> Vec<(u64, Vec<u8>)> {
         receive
             .try_iter()
             .filter_map(|event| match event {
-                Event::Turn {
-                    handler, payload, ..
-                } => Some((handler, payload)),
+                Event::Answer { id, record, .. } => Some((id, record)),
                 _ => None,
             })
             .collect()
@@ -403,7 +434,7 @@ mod tests {
     /// each update its own turn, the end last.
     #[test]
     fn a_slow_page_makes_the_producer_wait() {
-        const ID: u32 = 1;
+        const ID: u64 = 1;
         const COUNT: u32 = 40;
         const SIZE: usize = 1024;
         let (mut effects, receive) = effects_with(2);
@@ -446,7 +477,7 @@ mod tests {
     /// sees the newest update, then the end.
     #[test]
     fn keeping_the_latest_never_waits() {
-        const ID: u32 = 2;
+        const ID: u64 = 2;
         const COUNT: u32 = 200;
         let (mut effects, receive) = effects_with(2);
         let emitted = Arc::new(AtomicUsize::new(0));
@@ -472,8 +503,8 @@ mod tests {
     #[test]
     fn more_streams_than_slots_leave_room_for_a_cpu_job() {
         const SLOTS: usize = 2;
-        const STREAMS: u32 = 6;
-        const CPU: u32 = 100;
+        const STREAMS: u64 = 6;
+        const CPU: u64 = 100;
         let (mut effects, receive) = effects_with(SLOTS);
         let emitted = Arc::new(AtomicUsize::new(0));
         for id in 1..=STREAMS {
@@ -521,7 +552,7 @@ mod tests {
     /// handle its request carried is destroyed.
     #[test]
     fn disposing_the_site_stops_the_job_and_destroys_what_it_held() {
-        const ID: u32 = 3;
+        const ID: u64 = 3;
         let destroyed = Arc::new(AtomicUsize::new(0));
         let token = handles::probe::TABLE
             .mint(

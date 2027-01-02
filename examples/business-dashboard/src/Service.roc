@@ -1,11 +1,11 @@
-import pf.Engine exposing [Elem, Signal]
 import pf.Canvas
 import pf.Diagrams
-import pf.Viz
-import pf.Ui
-import pf.Worker
 import pf.Format
+import pf.Signals as Engine exposing [Elem, Signal]
+import pf.SignalsUi as Ui
 import pf.System
+import pf.Viz
+import pf.Worker
 import Order
 
 import logic.Harbourline exposing [Report]
@@ -131,11 +131,15 @@ Service := [].{
 							[
 								Ui.text_with(plan.map(|p| p.title), { style: Subtitle }),
 								Ui.spacer(),
-								Ui.badge(retry.map(Order.summary), { tone: retry.map(|on| if (on) Warning else Positive) }),
+								Engine.when(
+									page.map(|name| name != "regions"),
+									|| Ui.badge(retry.map(Order.summary), { tone: retry.map(|on| if (on) Warning else Positive) }),
+									|| Ui.empty(),
+								),
 							],
 						),
 						Ui.text_with(page.map(Order.note), { style: Caption, tone: SecondaryText }),
-						Engine.when(narrow, || Ui.text_with("Select a row below for full details. Widen this window to see the diagram.", { style: BodyStrong }), || Viz.view({ plan, selection: Controlled({ value: current, on_change: Engine.handle(|pick| [cells.picked.set(pick)]) }), height: Fixed(336), reference: "dispatch", test_id: "workflow" })),
+						Engine.when(narrow, || Ui.text_with("Select a row below for full details. Widen this window to see the diagram.", { style: BodyStrong }), || Viz.signals_view({ plan, selection: Controlled({ value: current, on_change: Engine.handle(|pick| [cells.picked.set(pick)]) }), height: Fixed(336), reference: "dispatch", test_id: "workflow" })),
 					],
 				),
 			),
@@ -147,7 +151,7 @@ Service := [].{
 						{
 							label: "Details",
 							label_visibility: AccessibleOnly,
-							columns: [{ key: "stage", heading: "Selection", width: Fixed(190) }, { key: "detail", heading: "Details", width: Fill }],
+							columns: [{ key: "stage", heading: "Selection", width: FitContent, min_width: 210, max_width: 260 }, { key: "detail", heading: "Details", width: Fill }],
 							selected,
 							height: table_height,
 							on_select: Engine.handle(

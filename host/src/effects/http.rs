@@ -139,7 +139,7 @@ impl Request {
             {
                 service_answer(true, 7, 0, &[])
             }
-            Err(error) => failure(&error.to_string()),
+            Err(error) => failure(&format_winhttp_error(&error)),
         }
     }
 
@@ -556,6 +556,64 @@ fn set_option(request: &Handle, option: u32, value: u32) -> io::Result<()> {
             (&value as *const u32).cast(),
             4,
         ))
+    }
+}
+
+fn format_winhttp_error(error: &io::Error) -> String {
+    let Some(code) = error.raw_os_error() else {
+        return error.to_string();
+    };
+    if !(12_000..=12_199).contains(&code) {
+        return error.to_string();
+    }
+    if let Some(msg) = format_winhttp_module_message(code as u32) {
+        return format!("{msg} (WinHTTP error {code})");
+    }
+    let fallback = match code as u32 {
+        ERROR_WINHTTP_TIMEOUT => "The request timed out",
+        ERROR_WINHTTP_NAME_NOT_RESOLVED => "Server name could not be resolved",
+        ERROR_WINHTTP_CANNOT_CONNECT => "Could not connect to the server",
+        ERROR_WINHTTP_CONNECTION_ERROR => "The connection with the server was reset or terminated",
+        ERROR_WINHTTP_SECURE_FAILURE => "A secure TLS/SSL connection could not be established",
+        ERROR_WINHTTP_INVALID_URL => "The request URL is invalid",
+        ERROR_WINHTTP_UNRECOGNIZED_SCHEME => "The URL scheme is not supported",
+        ERROR_WINHTTP_OPERATION_CANCELLED => "The HTTP operation was cancelled",
+        ERROR_WINHTTP_INVALID_SERVER_RESPONSE => "The server returned an invalid HTTP response",
+        ERROR_WINHTTP_REDIRECT_FAILED => "The HTTP redirect failed",
+        _ => "HTTP request failed",
+    };
+    format!("{fallback} (WinHTTP error {code})")
+}
+
+fn format_winhttp_module_message(code: u32) -> Option<String> {
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        FORMAT_MESSAGE_FROM_HMODULE, FORMAT_MESSAGE_IGNORE_INSERTS, FormatMessageW,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+
+    // SAFETY: `winhttp.dll` is queried by static UTF-16 name without loading it;
+    // when present, `FormatMessageW` writes at most `buf.len()` UTF-16 units.
+    unsafe {
+        let module = GetModuleHandleW(windows_sys::w!("winhttp.dll"));
+        if module.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 512];
+        let len = FormatMessageW(
+            FORMAT_MESSAGE_FROM_HMODULE | FORMAT_MESSAGE_IGNORE_INSERTS,
+            module as *const c_void,
+            code,
+            0,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            null(),
+        );
+        if len == 0 {
+            return None;
+        }
+        let text = String::from_utf16_lossy(&buf[..len as usize]);
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
     }
 }
 
@@ -1025,5 +1083,28 @@ mod tests {
         assert_eq!(u64::from_le_bytes(unknown[13..21].try_into().unwrap()), 64);
         assert_eq!(unknown[21], 0);
         assert_eq!(u64::from_le_bytes(unknown[22..30].try_into().unwrap()), 0);
+    }
+
+    #[test]
+    fn formats_winhttp_errors_readably_without_format_message_317() {
+        for code in [
+            ERROR_WINHTTP_CANNOT_CONNECT as i32,
+            ERROR_WINHTTP_NAME_NOT_RESOLVED as i32,
+            ERROR_WINHTTP_TIMEOUT as i32,
+            12_175, // ERROR_WINHTTP_SECURE_FAILURE
+        ] {
+            let err = io::Error::from_raw_os_error(code);
+            let msg = format_winhttp_error(&err);
+            assert!(
+                !msg.contains("FormatMessageW") && !msg.contains("error 317"),
+                "WinHTTP error {code} must not leak FormatMessageW error 317: {msg:?}"
+            );
+            assert!(
+                msg.contains(&code.to_string()),
+                "WinHTTP error message should preserve numeric code {code}: {msg:?}"
+            );
+        }
+        let non_winhttp = io::Error::new(io::ErrorKind::InvalidInput, "bad url");
+        assert_eq!(format_winhttp_error(&non_winhttp), "bad url");
     }
 }

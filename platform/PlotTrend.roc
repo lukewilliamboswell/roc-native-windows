@@ -106,7 +106,8 @@ PlotTrend := [].{
 			}
 		}
 		x = { low: time.low, high: time.high, start: 62.0.F32, end: frame.width - 20 }
-		slot = (frame.height - 62) / props.panels.len().to_f32()
+		top_pad = 60.0.F32
+		slot = (frame.height - top_pad) / props.panels.len().to_f32()
 		if slot < 65 {
 			return Err(InvalidSize)
 		}
@@ -125,18 +126,23 @@ PlotTrend := [].{
 		var $marks = Frame.x_labels(frame, { scale: x, y: frame.height - 10 })
 		var $panel_index = 0.U64
 		for panel in props.panels {
-			high = $panel_index.to_f32() * slot + 62
-			low = high + slot - 40
+			high = $panel_index.to_f32() * slot + top_pad
+			low = high + slot - 46
 			y = { low: values.low, high: values.high, start: low, end: high }
 			$marks = $marks.concat(Frame.y_labels(frame, y))
-				.append(Frame.text("${panel.label} · ${props.unit}", { x: 5, y: high - 20, align: Start }))
+				.append(Frame.text("${panel.label} · ${props.unit}", { x: x.start, y: high - 18, align: Start }))
+			var $header_spans = []
 			for window in props.windows {
 				start = Frame.project(x, window.start)
 				stop = Frame.project(x, window.end)
 				if stop > start {
 					$marks = $marks.append(Viz.Mark.{ shape: Polygon([Viz.Point.{ x: start, y: high }, Viz.Point.{ x: stop, y: high }, Viz.Point.{ x: stop, y: low }, Viz.Point.{ x: start, y: low }]), token: "@viz.axis*0.10" })
 					if $panel_index == 0 {
-						$marks = $marks.append(Frame.text(Viz.fit_label(window.label, stop - start, 12), { x: (start + stop) * 0.5, y: 24, align: Mid }))
+						fitted = Viz.fit_label(window.label, stop - start, 12)
+						center = (start + stop) * 0.5
+						half = Viz.measure(fitted, 12) * 0.5 + 4
+						$header_spans = $header_spans.append({ left: center - half, right: center + half })
+						$marks = $marks.append(Frame.text(fitted, { x: center, y: 16, align: Mid }))
 					}
 				}
 			}
@@ -144,7 +150,13 @@ PlotTrend := [].{
 				at = Frame.project(x, event.x)
 				$marks = $marks.append(Frame.rule({ x1: at, y1: high, x2: at, y2: low }))
 				if $panel_index == 0 {
-					$marks = $marks.append(Frame.text(event.label, { x: at, y: 8, align: Mid }))
+					half = Viz.measure(event.label, 12) * 0.5 + 4
+					left = at - half
+					right = at + half
+					collides = $header_spans.any(|span| left < span.right and right > span.left)
+					header_y = if (collides) 30.0.F32 else 16.0.F32
+					$header_spans = $header_spans.append({ left, right })
+					$marks = $marks.append(Frame.text(event.label, { x: at, y: header_y, align: Mid }))
 				}
 			}
 			match props.limits {
@@ -368,4 +380,56 @@ expect {
 	axis = { low: 0.0.F64, high: 10.0.F64, start: 10.0.F32, end: 12.0.F32 }
 	run = draw_run([a, { ..a, x: 11, key: "q2" }, { ..a, x: 12, key: "q3", label: "Q3" }], { x: axis, y: axis, panel: "earnings", token: "@viz.1", forecast: Bool.False })
 	run.len() == 1 and run.any(|m| m.key == "earnings" and m.query.contains("q1") and m.query.contains("q3"))
+}
+
+## Non-overlapping event and window headers share one baseline and panel titles align over the plot.
+expect {
+	match PlotTrend.trend({
+		frame: { title: "Delivery", width: 680, height: 320 },
+		unit: "Minutes",
+		events: [{ label: "Pilot", x: 4 }],
+		windows: [{ label: "Forecast", start: 6, end: 9 }],
+		panels: [
+			{ key: "c", label: "Central", periods: [{ key: "c1", label: "W1", x: 1, value: Observed(40) }, { key: "c9", label: "W9", x: 9, value: Forecast({ estimate: 37, intervals: [] }) }] },
+			{ key: "s", label: "South", periods: [{ key: "s1", label: "W1", x: 1, value: Observed(50) }, { key: "s9", label: "W9", x: 9, value: Forecast({ estimate: 47, intervals: [] }) }] },
+		],
+	}) {
+		Ok(plan) => {
+			pilot_y = plan.marks.find_first(
+				|m| match m.shape {
+					Text(t) => t.text == "Pilot"
+					_ => Bool.False
+				},
+			).map_ok(
+				|m| match m.shape {
+					Text(t) => t.y
+					_ => 0.0
+				},
+			)
+			forecast_y = plan.marks.find_first(
+				|m| match m.shape {
+					Text(t) => t.text == "Forecast"
+					_ => Bool.False
+				},
+			).map_ok(
+				|m| match m.shape {
+					Text(t) => t.y
+					_ => 0.0
+				},
+			)
+			title_x = plan.marks.find_first(
+				|m| match m.shape {
+					Text(t) => t.text == "Central · Minutes"
+					_ => Bool.False
+				},
+			).map_ok(
+				|m| match m.shape {
+					Text(t) => t.x
+					_ => 0.0
+				},
+			)
+			pilot_y == Ok(16.0) and forecast_y == Ok(16.0) and title_x == Ok(62.0)
+		}
+		Err(_) => Bool.False
+	}
 }

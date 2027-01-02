@@ -24,11 +24,14 @@ CREATE TABLE measurement_status (
     status TEXT NOT NULL CHECK (status IN ('unfinalized', 'complete', 'partial', 'not_recorded', 'unavailable')),
     reason TEXT NOT NULL,
     rows_recorded INTEGER NOT NULL DEFAULT 0,
-    omitted_events INTEGER NOT NULL DEFAULT 0
+    omitted_events INTEGER NOT NULL DEFAULT 0,
+    dropped INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE recorder_health (
     id INTEGER PRIMARY KEY CHECK (id = 1),
+    key TEXT NOT NULL DEFAULT 'health',
+    value INTEGER NOT NULL DEFAULT 0,
     transactions INTEGER NOT NULL,
     chunks INTEGER NOT NULL,
     chunk_high_water INTEGER NOT NULL,
@@ -41,14 +44,29 @@ CREATE TABLE recorder_health (
     writer_error TEXT,
     writer_active_ns INTEGER NOT NULL,
     writer_idle_ns INTEGER NOT NULL,
-    writer_cpu_ns INTEGER
+    writer_cpu_ns INTEGER,
+    waits INTEGER NOT NULL DEFAULT 0,
+    wait_ns INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE VIEW recorder_counters AS
+    SELECT key, value FROM recorder_health
+    UNION ALL SELECT 'transactions', transactions FROM recorder_health
+    UNION ALL SELECT 'peak_buffer_bytes', chunk_high_water FROM recorder_health
+    UNION ALL SELECT 'output_bytes', output_bytes FROM recorder_health
+    UNION ALL SELECT 'omitted_events', omitted_events FROM recorder_health
+    UNION ALL SELECT 'output_limited', output_limited FROM recorder_health
+    UNION ALL SELECT 'writer_failed', writer_failed FROM recorder_health
+    UNION ALL SELECT 'waits', waits FROM recorder_health
+    UNION ALL SELECT 'wait_ns', wait_ns FROM recorder_health;
 
 CREATE TABLE threads (
     id INTEGER PRIMARY KEY,
     os_tid INTEGER NOT NULL,
     name TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'other',
     first_ns INTEGER NOT NULL,
+    started_ns INTEGER NOT NULL DEFAULT 0,
     -- When a sample first found the thread exited; NULL while it ran.
     exited_ns INTEGER
 );
@@ -58,7 +76,9 @@ CREATE TABLE threads (
 CREATE TABLE ticks (
     id INTEGER PRIMARY KEY,
     thread_id INTEGER NOT NULL REFERENCES threads (id),
-    kind TEXT NOT NULL CHECK (kind IN ('poll', 'deliver', 'paint', 'other')),
+    window_id INTEGER NOT NULL DEFAULT 0,
+    run_loop_id INTEGER NOT NULL DEFAULT 0,
+    kind TEXT NOT NULL CHECK (kind IN ('poll', 'deliver', 'paint', 'other', 'scroll', 'show')),
     start_ns INTEGER NOT NULL,
     end_ns INTEGER NOT NULL,
     turn_ns INTEGER NOT NULL,
@@ -76,7 +96,12 @@ CREATE TABLE ticks (
     alloc_calls INTEGER NOT NULL,
     free_calls INTEGER NOT NULL,
     live_bytes INTEGER NOT NULL,
-    peak_live_bytes INTEGER NOT NULL
+    peak_live_bytes INTEGER NOT NULL,
+    forced_display_ns INTEGER NOT NULL DEFAULT 0,
+    suspended_ns INTEGER NOT NULL DEFAULT 0,
+    cpu_ns INTEGER NOT NULL DEFAULT 0,
+    suspended_cpu_ns INTEGER NOT NULL DEFAULT 0,
+    dispatched INTEGER NOT NULL DEFAULT 0 CHECK (dispatched IN (0, 1))
 );
 CREATE INDEX ticks_by_start ON ticks (start_ns);
 
@@ -85,9 +110,11 @@ CREATE TABLE turns (
     id INTEGER PRIMARY KEY,
     thread_id INTEGER NOT NULL REFERENCES threads (id),
     tick_id INTEGER NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('mount', 'event', 'files', 'effect-answer', 'opportunity', 'private')),
+    kind TEXT NOT NULL CHECK (kind IN ('mount', 'event', 'handles', 'effect-answer', 'opportunity', 'private')),
     start_ns INTEGER NOT NULL,
     end_ns INTEGER NOT NULL,
+    engine_ns INTEGER NOT NULL DEFAULT 0,
+    apply_ns INTEGER NOT NULL DEFAULT 0,
     node INTEGER NOT NULL,
     handler INTEGER NOT NULL,
     effect_id INTEGER NOT NULL,
@@ -95,7 +122,13 @@ CREATE TABLE turns (
     command_bytes INTEGER NOT NULL,
     alloc_bytes INTEGER NOT NULL,
     alloc_calls INTEGER NOT NULL,
-    coalesced INTEGER NOT NULL
+    coalesced INTEGER NOT NULL,
+    answers INTEGER NOT NULL DEFAULT 0,
+    cpu_ns INTEGER NOT NULL DEFAULT 0,
+    engine_cpu_ns INTEGER NOT NULL DEFAULT 0,
+    effects_started INTEGER NOT NULL DEFAULT 0,
+    effects_start_ns INTEGER NOT NULL DEFAULT 0,
+    readers_tested INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX turns_by_tick ON turns (tick_id);
 CREATE INDEX turns_by_handler ON turns (node, handler);
@@ -117,7 +150,8 @@ CREATE TABLE syncs (
     layout_ns INTEGER NOT NULL,
     arrange_ns INTEGER NOT NULL,
     paint_ns INTEGER NOT NULL,
-    changed_paths TEXT NOT NULL
+    changed_paths TEXT NOT NULL,
+    window_id INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX syncs_by_tick ON syncs (tick_id);
 
@@ -147,14 +181,24 @@ CREATE TABLE effects (
     thread_id INTEGER NOT NULL REFERENCES threads (id),
     effect_id INTEGER NOT NULL,
     kind INTEGER NOT NULL,
-    event TEXT NOT NULL CHECK (event IN ('requested', 'queued', 'started', 'progress', 'completed', 'delivered', 'cancelled', 'timed-out')),
+    event TEXT NOT NULL CHECK (event IN ('waiting', 'requested', 'queued', 'started', 'progress', 'completed', 'delivered', 'cancelled', 'timed-out')),
     ts_ns INTEGER NOT NULL,
     bytes INTEGER NOT NULL,
     outcome TEXT,
-    turn_id INTEGER NOT NULL
+    turn_id INTEGER NOT NULL,
+    request INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX effects_by_effect ON effects (effect_id, ts_ns);
+CREATE INDEX effects_by_request ON effects (request, ts_ns);
 CREATE INDEX effects_by_ts ON effects (ts_ns);
+
+CREATE TABLE request_work (
+    request INTEGER NOT NULL,
+    part TEXT NOT NULL CHECK (part IN ('request', 'prepare', 'after-end')),
+    op TEXT NOT NULL,
+    count INTEGER NOT NULL,
+    PRIMARY KEY (request, part, op)
+) WITHOUT ROWID;
 
 -- Timed phases on any thread (work::Span). arg is the message id for
 -- 'message' spans and the effect id for job spans.
@@ -174,6 +218,7 @@ CREATE INDEX spans_by_thread ON spans (thread_id, start_ns);
 CREATE TABLE input (
     id INTEGER PRIMARY KEY,
     thread_id INTEGER NOT NULL REFERENCES threads (id),
+    window_id INTEGER NOT NULL DEFAULT 0,
     msg INTEGER NOT NULL,
     os_time_ms INTEGER NOT NULL,
     received_ns INTEGER NOT NULL,
@@ -205,9 +250,19 @@ CREATE TABLE samples (
     roc_peak_bytes INTEGER NOT NULL,
     threads_live INTEGER NOT NULL,
     recorder_bytes INTEGER NOT NULL,
-    recorder_backlog_bytes INTEGER NOT NULL
+    recorder_backlog_bytes INTEGER NOT NULL,
+    threads_os INTEGER NOT NULL DEFAULT 0,
+    wakeups INTEGER NOT NULL DEFAULT 0,
+    fds_open INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX samples_by_ts ON samples (ts_ns);
+
+CREATE TABLE handle_samples (
+    sample_id INTEGER NOT NULL REFERENCES samples (id),
+    kind TEXT NOT NULL,
+    open INTEGER NOT NULL,
+    PRIMARY KEY (sample_id, kind)
+) WITHOUT ROWID;
 
 -- Per-thread CPU time at each sample.
 CREATE TABLE thread_samples (
@@ -221,6 +276,10 @@ CREATE TABLE thread_samples (
 CREATE TABLE logs (
     id INTEGER PRIMARY KEY,
     thread_id INTEGER NOT NULL REFERENCES threads (id),
+    turn_id INTEGER NOT NULL DEFAULT 0,
+    at_ns INTEGER NOT NULL DEFAULT 0,
+    kind TEXT NOT NULL DEFAULT 'notice' CHECK (kind IN ('dbg', 'expect_failed', 'crashed', 'notice')),
+    message TEXT NOT NULL DEFAULT '',
     ts_ns INTEGER NOT NULL,
     level TEXT NOT NULL CHECK (level IN ('dbg', 'expect', 'crash', 'notice')),
     text TEXT NOT NULL
@@ -294,6 +353,7 @@ CREATE TABLE allocations (
     id INTEGER PRIMARY KEY,
     thread_id INTEGER NOT NULL REFERENCES threads (id),
     ts_ns INTEGER NOT NULL,
+    at_ns INTEGER GENERATED ALWAYS AS (ts_ns) VIRTUAL,
     kind TEXT NOT NULL CHECK (kind IN ('alloc', 'realloc', 'free')),
     address INTEGER NOT NULL,
     prior_address INTEGER NOT NULL,
@@ -341,7 +401,17 @@ CREATE TABLE worker_jobs (
     host_peak_bytes INTEGER NOT NULL,
     stack_peak_bytes INTEGER NOT NULL,
     released_bytes INTEGER NOT NULL,
-    released_by TEXT NOT NULL CHECK (released_by IN ('owner', 'claimant'))
+    released_by TEXT NOT NULL CHECK (released_by IN ('owner', 'claimant')),
+    cpu_ns INTEGER NOT NULL DEFAULT 0,
+    alloc_calls INTEGER NOT NULL DEFAULT 0,
+    alloc_bytes INTEGER NOT NULL DEFAULT 0,
+    prepare_alloc_calls INTEGER NOT NULL DEFAULT 0,
+    prepare_alloc_bytes INTEGER NOT NULL DEFAULT 0,
+    waits INTEGER NOT NULL DEFAULT 0,
+    stop_tries INTEGER NOT NULL DEFAULT 0,
+    gave_way INTEGER NOT NULL DEFAULT 0,
+    refusals INTEGER NOT NULL DEFAULT 0,
+    ready_ns INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX worker_jobs_by_task ON worker_jobs (task);
 
@@ -409,14 +479,28 @@ CREATE INDEX arena_released_by_job ON arena_released (job_id);
 -- deferred_indexes says whether it was built.
 
 -- Scenario runs: one row per measured spec step (replaces work.txt).
+CREATE TABLE spec_rules (
+    id INTEGER PRIMARY KEY,
+    rule TEXT NOT NULL CHECK (rule IN ('limit', 'most-for-each', 'jobs', 'digest')),
+    place TEXT NOT NULL,
+    measure TEXT NOT NULL,
+    most REAL NOT NULL CHECK (most > 0),
+    fix TEXT NOT NULL,
+    UNIQUE (rule, place, measure)
+);
+
 CREATE TABLE spec_steps (
     id INTEGER PRIMARY KEY,
     spec TEXT NOT NULL,
+    spec_file TEXT NOT NULL DEFAULT '',
     test TEXT NOT NULL,
+    test_name TEXT NOT NULL DEFAULT '',
     step TEXT NOT NULL,
+    step_text TEXT NOT NULL DEFAULT '',
     args TEXT NOT NULL, -- JSON array of strings
     line INTEGER NOT NULL,
     column INTEGER NOT NULL,
+    col INTEGER NOT NULL DEFAULT 0,
     start_ns INTEGER NOT NULL,
     end_ns INTEGER NOT NULL,
     gdi_before INTEGER NOT NULL,
@@ -424,8 +508,9 @@ CREATE TABLE spec_steps (
     user_before INTEGER NOT NULL,
     user_after INTEGER NOT NULL,
     peak_working_set INTEGER NOT NULL,
+    peak_rss_bytes INTEGER NOT NULL DEFAULT 0,
     expectation TEXT NOT NULL,
-    passed INTEGER NOT NULL
+    passed INTEGER
 );
 
 CREATE TABLE spec_step_work (
@@ -440,15 +525,102 @@ CREATE TABLE spec_step_spans (
     span TEXT NOT NULL,
     total_ns INTEGER NOT NULL,
     calls INTEGER NOT NULL,
+    phase TEXT NOT NULL DEFAULT '',
+    duration_ns INTEGER GENERATED ALWAYS AS (total_ns) VIRTUAL,
     PRIMARY KEY (step_id, span)
 ) WITHOUT ROWID;
+
+CREATE TABLE transitions (
+    seq INTEGER PRIMARY KEY,
+    thread_id INTEGER NOT NULL REFERENCES threads (id),
+    at_ns INTEGER NOT NULL,
+    turn_id INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('step', 'snapshot')),
+    model TEXT NOT NULL,
+    instance TEXT NOT NULL,
+    action TEXT NOT NULL,
+    args TEXT NOT NULL
+);
+
+CREATE TABLE main_thread (
+    id INTEGER PRIMARY KEY,
+    start_ns INTEGER NOT NULL,
+    end_ns INTEGER NOT NULL,
+    wait_ns INTEGER NOT NULL,
+    tick_id INTEGER NOT NULL,
+    turn_id INTEGER NOT NULL,
+    turn_kind TEXT NOT NULL,
+    working_ns INTEGER NOT NULL,
+    own_threads_ns INTEGER NOT NULL,
+    engine_own_threads_ns INTEGER NOT NULL,
+    waiting_ns INTEGER NOT NULL,
+    engine_waiting_ns INTEGER NOT NULL,
+    recorder_ns INTEGER NOT NULL,
+    suspended_ns INTEGER NOT NULL,
+    unseen_ns INTEGER NOT NULL
+);
+CREATE INDEX main_thread_by_start ON main_thread (start_ns);
+
+CREATE TABLE input_waits (
+    id INTEGER PRIMARY KEY,
+    start_ns INTEGER NOT NULL,
+    end_ns INTEGER NOT NULL,
+    cpu_ns INTEGER NOT NULL
+);
+CREATE INDEX input_waits_by_start ON input_waits (start_ns);
+
+CREATE TABLE idle_work (
+    id INTEGER PRIMARY KEY,
+    thread_id INTEGER NOT NULL REFERENCES threads (id),
+    window_id INTEGER NOT NULL,
+    end_ns INTEGER NOT NULL,
+    op TEXT NOT NULL,
+    count INTEGER NOT NULL
+);
+
+CREATE TABLE size_requests (
+    id INTEGER PRIMARY KEY,
+    thread_id INTEGER NOT NULL REFERENCES threads (id),
+    window_id INTEGER NOT NULL,
+    sync_id INTEGER,
+    end_ns INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    view TEXT NOT NULL,
+    count INTEGER NOT NULL
+);
+CREATE INDEX size_requests_by_sync ON size_requests (sync_id);
+
+CREATE TABLE surface_frames (
+    id INTEGER PRIMARY KEY,
+    tick_id INTEGER NOT NULL,
+    surface_id INTEGER NOT NULL,
+    surface TEXT NOT NULL,
+    renderer TEXT NOT NULL CHECK (renderer IN ('metal', 'core-graphics')),
+    refresh_ns INTEGER NOT NULL,
+    target_ns INTEGER NOT NULL,
+    drawn_for_ns INTEGER NOT NULL,
+    draw_ns INTEGER NOT NULL,
+    presented_ns INTEGER,
+    gpu_ns INTEGER,
+    skipped INTEGER NOT NULL CHECK (skipped IN (0, 1))
+);
+CREATE INDEX frames_by_tick ON surface_frames (tick_id);
+
+CREATE TABLE audio_clicks (
+    id INTEGER PRIMARY KEY,
+    heard_ns INTEGER NOT NULL,
+    latency_ns INTEGER NOT NULL
+);
 
 -- Records the buffer refused. Every loss is counted here.
 CREATE TABLE gaps (
     id INTEGER PRIMARY KEY,
+    seq_start INTEGER NOT NULL DEFAULT 0,
+    seq_end INTEGER NOT NULL DEFAULT 0,
     thread_id INTEGER NOT NULL REFERENCES threads (id),
     family TEXT NOT NULL,
     lost INTEGER NOT NULL,
+    dropped INTEGER NOT NULL DEFAULT 0,
     first_ns INTEGER NOT NULL,
     last_ns INTEGER NOT NULL
 );

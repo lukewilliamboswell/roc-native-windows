@@ -1,5 +1,5 @@
 import engine.EngineHost
-import Engine
+import Effect
 import FileInternal
 import ServiceWire
 
@@ -18,16 +18,16 @@ SingleInstance := [].{
 	## `Grants.files` are active), and `refused` counts rejected or excess paths.
 	LaunchActivation : {
 		url : [NoUrl, Url(Str)],
-		files : List(Engine.File),
+		files : List(FileInternal.File),
 		refused : U64,
 	}
 
 	## Subscribe to activations forwarded from subsequent launches of this app.
-	## Requires `Grants.single_instance`. Keep this in a long-lived `Engine.watch`
-	## site; disposing the site cancels the subscription. To receive Explorer-opened
+	## Requires `Grants.single_instance`. Keep this in a long-lived `Signals.watch`
+	## site or `Tea.sub`; disposing the site cancels the subscription. To receive Explorer-opened
 	## file handles, also declare `launch_files: AcceptLaunchFiles` and `Grants.files`.
-	activations : {} -> Engine.Ask(LaunchActivation, [NotGranted, Refused])
-	activations = |_| EngineHost.service_ask(
+	activations : {} -> Effect.Ask(LaunchActivation, [NotGranted, Refused])
+	activations = |_| Effect.ask(
 		{
 			kind: activations_kind,
 			payload: [],
@@ -47,7 +47,7 @@ activation_tag = 256
 
 ActivationWireError : [Wire(ServiceWire.WireError), Files(FileInternal.WireError), BadFlag]
 
-decode_activation : List(U8), List(EngineHost.HostHandle) -> Try(SingleInstance.LaunchActivation, ActivationWireError)
+decode_activation : List(U8), List(Effect.HostHandle) -> Try(SingleInstance.LaunchActivation, ActivationWireError)
 decode_activation = |bytes, handles| {
 	has_url = bytes.get(0) ? |_| Wire(ShortOperand)
 	(url, after_url) = match has_url {
@@ -62,7 +62,7 @@ decode_activation = |bytes, handles| {
 	Ok({ url, files: received.files, refused: received.refused })
 }
 
-read_activation : EngineHost.ServiceOutcome -> Try(SingleInstance.LaunchActivation, [NotGranted, Refused])
+read_activation : Effect.Outcome -> Try(SingleInstance.LaunchActivation, [NotGranted, Refused])
 read_activation = |outcome| match outcome {
 	Answered({ tag, payload: [0, .. as rest], handles }) if tag == activation_tag =>
 		Ok(decode_activation(rest, handles) ?? crash "contract: malformed single-instance activation payload")
